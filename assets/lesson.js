@@ -5,9 +5,9 @@ window.ISO=(()=>{
 try{if(window.parent!==window&&window.parent.document.getElementById('carbonShell'))document.documentElement.classList.add('embedded')}catch(e){}
 const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const U=17,C=0.866,S=0.5,EX=[C*U,S*U],EY=[-C*U,S*U];
-const PAL={blue:['#3e5a86','#2d4466','#223552','#9cc3f5','#1d2940'],red:['#8a3a3a','#6a2b2b','#542121','#ff9b9b','#3b1d1d'],gray:['#3a3834','#2e2c29','#252321','#9a958c','#2a2826'],purple:['#5e4f8c','#483c6e','#3a3058','#c9b8ff','#2a2342'],teal:['#2f7566','#235a4e','#1b473e','#8fe3cc','#173530'],amber:['#8a6a24','#6b511b','#553f15','#ffd27a','#3a2d10']};
-const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff'};
-const MEAN={blue:'App server, and a request on its way',purple:'Routes traffic (load balancer, pooler)',teal:'Database',amber:'Redis (cache or session store)',red:'Overloaded, error or down',gray:'Booting, draining or off (dashed)',ink:'One person’s own request'};
+const PAL={blue:['#3e5a86','#2d4466','#223552','#9cc3f5','#1d2940'],red:['#8a3a3a','#6a2b2b','#542121','#ff9b9b','#3b1d1d'],gray:['#3a3834','#2e2c29','#252321','#9a958c','#2a2826'],purple:['#5e4f8c','#483c6e','#3a3058','#c9b8ff','#2a2342'],teal:['#2f7566','#235a4e','#1b473e','#8fe3cc','#173530'],amber:['#8a6a24','#6b511b','#553f15','#ffd27a','#3a2d10'],coral:['#94503a','#74402e','#5d3325','#ffb39a','#3d2119']};
+const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff',coral:'#ff9f80'};
+const MEAN={blue:'App server, and a request on its way',purple:'Routes traffic (load balancer, pooler)',teal:'Database',amber:'Redis (cache or session store)',red:'Overloaded, error or down',gray:'Booting, draining or off (dashed)',ink:'One person’s own request',coral:'CPU cache (L1, L2, L3)'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const r1=n=>Math.round(n*10)/10;
 const pp=p=>r1(p[0])+','+r1(p[1]);
@@ -63,6 +63,7 @@ function gridSVG(id,W,H){
  for(let c=Math.floor(-W*t/g)-1;c<=Math.ceil(H/g)+1;c++){const y=c*g;d+='M0,'+r1(y)+'L'+W+','+r1(y+W*t)}
  for(let c=-1;c<=Math.ceil((H+W*t)/g)+1;c++){const y=c*g;d+='M0,'+r1(y)+'L'+W+','+r1(y-W*t)}
  return '<defs><radialGradient id="gf-'+id+'" cx="50%" cy="50%" r="70%"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient><mask id="gm-'+id+'"><rect width="'+W+'" height="'+H+'" fill="url(#gf-'+id+')"/></mask></defs><path d="'+d+'" stroke="#ffffff" stroke-opacity=".11" stroke-width=".8" fill="none" mask="url(#gm-'+id+')"/>'}
+function frameSVG(o){return '<rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+o.h+'" rx="12" fill="#ffffff" fill-opacity=".025" stroke="#ffffff" stroke-opacity=".24" stroke-width="1"/>'+(o.name?'<text x="'+(o.x+10)+'" y="'+(o.y+o.h-9)+'" font-size="11.5" font-weight="700" fill="#a7a196" font-family="'+MONO+'">'+esc(o.name)+'</text>':'')}
 function pillFor(o,st,VW){
  let t;if(st.p&&st.p[0]==='=')t=st.p.slice(1);else t=[st.nm??o.name,st.p].filter(Boolean).join(' · ');
  if(!t)return '';
@@ -101,20 +102,22 @@ function staticFlows(sc){
 function renderScene(sc){
  sc.cur=stateAt(sc,sc.i);const o=sc.cur.o;
  const objs=sc.objects.filter(b=>o[b.id].on).sort((a,b)=>a.y-b.y);
- let g='',pl='';
- for(const b of objs){const st=o[b.id];g+=b.type==='cyl'?cylSVG(b,st):b.type==='crowd'?crowdSVG(b,st):b.type==='queue'?queueSVG(b,st):b.type==='tag'?'':boxSVG(b,st);if(b.type!=='queue')pl+=pillFor(b,st,sc.vb[0])}
+ let g=objs.filter(b=>b.type==='frame').map(frameSVG).join(''),pl='';
+ for(const b of objs){if(b.type==='frame')continue;const st=o[b.id];g+=b.type==='cyl'?cylSVG(b,st):b.type==='crowd'?crowdSVG(b,st):b.type==='queue'?queueSVG(b,st):b.type==='tag'?'':boxSVG(b,st);if(b.type!=='queue')pl+=pillFor(b,st,sc.vb[0])}
  sc.gO.innerHTML=g;sc.gP.innerHTML=pl;sc.dots=[];sc.xs=[];sc.acc=sc.cur.f.map(()=>.7);sc.rr=sc.cur.f.map(()=>({}));
  sc.gD.innerHTML=RM?staticFlows(sc):'';
  if(!sc.bare)renderText(sc)}
 function renderText(sc){
  const st=sc.steps[sc.i],e=sc.el;
  e.metrics.innerHTML=st.m.map(([k,v])=>{const bad=v[0]==='!';return '<div><small>'+esc(k)+'</small><b'+(bad?' class="bad"':'')+'>'+esc(bad?v.slice(1):v)+'</b></div>'}).join('');
- e.no.textContent='Step '+(sc.i+1)+' of '+sc.steps.length;e.title.textContent=st.title;e.what.innerHTML=st.what;
+ const N=sc.steps.length;e.no.textContent='Step '+(sc.i+1)+' of '+N;e.title.textContent=st.title;
+ e.sno.textContent='Step '+(sc.i+1)+' of '+N;e.stt.textContent=st.title;e.bar.forEach((b,i)=>b.className=i<sc.i?'p':i===sc.i?'c':'');
+ if(sc.shown){e.hd.classList.remove('fl');void e.hd.offsetWidth;e.hd.classList.add('fl')}sc.shown=1;e.what.innerHTML=st.what;
  e.extra.innerHTML=st.curve!=null?curveSVG(st.curve):'';
  e.say.innerHTML='<b>Say it in the interview</b>'+st.say;
  e.ask.innerHTML='<details><summary><small>They’ll ask next</small><span class="q">'+st.ask[0]+'</span><span class="reveal"><span class="s">Show answer</span><span class="h">Hide answer</span></span></summary><div class="ans">'+st.ask[1]+'</div></details>';
  e.dots.forEach((d,i)=>{d.classList.toggle('past',i<sc.i);if(i===sc.i)d.setAttribute('aria-current','step');else d.removeAttribute('aria-current')});
- e.prev.disabled=sc.i===0;e.next.disabled=sc.i===sc.steps.length-1}
+ e.prev.disabled=sc.i===0;e.next.textContent=sc.i===N-1?'Start again':'Next'}
 function curveSVG(b){
  const W=300,H=136,x0=40,y0=10,x1=W-12,y1=H-30,max=20,X=v=>x0+(x1-x0)*v,Y=w=>y1-(y1-y0)*Math.min(w,max)/max;
  let d='';for(let v=0;v<=.9525;v+=.0125)d+=(d?'L':'M')+r1(X(v))+','+r1(Y(v/(1-v)));
@@ -125,21 +128,21 @@ function curveSVG(b){
  s+='<circle cx="'+r1(mx)+'" cy="'+r1(my)+'" r="6" fill="'+(hot?'#ff6b6b':'#7ab4ff')+'" stroke="#232220" stroke-width="2"/><text x="'+r1(Math.min(mx+10,W-110))+'" y="'+r1(Math.max(my-10,y0+28))+'" font-size="12" font-weight="700" fill="#ece7de" font-family="'+MONO+'">'+wv+'</text></svg><figcaption>How long a request waits, compared with its work time, as the server gets busier.</figcaption></figure>';
  return s}
 function legendHTML(sc){
- const used=new Set();
+ const used=new Set(),M=Object.assign({},MEAN,sc.mean||{});
  sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue')used.add('blue')});
  sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v)continue;if(v.t)used.add(v.t);if(v.dead)used.add('red');if(v.g)used.add('gray');if(v.pt==='red')used.add('red')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
- return ['blue','purple','teal','amber','red','gray','ink'].filter(t=>used.has(t)).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+MEAN[t]+'</span>').join('')}
+ return ['blue','purple','coral','teal','amber','red','gray','ink'].filter(t=>used.has(t)).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+M[t]+'</span>').join('')}
 function build(host,sc){
  sc.byId={};sc.objects.forEach(b=>sc.byId[b.id]=b);sc.i=0;
  const svg='<svg viewBox="0 0 '+sc.vb[0]+' '+sc.vb[1]+'" role="img" aria-label="'+esc(sc.label)+'">'+gridSVG(sc.key,sc.vb[0],sc.vb[1])+'<g></g><g></g><g></g></svg>';
  if(sc.bare){host.innerHTML=svg}else{
   host.tabIndex=0;
-  host.innerHTML='<div class="sc-grid"><div><div class="metrics"></div><div class="stagebox">'+svg+'</div><div class="legend">'+legendHTML(sc)+'</div><div class="ctrl"><button class="btn prev" type="button">Back</button><div class="dots">'+sc.steps.map((s,i)=>'<button type="button" aria-label="Step '+(i+1)+': '+esc(s.title)+'">'+(i+1)+'</button>').join('')+'</div><button class="btn pri next" type="button">Next</button></div></div><div class="sc-text" aria-live="polite"><p class="stepno"></p><h3></h3><div class="what"></div><div class="extra"></div><div class="say"></div><div class="ask"></div></div></div><details class="alltext"><summary>Read all '+sc.steps.length+' steps as text</summary><ol>'+sc.steps.map(s=>'<li><b>'+esc(s.title)+'</b>'+s.what+' <i>Say: “'+s.say+'”</i></li>').join('')+'</ol></details>';
+  host.innerHTML='<div class="sc-grid"><div><div class="stephd"><span class="sno"></span><span class="stt"></span></div><div class="sbar" aria-hidden="true">'+sc.steps.map(()=>'<i></i>').join('')+'</div><div class="metrics"></div><div class="stagebox">'+svg+'</div><div class="legend">'+legendHTML(sc)+'</div><div class="ctrl"><button class="btn prev" type="button">Back</button><div class="dots">'+sc.steps.map((s,i)=>'<button type="button" aria-label="Step '+(i+1)+': '+esc(s.title)+'">'+(i+1)+'</button>').join('')+'</div><button class="btn pri next" type="button">Next</button></div></div><div class="sc-text" aria-live="polite"><p class="stepno"></p><h3></h3><div class="what"></div><div class="extra"></div><div class="say"></div><div class="ask"></div></div></div><details class="alltext"><summary>Read all '+sc.steps.length+' steps as text</summary><ol>'+sc.steps.map(s=>'<li><b>'+esc(s.title)+'</b>'+s.what+' <i>Say: “'+s.say+'”</i></li>').join('')+'</ol></details>';
   const q=s=>host.querySelector(s);
-  sc.el={metrics:q('.metrics'),no:q('.stepno'),title:q('.sc-text h3'),what:q('.what'),extra:q('.extra'),say:q('.say'),ask:q('.ask'),prev:q('.prev'),next:q('.next'),dots:[...host.querySelectorAll('.dots button')]};
+  sc.el={hd:q('.stephd'),sno:q('.sno'),stt:q('.stt'),bar:[...host.querySelectorAll('.sbar i')],metrics:q('.metrics'),no:q('.stepno'),title:q('.sc-text h3'),what:q('.what'),extra:q('.extra'),say:q('.say'),ask:q('.ask'),prev:q('.prev'),next:q('.next'),dots:[...host.querySelectorAll('.dots button')]};
   const go=i=>{sc.i=Math.max(0,Math.min(sc.steps.length-1,i));renderScene(sc)};
   sc.el.prev.addEventListener('click',()=>{stop(sc);go(sc.i-1)});
-  sc.el.next.addEventListener('click',()=>{stop(sc);go(sc.i+1)});
+  sc.el.next.addEventListener('click',()=>{stop(sc);go(sc.i===sc.steps.length-1?0:sc.i+1)});
   sc.el.dots.forEach((d,i)=>d.addEventListener('click',()=>{stop(sc);go(i)}));
   host.addEventListener('keydown',e=>{if(e.target!==host)return;if(e.key==='ArrowRight'){stop(sc);go(sc.i+1)}if(e.key==='ArrowLeft'){stop(sc);go(sc.i-1)}});
  }

@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CPU, memory and disk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-1">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.1 How a computer runs your code / Topic 1</p>
+  <h1>CPU, memory and disk</h1>
+  <p class="sub">Every server is a kitchen: the CPU is the chef, RAM is the counter and the disk is the fridge. This page covers why RAM is about a thousand times faster than disk, how CPU caches hide memory delays, the latency numbers every engineer should know, and the design rules that follow from them.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>RAM: the counter</h3><p>About 100 ns per read, right next to the CPU, but wiped when the power goes.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Disk: the fridge</h3><p>About 1,000× slower (100 µs on an SSD), but huge, cheap and it survives a crash.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Numbers in the scenes are illustrative and rounded to keep the maths easy; real hardware varies.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#kitchen">1 The kitchen</a><a href="#ram-vs-disk">2 RAM vs disk</a><a href="#cpu-caches">3 CPU caches</a><a href="#latency">4 Latency numbers</a><a href="#design-rules">5 Design rules</a><a href="#interview-kit">6 Interview kit</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll">
+    <table class="stack">
+     <thead><tr><th></th><th>L1 cache</th><th>RAM</th><th>SSD (NVMe)</th><th>Hard disk</th></tr></thead>
+     <tbody>
+      <tr><th>Kitchen</th><td>In the chef’s hand</td><td>The counter</td><td>The fridge</td><td>The storeroom</td></tr>
+      <tr><th>One random read</th><td>~1 ns</td><td>~100 ns</td><td>~100 µs</td><td>~10 ms</td></tr>
+      <tr><th>1 GB in order</th><td>—</td><td>~0.1 s</td><td>~0.3 s</td><td>~6 s</td></tr>
+      <tr><th>Typical size</th><td>32–64 KB per core</td><td>16–512 GB</td><td>1–8 TB</td><td>4–20 TB</td></tr>
+      <tr><th>Survives power cut</th><td>No</td><td>No</td><td>Yes</td><td>Yes</td></tr>
+      <tr><th>Why that speed</th><td>On the chip, next to the core</td><td>Electronic, a few cm away, one instruction</td><td>OS, bus and controller; whole pages</td><td>Moving arm and spinning platter</td></tr>
+     </tbody>
+    </table>
+   </div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline">
+     <li>The CPU computes, RAM holds what it is working on, disk keeps everything durably. Data on disk is copied into RAM before the CPU can use it.</li>
+     <li>RAM ~100 ns, SSD ~100 µs (1,000× slower), disk seek ~10 ms: hot data belongs in memory (caches, Redis, buffer pools).</li>
+     <li>Memory moves in 64-byte cache lines, so reading in order mostly hits the cache and scattered reads mostly miss.</li>
+     <li>Ladder: 1 ns, 100 ns, 100 µs, 0.5 ms, 10 ms, 150 ms. For bulk data, time = size ÷ throughput, and network speeds are in bits (÷ 8).</li>
+     <li>Durable means on disk: databases append to a write-ahead log and fsync before saying “saved”. Memory is a budget: cap caches with LRU to avoid swapping and OOM kills.</li>
+    </ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any question on this topic</h3>
+  <div class="frame">
+   <div><b>1. Cause</b><span>Which layer the data is in (cache, RAM, disk, network) and why that layer is slow.</span></div>
+   <div><b>2. Fix</b><span>Move hot data up the ladder, read in order, or cut network hops.</span></div>
+   <div><b>3. Trade-off</b><span>RAM is small, expensive and volatile; durability costs a wait for disk.</span></div>
+   <div><b>4. Number</b><span>A latency or throughput figure: 100 ns vs 100 µs, 8 s for 1 GB at 1 Gbps.</span></div>
+  </div>
+  <p class="trap"><b>Common trap:</b> saying “Redis is faster because it’s in memory” and stopping. Databases cache in RAM too, so give the other causes, the trade-off and a number. The second trap is mixing up latency (one read) with throughput (bytes per second), and forgetting that network speeds are in bits.</p>
+ </div>
+</section>
+
+<section class="band topic" id="kitchen">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>The chef, the counter and the fridge</h2>
+  <p class="lede">What the CPU, RAM and disk each do, and how one request uses all three: first with a slow trip to disk, then with a fast hit in RAM.</p>
+  <div class="scene" data-scene="kitchen"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>CPU</b> = the chef: does all the work, about 3 billion steps a second at 3 GHz (one step ≈ 0.33 ns).</li>
+   <li><b>RAM</b> = the counter: small, fast (~100 ns per read), <b>volatile</b> (wiped when the power goes).</li>
+   <li><b>Disk</b> = the fridge: big, cheap, <b>durable</b>, but slow (~100 µs per SSD read, 1,000× RAM).</li>
+   <li>The CPU only works on data in RAM: disk data is copied into RAM first.</li>
+   <li>First request: ~100 µs fridge trip + ~2 µs cooking, so ~98% waiting (<b>I/O-bound</b>). Second request: RAM hit, ~3 µs, about 30× faster.</li>
+   <li>Units: 1 s = 1,000 ms; 1 ms = 1,000 µs; 1 µs = 1,000 ns.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="ram-vs-disk">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Why RAM is fast and disk is slow</h2>
+  <p class="lede">RAM, SSD and hard disk side by side: what makes each one fast or slow, why reading in order beats jumping around, and what a power cut does.</p>
+  <div class="scene" data-scene="ramdisk"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>RAM wins on <b>distance and path</b> (next to the CPU, one instruction), <b>no moving parts</b>, and <b>small reads</b> (disks read whole 4–16 KB pages).</li>
+   <li>SSD reads go through the OS, a driver, the PCIe bus and the drive’s controller, then land in RAM.</li>
+   <li>Hard disk random read ≈ seek (4–9 ms) + half a turn at 7,200 rpm (4.2 ms) ≈ 10 ms.</li>
+   <li>1 GB from a hard disk: ~6 s in order, ~44 min as random 4 KB reads (~400× slower). Design for <b>sequential</b> I/O.</li>
+   <li>Power cut: RAM is wiped, disks keep their data. After a restart the cache is <b>cold</b> until hot data is loaded back.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="cpu-caches">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>CPU caches: L1, L2 and L3</h2>
+  <p class="lede">Tiny memories on the CPU chip that hide the 100 ns trip to RAM. Hits, misses, cache lines, and why arrays beat scattered data.</p>
+  <div class="scene" data-scene="caches"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>L1 ~1 ns (32–64 KB per core), L2 ~4 ns (1–2 MB per core), L3 ~15 ns (tens of MB, shared), RAM ~100 ns.</li>
+   <li>A <b>CPU cache miss</b>: data not in L1, L2 or L3, so the core stalls for RAM (~100 ns ≈ 300+ steps). Not the same as a <b>page fault</b>, where data isn’t in RAM and comes from disk.</li>
+   <li>Memory moves in <b>64-byte cache lines</b> = 16 ints. One miss brings 16 neighbours.</li>
+   <li><b>Spatial locality</b>: nearby data is used next. <b>Temporal locality</b>: recent data is used again. The CPU <b>prefetches</b> when you read in order.</li>
+   <li>Same work, shuffled order: about 3× slower in a real test with 60 million numbers.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="latency">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Latency numbers every engineer should know</h2>
+  <p class="lede">Six numbers from the CPU cache to the other side of the world, each also shown as if 1 nanosecond lasted 1 second.</p>
+  <div class="scene" data-scene="ladder"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>Two numbers per unit. <b>ns</b>: 1 (L1), 100 (RAM). <b>µs</b>: 100 (SSD), 500 (same-data-centre round trip). <b>ms</b>: 10 (disk seek), 150 (other continent).</li>
+   <li>If 1 ns were 1 s: RAM 1.7 minutes, SSD 1.2 days, same data centre 5.8 days, disk seek 3.8 months, other continent 4.8 years.</li>
+   <li>20 sequential DB calls: 20 × 0.5 ms = 10 ms in the same data centre, 20 × 150 ms = 3 s across continents.</li>
+   <li>Light in fibre travels ~200 km per ms, so cross-continent latency can’t be optimised away: use CDNs and regions near users.</li>
+   <li><b>Latency</b> = time for one operation; <b>RTT</b> = there and back; <b>throughput</b> = how much per second.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="design-rules">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>What this means for system design</h2>
+  <p class="lede">Three rules you will use in almost every design: keep hot data in RAM, make writes durable with sequential appends, and treat memory as a budget.</p>
+  <div class="scene" data-scene="design"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>Rule 1</b>: cache hot reads in RAM (Redis, the database buffer pool). 90% hit rate: 10,000 DB reads/s become 1,000.</li>
+   <li><b>Rule 2</b>: databases append each change to a <b>write-ahead log (WAL)</b>, <b>fsync</b> it, then reply “saved”. Tables are written later at a <b>checkpoint</b>. After a crash, the log is <b>replayed</b>.</li>
+   <li><b>Rule 3</b>: memory is a budget. When RAM runs out the OS <b>swaps</b> (memory reads become disk reads, ~1,000× slower), then the <b>OOM killer</b> ends the process (exit code 137, OOMKilled in Kubernetes).</li>
+   <li>Fix: cap every cache with an eviction policy like <b>LRU</b> (Redis <code>maxmemory</code>), set memory limits, alert at ~80%.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="interview-kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit</h2>
+  <p class="lede">Three classic questions answered step by step with Cause → Fix → Trade-off → Number: Redis vs Postgres, reading 1 GB, and a server that slows down and restarts.</p>
+  <div class="scene" data-scene="kit"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>Redis beats Postgres for three reasons: always in RAM, one O(1) hash lookup (~1 µs) vs SQL parse, plan and index walk, and no fsync wait on writes.</li>
+   <li>Don’t replace Postgres: Redis has weaker durability, must fit in RAM and can’t join. Put Redis in front as a cache (~0.3 ms vs ~1 ms+).</li>
+   <li>1 GB: RAM ~0.1 s, NVMe ~0.3 s, 10 Gbps ~0.8 s, 1 Gbps ~8 s. Network is in bits: 1 Gbps = 125 MB/s.</li>
+   <li>Memory climbing + latency rising + exit code 137 after a deploy = leak or unbounded cache → swapping → OOM kill. Roll back first, then cap and alert.</li>
+   <li>Always end with a number.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles">
+   <div><b>1 ns</b><span>L1 cache hit</span></div>
+   <div><b>100 ns</b><span>RAM read</span></div>
+   <div><b>100 µs</b><span>SSD random read (1,000× RAM)</span></div>
+   <div><b>0.5 ms</b><span>Round trip inside one data centre</span></div>
+   <div><b>10 ms</b><span>Hard disk seek</span></div>
+   <div><b>150 ms</b><span>Round trip to another continent</span></div>
+   <div><b>64 B</b><span>CPU cache line (16 ints)</span></div>
+   <div><b>~10 GB/s</b><span>RAM streaming: 1 GB in ~0.1 s</span></div>
+   <div><b>~3 GB/s</b><span>NVMe SSD: 1 GB in ~0.3 s</span></div>
+   <div><b>÷ 8</b><span>Bits to bytes: 1 Gbps = 125 MB/s</span></div>
+   <div><b>200 km/ms</b><span>Light in fibre</span></div>
+   <div><b>1–5 ms</b><span>Database commit with fsync</span></div>
+   <div><b>137</b><span>Exit code of an OOM kill</span></div>
+   <div><b>80%</b><span>Memory alert line</span></div>
+  </div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap">
+  <p>Topic 1 in System Design, Volume 1. Next: topic 2, processes and threads (basics), and topic 3, concurrency, parallelism, sync and async.</p>
+ </div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={
+heroA:{bare:1,vb:[300,135],label:'The CPU reading quickly from RAM next to it',objects:[{id:'c',type:'box',x:90,y:98,w:1.4,d:1.4,h:.5,t:'blue',name:'CPU'},{id:'r',type:'box',x:205,y:78,w:2.6,d:.6,h:.5,t:'amber',name:'RAM'}],steps:[{o:{r:{p:'100 ns'}},f:[{p:['r','c'],t:'amber',r:9}]}]},
+heroB:{bare:1,vb:[300,145],label:'Data slowly moving from disk into RAM and then to the CPU',objects:[{id:'c',type:'box',x:60,y:108,w:1.3,d:1.3,h:.45,t:'blue',name:'CPU'},{id:'r',type:'box',x:150,y:73,w:2,d:.6,h:.45,t:'amber',name:'RAM'},{id:'d',type:'cyl',x:240,y:108,r:1,h:1.5,t:'teal',name:'Disk'}],steps:[{o:{d:{p:'=Disk · 100 µs'}},f:[{p:['d','r','c'],t:'teal',r:1.5}]}]},
+
+kitchen:{vb:[420,200],label:'You, the CPU, RAM and the disk inside one server',mean:{blue:'CPU: does the work',amber:'RAM: fast, temporary',teal:'Disk: slow, permanent',ink:'Your request'},
+objects:[{id:'u',type:'crowd',x:50,y:150,size:1.5,n:1,who:1,name:'You',pb:1},{id:'c',type:'box',x:165,y:148,w:1.5,d:1.5,h:.45,t:'blue',name:'CPU'},{id:'r',type:'box',x:262,y:92,w:2.6,d:.6,h:.5,t:'amber',name:'RAM'},{id:'d',type:'cyl',x:355,y:158,r:.9,h:1.5,t:'teal',name:'Disk',pb:1}],
+steps:[
+{title:'Meet the kitchen',m:[['This request','—'],['Profile is in','disk only'],['CPU','idle'],['Served','0']],o:{c:{p:'chef'},r:{p:'counter · 16 GB'},d:{p:'fridge · 1 TB'}},f:[],
+ what:'One server has three parts. The <b>CPU</b> is the chef: it does all the work, about 3 billion tiny steps per second. <b>RAM</b> (memory) is the counter: small (16 GB here) but right beside the chef, so grabbing something takes about <b>100 ns</b>. The <b>disk</b> is the fridge: huge (1 TB) and it keeps food even when the lights go off, but every trip takes about <b>100 µs</b> on an SSD, roughly 1,000× longer.',
+ say:'The CPU does the computing, RAM holds what it is working on right now, and disk stores everything permanently.',
+ ask:['Why not make RAM as big as the disk?','Cost and volatility. RAM costs tens of times more per GB than SSD and loses everything when power is lost, so the full data lives on disk and only the hot part sits in RAM.']},
+{title:'An order comes in',m:[['This request','0 µs'],['Profile is in','disk only'],['CPU','reading order'],['Served','0']],o:{c:{p:'reading order'}},f:[{p:['u','c'],t:'ink',r:2}],
+ what:'You open your profile page. The request reaches the server and lands with the chef. The CPU reads the order, “show the profile of user 42”. But it can’t cook from nothing: it needs the ingredients, which here is the profile data.',
+ say:'Every request needs CPU time, and the CPU can only work on data that is already in memory.',
+ ask:['Can the CPU read data straight from the disk?','No. Data on disk is first copied into RAM (the operating system does this through its page cache). Then the CPU reads it from RAM into its own caches and registers.']},
+{title:'Check the counter first',m:[['This request','0.1 µs'],['Profile is in','disk only'],['CPU','checking RAM'],['Served','0']],o:{c:{p:'checking RAM'},r:{p:'=RAM · not here (miss)'}},f:[{p:['c','r'],t:'ink',r:2.5}],
+ what:'The chef looks at the counter first because it is quick: about <b>100 ns</b>. The profile isn’t there. Nobody has asked for it since the server started, so the counter doesn’t have it. Not finding data in the fast place is called a <b>miss</b>; finding it is a <b>hit</b>.',
+ say:'Always look in the fastest place first. A miss there costs almost nothing.',
+ ask:['What is a cache miss?','The data you want is not in the fast layer, so you have to fetch it from a slower one. A hit means it was already there.']},
+{title:'Walk to the fridge',m:[['This request','≈100 µs'],['Profile is in','disk → RAM'],['CPU','waiting'],['Served','0']],o:{c:{p:'waiting'},r:{p:'filling…'},d:{p:'=Disk · reading ≈100 µs'}},f:[{p:['d','r'],t:'teal',r:2}],
+ what:'The profile is read from disk and copied onto the counter. One random SSD read takes about <b>100 µs</b>, 1,000× longer than RAM. In that time a 3 GHz CPU could have done about <b>300,000 steps</b> (100 µs × 3 billion per second). For this request it just waits. The operating system lets it work on other requests meanwhile.',
+ say:'Disk is about a thousand times slower than RAM, so the disk read is where the time goes.',
+ ask:['What does the CPU do while it waits for the disk?','The operating system parks that thread and runs other work. That is why a server waiting on I/O can serve many requests at once, using threads or async code.']},
+{title:'Cook on the counter',m:[['This request','≈102 µs'],['Profile is in','RAM + disk'],['CPU','busy cooking'],['Served','0']],o:{c:{p:'busy cooking'},r:{p:'has profile ✓'},d:{p:'fridge · 1 TB'}},f:[{p:['r','c'],t:'amber',r:4}],
+ what:'Now the profile is in RAM. The CPU reads it (about 100 ns per trip) and builds the page, which is about <b>2 µs</b> of real work. Compare: cooking took 2 µs, the fridge trip took 100 µs. About <b>98%</b> of this request was waiting for the disk.',
+ say:'Most web requests are I/O-bound: the CPU work is tiny compared with the time spent waiting for data.',
+ ask:['Where did most of the time go?','About 98% went on the disk read (100 µs out of 102 µs). The CPU work was only about 2 µs.']},
+{title:'The plate goes out',m:[['This request','≈102 µs'],['Profile is in','RAM + disk'],['CPU','idle'],['Served','1']],o:{c:{p:'chef'}},f:[{p:['c','u'],t:'ink',r:2}],
+ what:'The finished page goes back to you. The network trip to your phone adds <b>milliseconds</b> on top, far more than everything inside the server (subtopic 4). The profile stays on the counter after the request is done.',
+ say:'Request time is CPU work plus waits for memory, disk and network, and for most servers the waits are the bigger part.',
+ ask:['Is the profile thrown away after the reply?','No. The copy stays in RAM, so the next request for it can skip the disk, until memory is needed for something else or the server restarts.']},
+{title:'Same profile again: a hit',m:[['This request','≈3 µs'],['Profile is in','RAM + disk'],['CPU','cooking'],['Served','2']],o:{c:{p:'cooking'},r:{p:'=RAM · hit ✓ profile'}},f:[{p:['u','c'],t:'ink',r:1.5},{p:['r','c'],t:'amber',r:3},{p:['c','u'],t:'ink',r:1.5}],
+ what:'Another visitor opens the same profile. The chef checks the counter and it is there, a <b>hit</b>. There is no fridge trip. About 2 µs of cooking plus a few 100 ns counter trips is about <b>3 µs</b>, roughly <b>30× faster</b> than the first request. Keeping hot data in RAM is the idea behind Redis and caching (topic 22).',
+ say:'Keeping hot data in RAM turns a 100 µs disk read into a 100 ns memory read. That is why we cache.',
+ ask:['What is the catch with keeping data in RAM?','RAM is small and volatile: its contents are lost on a crash or restart. So disk stays the source of truth, and RAM only holds copies.']}
+]},
+
+ramdisk:{vb:[420,200],label:'The CPU, RAM, an SSD and a hard disk, with data flowing to the CPU at different speeds',mean:{blue:'CPU',amber:'RAM: fast, temporary',teal:'Disk (SSD, hard disk): slow, permanent',red:'Lost data',gray:'Powered off (dashed)'},
+objects:[{id:'c',type:'box',x:70,y:135,w:1.4,d:1.4,h:.45,t:'blue',name:'CPU'},{id:'r',type:'box',x:165,y:91,w:2.4,d:.6,h:.5,t:'amber',name:'RAM'},{id:'s',type:'box',x:270,y:170,w:1.6,d:1.1,h:.4,t:'teal',name:'SSD'},{id:'h',type:'cyl',x:370,y:113,r:1,h:.35,t:'teal',name:'HDD'}],
+steps:[
+{title:'Three places data can live',m:[['Reading from','—'],['One random read','—'],['1 GB in order','—'],['Kept if power cut','—']],o:{c:{p:'needs data'},r:{p:'chips, 16 GB'},s:{p:'flash, 1 TB'},h:{p:'spinning, 8 TB'}},f:[],
+ what:'The CPU can fetch data from three kinds of storage. <b>RAM</b> is memory chips right next to it. An <b>SSD</b> (solid-state drive) is flash chips with no moving parts. An <b>HDD</b> (hard disk drive) is a spinning metal plate with a moving arm. Each step further away holds more data, costs less per GB, and is slower.',
+ say:'Storage is a ladder: the closer to the CPU, the faster and smaller it is.',
+ ask:['Why is it called random-access memory?','Any byte can be read in about the same time, wherever it is. On a tape or a spinning disk, where the data sits changes how long it takes.']},
+{title:'RAM: electricity on a short wire',m:[['Reading from','RAM'],['One random read','100 ns'],['1 GB in order','≈0.1 s'],['Kept if power cut','no']],o:{c:{p:'reading RAM'},r:{p:'=RAM · 100 ns, electric'}},f:[{p:['r','c'],t:'amber',r:10}],
+ what:'RAM is <b>DRAM</b>: billions of tiny capacitors, each holding a 0 or 1 as a small electric charge. It sits a few centimetres from the CPU on a dedicated bus. The CPU reads it with one plain instruction, with no operating system in the way and no moving parts. One random read takes about <b>100 ns</b>, and it streams at 10+ GB/s, so 1 GB takes about <b>0.1 s</b>.',
+ say:'RAM is fast because it is purely electronic, sits right next to the CPU, and is read with a single instruction.',
+ ask:['Why is RAM volatile?','DRAM stores each bit as charge in a tiny capacitor that leaks and has to be refreshed about every 64 ms. Without power the charge, and so the data, disappears.']},
+{title:'SSD: flash chips, but further away',m:[['Reading from','SSD'],['One random read','≈100 µs'],['1 GB in order','≈0.36 s'],['Kept if power cut','yes']],o:{c:{p:'waiting'},r:{p:'filling'},s:{p:'=SSD · ≈100 µs per read'}},f:[{p:['s','r'],t:'teal',r:3}],
+ what:'An SSD stores bits in <b>flash cells</b> that trap charge even without power, so data <b>survives</b>. Reaching it is slower. The request goes through the operating system and a driver, over the PCIe bus, to the SSD’s own controller. Flash is read in whole <b>pages</b> (4–16 KB), and the data has to land in RAM before the CPU can use it. One random read takes about <b>100 µs</b>, 1,000× slower than RAM. In order it streams about 3 GB/s, so 1 GB takes about <b>0.36 s</b>.',
+ say:'An SSD keeps data without power, but every read goes through the OS and a controller and lands in RAM first, so it is about a thousand times slower.',
+ ask:['Both are chips, so why is an SSD slower than RAM?','Flash cells are slower to read, data comes out in whole pages through a controller, and every read crosses the OS and the PCIe bus before it reaches RAM.']},
+{title:'Hard disk: a spinning plate and a moving arm',m:[['Reading from','HDD'],['One random read','≈10 ms'],['1 GB in order','≈6.3 s'],['Kept if power cut','yes']],o:{s:{p:'flash, 1 TB'},h:{p:'=HDD · seek + spin ≈10 ms'}},f:[{p:['h','r'],t:'teal',r:.6}],
+ what:'A hard disk is <b>mechanical</b>. A platter spins at 7,200 rpm (120 turns per second). To read a random spot, the arm first moves to the right track (a <b>seek</b>, about 4–9 ms). Then it waits for the spot to spin round underneath, on average half a turn, about 4.2 ms. A random read takes about <b>10 ms</b>, 100,000× slower than RAM. Once the arm is in place, data streams at about 170 MB/s, so 1 GB takes about <b>6.3 s</b>.',
+ say:'Hard disks are slow because every random read waits for a moving arm and a spinning platter.',
+ ask:['Where are hard disks still used?','Cheap bulk storage, such as backups, archives and cold object storage, where cost per TB matters more than speed.']},
+{title:'Random vs in order: same data, 400× apart',m:[['Reading','1 GB from HDD'],['As random 4 KB reads','!≈44 min'],['In order','≈6.3 s'],['Gap','≈400×']],o:{h:{p:'=HDD · 262,144 seeks'}},f:[{p:['h','r'],t:'teal',r:1.2}],
+ what:'Read the same 1 GB as 262,144 scattered 4 KB pieces and each one pays the 10 ms seek: about <b>44 minutes</b>. Read it <b>sequentially</b> (in order) and the arm barely moves: <b>6.3 s</b>. On an SSD, one random read at a time is about 74× slower than reading in order, but SSDs can serve many reads in parallel, so the gap is much smaller in practice. In RAM the order barely matters.',
+ say:'On disk, reading in order is hundreds of times faster than jumping around, so storage systems are designed to append and read sequentially.',
+ ask:['Why do Kafka and database logs only append to the end of a file?','Appending is sequential I/O, which is fast even on slow disks. It avoids seeks and lets the OS group many writes into one, so a single machine can write hundreds of MB/s.']},
+{title:'Power cut: the counter is wiped',m:[['RAM','!wiped'],['SSD','kept'],['HDD','kept'],['Lost','!unsaved data']],o:{c:{g:1,p:'off'},r:{g:1,p:'=RAM · wiped ✗',pt:'red'},s:{p:'kept ✓'},h:{p:'kept ✓'}},f:[],
+ what:'The power goes out. Everything that existed <b>only in RAM</b> is gone: cached copies, requests in flight, and any change not yet written to disk. Both disks still have their data. Data is <b>durable</b> once it has been saved to disk and survives a crash. That is why a database writes each change to a log on disk before telling you “saved”.',
+ say:'Only data on disk survives a crash, so a database confirms a write only after it is on disk.',
+ ask:['How does a database avoid losing writes that were only in RAM?','It appends each change to a write-ahead log on disk and flushes it (fsync) before confirming. After a crash it replays the log.']},
+{title:'Restart: a cold counter',m:[['RAM','refilling'],['First requests','slow (disk)'],['Later requests','fast (RAM)'],['Cache','cold → warm']],o:{c:{g:0,p:'many misses'},r:{g:0,p:'=RAM · cold, refilling',pt:''},s:{p:'serving misses'},h:{p:'spinning, 8 TB'}},f:[{p:['s','r'],t:'teal',r:3},{p:['r','c'],t:'amber',r:3}],
+ what:'The server restarts with <b>empty RAM</b>, a <b>cold</b> cache. Every early request misses and goes to disk, so the server is slower and the disk is busier for a while. As hot data is copied back into RAM, the cache becomes <b>warm</b> and requests get fast again.',
+ say:'After a restart the cache is cold, so expect slower requests and extra disk or database load until it warms up.',
+ ask:['How do you protect the database when a cache restarts cold?','Warm the cache before taking traffic, send traffic in gradually, and cap how many requests can reach the database at once.']}
+]},
+
+caches:{vb:[420,170],label:'A CPU core with L1, L2 and L3 caches inside the chip, and RAM outside it',mean:{blue:'CPU core, and a lookup on its way',coral:'CPU cache (L1, L2, L3)',amber:'RAM'},
+objects:[{id:'chip',type:'frame',x:2,y:32,w:284,h:124,name:'CPU chip'},{id:'c',type:'box',x:45,y:100,w:1.2,d:1.2,h:.5,t:'blue',name:'CPU'},{id:'l1',type:'box',x:100,y:100,w:.7,d:.7,h:.3,t:'coral',name:'L1',pb:1},{id:'l2',type:'box',x:162,y:100,w:1,d:1,h:.35,t:'coral',name:'L2'},{id:'l3',type:'box',x:228,y:100,w:1.6,d:1.6,h:.4,t:'coral',name:'L3',pb:1},{id:'m',type:'box',x:368,y:100,w:2.4,d:.7,h:.5,t:'amber',name:'RAM'}],
+steps:[
+{title:'The CPU has its own tiny counters',m:[['Looking in','—'],['One lookup','—'],['Size','—'],['This read so far','0 ns']],o:{c:{p:'needs x'},l1:{p:'1 ns'},l2:{p:'4 ns'},l3:{p:'15 ns'},m:{p:'100 ns'}},f:[],
+ what:'A 3 GHz CPU does one step every <b>0.33 ns</b>. A trip to RAM takes about 100 ns, so every RAM read would waste about 300 steps. To avoid that, the chip has small, very fast memories built in, called <b>caches</b>. <b>L1</b> is tiny and closest, <b>L2</b> is bigger, <b>L3</b> is bigger still and shared by all cores. They are made of <b>SRAM</b>, which is faster than RAM but costs much more per byte, so they stay small.',
+ say:'CPU caches are small, fast memories on the chip that hide the 100 ns cost of going to RAM.',
+ ask:['Why not make L1 as big as RAM?','Bigger memories are slower, because signals travel further and the lookup is bigger. SRAM also takes much more chip area per bit, so L1 stays small to stay fast.']},
+{title:'Look in L1 first: a hit',m:[['Looking in','L1'],['One lookup','≈1 ns'],['Size','≈64 KB per core'],['This read so far','≈1 ns']],o:{c:{p:'reads x'},l1:{p:'=L1 · hit ✓'}},f:[{p:['c','l1'],t:'blue',r:5},{p:['l1','c'],t:'coral',r:5}],
+ what:'The core needs a variable <b>x</b>. It looks in L1, its own private cache, and finds it. That is a <b>hit</b>, about <b>1 ns</b> (around 4 CPU steps). In typical code, most memory reads are L1 hits, because programs keep reusing the same small set of data.',
+ say:'Most memory reads are served from L1 in about a nanosecond.',
+ ask:['What fraction of reads hit L1?','In ordinary code, usually well over 90%. Programs keep reusing a small working set, so the CPU rarely has to wait.']},
+{title:'L1 miss, L2 hit',m:[['Looking in','L2'],['One lookup','≈4 ns'],['Size','1–2 MB per core'],['This read so far','≈5 ns']],o:{c:{p:'waits'},l1:{p:'=L1 · miss'},l2:{p:'=L2 · hit ✓'}},f:[{p:['c','l1','l2'],t:'blue',r:3},{p:['l2','l1','c'],t:'coral',r:3}],
+ what:'This time <b>x</b> is not in L1, a <b>miss</b>. The core checks L2, which is also private to this core and about <b>4 ns</b> away. Found. The read took about 5 ns in total: the L1 check plus the L2 lookup.',
+ say:'Each cache level is bigger and slower than the one before, and a miss falls through to the next level.',
+ ask:['Which caches are private and which are shared?','Usually L1 and L2 belong to one core and L3 is shared by every core on the chip.']},
+{title:'L2 miss, L3 hit',m:[['Looking in','L3'],['One lookup','≈15 ns'],['Size','tens of MB, shared'],['This read so far','≈20 ns']],o:{l2:{p:'=L2 · miss'},l3:{p:'=L3 · hit ✓'}},f:[{p:['c','l1','l2','l3'],t:'blue',r:2.5},{p:['l3','l2','l1','c'],t:'coral',r:2.5}],
+ what:'Missed in L1 and L2, so the core checks <b>L3</b>, the big cache shared by all cores, about <b>15 ns</b> away. Found. Total about 20 ns, still five times quicker than RAM.',
+ say:'L3 is the last stop on the chip. After that, a miss has to go out to RAM.',
+ ask:['Why share L3 between cores?','So cores can reuse each other’s data without going to RAM, and one busy core can use more of the cache when others need less.']},
+{title:'Missed everywhere: go to RAM',m:[['Looking in','RAM'],['One lookup','≈100 ns'],['Size','16+ GB'],['This read so far','≈120 ns']],o:{c:{p:'stalled'},l3:{p:'=L3 · miss'},m:{p:'=RAM · fetch'}},f:[{p:['c','l1','l2','l3','m'],t:'blue',r:2},{p:['m','l3','l2','l1','c'],t:'amber',r:2}],
+ what:'Not in any cache. The request leaves the chip for RAM: about <b>100 ns</b>, around <b>120 ns</b> in total. At 3 GHz that is about <b>360 steps</b> the core could have done. While it waits, the core is <b>stalled</b>. Code that misses all the time is slow even though it is “just using memory”.',
+ say:'A full cache miss to RAM costs about 100 ns, hundreds of CPU steps, so memory layout can matter as much as the algorithm.',
+ ask:['What is a CPU stall?','The core cannot continue because the data it needs has not arrived yet, so it sits idle until the memory read finishes.']},
+{title:'RAM sends back a whole cache line',m:[['Fetched','64-byte line'],['Holds','16 ints (4 B each)'],['Next 15 reads','≈1 ns each'],['Called','spatial locality']],o:{c:{p:'busy'},l1:{p:'line ✓'},l2:{p:'line ✓'},l3:{p:'line ✓'},m:{p:'100 ns'}},f:[{p:['m','l3','l2','l1'],t:'amber',r:2},{p:['l1','c'],t:'coral',r:7}],
+ what:'Memory never moves one byte at a time. It moves in blocks of <b>64 bytes</b> called <b>cache lines</b>. Asking for <b>x[0]</b> (a 4-byte int) brings in <b>x[0]…x[15]</b>, and a copy is kept in L3, L2 and L1. The next 15 reads are L1 hits at about 1 ns each. Data next to what you just used tends to be used next. That is <b>spatial locality</b>.',
+ say:'Caches load 64-byte lines, so reading neighbouring data is almost free once the first read has paid the miss.',
+ ask:['What is temporal locality?','Data you used recently is likely to be used again soon, so keeping it in the cache pays off. Spatial locality is the same idea for data that sits nearby.']},
+{title:'Why arrays beat scattered data',m:[['Walk an array','1 miss / 16 reads'],['Chase pointers','!≈1 miss / read'],['Measured','≈3× slower'],['Same idea as','RAM vs disk']],o:{c:{p:'fast'},l1:{p:'=L1 · hit ✓'},l2:{p:'4 ns'},l3:{p:'15 ns'}},f:[{p:['c','l1'],t:'blue',r:8},{p:['l1','c'],t:'coral',r:8}],
+ what:'Walk an <b>array</b> in order and you take one miss per 16 ints. The CPU also spots the pattern and <b>prefetches</b> the next lines before you ask. Jump around (a linked list, a shuffled index, a hash table spread over a huge area) and nearly every read can miss. In a real test, reading 60 million numbers in shuffled order took about <b>3×</b> longer than in order, for exactly the same work.',
+ say:'Cache-friendly code reads memory in order, so most reads hit L1. Scattered access turns reads into misses.',
+ ask:['How does this relate to system design?','It is the same pattern one level down. Keep hot data close (L1 before RAM, RAM before disk) and read in order. Caches and sequential logs in big systems follow the same idea.']}
+]},
+
+ladder:{vb:[420,180],label:'The CPU, RAM, an SSD, a hard disk, a server in the same data centre and a server on another continent',mean:{blue:'CPU and servers, and a request on its way',amber:'RAM',teal:'Disk (SSD, hard disk)'},
+objects:[{id:'tg',type:'tag',x:210,y:30,name:'← faster · slower →'},{id:'c',type:'box',x:36,y:130,w:1.1,d:1.1,h:.45,t:'blue',name:'CPU'},{id:'m',type:'box',x:92,y:130,w:1.8,d:.5,h:.4,t:'amber',name:'RAM',pb:1},{id:'s',type:'box',x:150,y:130,w:1.3,d:.9,h:.35,t:'teal',name:'SSD'},{id:'h',type:'cyl',x:205,y:130,r:.8,h:.3,t:'teal',name:'HDD',pb:1},{id:'n',type:'server',x:275,y:130,w:1.1,d:1.1,h:1.5,t:'blue',name:'Same DC'},{id:'f',type:'server',x:380,y:130,w:1.1,d:1.1,h:1.5,t:'blue',name:'Far away',pb:1}],
+steps:[
+{title:'The ladder every design rests on',m:[['Operation','—'],['Takes','—'],['If 1 ns were 1 s','—'],['vs L1','—']],o:{},f:[],
+ what:'Six numbers explain most design decisions. From left to right: the CPU’s own cache, RAM, an SSD, a hard disk, a call to another server in the <b>same data centre</b>, and a call to a server on <b>another continent</b>. Each is much slower than the one before it on the ladder. The gaps are hard to picture in nanoseconds, so the strip on top also shows each time as if <b>1 ns lasted 1 second</b>.',
+ say:'I reason about designs with a short latency ladder: cache, RAM, SSD, same-data-centre network, disk seek, cross-continent network.',
+ ask:['Do I need the exact numbers?','No. Interviewers want the orders of magnitude (ns, µs, ms) and the gaps between them, like “RAM is about 1,000× faster than SSD”.']},
+{title:'L1 cache hit: 1 ns',m:[['Operation','L1 cache hit'],['Takes','1 ns'],['If 1 ns were 1 s','1 second'],['vs L1','1×']],o:{c:{p:'=L1 hit · 1 ns'}},f:[],
+ what:'The fastest read there is. The data is already in the core’s own L1 cache. On our slowed-down clock this is <b>one second</b>, a blink.',
+ say:'An L1 hit is about a nanosecond, our baseline.',
+ ask:['What is one CPU cycle at 3 GHz?','About 0.33 ns, so an L1 hit is around 3–4 cycles.']},
+{title:'RAM read: 100 ns',m:[['Operation','RAM read'],['Takes','100 ns'],['If 1 ns were 1 s','≈1.7 minutes'],['vs L1','100×']],o:{c:{p:'waits'},m:{p:'=RAM · 100 ns'}},f:[{p:['m','c'],t:'amber',r:6}],
+ what:'A cache miss goes out to RAM: about <b>100 ns</b>, 100× an L1 hit. On the slow clock that is <b>1.7 minutes</b>, like walking to the kitchen counter. Still fast enough for millions of reads per second, which is why Redis, an in-memory store, answers in microseconds.',
+ say:'A RAM read is about 100 ns, so in-memory stores can serve millions of reads per second.',
+ ask:['How many RAM reads fit in 1 ms?','About 10,000 (1 ms ÷ 100 ns).']},
+{title:'SSD random read: 100 µs',m:[['Operation','SSD random read'],['Takes','100 µs'],['If 1 ns were 1 s','≈1.2 days'],['vs L1','100,000×']],o:{c:{p:''},m:{p:''},s:{p:'=SSD read · 100 µs'}},f:[{p:['s','m','c'],t:'teal',r:2.5}],
+ what:'Now a trip to the SSD: about <b>100 µs</b> (0.1 ms). That is <b>1,000× slower than RAM</b>. On the slow clock, the walk to the counter took under two minutes, and this one takes <b>over a day</b>. This gap is why databases cache hot pages in RAM and we put Redis in front of them.',
+ say:'An SSD read is about 100 µs, a thousand times slower than RAM, so hot data belongs in memory.',
+ ask:['How many SSD reads per second can one request thread do, one after another?','About 10,000 (1 s ÷ 100 µs). Real SSDs do far more by running many reads in parallel.']},
+{title:'Round trip in the same data centre: 0.5 ms',m:[['Operation','Same-DC round trip'],['Takes','0.5 ms'],['If 1 ns were 1 s','≈5.8 days'],['vs L1','500,000×']],o:{s:{p:''},n:{p:'=Same DC · 0.5 ms RTT'}},f:[{p:['c','n'],t:'blue',r:2},{p:['n','c'],t:'blue',r:2}],
+ what:'Calling another server in the <b>same data centre</b>, such as your database or another service, and getting the answer back is about <b>0.5 ms</b>. That is the <b>round-trip time (RTT)</b>: there and back. On the slow clock it is almost <b>six days</b>. Every network hop costs more than an SSD read, so a page that makes many calls one after another adds up fast.',
+ say:'A network round trip inside one data centre is about half a millisecond, so I count the number of sequential calls on the request path.',
+ ask:['A page makes 20 database calls one after another. How long is spent on the network?','About 20 × 0.5 ms = 10 ms. Batch them or run them in parallel to cut that.']},
+{title:'Hard disk seek: 10 ms',m:[['Operation','HDD seek'],['Takes','10 ms'],['If 1 ns were 1 s','≈3.8 months'],['vs L1','10,000,000×']],o:{n:{p:''},h:{p:'=HDD seek · 10 ms'}},f:[{p:['h','m'],t:'teal',r:.6}],
+ what:'A random read on a spinning disk: about <b>10 ms</b>, the moving arm plus the spinning platter. That is 20× a same-data-centre network call. On the slow clock it is almost <b>4 months</b>. It is why hard disks are only used where reads are sequential or rare: backups, archives, cold storage.',
+ say:'A hard disk seek is about 10 ms, so spinning disks only suit sequential or rarely-read data.',
+ ask:['Which is faster: another server’s RAM over the network, or your own hard disk?','The other server’s RAM. About 0.5 ms for the round trip, against 10 ms for a seek. This is why remote caches like Redis beat local hard disks.']},
+{title:'Round trip to another continent: 150 ms',m:[['Operation','Cross-continent RTT'],['Takes','150 ms'],['If 1 ns were 1 s','≈4.8 years'],['vs L1','150,000,000×']],o:{h:{p:''},f:{p:'=Other continent 150 ms'}},f:[{p:['c','f'],t:'blue',r:1},{p:['f','c'],t:'blue',r:1}],
+ what:'A request to a server on <b>another continent</b> and back takes about <b>150 ms</b>, and India to the US is often 200 ms or more. Light in fibre travels about <b>200 km per ms</b>, so a 15,000 km cable route each way costs 150 ms for the round trip even with perfect hardware. On the slow clock that is almost <b>five years</b>. No code can fix this. You fix it by moving data closer to users, with CDNs and servers in several regions.',
+ say:'Cross-continent round trips are 150 ms or more, limited by the speed of light, so we bring data closer to users with CDNs and multiple regions.',
+ ask:['The same 20 sequential DB calls, but the DB is on another continent. How long?','20 × 150 ms = 3 seconds. Keep app servers and their database in the same region.']},
+{title:'Rules of thumb',m:[['RAM vs SSD','≈1,000×'],['SSD vs same-DC call','≈5×'],['Same DC vs other continent','≈300×'],['20 calls, same DC','10 ms']],o:{f:{p:''}},f:[{p:['m','c'],t:'amber',r:5}],
+ what:'Three habits come from this ladder. <b>1.</b> Keep the hot path in memory: cache what is read often. <b>2.</b> Count network hops on the request path: 20 sequential calls is 10 ms in the same data centre but 3 s across continents, so batch or parallelise them. <b>3.</b> Put servers and data near users: no optimisation beats the speed of light.',
+ say:'Memory is about a thousand times faster than SSD, a same-data-centre call is about half a millisecond, and cross-continent calls are 150 ms or more, so I cache hot data, minimise sequential hops and serve users from nearby.',
+ ask:['Which of these numbers change most often?','Hardware numbers (SSD speed, RAM bandwidth) improve over the years. The cross-continent round trip barely changes, because it is set by the speed of light.']}
+]},
+
+design:{vb:[420,230],label:'Users, an app server, Redis, Postgres and its write-ahead log',mean:{blue:'App server, and a request on its way',amber:'Redis (data in RAM)',teal:'Database and its log on disk',red:'Overloaded, error or down'},
+objects:[{id:'u',type:'crowd',x:52,y:155,size:1.6,n:6,name:'Users',pb:1},{id:'a',type:'server',x:160,y:145,w:1.2,d:1.2,h:1.6,t:'blue',name:'App'},{id:'r',type:'box',x:270,y:75,w:1.4,d:1,h:.6,t:'amber',name:'Redis',off:1},{id:'d',type:'cyl',x:300,y:175,r:1,h:1.4,t:'teal',name:'Postgres'},{id:'q',type:'queue',x:350,y:193,dx:7.4,dy:-4.25},{id:'lt',type:'tag',x:372,y:215,name:'WAL on disk',off:1}],
+steps:[
+{title:'A typical web app',m:[['Requests/s','2,000'],['DB reads/s','10,000'],['Page time','≈8 ms'],['DB disk busy','70%']],o:{a:{p:'RAM 6/16 GB'},d:{p:'on SSD'}},f:[{p:['u','a'],r:4},{p:['a','d'],r:3},{p:['d','a'],t:'teal',r:3}],
+ what:'Users send <b>2,000 requests/s</b> to an app server. Each page needs about 5 database reads, so Postgres gets <b>10,000 reads/s</b>. Each read is a network round trip plus database work, about 1 ms, so a page takes about <b>8 ms</b>. The database disk is 70% busy. Now we apply what we learned about RAM and disk.',
+ say:'Every request hitting the database means every page pays network plus disk time, and the database becomes the bottleneck.',
+ ask:['Why is the database usually the first thing to struggle?','It is shared by every app server and does disk I/O. App servers can be copied easily (topic 18), but one database cannot.']},
+{title:'Rule 1: keep hot data in RAM',m:[['Requests/s','2,000'],['DB reads/s','1,000'],['Page time','≈3 ms'],['Cache hit rate','90%']],o:{r:{p:'=Redis · hot data in RAM'}},f:[{p:['u','a'],r:4},{p:['a','r'],r:4},{p:['r','a'],t:'amber',r:4},{p:['a','d'],r:.6},{p:['d','a'],t:'teal',r:.6}],
+ what:'We add <b>Redis</b>, a store that keeps data in RAM. The app checks Redis first. A Redis read is about <b>0.3 ms</b> in the same data centre, almost all of it network. 90% of reads are hits, so the database gets only <b>1,000 reads/s</b> (10% of 10,000), and pages drop to about <b>3 ms</b>. The database does the same trick internally: it keeps hot disk pages in a RAM <b>buffer pool</b>.',
+ say:'Hot data goes in memory: a cache like Redis serves most reads from RAM, cutting latency and database load.',
+ ask:['What hit rate is good enough?','It depends on the cost of a miss, but 90%+ is common for read-heavy data. Each extra point matters: going from 90% to 99% cuts database reads ten times.']},
+{title:'Rule 2: write by appending to a log',m:[['Writes/s','500'],['Each write','append to WAL'],['Disk pattern','sequential'],['Confirmed after','log is on disk']],o:{d:{p:'appending'},q:{n:4,t:'teal'},lt:{}},f:[{p:['u','a'],r:3},{p:['a','r'],r:3},{p:['r','a'],t:'amber',r:3},{p:['a','d','q'],r:2}],
+ what:'Writes are different, because they must survive a crash. Updating the real table in place would mean <b>random</b> disk writes. Instead, the database first <b>appends</b> each change to the end of a <b>write-ahead log (WAL)</b> on disk. That is a <b>sequential</b> write, the fastest kind. It flushes the log to disk (<b>fsync</b>) and only then says “saved”. The tables are updated in RAM and written to disk later, in batches.',
+ say:'Databases make writes durable by appending them to a sequential log on disk before confirming, then update the tables lazily.',
+ ask:['Why append to a log instead of updating the table directly?','Appending is sequential, so it is fast even on slow disks. A crash can never leave half a table updated, because the log can be replayed.']},
+{title:'The database crashes',m:[['Postgres','!crashed'],['RAM contents','!lost'],['WAL on disk','kept ✓'],['Confirmed writes lost','0']],o:{d:{dead:1,p:'=Postgres · crashed'}},f:[{p:['u','a'],r:3},{p:['a','r'],r:3},{p:['r','a'],t:'amber',r:3},{p:['a','d'],r:1.5}],
+ what:'The database process crashes. Its RAM is gone: the buffer pool and any table changes not yet written. Writes to it now fail. But every confirmed write is in the <b>WAL on disk</b>, so nothing the users were told was “saved” is lost. Reads served from Redis keep working.',
+ say:'A crash wipes the database’s memory, but confirmed writes are safe in the write-ahead log on disk.',
+ ask:['Is Redis data safe if Redis crashes?','Only if persistence is turned on (snapshots or an append-only file). Otherwise it is a cache: data is lost, and you rebuild it from the database.']},
+{title:'Restart and replay the log',m:[['Postgres','restarting'],['Replaying','WAL entries'],['Data lost','0'],['Back in','seconds to minutes']],o:{d:{dead:0,p:'=Postgres · replaying'},q:{n:2,t:'teal'}},f:[{p:['q','d'],t:'teal',r:2},{p:['u','a'],r:3},{p:['a','r'],r:3},{p:['r','a'],t:'amber',r:3}],
+ what:'On restart, the database reads the WAL and <b>replays</b> every change that hadn’t reached the tables yet. The tables are now exactly as they were at the last confirmed write. Its RAM buffer pool starts <b>cold</b>, so the first queries are slower until hot pages are loaded back.',
+ say:'Recovery replays the write-ahead log, so the data is exactly as of the last confirmed write.',
+ ask:['Why does recovery sometimes take minutes?','The more log has built up since the last checkpoint (when tables were last flushed to disk), the more there is to replay. Databases checkpoint regularly to keep this short.']},
+{title:'The app server runs out of RAM',m:[['App RAM','!15.8 / 16 GB'],['Swapping to disk','!yes'],['Page time','!≈400 ms'],['Requests served','!falling']],o:{d:{p:'on SSD'},q:{n:3,t:'teal'},a:{t:'red',p:'=App · swapping 15.8 GB'}},f:[{p:['u','a'],r:1.5},{p:['a','r'],r:1},{p:['r','a'],t:'amber',r:1}],
+ what:'A new feature keeps every user it sees in an in-process dictionary that never shrinks. App RAM fills to 15.8 of 16 GB. The operating system starts <b>swapping</b>: it moves memory pages to disk to make room. Now some memory reads are really disk reads, about <b>1,000× slower</b>. The server spends its time shuffling pages (<b>thrashing</b>), and a 3 ms page takes hundreds of ms.',
+ say:'When a server runs out of RAM it swaps to disk, and memory reads become disk reads, so latency jumps by orders of magnitude.',
+ ask:['Is swap good or bad for servers?','Mostly bad for latency-sensitive servers, so many teams turn it off or keep it tiny. Then a memory leak shows up as a crash instead of a long, silent slowdown.']},
+{title:'Out of memory: the process is killed',m:[['App process','!OOM killed'],['Errors','!502s'],['Lost','in-flight requests'],['After restart','cold caches']],o:{a:{dead:1,p:'=App · OOM killed'}},f:[{p:['u','a'],r:3}],
+ what:'Memory runs out completely. Linux’s <b>OOM killer</b> (out-of-memory) kills the process using the most memory: our app. In Kubernetes, a container over its memory limit is <b>OOMKilled</b>. Requests in flight fail, users see <b>502</b> errors from the load balancer, and everything that lived only in the app’s RAM is gone.',
+ say:'If memory runs out, the OS kills the process: in-flight requests fail and in-memory state is lost.',
+ ask:['How do you find out it was an OOM kill?','Exit code 137 (killed by signal 9), “OOMKilled” in kubectl describe, or “Out of memory: Killed process” in the kernel log (dmesg).']},
+{title:'Rule 3: memory is a budget',m:[['App RAM','9 / 16 GB'],['Caches','size-capped, LRU'],['Page time','≈3 ms'],['Errors','0']],o:{a:{dead:0,t:'blue',p:'=App · RAM 9/16 GB'},r:{p:'=Redis · maxmemory + LRU'}},f:[{p:['u','a'],r:4},{p:['a','r'],r:4},{p:['r','a'],t:'amber',r:4},{p:['a','d'],r:.6},{p:['d','a'],t:'teal',r:.6}],
+ what:'The fix: every in-memory store gets a <b>size cap</b> and an <b>eviction policy</b>. <b>LRU</b> (least recently used) throws out whatever hasn’t been used for the longest. Redis gets <b>maxmemory</b> with LRU eviction. The app gets a memory limit and an alert at about 80%, so a leak pages someone before it kills the server. Hot data still lives in RAM, but only as much as fits.',
+ say:'Treat memory as a budget: cap every cache, evict with LRU, set memory limits and alert well before they are hit.',
+ ask:['What happens to an evicted item?','The next read for it is a miss, so it is fetched from the database and cached again. Eviction trades a little latency for never running out of memory.']}
+]},
+
+kit:{vb:[420,215],label:'An app server, Redis, Postgres with its write-ahead log, and a peer server',mean:{blue:'App server, and a request on its way',amber:'Redis (data in RAM)',teal:'Database and its log on disk',red:'Overloaded, error or down'},
+objects:[{id:'a',type:'server',x:95,y:155,w:1.2,d:1.2,h:1.6,t:'blue',name:'App'},{id:'r',type:'box',x:240,y:90,w:1.4,d:1,h:.6,t:'amber',name:'Redis'},{id:'d',type:'cyl',x:250,y:175,r:1,h:1.3,t:'teal',name:'Postgres',pb:1},{id:'q',type:'queue',x:293,y:175,dx:7.4,dy:-4.25},{id:'p',type:'server',x:375,y:135,w:1.1,d:1.1,h:1.4,t:'blue',name:'Peer',off:1}],
+steps:[
+{title:'Q1: “Why is Redis faster than Postgres?”',m:[['Redis GET','≈0.3 ms'],['Postgres SELECT by id','≈1 ms'],['Postgres write','≈1–5 ms'],['Answer with','4 parts']],o:{a:{p:'GET user 42'}},f:[{p:['a','r'],r:4},{p:['r','a'],t:'amber',r:4},{p:['a','d'],r:2},{p:['d','a'],t:'teal',r:2}],
+ what:'The app asks both for the same user. Redis answers in about <b>0.3 ms</b>, Postgres in about <b>1 ms</b> (same data centre, illustrative). The weak answer is “Redis is in memory” and stop. A strong answer follows the pattern <b>Cause → Fix → Trade-off → Number</b>. For a “why” question that means <b>2–3 causes</b>, then the <b>trade-off</b> (what Redis gives up), then a <b>number</b>.',
+ say:'Redis is faster for three reasons: where the data lives, how little work each request does, and that it doesn’t wait for disk.',
+ ask:['Why is “it’s in memory” not enough?','Postgres also keeps hot pages in RAM, so a sharp interviewer will push back. You need the other two causes and the trade-off.']},
+{title:'Cause 1: where the data lives',m:[['Redis data','100% in RAM'],['Postgres hot pages','RAM buffer pool'],['Postgres miss','+≈100 µs SSD'],['RAM vs SSD','≈1,000×']],o:{a:{p:''},r:{p:'=Redis · all in RAM'},d:{p:'=Postgres · disk+buffer'}},f:[{p:['a','r'],r:4},{p:['r','a'],t:'amber',r:4},{p:['a','d'],r:1.5},{p:['d','a'],t:'teal',r:1.5}],
+ what:'Redis keeps the <b>whole dataset in RAM</b>, always. Postgres keeps data <b>on disk</b> and caches hot pages in its RAM <b>buffer pool</b>. A buffer hit is fast, but a miss costs an SSD read, about <b>100 µs</b> or more. So Postgres speed depends on whether your data happens to be cached.',
+ say:'Redis always serves from RAM; Postgres serves from its buffer pool when it can and pays an SSD read when it can’t.',
+ ask:['If all of Postgres fits in its buffer pool, is it as fast as Redis?','Closer, but still slower. It still does much more work per query (cause 2) and waits for its log on every write (cause 3).']},
+{title:'Cause 2: work per request',m:[['Redis GET','one hash lookup'],['Redis server time','≈1 µs'],['Postgres SELECT','parse, plan, index'],['Postgres server time','tens of µs+']],o:{r:{p:'=Redis · hash lookup O(1)'},d:{p:'=Postgres · SQL + B-tree'}},
+ what:'A Redis <b>GET</b> is one hash-table lookup, with no SQL to parse, no query planner and no locks: about <b>1 µs</b> on the server. Most of the 0.3 ms is the network. Postgres <b>parses</b> the SQL, <b>plans</b> the query, walks a <b>B-tree index</b> and checks which row version you are allowed to see (<b>MVCC</b>, topic 67). That is tens of µs or more per query.',
+ say:'A Redis GET is a single O(1) hash lookup, about a microsecond; a SQL query goes through parsing, planning, index traversal and visibility checks.',
+ ask:['Redis runs commands on one thread. How is it still fast?','Each command is tiny and in memory, so one thread handles 100k+ operations a second with no locking. The network is usually the limit, not the CPU.']},
+{title:'Cause 3: waiting for disk on writes',m:[['Postgres write','fsync WAL first'],['Postgres commit','≈1–5 ms'],['Redis write','RAM, disk later'],['Redis can lose','≈1 s or more']],o:{q:{n:4,t:'teal'},r:{p:'=Redis · disk later'},d:{p:'=Postgres · fsync WAL'}},f:[{p:['a','r'],r:3},{p:['r','a'],t:'amber',r:3},{p:['a','d','q'],r:2}],
+ what:'On a write, Postgres appends to its <b>WAL</b> and <b>fsyncs</b> it to disk before replying, which costs about 1–5 ms on a typical SSD. Redis changes RAM and replies at once. It saves to disk later: periodic snapshots by default, or an append-only file flushed <b>once a second</b> if you turn that on. A crash can lose the last second of writes, or more.',
+ say:'Postgres waits for disk on every commit to be durable; Redis replies from RAM and saves later, so it is faster but can lose recent writes.',
+ ask:['How can you make Redis more durable?','Turn on the append-only file (AOF) with fsync every second, or on every write (much slower), and use replicas. Even then it is usually treated as a cache, not the source of truth.']},
+{title:'Trade-off and number: use both',m:[['Redis','fast, RAM-sized'],['Postgres','durable, any size'],['Pattern','Redis in front'],['Source of truth','Postgres']],o:{q:{n:0},r:{p:'=Redis · cache'},d:{p:'=Postgres · main store'}},f:[{p:['a','r'],r:5},{p:['r','a'],t:'amber',r:5},{p:['a','d'],r:.6},{p:['d','a'],t:'teal',r:.6}],
+ what:'Redis’s speed has a price. Data must <b>fit in RAM</b>, which is expensive, <b>durability is weaker</b>, and it only does <b>simple lookups</b> (no joins, no ad-hoc queries). Postgres is durable, handles data far bigger than RAM, and answers any SQL question. So we use <b>Redis as a cache in front of Postgres</b>, with Postgres as the source of truth. Finish with the number: about 0.3 ms against 1 ms or more.',
+ say:'Redis is faster because the data is always in RAM, each command is an O(1) lookup with no SQL parsing, and it doesn’t wait for disk; Postgres pays for durability and rich queries. So I put Redis in front of Postgres as a cache: roughly 0.3 ms instead of 1 ms or more per read.',
+ ask:['When would you NOT add Redis?','When reads rarely repeat (low hit rate), or when reads must never be stale. Then the cache adds cost and complexity for little gain.']},
+{title:'Q2: “How long to read 1 GB from RAM, SSD, network?”',m:[['From RAM','≈0.1 s'],['From NVMe SSD','≈0.3 s'],['Over 10 Gbps','≈0.8 s'],['Over 1 Gbps','≈8 s']],o:{p:{p:'=Peer · 1 Gbps ≈8 s'},a:{p:'=App · reading 1 GB'},r:{p:'=1 GB from RAM ≈0.1 s'},d:{p:'=1 GB from SSD ≈0.3 s'}},f:[{p:['r','a'],t:'amber',r:8},{p:['d','a'],t:'teal',r:3},{p:['p','a'],r:.6}],
+ what:'This is a <b>throughput</b> question: time = size ÷ speed. RAM streams about 10 GB/s, so <b>0.1 s</b>. An NVMe SSD does about 3 GB/s, so <b>0.3 s</b> (an older SATA SSD at 0.5 GB/s takes 2 s). Networks are quoted in <b>bits</b>, so divide by 8. 1 Gbps is 125 MB/s, so <b>8 s</b>. 10 Gbps is 1.25 GB/s, so <b>0.8 s</b>.',
+ say:'About 0.1 s from RAM, 0.3 s from an NVMe SSD, 0.8 s over 10 gigabit and 8 s over 1 gigabit. Network speeds are in bits, so I divide by 8.',
+ ask:['Why can a 10 Gbps link still be slow for a cross-continent copy?','One TCP connection waits for acknowledgements every round trip, so at 150 ms RTT it can’t fill the link. You use many parallel streams or tune the TCP window.']},
+{title:'Q3: “Slow and restarting after a deploy”',m:[['p99 latency','!40 → 900 ms'],['App RAM','!rising, 97%'],['Swap','!in use'],['Restarts','!3 OOM kills']],o:{p:false,a:{t:'red',p:'=App · RAM 97% · swap'},r:{p:''},d:{p:''}},f:[{p:['a','r'],r:1},{p:['r','a'],t:'amber',r:1},{p:['a','d'],r:.5},{p:['d','a'],t:'teal',r:.5}],
+ what:'A debugging question: “After yesterday’s deploy, the slowest requests (<b>p99</b>) went from 40 ms to 900 ms, and pods keep restarting.” The clues are memory climbing to 97%, swap in use, and restarts with exit code 137. The <b>cause</b>: something keeps growing in memory, such as a leak or a cache with no size limit. The server <b>swaps</b>, so memory reads become disk reads, and then the <b>OOM killer</b> restarts it with cold caches.',
+ say:'Rising memory, slower requests and restarts after a deploy point to a leak or an unbounded cache causing swapping and then OOM kills.',
+ ask:['What do you check first?','Memory per pod over time since the deploy, OOMKilled events (exit code 137) and swap usage. Then a heap profile to find what is growing.']},
+{title:'Q3: fix it in four parts',m:[['Cause','unbounded cache'],['Fix','roll back, cap + LRU'],['Trade-off','a few more misses'],['Number','p99 back to 40 ms']],o:{a:{t:'blue',p:'=App · RAM 55%'}},f:[{p:['a','r'],r:4},{p:['r','a'],t:'amber',r:4},{p:['a','d'],r:.6},{p:['d','a'],t:'teal',r:.6}],
+ what:'<b>Fix</b>: roll back first so users stop suffering. Then cap the cache with <b>LRU</b> eviction, or move it to Redis with <b>maxmemory</b>. Set memory limits and an alert at <b>80%</b>. <b>Trade-off</b>: a few more cache misses, each costing about 1 ms more. <b>Number</b>: memory flat at about 55%, and p99 back from 900 ms to about 40 ms.',
+ say:'I’d roll back, then cap the cache with LRU and set memory limits with an 80% alert. The trade-off is a few more cache misses, and p99 goes back from 900 ms to about 40 ms.',
+ ask:['Why roll back before finding the bug?','Restoring service comes first. You find the root cause afterwards, calmly, without users paying for it.']}
+]}
+};
+
+const QA=[
+{g:'CPU, RAM and disk',q:'What do the CPU, RAM and disk each do in a server, and why do we need both RAM and disk?',a:'The CPU does the computing, RAM holds the data it is working on right now, and disk stores everything durably. RAM is about 100 ns per read but volatile and expensive; an SSD read is about 100 µs, a thousand times slower, but it survives a crash and is cheap. So data lives on disk and the hot part is copied into RAM.'},
+{g:'CPU, RAM and disk',q:'Can the CPU work on data directly on the disk?',a:'No. Data on disk is first copied into RAM (the operating system does this through its page cache), then the CPU reads it from RAM into its caches and registers.'},
+{g:'CPU, RAM and disk',q:'A request reads a profile from disk (100 µs) and builds the page (2 µs). Where does the time go, and how do you speed it up?',a:'About 98% is waiting for the disk, so the request is I/O-bound. Keep the profile in RAM after the first read (a cache): the next request takes about 3 µs instead of about 102 µs.'},
+{g:'RAM vs disk',q:'Why is reading from RAM so much faster than reading from an SSD? Give at least two reasons.',a:'Distance and path: RAM sits next to the CPU and is read with one instruction, while an SSD read goes through the OS, a driver, the PCIe bus and the drive’s controller. Read size: the CPU can read a few bytes from RAM, while an SSD reads whole 4–16 KB pages. And the cells themselves: DRAM is quicker to read than flash. So RAM is about 100 ns and an SSD about 100 µs, but RAM is volatile.'},
+{g:'RAM vs disk',q:'Why is RAM volatile?',a:'DRAM stores each bit as charge in a tiny capacitor that leaks and is refreshed about every 64 ms. Without power the charge, and the data, disappears.'},
+{g:'RAM vs disk',q:'Reading 1 GB from a hard disk takes about 6 seconds in order. How long if you read it as random 4 KB pieces, and why?',a:'About 44 minutes: 262,144 pieces × about 10 ms each, because every random read waits for the arm to seek and the platter to spin. That is about 400× slower, which is why storage systems append and read sequentially.'},
+{g:'RAM vs disk',q:'What is a cold cache, and why does it matter after a restart?',a:'After a restart RAM is empty, so every early request misses and goes to disk or the database. The server is slower and the database busier until hot data is loaded back. Warm the cache before taking traffic and bring traffic in gradually.'},
+{g:'CPU caches',q:'What is a CPU cache miss, and why is reading an array in order faster than reading it in shuffled order?',a:'A CPU cache miss means the data is not in L1, L2 or L3, so the core waits for RAM: about 100 ns instead of about 1 ns. Memory moves in 64-byte cache lines, so reading an array in order costs one miss per 16 ints, and the CPU prefetches the next lines. Shuffled access misses on almost every read, about 3× slower in a real test for the same work.'},
+{g:'CPU caches',q:'What is the difference between a CPU cache miss and a page fault?',a:'A CPU cache miss: data is not in the on-chip caches, so it comes from RAM (about 100 ns). A page fault: data is not in RAM at all, so the operating system loads it from disk (about 100 µs or much more).'},
+{g:'CPU caches',q:'What are spatial and temporal locality?',a:'Spatial locality: data next to what you just used is likely to be used next, which is why whole 64-byte lines are loaded. Temporal locality: data used recently is likely to be used again soon, which is why it is worth keeping in the cache.'},
+{g:'Latency numbers',q:'Give the latency ladder: L1 hit, RAM read, SSD read, same-data-centre round trip, hard disk seek, cross-continent round trip. Then: a page makes 20 database calls one after another. How long on the network in the same data centre, and across continents?',a:'L1 about 1 ns, RAM 100 ns, SSD 100 µs, same-data-centre round trip 0.5 ms, disk seek 10 ms, cross-continent round trip about 150 ms. 20 sequential calls: about 10 ms in the same data centre, about 3 seconds across continents. Keep the database in the same region and batch or parallelise the calls.'},
+{g:'Latency numbers',q:'Which is faster: reading another server’s RAM over the network, or your own hard disk?',a:'The other server’s RAM: about 0.5 ms for the round trip against about 10 ms for a disk seek. That is why remote caches like Redis beat local hard disks.'},
+{g:'Latency numbers',q:'Why can’t better code make a request from India to a US server much faster?',a:'Light in fibre travels about 200 km per ms, so the round trip has a physical floor of well over 100 ms. You fix it by moving data and servers closer to users: CDNs and multiple regions.'},
+{g:'Designing with memory and disk',q:'A user clicks “Pay”, the database replies “saved”, and one second later the database server crashes and loses its RAM. Is the payment lost?',a:'No. Before confirming, the database appended the payment to its write-ahead log and fsynced it to disk. The crash only wipes RAM (the buffer pool and table changes not yet checkpointed). On restart it replays the WAL, so every confirmed write comes back. That is the D in ACID, and it costs a 1–5 ms wait per commit. If synchronous commit is turned off for speed, a fraction of a second of confirmed writes can be lost.'},
+{g:'Designing with memory and disk',q:'Why do databases and Kafka append to a log instead of updating data in place?',a:'Appending is sequential I/O, the fastest kind even on slow disks, and the log can be replayed after a crash, so a half-finished update can never corrupt the data.'},
+{g:'Designing with memory and disk',q:'What happens when a server runs out of memory?',a:'First the OS swaps memory pages to disk, so memory reads become disk reads (about 1,000× slower) and latency explodes (thrashing). If memory still runs out, the OOM killer kills the biggest process: exit code 137, or OOMKilled in Kubernetes. In-flight requests fail and in-memory data is lost.'},
+{g:'Designing with memory and disk',q:'Is Redis data safe if Redis crashes?',a:'Only if persistence is turned on: snapshots (RDB) or an append-only file (AOF), usually flushed once a second, so the last second or more can still be lost. That is why Redis is usually a cache in front of a durable database, not the source of truth.'},
+{g:'Interview kit',q:'Why is Redis faster than Postgres? Should we replace Postgres with Redis?',a:'Three reasons: Redis keeps everything in RAM while Postgres caches hot pages but pays an SSD read on a miss; a Redis GET is a single hash lookup (about 1 µs) while Postgres parses, plans and walks an index; and Postgres fsyncs its WAL on every commit. Don’t replace Postgres: Redis has weaker durability, must fit in RAM and can’t do joins. Put Redis in front as a cache, with Postgres as the source of truth: about 0.3 ms per read instead of 1 ms or more.'},
+{g:'Interview kit',q:'How long does it take to read 1 GB from RAM, from an NVMe SSD, and over a 1 Gbps network?',a:'Time = size ÷ throughput. RAM about 10 GB/s, so about 0.1 s. NVMe about 3 GB/s, so about 0.3 s. Network speeds are in bits: 1 Gbps = 125 MB/s, so about 8 s (10 Gbps: about 0.8 s).'},
+{g:'Interview kit',q:'How long does it take to send 5 GB over a 10 Gbps link?',a:'10 Gbps ÷ 8 = 1.25 GB/s, so 5 GB ÷ 1.25 GB/s = 4 seconds. Forgetting to divide by 8 gives 0.5 s, which is 8× too fast.'},
+{g:'Interview kit',q:'After yesterday’s deploy, p99 latency went from 40 ms to 900 ms, memory keeps climbing and pods restart with exit code 137. What is going on, and what would you do?',a:'Cause: a memory leak or an unbounded in-memory cache from the new code. As RAM fills, the server swaps, so p99 jumps, then the OOM killer kills the pod (exit code 137) and it restarts with cold caches. Fix: roll back first, confirm with memory graphs and a heap profile, cap the cache with LRU eviction or move it to Redis with maxmemory, and set memory limits with an 80% alert. Trade-off: a few more cache misses. Number: memory flat around 55%, p99 back to about 40 ms.'}
+];
+
+ISO.start({scenes:SCENES,qa:QA});
+}
+</script>
+</body>
+</html>

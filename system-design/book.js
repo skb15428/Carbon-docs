@@ -974,6 +974,7 @@
   }
  ],
  "pages": {
+  "1": "pages/01-cpu-memory-and-disk.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
