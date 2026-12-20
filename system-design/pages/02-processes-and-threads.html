@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Processes and threads (basics)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-2">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.1 How a computer runs your code / Topic 02</p>
+  <h1>Processes and threads (basics)</h1>
+  <p class="sub">A program is a recipe on disk; a process is that recipe being cooked, with its own walled-off memory. Threads are the cooks inside one process: they share its memory, which makes them cheap and quick to coordinate, and is also why races happen. This page covers both, the thread lifecycle, and Python’s GIL.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Processes: walls between them</h3><p>Each has its own memory, PID and files. Safe, but heavier to start and to share data.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Threads: one shared memory</h3><p>Cheap to start and share data directly, but one crash or race affects them all.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Timings and memory figures were measured on a 2-core Linux test machine with Python 3.13; other numbers in the scenes are illustrative.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#program-vs-process">1 Program vs process</a><a href="#threads">2 Threads</a><a href="#side-by-side">3 Side by side</a><a href="#races">4 Races</a><a href="#lifecycle">5 Lifecycle</a><a href="#kit">6 Interview kit</a><a href="#gil">Python’s GIL</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll">
+    <table class="stack">
+     <thead><tr><th></th><th>Process</th><th>Thread</th></tr></thead>
+     <tbody>
+      <tr><th>What it is</th><td>A running instance of a program</td><td>A unit of execution inside a process</td></tr>
+      <tr><th>Owns</th><td>Memory space (code, globals, heap), PID, open files</td><td>Stack, program counter, registers, thread ID</td></tr>
+      <tr><th>Shares</th><td>Nothing by default; talks through IPC</td><td>The process’s heap, globals and open files</td></tr>
+      <tr><th>Start-up</th><td>≈ 2 ms (fork), ≈ 40 ms (spawn), ≈ 14 MB in Python</td><td>≈ 80 µs, ≈ 20 KB of RAM</td></tr>
+      <tr><th>A crash</th><td>Stays inside that process</td><td>Kills every thread in the process</td></tr>
+      <tr><th>CPU work in Python</th><td>Runs on all cores: one GIL per process</td><td>Takes turns: one GIL for all threads</td></tr>
+      <tr><th>Best for</th><td>Isolation, untrusted code, CPU-heavy Python</td><td>Shared data, I/O waits, many cheap workers</td></tr>
+     </tbody>
+    </table>
+   </div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline">
+     <li>A program is a file; a process is it running, with its own memory, PID and files.</li>
+     <li>A thread runs inside a process: own stack and registers, shared heap and globals.</li>
+     <li>Processes give isolation; threads give cheap sharing, and races on shared data.</li>
+     <li>Fix races with a short lock or an atomic update. The GIL does not prevent them.</li>
+     <li>Lifecycle: new → runnable → running → blocked → runnable → terminated. Unblocked means runnable, not running.</li>
+    </ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any process or thread question</h3>
+  <div class="frame">
+   <div><b>1. Cause</b><span>What is shared or isolated, and why that matters here.</span></div>
+   <div><b>2. Fix</b><span>Processes, threads, a lock or an atomic update, and why.</span></div>
+   <div><b>3. Trade-off</b><span>Memory and start-up cost against isolation and sharing.</span></div>
+   <div><b>4. Number</b><span>µs vs ms to start, KB vs MB of memory, threads per core.</span></div>
+  </div>
+  <p class="trap"><b>Common trap:</b> saying the GIL makes Python code thread-safe. It only lets one thread run bytecode at a time and can switch between any two bytecodes, so check-then-act and counter += 1 still race. Shared data still needs a lock or an atomic operation.</p>
+ </div>
+</section>
+
+<section class="band topic" id="program-vs-process">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Program vs process</h2>
+  <p class="lede">A recipe in a cookbook versus the dish being cooked. What the OS sets up when you run a program, why processes can’t see each other’s memory, and what isolation buys you.</p>
+  <div class="scene" data-scene="progproc"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>A <b>program</b> is a passive file on disk; a <b>process</b> is a running instance with its own PID, memory and open files.</li>
+   <li>Running it: the OS creates a <b>PCB</b>, a private <b>virtual address space</b> (code, globals, heap, stack), loads the code and schedules it on a core.</li>
+   <li>One program can run as many processes, each with its own copy of every variable.</li>
+   <li>Processes are <b>isolated</b>: no reading each other’s memory. They talk through <b>IPC</b>: pipes, sockets, shared memory, or a store like Redis.</li>
+   <li>A crash stays inside one process; the OS frees its memory, files and PID. Chrome tabs and Gunicorn workers rely on this.</li>
+  </ul></div>
+  <details class="code"><summary>Python: one program, separate processes (own PID, own memory, crash stays inside)</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows one program running as several processes, each with its own PID and own copy of memory, and that a crash stays inside one process.</span>
+import os
+from multiprocessing import Process
+
+counter = 0  <span class="c"># a global variable in this process's memory</span>
+
+def work(name, crash=False):
+    global counter
+    counter += 100
+    print(f"{name}: pid={os.getpid()} parent={os.getppid()} counter={counter}", flush=True)
+    if crash:
+        1 / 0  <span class="c"># a bug: this process dies here</span>
+
+if __name__ == "__main__":
+    print(f"main: pid={os.getpid()} counter={counter}", flush=True)
+    p1 = Process(target=work, args=("P1",))
+    p2 = Process(target=work, args=("P2", True))
+    p1.start(); p1.join()
+    p2.start(); p2.join()
+    print(f"main: counter={counter}")
+    print(f"exit codes: P1={p1.exitcode} P2={p2.exitcode}")
+
+<span class="c"># Output (PIDs differ on every run):</span>
+<span class="c"># main: pid=448 counter=0</span>
+<span class="c"># P1: pid=449 parent=448 counter=100</span>
+<span class="c"># P2: pid=450 parent=448 counter=100</span>
+<span class="c"># (P2 prints a ZeroDivisionError traceback here)</span>
+<span class="c"># main: counter=0</span>
+<span class="c"># exit codes: P1=0 P2=1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="threads">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>What a thread is</h2>
+  <p class="lede">The cooks inside one kitchen station: each has their own bookmark and notepad, and they all share the same counter. Why threads help, and what they share.</p>
+  <div class="scene" data-scene="thread"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>A thread is one line of execution inside a process; every process starts with a <b>main thread</b>.</li>
+   <li>Each thread <b>owns</b> its stack, program counter, registers and thread ID; all threads <b>share</b> the heap, globals, open files and sockets.</li>
+   <li>Threads let a process keep working while others wait: one thread with 50 ms waits serves at most <b>20 requests a second</b>.</li>
+   <li>Threads per core for I/O-heavy work ≈ <b>1 + wait ÷ compute</b> (50 ms ÷ 2 ms → 26).</li>
+   <li>With N cores, up to N threads run in parallel, but in standard CPython the GIL lets only one run Python code at a time.</li>
+   <li>No walls between threads: one thread’s fatal crash takes down the whole process.</li>
+  </ul></div>
+  <details class="code"><summary>Python: four threads in one process (same PID, one shared dict, overlapping waits)</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows threads of one process share its PID and memory (one dict), keep their own local variables, and can do their waiting at the same time.</span>
+import os, threading, time
+
+shared = {}  <span class="c"># one dict on the process's heap: every thread sees the same one</span>
+
+def handle(name):
+    note = f"{name}'s note"   <span class="c"># local variable: lives on this thread's own stack</span>
+    time.sleep(0.5)           <span class="c"># pretend to wait 500 ms for a database</span>
+    shared[name] = note       <span class="c"># write into shared memory</span>
+    print(f"{name}: pid={os.getpid()} thread_id={threading.get_native_id()}", flush=True)
+
+print(f"main: pid={os.getpid()} thread_id={threading.get_native_id()}")
+start = time.perf_counter()
+threads = [threading.Thread(target=handle, args=(f"T{i}",)) for i in range(1, 5)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(f"4 waits of 0.5 s took {time.perf_counter() - start:.2f} s")
+print("shared:", shared)
+
+<span class="c"># Output:</span>
+<span class="c"># main: pid=442 thread_id=442</span>
+<span class="c"># T1: pid=442 thread_id=443</span>
+<span class="c"># T2: pid=442 thread_id=444</span>
+<span class="c"># T4: pid=442 thread_id=446</span>
+<span class="c"># T3: pid=442 thread_id=445</span>
+<span class="c"># 4 waits of 0.5 s took 0.50 s</span>
+<span class="c"># shared: {'T1': "T1's note", 'T2': "T2's note", 'T4': "T4's note", 'T3': "T3's note"}</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="side-by-side">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Process vs thread, side by side</h2>
+  <p class="lede">The same two workers built both ways: what a new process copies, what a new thread adds, how they share data, and what a crash takes down.</p>
+  <div class="scene" data-scene="side"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>New process: its own copy of memory (fork copies lazily, <b>copy-on-write</b>); about <b>2 ms</b> with fork, <b>40 ms</b> with spawn, about <b>14 MB</b> for a bare Python process.</li>
+   <li>New thread: just a stack; about <b>80 µs</b> and <b>20 KB</b> of RAM (Linux reserves 8 MB of address space per stack).</li>
+   <li>Threads share data directly; processes pickle and copy it through pipes or sockets (or use <code>multiprocessing.shared_memory</code> for big arrays).</li>
+   <li>Crashes: processes isolate failures; all threads in a process share one fate.</li>
+   <li>Pick processes for isolation and CPU-heavy Python, threads for shared data and I/O. Servers often use both: Gunicorn worker processes, each with threads.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="races">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Shared memory and race conditions</h2>
+  <p class="lede">Two buyers and one last ticket: how check-then-act on shared data oversells, and how a short lock or an atomic update fixes it.</p>
+  <div class="scene" data-scene="race"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>A <b>race condition</b> is a bug whose result depends on thread timing. Classic shapes: <b>check-then-act</b> and <b>read-modify-write</b> (<code>counter += 1</code>).</li>
+   <li>In a test, 100 buyers and 10 tickets with no lock sold <b>15 to 17</b> tickets every run.</li>
+   <li>A <b>lock</b> (mutex) makes the <b>critical section</b> one indivisible step. Keep it short: reserve inside the lock, pay outside it, give the ticket back if payment fails.</li>
+   <li>Or make the update atomic in the store: <code>UPDATE … SET stock = stock − 1 WHERE stock &gt; 0</code>, Redis <code>DECR</code>. This also works across many servers.</li>
+   <li>Other ways: don’t share (a thread-safe queue gives each item one owner) and use immutable data. The GIL does <b>not</b> prevent races.</li>
+  </ul></div>
+  <details class="code"><summary>Python: oversold tickets without a lock, exactly right with one</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 100 threads race to buy 10 tickets; without a lock more tickets are sold than exist, with a lock exactly 10, at the cost of some waiting.</span>
+import threading, time
+
+stock = 10                    <span class="c"># shared: 10 concert tickets left</span>
+sold = 0
+lock = threading.Lock()
+
+def buy_unsafe():
+    global stock, sold
+    if stock &gt; 0:             <span class="c"># 1. check</span>
+        time.sleep(0.001)     <span class="c"># 2. charge the card (I/O: other threads run meanwhile)</span>
+        stock -= 1            <span class="c"># 3. act</span>
+        sold += 1
+
+def buy_safe():
+    global stock, sold
+    with lock:                <span class="c"># only one thread at a time in here</span>
+        if stock &gt; 0:
+            time.sleep(0.001)
+            stock -= 1
+            sold += 1
+
+def run(buy):
+    global stock, sold
+    stock, sold = 10, 0
+    buyers = [threading.Thread(target=buy) for _ in range(100)]   <span class="c"># 100 buyers at once</span>
+    start = time.perf_counter()
+    for t in buyers: t.start()
+    for t in buyers: t.join()
+    ms = (time.perf_counter() - start) * 1000
+    print(f"{buy.__name__:&lt;11} sold {sold:3} tickets, stock now {stock:4}, took {ms:4.0f} ms")
+
+run(buy_unsafe)
+run(buy_safe)
+
+<span class="c"># Output (2-core test machine; the unsafe numbers change run to run):</span>
+<span class="c"># buy_unsafe  sold  15 tickets, stock now   -5, took   12 ms</span>
+<span class="c"># buy_safe    sold  10 tickets, stock now    0, took   19 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lifecycle">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Thread lifecycle</h2>
+  <p class="lede">One thread’s life on a single core: new, runnable, running, blocked, runnable again, and terminated.</p>
+  <div class="scene" data-scene="life"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>NEW</b> (an object) → <code>start()</code> → <b>RUNNABLE</b> (ready queue) → <b>RUNNING</b> (on a core) → <b>BLOCKED</b> (I/O, lock, sleep) → RUNNABLE → <b>TERMINATED</b>.</li>
+   <li>A blocked thread uses no CPU. When its wait ends it becomes runnable, not running, and waits for a core: scheduling delay on busy machines.</li>
+   <li>The scheduler preempts after a time slice of a few milliseconds; a <b>context switch</b> costs a few microseconds plus cold caches.</li>
+   <li><code>start()</code> creates a thread that calls <code>run()</code>; calling <code>run()</code> yourself creates no thread. A thread starts only once. <code>join()</code> waits for it to finish.</li>
+   <li>Java’s six states: NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “process vs thread?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame">
+   <div><b>1. Define</b><span>Process: a running program with its own memory, PID and files. Thread: a unit of execution inside it.</span></div>
+   <div><b>2. Own vs share</b><span>A thread owns its stack, program counter and registers, and shares the heap, globals and files.</span></div>
+   <div><b>3. So what</b><span>Processes isolate crashes but cost more; threads share cheaply but race and crash together.</span></div>
+   <div><b>4. Number</b><span>Thread ≈ 80 µs and 20 KB; process ≈ 2 ms (fork) and 14 MB in Python.</span></div>
+  </div>
+  <div class="say"><b>Say it in the interview</b>A process is a running instance of a program with its own memory space, PID and open files, isolated from other processes. A thread is a unit of execution inside a process, with its own stack, program counter and registers, sharing the process’s heap and globals. So processes give isolation and crash safety at a higher cost, while threads are cheap and share data easily but can race and can take each other down. In Python, CPU-heavy work needs processes because of the GIL; I/O-heavy work is fine with threads or async.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul>
+   <li>Can four Python threads use four cores for CPU work? (No: the GIL. Use processes or native code.)</li>
+   <li>When would you pick processes over threads? (Isolation, untrusted code, CPU-heavy Python.)</li>
+   <li>Two threads increment a counter and lose updates. Why, and how do you fix it?</li>
+   <li>A thread waits for the database. What state is it in, and does it run straight away after the reply?</li>
+   <li>What is the difference between <code>start()</code> and <code>run()</code>?</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="gil">
+ <div class="wrap">
+  <h2>Deep dive: Python’s GIL</h2>
+  <p class="lede">Why two Python threads usually can’t run Python code in parallel, why the GIL exists at all, why it still doesn’t stop races, and when to pick Python or Java.</p>
+  <h3 style="font-size:20px;margin:6px 0 14px">Two threads, two cores, one GIL</h3>
+  <div class="scene" data-scene="gil"></div>
+  <h3 style="font-size:20px;margin:30px 0 14px">Why the GIL exists: reference counts</h3>
+  <div class="scene" data-scene="refcount"></div>
+  <h3 style="font-size:20px;margin:30px 0 14px">Races happen even with the GIL</h3>
+  <div class="scene" data-scene="gilrace"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>In standard CPython only the thread holding the <b>GIL</b> (global interpreter lock) runs Python bytecode. It changes hands on blocking I/O and about every <b>5 ms</b>.</li>
+   <li>Threads still help I/O-bound work, and run truly in parallel inside C code that releases the GIL (NumPy, PyTorch, hashlib).</li>
+   <li>CPU-heavy pure Python: use processes (one GIL each), move the hot loop into native code, or use the optional free-threaded build (since 3.13; supported but not the default).</li>
+   <li>Why it exists: reference counting on every object, easy C extensions, fast single-threaded code. Java uses a tracing garbage collector and was built for threads, so it needs no GIL.</li>
+   <li>Test results: a Python loop took 1.5 s with 2 threads against 1.6 s one after the other, and 0.8 s with 2 processes; C hashing took 0.24 s with 2 threads against 0.47 s; Java ran the same plain loop about 50× faster per step.</li>
+   <li>Rule of thumb: heavy work in a library, on a GPU, or mostly waiting on APIs → Python. Heavy work in your own code on the CPU → Java or Go.</li>
+  </ul></div>
+  <div class="scroll" style="margin-top:18px">
+   <table class="stack">
+    <thead><tr><th></th><th>CPython</th><th>Java (JVM)</th></tr></thead>
+    <tbody>
+     <tr><th>Freeing memory</th><td>Reference count on every object, updated constantly</td><td>Tracing garbage collector finds unused objects later</td></tr>
+     <tr><th>Built for threads</th><td>Threads added later, protected by the GIL</td><td>From version 1.0, with a defined memory model</td></tr>
+     <tr><th>How code runs</th><td>Interpreted, one bytecode at a time</td><td>JIT-compiled to machine code</td></tr>
+     <tr><th>Threads on many cores</th><td>Not for Python code (yes inside GIL-free C code)</td><td>Yes</td></tr>
+     <tr><th>The catch</th><td>One core per process for Python code</td><td>You synchronise shared data yourself</td></tr>
+     <tr><th>Best for</th><td>ML, data, LLM apps and agents, glue code</td><td>High-throughput services with real CPU work; Kafka, Spark, Elasticsearch</td></tr>
+    </tbody>
+   </table>
+  </div>
+  <details class="code"><summary>Python: the GIL benchmark (threads vs processes, Python loop vs C code)</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: times the same work one after the other, with 2 threads and with 2 processes, showing threads give no speed-up for pure Python but do for C code that releases the GIL.</span>
+import hashlib, threading, time
+from concurrent.futures import ProcessPoolExecutor
+
+N = 30_000_000
+DATA = b"x" * 300_000_000
+
+def python_work(n=N):              <span class="c"># pure Python loop: holds the GIL the whole time</span>
+    total = 0
+    for i in range(n):
+        total += i
+    return total
+
+def c_work(_=None):                <span class="c"># hashlib's C code lets go of the GIL while it hashes</span>
+    return hashlib.sha256(DATA).hexdigest()
+
+def one_after_other(work):
+    work(); work()
+
+def two_threads(work):
+    ts = [threading.Thread(target=work) for _ in range(2)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+
+def two_processes(work):
+    with ProcessPoolExecutor(2) as pool:
+        list(pool.map(work, [N, N]))
+
+def timed(label, run, work):
+    start = time.perf_counter()
+    run(work)
+    print(f"{label:&lt;32}{time.perf_counter() - start:5.2f} s")
+
+if __name__ == "__main__":
+    timed("Python loop, one after other", one_after_other, python_work)
+    timed("Python loop, 2 threads", two_threads, python_work)
+    timed("Python loop, 2 processes", two_processes, python_work)
+    timed("C hashing, one after other", one_after_other, c_work)
+    timed("C hashing, 2 threads", two_threads, c_work)
+
+<span class="c"># On a 2-core machine, Python 3.13 with the GIL:</span>
+<span class="c"># Python loop, one after other     1.57 s</span>
+<span class="c"># Python loop, 2 threads           1.46 s   &lt;- no real gain: threads take turns</span>
+<span class="c"># Python loop, 2 processes         0.85 s   &lt;- about 2x: one GIL per process</span>
+<span class="c"># C hashing, one after other       0.49 s</span>
+<span class="c"># C hashing, 2 threads             0.24 s   &lt;- 2x: C code releases the GIL</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles">
+   <div><b>≈ 14 MB</b><span>RAM for one bare Python process</span></div>
+   <div><b>≈ 20 KB</b><span>RAM per idle thread (8 MB of stack address space reserved)</span></div>
+   <div><b>≈ 80 µs</b><span>Start and finish a thread</span></div>
+   <div><b>≈ 2 ms</b><span>Start a process with fork</span></div>
+   <div><b>≈ 40 ms</b><span>Start a process with spawn (macOS and Windows default)</span></div>
+   <div><b>5 ms</b><span>CPython’s GIL switch interval</span></div>
+   <div><b>µs</b><span>Cost of one context switch, plus cold caches</span></div>
+   <div><b>1 + W ÷ C</b><span>Threads per core: 1 + wait ÷ compute (50 ÷ 2 → 26)</span></div>
+   <div><b>20/s</b><span>Max for one thread that waits 50 ms per request</span></div>
+   <div><b>no gain</b><span>2 threads on pure-Python CPU work</span></div>
+   <div><b>2×</b><span>2 threads in C code that releases the GIL</span></div>
+   <div><b>~50×</b><span>Java vs CPython on a plain loop, per step</span></div>
+   <div><b>15–17 of 10</b><span>Tickets sold with no lock in the race test</span></div>
+   <div><b>6 states</b><span>Java threads: NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED</span></div>
+  </div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap">
+  <p>Topic 2 in System Design, Volume 1. Next: topic 3, concurrency, parallelism, sync and async (the event loop). Topic 49 goes deeper into processes vs threads: heap vs stack and the real cost of a context switch.</p>
+ </div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={
+heroA:{bare:1,vb:[300,160],label:'Two processes, each with its own walled-off memory and its own thread',objects:[{id:'p',type:'box',x:75,y:125,w:1.3,d:1.3,h:1.1,t:'pink',name:'P1'},{id:'a',type:'box',x:122,y:125,w:.7,d:.7,h:.95,t:'lime'},{id:'q',type:'box',x:225,y:125,w:1.3,d:1.3,h:1.1,t:'pink',name:'P2'},{id:'b',type:'box',x:272,y:125,w:.7,d:.7,h:.95,t:'lime'}],steps:[{o:{p:{p:'own memory'},q:{p:'own memory'}},f:[{p:['a','p','a'],t:'lime',r:3},{p:['b','q','b'],t:'lime',r:3}]}]},
+heroB:{bare:1,vb:[300,160],label:'One process whose shared memory is used by two threads',objects:[{id:'h',type:'box',x:150,y:115,w:1.6,d:1.6,h:1.1,t:'pink',name:'P1',pb:1},{id:'t1',type:'box',x:65,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T1'},{id:'t2',type:'box',x:235,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T2'}],steps:[{o:{h:{p:'shared memory'}},f:[{p:['t1','h','t2'],t:'pink',r:3},{p:['t2','h','t1'],t:'pink',r:3}]}]},
+progproc:{vb:[420,214],label:'Disk, RAM with processes, and the CPU',
+mean:{blue:'CPU: runs instructions',pink:'Process: a running copy, own memory',teal:'Disk: the program file',red:'Blocked or crashed',gray:'Being set up (dashed)'},
+objects:[
+ {id:'ram',type:'frame',x:116,y:14,w:200,h:190},
+ {id:'rl',type:'tag',x:216,y:32,name:'RAM · 16 GB'},
+ {id:'d',type:'cyl',x:56,y:150,r:.9,h:1.3,t:'teal',name:'Disk'},
+ {id:'P1',type:'box',x:256,y:104,w:1.5,d:1.1,h:1.1,t:'pink',name:'P1',off:1},
+ {id:'P2',type:'box',x:174,y:158,w:1.5,d:1.1,h:1.1,t:'pink',name:'P2',off:1,pb:1},
+ {id:'c',type:'box',x:370,y:120,w:1.4,d:1.4,h:.45,t:'blue',name:'CPU',pb:1}],
+steps:[
+{title:'A program is just a file',m:[['Program files','1 · app.py'],['Processes','0'],['RAM used','0 MB'],['Last event','none']],o:{d:{p:'app.py'},c:{p:'idle'}},f:[],
+ what:'A <b>program</b> is a file of instructions sitting on disk: here <code>app.py</code>, 12 KB. Think of a recipe printed in a cookbook on the shelf. It describes the work, but nothing is cooking. It uses no CPU and no RAM. You can copy it, email it or delete it, and nothing anywhere stops.',
+ say:'A program is passive: just instructions stored on disk.',
+ ask:['Is a program the same as a process?','No. A program is the file on disk. A process is one running instance of it, with its own memory and state. One program can be running as many processes at the same time.']},
+{title:'You run it: the OS sets it up',m:[['Program files','1 · app.py'],['Processes','1 (starting)'],['RAM used','30 MB'],['Last event','run app.py']],o:{P1:{g:1,p:'starting'}},f:[{p:['d','P1'],t:'teal',r:3}],
+ what:'You type <code>python app.py</code>. The <b>operating system (OS)</b>, the kitchen manager, creates a new <b>process</b>. It reserves a private area of RAM for it and copies the program’s code in from disk (the teal dots). The dashed box means it is still being set up.',
+ say:'Running a program makes the OS create a process and load the code from disk into memory.',
+ ask:['Does the OS copy the whole program into RAM at once?','Not always. Modern OSes map the file and load each piece (page) the first time it is used, which is called demand paging. For interviews, “the OS loads it into memory” is enough.']},
+{title:'It gets an ID and its own memory',m:[['Program files','1 · app.py'],['Processes','1 · PID 4012'],['RAM used','30 MB'],['Last event','P1 ready']],o:{P1:{g:0,p:'PID 4012'}},f:[],
+ what:'Now the process exists. The OS gives it a <b>PID</b> (process ID), here 4012, and keeps a record of it called the <b>process control block (PCB)</b>: its memory map, its open files, which instruction is next, and its state. Its 30 MB of RAM holds the code, the global variables, the <b>heap</b> (objects created while it runs) and the <b>stack</b> (function calls). No other process can touch this area.',
+ say:'A process is a program in execution: it has a PID, its own private memory and its own open files.',
+ ask:['What is inside a process’s memory?','Four parts: code (the instructions), data (global variables), heap (objects created at run time) and stack (function calls and their local variables). Subtopic 3 looks at them closely.']},
+{title:'The CPU runs it',m:[['Program files','1 · app.py'],['Processes','1 · PID 4012'],['RAM used','30 MB'],['Last event','CPU runs P1']],o:{P1:{p:'running'},c:{p:'P1'}},f:[{p:['P1','c','P1'],t:'pink',r:6}],
+ what:'The OS’s <b>scheduler</b> puts the process on a CPU core. The CPU fetches its instructions from RAM and executes them, about 3 billion small steps a second (the pink dots). A <b>program counter</b> keeps track of which instruction is next. This is the recipe actually being cooked.',
+ say:'The program is the recipe; the process is the recipe being cooked, and the CPU does the cooking.',
+ ask:['What does the OS save when it pauses a process?','Its CPU registers, including the program counter, so it can continue exactly where it stopped. Swapping one running thing for another like this is a context switch.']},
+{title:'Run it again: a second process',m:[['Program files','1 · app.py'],['Processes','2'],['RAM used','60 MB'],['Last event','run app.py']],o:{P2:{p:'PID 4013'}},f:[{p:['d','P2'],t:'teal',r:3},{p:['P1','c','P1'],t:'pink',r:6}],
+ what:'Run <code>python app.py</code> again in a second terminal. It is the same file on disk, but the OS builds a <b>completely separate process</b>: new PID 4013, its own 30 MB of RAM and its own copy of every variable. One recipe, two dishes cooking. RAM used is now 2 × 30 = <b>60 MB</b>.',
+ say:'One program can run as many processes, and each gets its own PID and its own copy of memory.',
+ ask:['If P1 sets a global variable x = 5, what does P2 see?','Its own x, unchanged. Each process has its own copy of every variable, so a change in one is invisible to the other.']},
+{title:'A wall between processes',m:[['Program files','1 · app.py'],['Processes','2'],['RAM used','60 MB'],['Last event','!P1→P2 denied']],o:{P1:{p:'reads P2?'}},f:[{p:['P1','P2'],t:'pink',r:2.5,x:1}],
+ what:'Can P1 read P2’s variables? No (red ×). Each process sees only its own <b>virtual address space</b>. The OS and the CPU’s memory hardware map it to real RAM and block any access outside it. In C, touching memory you don’t own gives a <b>segmentation fault</b>. To talk, processes use channels the OS provides, called <b>IPC</b> (inter-process communication): pipes, sockets, shared-memory segments, or a shared store like Redis.',
+ say:'Processes are isolated: one can’t read another’s memory, so they talk through IPC such as pipes, sockets or a shared store.',
+ ask:['How do two processes share data, then?','Through IPC: pipes, sockets (including HTTP), message queues, OS shared-memory segments, or an outside store such as Redis or a database. All of these are slower and more deliberate than threads sharing memory.']},
+{title:'P2 crashes, P1 keeps going',m:[['Program files','1 · app.py'],['Processes','!1 alive'],['RAM used','60 MB'],['Last event','!P2 crashed']],o:{P1:{p:'running'},P2:{dead:1,p:'=P2 · crashed'}},f:[{p:['P1','c','P1'],t:'pink',r:6}],
+ what:'P2 hits a bug and crashes (red ×). Its memory was walled off, so <b>nothing in P1 is damaged</b> and P1 keeps running on the CPU. That is why Chrome runs each tab as its own process, and why servers such as Gunicorn run several worker processes: one bad request can kill one worker, not the whole site.',
+ say:'Isolation keeps a crash inside one process, so a multi-process server survives a bad worker.',
+ ask:['What does Gunicorn do when a worker process dies?','The master process is told by the OS that its child exited, and it starts a fresh worker. The other workers keep serving in the meantime.']},
+{title:'The OS cleans up',m:[['Program files','1 · app.py'],['Processes','1 · PID 4012'],['RAM used','30 MB'],['Last event','P2 cleaned up']],o:{P2:false},f:[{p:['P1','c','P1'],t:'pink',r:6}],
+ what:'When a process ends, normally or by crashing, the OS <b>takes back</b> everything it held: its 30 MB of RAM, its open files and network connections, and its PID. RAM used drops back to 30 MB. The program file <code>app.py</code> on disk is untouched and can be run again any time.',
+ say:'When a process exits, the OS frees its memory and closes its files; the program on disk is unchanged.',
+ ask:['What is a zombie process?','A child process that has finished but whose parent has not yet read its exit code. Its memory is already freed, but its entry stays in the process table until the parent calls wait(). Too many zombies can use up the PID table.']}
+]},
+thread:{vb:[420,214],label:'One process with a shared heap and two threads, next to two CPU cores',
+mean:{blue:'CPU core: runs one thread at a time',lime:'Thread, and its own stack',pink:'Process memory (heap): shared',red:'Crashed',gray:'Waiting (dashed)'},
+objects:[
+ {id:'pf',type:'frame',x:10,y:8,w:266,h:198},
+ {id:'pl',type:'tag',x:80,y:28,name:'P1 · one process'},
+ {id:'h',type:'box',x:90,y:122,w:1.6,d:1.6,h:1.3,t:'pink',name:'Heap'},
+ {id:'S1',type:'queue',x:238,y:104,dx:0,dy:-7.2,t:'lime'},
+ {id:'T1',type:'box',x:215,y:82,w:.9,d:.9,h:1.2,t:'lime',name:'T1'},
+ {id:'S2',type:'queue',x:238,y:190,dx:0,dy:-7.2,t:'lime',off:1},
+ {id:'T2',type:'box',x:215,y:168,w:.9,d:.9,h:1.2,t:'lime',name:'T2',off:1},
+ {id:'C1',type:'box',x:350,y:84,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 1'},
+ {id:'C2',type:'box',x:350,y:160,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 2'}],
+steps:[
+{title:'Every process starts with one thread',m:[['Threads','1 (main)'],['Cores busy','1 of 2'],['Heap copies','1'],['Stacks','1']],o:{pl:{pt:'pink'},h:{p:'shared'},T1:{p:'running'},S1:{n:2},C1:{p:'T1'},C2:{p:'idle'}},f:[{p:['T1','C1','T1'],t:'lime',r:5}],
+ what:'A <b>thread</b> is one line of work inside a process: it goes through the code one instruction at a time. Every process starts with one, the <b>main thread</b> (T1). It keeps its own bookmark in the code (the <b>program counter</b>) and its own small pile of notes about the functions it is in (its <b>stack</b>, the lime cubes). Core 1 runs it, and core 2 has nothing to do.',
+ say:'A thread is the unit the CPU actually runs: one sequence of instructions inside a process, with its own program counter and stack.',
+ ask:['Does every process have at least one thread?','Yes. The process is the container (memory, open files, PID); the thread is what runs. When the main thread finishes, the process normally ends.']},
+{title:'The only thread has to wait',m:[['Threads','1 (main)'],['Cores busy','!0 of 2'],['Heap copies','1'],['Stacks','1']],o:{T1:{g:1,p:'waiting'},C1:{p:'idle'}},f:[],
+ what:'T1 asks a database for a user’s orders and must wait about <b>50 ms</b> for the reply (dashed = waiting). With only one thread, the whole program stops meanwhile: both cores sit idle, and the next user’s request waits in line. At 50 ms each, one thread can serve at most 1000 ÷ 50 = <b>20 requests a second</b>, even though the CPU is almost never busy.',
+ say:'With a single thread, any wait for I/O freezes the whole program.',
+ ask:['Why not just make the database faster?','That helps, but some waiting is always there: network round trips, disk reads, other services. Threads (or async code, topic 3) let the program do other work during the wait instead of sitting idle.']},
+{title:'Add a second thread',m:[['Threads','2'],['Cores busy','1 of 2'],['Heap copies','1'],['Stacks','2']],o:{T2:{p:'running'},S2:{n:1},C2:{p:'T2'}},f:[{p:['T2','C2','T2'],t:'lime',r:5}],
+ what:'The program starts a second thread, T2, to handle the next request. The OS sees a free core and runs T2 on core 2 while T1 is still waiting. Starting a thread is cheap: no new process and no copy of memory, just a new stack and a new bookmark into the same code.',
+ say:'Extra threads let one process keep working while other threads wait.',
+ ask:['Who decides which thread runs on which core?','The OS scheduler. It schedules threads, not whole processes: each thread is something it can put on a core, pause and resume on its own.']},
+{title:'Two cores, two threads at once',m:[['Threads','2'],['Cores busy','2 of 2'],['Heap copies','1'],['Stacks','2']],o:{T1:{g:0,p:'running'},C1:{p:'T1'}},f:[{p:['T1','C1','T1'],t:'lime',r:5},{p:['T2','C2','T2'],t:'lime',r:5}],
+ what:'T1’s database reply arrives, so T1 can run again, on core 1. Now <b>two threads run at the same instant</b> on two cores; this is <b>parallelism</b>. On a 1-core machine the OS would switch between them every few milliseconds instead, which only looks parallel (topic 3). Python note: in standard CPython the <b>GIL</b> (global interpreter lock) lets only one thread run Python code at a time, so Python threads help with waiting, not with heavy computing.',
+ say:'With N cores, up to N threads of one process can truly run at the same time.',
+ ask:['Do Python threads use all CPU cores?','Not for Python code in standard CPython: the GIL lets one thread run Python bytecode at a time. Threads still help with I/O, because a waiting thread releases the GIL. For CPU-heavy work, use several processes (or the newer free-threaded Python build).']},
+{title:'They share one memory',m:[['Threads','2'],['Cores busy','2 of 2'],['Heap copies','1 · shared'],['Stacks','2']],o:{T1:{p:'reads'},T2:{p:'writes'}},f:[{p:['T1','C1','T1'],t:'lime',r:3},{p:['T2','C2','T2'],t:'lime',r:3},{p:['T2','h','T1'],t:'pink',r:3}],
+ what:'T2 puts a value into the <b>heap</b>, for example <code>cart["user42"] = 3</code>, and T1 reads it straight away (pink dots). All threads of a process share the heap, the global variables, the open files and the network connections. There is <b>one copy</b>, so nothing has to be copied or sent between them. That makes threads fast at working together, and it is also what makes them risky (subtopic 4).',
+ say:'Threads share the process’s memory, so they talk just by reading and writing the same variables.',
+ ask:['If threads share memory, what can go wrong?','Two threads can update the same data at the same moment and one update gets lost: a race condition. Shared data needs a lock or a thread-safe structure. That is subtopic 4.']},
+{title:'Each thread keeps a private stack',m:[['Threads','2'],['Cores busy','2 of 2'],['Heap copies','1 · shared'],['Stacks','2 · private']],o:{S1:{n:3},S2:{n:2},T1:{p:'own stack'},T2:{p:'own stack'}},
+ what:'What is <b>not</b> shared: each thread has its own <b>stack</b> (its function calls and local variables; the lime cubes grow as it calls deeper), its own <b>program counter</b> and CPU registers, and its own thread ID. So a local variable inside a function belongs only to the thread running it, while globals and objects on the heap are shared.',
+ say:'Threads share the heap, but each has its own stack, program counter and registers.',
+ ask:['Is a local variable inside a function shared between threads?','No. Locals live on the stack of the thread running the function, so each thread has its own. But if that local points to an object on the heap that another thread can also reach, the object itself is shared.']},
+{title:'One crash takes down every thread',m:[['Threads','!0'],['Cores busy','0 of 2'],['Heap copies','!0'],['Stacks','!0']],o:{T2:{dead:1,p:'=T2 · segfault'},T1:{dead:1,p:'=T1 · killed'},h:{dead:1,p:'=Heap · gone'},S1:false,S2:false,C1:{p:'idle'},C2:{p:'idle'}},f:[],
+ what:'T2 hits a fatal bug, for example a segmentation fault inside some C library code. There is no wall between threads, so the OS kills the <b>whole process</b>: T1, the heap and every unfinished request are gone. Compare subtopic 1, where P2’s crash left P1 running. (In Python, an ordinary uncaught exception ends only its own thread, but a hard crash like this kills them all.)',
+ say:'Threads are not isolated: one bad thread can corrupt shared memory or crash the whole process.',
+ ask:['So when would you pick processes instead of threads?','When you need isolation (one crash must not take down the rest) or, in Python, real CPU parallelism. Threads win when tasks share a lot of data and you want low memory use and cheap start-up. Subtopic 3 compares them side by side.']}
+]},
+side:{vb:[420,230],label:'Left: two processes, each with its own memory and thread. Right: one process whose memory is shared by two threads.',
+mean:{pink:'Process memory: code, globals, heap',lime:'Thread, and its own stack',ink:'Data copied through a pipe',red:'Crashed'},
+objects:[
+ {id:'fa',type:'frame',x:8,y:8,w:200,h:214},
+ {id:'fb',type:'frame',x:214,y:8,w:198,h:214},
+ {id:'ta',type:'tag',x:108,y:26,name:'2 processes'},
+ {id:'tb',type:'tag',x:313,y:26,name:'1 process, 2 threads'},
+ {id:'P1',type:'box',x:62,y:104,w:1.4,d:1.4,h:1.3,t:'pink',name:'P1'},
+ {id:'SA1',type:'queue',x:166,y:112,dx:0,dy:-7.2,t:'lime'},
+ {id:'A1',type:'box',x:140,y:104,w:.8,d:.8,h:1.1,t:'lime',name:'T1'},
+ {id:'P2',type:'box',x:62,y:182,w:1.4,d:1.4,h:1.3,t:'pink',name:'P2',pb:1,off:1},
+ {id:'SA2',type:'queue',x:166,y:190,dx:0,dy:-7.2,t:'lime',off:1},
+ {id:'A2',type:'box',x:140,y:182,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1},
+ {id:'P3',type:'box',x:270,y:150,w:1.6,d:1.6,h:1.8,t:'pink',name:'P3'},
+ {id:'SB1',type:'queue',x:381,y:112,dx:0,dy:-7.2,t:'lime'},
+ {id:'B1',type:'box',x:355,y:104,w:.8,d:.8,h:1.1,t:'lime',name:'T1'},
+ {id:'SB2',type:'queue',x:381,y:190,dx:0,dy:-7.2,t:'lime',off:1},
+ {id:'B2',type:'box',x:355,y:182,w:.8,d:.8,h:1.1,t:'lime',name:'T2',off:1}],
+steps:[
+{title:'Same job, two ways',m:[['Processes side','1 · 14 MB'],['Threads side','1 · 14 MB'],['Start a worker','—'],['Last event','start']],o:{ta:{pt:'pink'},tb:{pt:'pink'},P1:{p:'14 MB'},SA1:{n:2},P3:{p:'14 MB'},SB1:{n:2}},f:[{p:['A1','P1','A1'],t:'lime',r:3},{p:['B1','P3','B1'],t:'lime',r:3}],
+ what:'We want two workers doing the same job. On the left we will use <b>two processes</b>; on the right, <b>two threads in one process</b>. Both sides start the same: one process (the pink box is its memory: code, global variables and heap) with its main thread (lime) and that thread’s stack (lime cubes). A bare Python process uses about <b>14 MB</b> of RAM.',
+ say:'Processes and threads are two ways to run work side by side; the difference is what they share.',
+ ask:['What does a process have that a thread doesn’t?','Its own address space (code, globals, heap), its own PID, its own table of open files and its own resource limits. A thread only has its own stack, registers, program counter and thread ID.']},
+{title:'Second worker as a process',m:[['Processes side','2 · 28 MB'],['Threads side','1 · 14 MB'],['Start a worker','fork ≈ 1.8 ms'],['Last event','P2 forked']],o:{P2:{p:'14 MB'},A2:{},SA2:{n:2}},f:[{p:['A1','P1','A1'],t:'lime',r:3},{p:['B1','P3','B1'],t:'lime',r:3},{p:['P1','P2'],t:'pink',r:4}],
+ what:'A new process gets <b>its own copy of everything</b>: code, globals, heap, a main thread with its own stack, and a new PID (pink dots: the copy). On Linux, <code>fork</code> copies lazily with <b>copy-on-write</b>: pages stay shared until one side writes to them. Measured on a test machine: starting and finishing a process took about <b>1.8 ms</b> with fork and about <b>38 ms</b> with spawn (a fresh interpreter that re-imports everything). RAM: 2 × 14 = <b>28 MB</b>.',
+ say:'A new process copies the whole memory space, so it costs milliseconds and megabytes.',
+ ask:['What is copy-on-write?','After fork, parent and child point at the same physical memory pages, marked read-only. Only when one of them writes to a page does the OS copy that page. So fork is quick and cheap until the processes start changing memory.']},
+{title:'Second worker as a thread',m:[['Processes side','2 · 28 MB'],['Threads side','2 · 14 MB'],['Start a worker','thread ≈ 85 µs'],['Last event','T2 started']],o:{B2:{},SB2:{n:2}},f:[{p:['A1','P1','A1'],t:'lime',r:3},{p:['A2','P2','A2'],t:'lime',r:3},{p:['B1','P3','B1'],t:'lime',r:3},{p:['B2','P3','B2'],t:'lime',r:3}],
+ what:'A new thread gets <b>only a stack</b>, its registers and a thread ID. The code, globals and heap are already there, so both threads work on the same pink box. Measured: starting and finishing a thread took about <b>85 µs</b>, about 20× faster than fork and 450× faster than spawn. 100 idle threads added only <b>2 MB</b> of RAM, about <b>20 KB</b> each. (Linux reserves 8 MB of address space per stack, but only the pages actually touched use RAM.)',
+ say:'A new thread only needs a stack, so it starts in microseconds and costs kilobytes.',
+ ask:['So why not start 100,000 threads?','Each still reserves stack address space, uses kernel structures and costs a context switch whenever it is scheduled. Thousands are fine; for 100,000 waiting connections you use async code or a small thread pool.']},
+{title:'Sharing data',m:[['Processes side','copy via pipe'],['Threads side','same memory'],['Start a worker','thread ≈ 85 µs'],['Last event','share data']],o:{P1:{p:'sends'},P2:{p:'receives'}},f:[{p:['P1','P2'],t:'ink',r:2.5},{p:['B2','P3','B1'],t:'pink',r:3}],
+ what:'Threads share data by simply using the same heap: T2 writes an object and T1 reads it (pink dots), with nothing copied. Processes can’t see each other’s memory, so P1 must <b>send</b> data through a pipe or socket (white dots). In Python the object is pickled into bytes, copied through the kernel and rebuilt in P2’s memory. That is fine for small messages and slow for a 1 GB array.',
+ say:'Threads share memory directly; processes must copy data through IPC, which is slower but safer.',
+ ask:['How does multiprocessing send data between processes?','It pickles the object, writes the bytes through a pipe, and the other process unpickles them into its own memory. Large objects are slow to send; for big arrays use multiprocessing.shared_memory instead.']},
+{title:'One worker crashes',m:[['Processes side','1 still alive'],['Threads side','!none alive'],['Start a worker','—'],['Last event','!a crash']],o:{P1:{p:'fine'},P2:{dead:1,p:'=P2 · crashed'},A2:{dead:1},SA2:false,P3:{dead:1,p:'=P3 · killed'},B1:{dead:1},B2:{dead:1},SB1:false,SB2:false},f:[{p:['A1','P1','A1'],t:'lime',r:3}],
+ what:'Left: P2 crashes, and P1 keeps working, because its memory was walled off. Right: T2 crashes hard, and the <b>whole process</b> goes with it, taking T1 and all its unfinished work. This is the core trade-off: processes isolate failures, threads share one fate.',
+ say:'Processes isolate failures; all threads of a process share one fate.',
+ ask:['Which would you use to run untrusted plugins?','Separate processes (or containers). A crash or memory bug in a plugin then can’t corrupt or kill the main program, and the OS can cap its memory and CPU.']},
+{title:'Pick by the job',m:[['Processes side','safe · all cores'],['Threads side','cheap · shared'],['Start a worker','85 µs vs 1.8 ms'],['Last event','choose']],o:{P1:{p:'isolated'},P2:{dead:0,p:'isolated'},A2:{dead:0},SA2:{n:2},P3:{dead:0,p:'shared'},B1:{dead:0},B2:{dead:0},SB1:{n:2},SB2:{n:2}},f:[{p:['A1','P1','A1'],t:'lime',r:3},{p:['A2','P2','A2'],t:'lime',r:3},{p:['B1','P3','B1'],t:'lime',r:3},{p:['B2','P3','B2'],t:'lime',r:3}],
+ what:'Choose <b>processes</b> when you need isolation (crashes, untrusted code) or, in Python, CPU-heavy work on all cores. Choose <b>threads</b> when workers share a lot of data, start often, or mostly wait on I/O. Real servers often combine both: Gunicorn runs one process per core, and each process runs several threads.',
+ say:'Processes for isolation and CPU parallelism in Python; threads for cheap, shared, I/O-heavy work; often both together.',
+ ask:['Why do Gunicorn setups often use processes and threads together?','Processes use every core and contain crashes; threads inside each process cheaply overlap I/O waits. For example, 4 cores might run 9 worker processes with 4 threads each.']}
+]},
+race:{vb:[420,190],label:'Two threads buying the last ticket from a shared stock count, first without a lock and then with one',
+mean:{lime:'Thread: one buyer’s request',pink:'Shared memory: the stock count',red:'Wrong value',gray:'Waiting (dashed)'},
+objects:[
+ {id:'lk',type:'tag',x:210,y:26,name:'lock'},
+ {id:'T1',type:'box',x:70,y:110,w:.9,d:.9,h:1.2,t:'lime',name:'T1'},
+ {id:'T2',type:'box',x:350,y:110,w:.9,d:.9,h:1.2,t:'lime',name:'T2'},
+ {id:'st',type:'box',x:210,y:140,w:1.6,d:1.6,h:1.1,t:'pink',name:'stock',pb:1}],
+steps:[
+{title:'One ticket left, two buyers',m:[['Stock in memory','1'],['Tickets sold','0'],['Passed the check','nobody'],['Lock','none']],o:{lk:{p:'=no lock'},T1:{p:'Asha buys'},T2:{p:'Ravi buys'},st:{p:'1 left'}},f:[],
+ what:'Two requests arrive at the same server process and run as two threads, T1 for Asha and T2 for Ravi. Both want the <b>last ticket</b>. The stock count lives in shared memory, so both threads can read and change it. Buying takes three steps: <b>check</b> that stock > 0, <b>charge the card</b> (about 1 ms waiting on the payment service), then <b>subtract 1</b>.',
+ say:'Reading shared data from many threads is fine; changing it needs care.',
+ ask:['What is a race condition?','A bug where the result depends on the timing of threads: run the same code with the same input twice and you can get different answers.']},
+{title:'T1 checks: 1 left',m:[['Stock in memory','1'],['Tickets sold','0'],['Passed the check','T1'],['Lock','none']],o:{T1:{p:'1 left? yes'}},f:[{p:['st','T1'],t:'pink',r:3}],
+ what:'T1 reads the stock (pink dots), sees <b>1</b>, and starts charging Asha’s card. While it waits about 1 ms for the payment service, the OS runs other threads. T1 has <b>not</b> written anything yet.',
+ say:'Between checking and updating, another thread can run.',
+ ask:['Why does the OS switch threads here?','T1 is waiting on I/O, so it gives up the CPU (and, in Python, the GIL). A switch can also happen at any moment just because a time slice ran out.']},
+{title:'T2 checks too: still 1',m:[['Stock in memory','1'],['Tickets sold','0'],['Passed the check','!T1 and T2'],['Lock','none']],o:{T1:{g:1,p:'paying…'},T2:{p:'1 left? yes'}},f:[{p:['st','T2'],t:'pink',r:3}],
+ what:'Now T2 reads the same shared stock. T1 hasn’t subtracted yet, so T2 also sees <b>1</b> and starts charging Ravi. Both threads now believe the last ticket is theirs. Nothing crashed: the timing alone created the bug.',
+ say:'Check-then-act on shared data is the classic race: both threads pass the check before either acts.',
+ ask:['Does this only happen if two requests arrive at exactly the same moment?','No. The danger window is the whole gap between the check and the write, here about 1 ms of payment time. At 1,000 purchases a second, overlaps inside that window are certain, not rare.']},
+{title:'Both sell: oversold',m:[['Stock in memory','!-1'],['Tickets sold','!2 (1 seat)'],['Passed the check','T1 and T2'],['Lock','none']],o:{T1:{g:0,p:'stock -= 1'},T2:{p:'stock -= 1'},st:{p:'-1',pt:'red'}},f:[{p:['T1','st'],t:'lime',r:3},{p:['T2','st'],t:'lime',r:3}],
+ what:'Both payments succeed. T1 subtracts 1 (stock 0), then T2 subtracts 1 (stock <b>−1</b>). Two tickets were sold for one seat. In a test with 100 buyers and 10 tickets, the unsafe code sold <b>15 to 17</b> tickets every run, and the stock ended at −5 to −7.',
+ say:'A race condition gives wrong results that depend on timing; here, it oversells.',
+ ask:['How would you notice this bug in production?','From symptoms: negative stock, double bookings, totals that don’t add up, failures that appear only under load and vanish when you add logging (because logging changes the timing).']},
+{title:'Add a lock: T1 goes first',m:[['Stock in memory','1 → 0'],['Tickets sold','1'],['Passed the check','T1'],['Lock','held by T1']],o:{lk:{p:'held by T1',pt:'pink'},T1:{p:'check, pay, -1'},T2:{g:1,p:'waits for lock'},st:{p:'0',pt:''}},f:[{p:['st','T1','st'],t:'pink',r:3}],
+ what:'Same race, replayed with a <b>lock</b> (also called a mutex, from “mutual exclusion”) around the check, the payment and the update. Only the thread holding the lock may run this <b>critical section</b>. T1 takes the lock and does all three steps; T2 arrives, finds the lock taken, and waits (dashed).',
+ say:'A lock turns check-then-act into one indivisible step: only one thread at a time runs the critical section.',
+ ask:['What is a critical section?','The piece of code that touches shared data and must never be run by two threads at once. A lock guards it.']},
+{title:'T2’s turn: sold out',m:[['Stock in memory','0'],['Tickets sold','1'],['Passed the check','T1 only'],['Lock','held by T2']],o:{lk:{p:'held by T2'},T1:{g:0,p:'done'},T2:{g:0,p:'sold out'}},f:[{p:['st','T2'],t:'pink',r:3}],
+ what:'T1 releases the lock. T2 gets it, checks, sees <b>0</b> and tells Ravi it’s sold out. Correct. In a test the locked version sold <b>exactly 10 of 10</b> every run. The price: buyers now queue for the lock, so the 100 buyers took about <b>19 ms</b> instead of 12 ms.',
+ say:'Locks fix races at the cost of waiting, so keep critical sections short.',
+ ask:['How would you keep the locked part short here?','Don’t hold the lock during the slow payment call. Reserve first inside the lock (if stock > 0, subtract 1), release it, then charge the card, and give the ticket back if payment fails. A database does the same with one atomic UPDATE … SET stock = stock − 1 WHERE stock > 0.']}
+]},
+life:{vb:[420,230],label:'Thread T1 moving through its lifecycle: new, ready queue, running on the core, blocked on a database and on a lock, and done',
+mean:{blue:'CPU core',lime:'Thread that can run',teal:'Database',gray:'Can’t run now: new, blocked or done (dashed)'},
+objects:[
+ {id:'z1',type:'tag',x:40,y:26,name:'new'},
+ {id:'z2',type:'tag',x:135,y:26,name:'ready'},
+ {id:'z3',type:'tag',x:250,y:26,name:'running'},
+ {id:'z4',type:'tag',x:400,y:26,name:'done'},
+ {id:'zb',type:'tag',x:150,y:182,name:'blocked'},
+ {id:'C',type:'box',x:345,y:105,w:1.4,d:1.4,h:.45,t:'blue',name:'Core',pb:1},
+ {id:'DB',type:'cyl',x:395,y:180,r:.8,h:1.1,t:'teal',name:'DB',pb:1,off:1},
+ {id:'lk',type:'tag',x:230,y:214,name:'lock',off:1},
+ {id:'T1n',type:'box',x:40,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1},
+ {id:'T1r',type:'box',x:135,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1},
+ {id:'T2r',type:'box',x:135,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T2',off:1},
+ {id:'T1x',type:'box',x:250,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1},
+ {id:'T2x',type:'box',x:250,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T2',off:1},
+ {id:'T1b',type:'box',x:230,y:180,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1},
+ {id:'T1d',type:'box',x:400,y:100,w:.8,d:.8,h:1.1,t:'lime',name:'T1',off:1}],
+steps:[
+{title:'NEW: created, not started',m:[['T1 state','NEW'],['On the core','T2'],['Ready queue','empty'],['T1 can go to','RUNNABLE']],o:{T1n:{g:1,p:'new'},T2x:{p:'running'},C:{p:'T2'}},f:[{p:['T2x','C','T2x'],t:'lime',r:4}],
+ what:'<code>t = threading.Thread(target=work)</code> only builds an <b>object</b> in memory. No OS thread exists yet, so T1 uses no CPU and the scheduler doesn’t know about it. This state is <b>NEW</b> (dashed). Meanwhile another thread, T2, is running on the core.',
+ say:'A NEW thread exists as an object but hasn’t been started, so the OS isn’t scheduling it.',
+ ask:['What happens if you call start() twice?','You get an error: RuntimeError in Python, IllegalThreadStateException in Java. A thread object runs at most once; to run the work again, create a new thread.']},
+{title:'RUNNABLE: waiting for a core',m:[['T1 state','RUNNABLE'],['On the core','T2'],['Ready queue','T1'],['T1 can go to','RUNNING']],o:{T1n:false,T1r:{p:'runnable'}},
+ what:'<code>t.start()</code> asks the OS to create a real thread. T1 is now <b>RUNNABLE</b>: it could run right now if a core were free, so it waits in the scheduler’s <b>ready queue</b>. The only core is busy with T2.',
+ say:'After start(), a thread is runnable: it waits in the ready queue until the scheduler gives it a core.',
+ ask:['What is the difference between start() and run()?','start() creates a new OS thread, which then calls run(). Calling run() yourself just executes the function in the current thread: no new thread, no concurrency. A classic interview trap.']},
+{title:'RUNNING: the scheduler picks T1',m:[['T1 state','RUNNING'],['On the core','T1'],['Ready queue','T2'],['T1 can go to','wait/ready/done']],o:{T1r:false,T1x:{p:'running'},T2x:false,T2r:{p:'ready'},C:{p:'T1'}},f:[{p:['T1x','C','T1x'],t:'lime',r:4}],
+ what:'T2’s time slice (a few milliseconds) runs out, so the scheduler <b>preempts</b> it: it saves T2’s registers, puts T2 back in the ready queue, loads T1’s registers and runs T1. That swap is a <b>context switch</b>, costing a few microseconds. T1 is <b>RUNNING</b>. Java and Python both count this as RUNNABLE; the OS tells running and ready apart.',
+ say:'The scheduler moves threads between ready and running with context switches, every few milliseconds.',
+ ask:['How long does a context switch take?','A few microseconds of direct cost on Linux, plus the hidden cost of cold CPU caches afterwards. That’s why thousands of busy threads on a few cores waste time switching.']},
+{title:'BLOCKED: waiting for the database',m:[['T1 state','BLOCKED (I/O)'],['On the core','T2'],['Ready queue','empty'],['T1 can go to','RUNNABLE']],o:{T1x:false,T1b:{g:1,p:'blocked'},DB:{},T2r:false,T2x:{p:'running'},C:{p:'T2'}},f:[{p:['T1b','DB','T1b'],t:'teal',r:2},{p:['T2x','C','T2x'],t:'lime',r:4}],
+ what:'T1 queries the database and must wait about 50 ms. It is now <b>BLOCKED</b> (dashed): it couldn’t use a core even if one were free, so the OS takes it out of the ready queue and runs T2. A blocked thread uses no CPU at all, only its memory.',
+ say:'A blocked thread is waiting for something, like I/O, a lock or a timer, and uses no CPU until it happens.',
+ ask:['Does a blocked thread use CPU while it waits?','No. The OS parks it and wakes it when the data arrives (an interrupt from the network card or disk). That is how one machine can hold thousands of mostly waiting threads.']},
+{title:'Back to RUNNABLE, not RUNNING',m:[['T1 state','RUNNABLE'],['On the core','T2'],['Ready queue','T1'],['T1 can go to','RUNNING']],o:{T1b:false,T1r:{p:'runnable'}},f:[{p:['T2x','C','T2x'],t:'lime',r:4}],
+ what:'The database replies. T1 goes back to <b>RUNNABLE</b>, not straight to running: the core is still busy with T2, so T1 waits in the ready queue for its turn. On a busy server this wait is real latency: the database was fast, but the request is still slow.',
+ say:'When a blocked thread’s wait ends it becomes runnable again, and must still wait for a core.',
+ ask:['Why can a request be slow even when the database answered quickly?','Its thread may sit in the ready queue behind many others when the CPUs are busy. That scheduling delay grows sharply as CPU use approaches 100%, just like the queueing curve in topic 18.']},
+{title:'BLOCKED again: waiting for a lock',m:[['T1 state','BLOCKED (lock)'],['On the core','T2'],['Ready queue','empty'],['T1 can go to','RUNNABLE']],o:{T1r:false,T1b:{g:1,p:'blocked'},DB:false,lk:{p:'held by T2',pt:'pink'}},f:[{p:['T2x','C','T2x'],t:'lime',r:4}],
+ what:'T1 gets the core again and asks for a lock that T2 is holding. It is <b>BLOCKED</b> once more, this time on the lock, and T2 runs. Java names the different waits: <b>BLOCKED</b> (waiting for a lock), <b>WAITING</b> (<code>wait()</code> or <code>join()</code> with no timeout) and <b>TIMED_WAITING</b> (<code>sleep()</code>, or a wait with a timeout).',
+ say:'A thread can block on I/O, on a lock another thread holds, or while sleeping or joining.',
+ ask:['What are Java’s six thread states?','NEW, RUNNABLE, BLOCKED (waiting for a monitor lock), WAITING (wait() or join() without a timeout), TIMED_WAITING (sleep(), or wait/join with a timeout) and TERMINATED.']},
+{title:'TERMINATED: finished for good',m:[['T1 state','TERMINATED'],['On the core','T2'],['Ready queue','empty'],['T1 can go to','!nowhere']],o:{T1b:false,lk:{p:'free',pt:''},T1d:{g:1,p:'done'}},f:[{p:['T2x','C','T2x'],t:'lime',r:4}],
+ what:'T2 releases the lock, T1 becomes runnable, gets the core, and its function returns. T1 is now <b>TERMINATED</b>. Its stack is freed, and any thread blocked in <code>t.join()</code> wakes up. A terminated thread can never be started again.',
+ say:'When its function returns or raises, a thread terminates; join() waits for that, and the thread can’t be restarted.',
+ ask:['What does join() do?','It blocks the calling thread until the target thread terminates, so you can safely use its results. Without it, the main program might read the results, or exit, before the thread is done.']}
+]},
+gil:{vb:[420,202],label:'One process with two threads and one GIL, next to two CPU cores and a database',
+mean:{blue:'CPU core',lime:'Thread running code',teal:'Database',gray:'Waiting (dashed)'},
+objects:[
+ {id:'pf',type:'frame',x:110,y:8,w:170,h:186},
+ {id:'pl',type:'tag',x:195,y:28,name:'P1'},
+ {id:'db',type:'cyl',x:50,y:128,r:.9,h:1.3,t:'teal',name:'Database',off:1},
+ {id:'T1',type:'box',x:195,y:100,w:.9,d:.9,h:1.2,t:'lime',name:'T1'},
+ {id:'T2',type:'box',x:195,y:173,w:.9,d:.9,h:1.2,t:'lime',name:'T2'},
+ {id:'C1',type:'box',x:350,y:100,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 1'},
+ {id:'C2',type:'box',x:350,y:173,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 2'}],
+steps:[
+{title:'Two threads, one GIL',m:[['Running Python','1 thread'],['Cores busy','1 of 2'],['GIL held by','T1'],['Speed-up','1×']],o:{pl:{pt:'pink',p:'one GIL'},T1:{p:'has GIL'},T2:{g:1,p:'waits for GIL'},C1:{p:'T1'},C2:{p:'idle'}},f:[{p:['T1','C1','T1'],t:'lime',r:5}],
+ what:'Both threads are alive, and the OS is happy to put them on two cores. But in standard CPython a thread must hold the <b>GIL</b> (global interpreter lock) to run Python code, and there is only <b>one GIL per process</b>. T1 holds it and runs on core 1. T2 is ready but waits for the GIL (dashed), so core 2 does nothing.',
+ say:'In CPython, threads of one process take turns running Python code, because only the thread holding the GIL may run it.',
+ ask:['Why does CPython have a GIL at all?','It keeps the interpreter simple and safe: reference counts and built-in objects such as dicts and lists can’t be corrupted by two threads at once, and single-threaded code stays fast without many small locks.']},
+{title:'Every 5 ms the GIL changes hands',m:[['Running Python','1 thread'],['Cores busy','1 of 2'],['GIL held by','T2'],['Speed-up','!1× (no gain)']],o:{T1:{g:1,p:'waits for GIL'},T2:{g:0,p:'has GIL'},C1:{p:'idle'},C2:{p:'T2'}},f:[{p:['T2','C2','T2'],t:'lime',r:5}],
+ what:'The waiting thread asks for the GIL, and after about <b>5 ms</b> (the switch interval) the holder has to hand it over. Now T2 runs on core 2 and T1 waits. They take turns, so at any moment only one core runs Python. Two CPU-heavy threads finish no faster than doing the work one after the other: in a test, <b>1.5 s</b> with 2 threads against <b>1.6 s</b> one after the other.',
+ say:'For CPU-bound pure Python, two threads give no speed-up: they just take turns holding the GIL.',
+ ask:['Does the switching cost anything?','A little. Handing over the GIL and moving between cores costs time and cache warmth, so CPU-bound threads can even be slightly slower than one thread.']},
+{title:'Waiting for I/O lets go of the GIL',m:[['Running Python','1 thread'],['Cores busy','1 of 2'],['GIL held by','T2'],['Speed-up','waits overlap']],o:{db:{},T1:{p:'waits for DB'}},f:[{p:['T1','db','T1'],t:'teal',r:2},{p:['T2','C2','T2'],t:'lime',r:5}],
+ what:'T1 sends a query to the database and must wait about 50 ms. Before waiting, it <b>releases the GIL</b>, so T2 runs Python the whole time. Nothing runs in parallel, but the waiting overlaps with useful work. That is why Python threads still help with I/O: web requests, database calls, calls to an LLM API.',
+ say:'A thread waiting on I/O releases the GIL, so Python threads still speed up I/O-bound work.',
+ ask:['For many I/O waits in Python, threads or asyncio?','Both work. Threads are simpler with blocking libraries; asyncio handles thousands of waiting connections more cheaply, because a waiting task is far lighter than a thread. Topic 3 covers async.']},
+{title:'C code can let go of the GIL',m:[['Running Python','1 + C code'],['Cores busy','2 of 2'],['GIL held by','T2'],['Speed-up','up to 2×']],o:{db:false,T1:{g:0,p:'NumPy, no GIL'},C1:{p:'T1'}},f:[{p:['T1','C1','T1'],t:'lime',r:5},{p:['T2','C2','T2'],t:'lime',r:5}],
+ what:'T1 calls C code that <b>releases the GIL</b> while it works: NumPy maths on big arrays, hashlib, zlib, PyTorch operations. While T1 crunches in C on core 1, T2 holds the GIL and runs Python on core 2. That is <b>true parallelism</b>. In a test, hashing 300 MB twice took about <b>0.47 s</b> one after the other and <b>0.24 s</b> with 2 threads.',
+ say:'Threads do run in parallel when they spend their time in C code that releases the GIL, such as NumPy or PyTorch.',
+ ask:['How do you know if a library releases the GIL?','Check its docs, or measure: if 2 threads finish in about half the time on 2 cores, it does. NumPy, hashlib, zlib and most PyTorch operations do for large inputs; plain Python loops never do.']},
+{title:'Free-threaded Python: no GIL',m:[['Running Python','2 threads'],['Cores busy','2 of 2'],['GIL held by','none'],['Speed-up','up to 2×']],o:{pl:{p:'no GIL'},T1:{p:'runs Python'},T2:{p:'runs Python'}},
+ what:'Since Python 3.13 there is a separate <b>free-threaded build</b> (for example <code>python3.14t</code>) with no GIL, so threads run Python code on all cores at once. It is now officially supported but <b>not the default</b>: you install it on purpose, single-threaded code runs somewhat slower, and a C library that isn’t ready for it can switch the GIL back on.',
+ say:'Standard CPython has a GIL; the optional free-threaded build removes it, so threads can run Python in parallel.',
+ ask:['Without a GIL, is counter += 1 from two threads safe?','No. The GIL never made your own code thread-safe (counter += 1 is several steps, and a switch can happen between them), and without it races are even easier to hit. Shared data still needs a lock: subtopic 4.']}
+]},
+refcount:{vb:[420,182],label:'Two threads updating the reference count of one shared list, with and without the GIL',
+mean:{lime:'Thread',pink:'An object on the shared heap',red:'Wrong count',gray:'Waiting or freed (dashed)'},
+objects:[
+ {id:'gil',type:'tag',x:210,y:26,name:'GIL'},
+ {id:'T1',type:'box',x:70,y:116,w:.9,d:.9,h:1.2,t:'lime',name:'T1'},
+ {id:'T2',type:'box',x:350,y:116,w:.9,d:.9,h:1.2,t:'lime',name:'T2'},
+ {id:'ob',type:'box',x:210,y:136,w:1.6,d:1.6,h:1.1,t:'pink',name:'list',pb:1}],
+steps:[
+{title:'Every object counts its users',m:[['Threads using it','2'],['Counter says','2'],['GIL','on'],['Result','OK']],o:{gil:{p:'on',pt:'pink'},T1:{p:'uses list'},T2:{p:'uses list'},ob:{p:'refs 2'}},f:[{p:['ob','T1'],t:'pink',r:1.5},{p:['ob','T2'],t:'pink',r:1.5}],
+ what:'CPython manages memory by <b>reference counting</b>: every object carries a counter of how many references point to it. This list is used by two threads, so its counter is <b>2</b>. When a counter reaches 0, CPython frees that memory at once. These counters change all the time: every assignment, function call and return updates some of them.',
+ say:'CPython frees memory by reference counting, so every object’s counter is updated constantly, by every thread.',
+ ask:['What happens when the count reaches zero?','CPython frees the object immediately. A separate cycle collector cleans up groups of objects that only point at each other.']},
+{title:'What if there were no GIL?',m:[['Threads using it','2 → 0'],['Counter says','2'],['GIL','!off (what if?)'],['Result','reading…']],o:{gil:{p:'off (imagine)',pt:'red'},T1:{p:'reads 2'},T2:{p:'reads 2'}},f:[{p:['ob','T1'],t:'pink',r:4},{p:['ob','T2'],t:'pink',r:4}],
+ what:'Imagine CPython with <b>no GIL</b> and no other protection. T1 and T2 both finish with the list at the same moment. To lower the counter, each thread does three small steps: <b>read</b> it, subtract 1, <b>write</b> it back. Both read <b>2</b> (pink dots) before either has written.',
+ say:'Updating a counter is read, change, write: three steps another thread can slip in between.',
+ ask:['Isn’t refs -= 1 a single operation?','Not for the CPU. It is a load, a subtract and a store. Two cores can each load the old value before either stores, unless the update is made atomic or protected by a lock.']},
+{title:'One update is lost',m:[['Threads using it','0'],['Counter says','!1 (should be 0)'],['GIL','!off (what if?)'],['Result','!leak: never freed']],o:{T1:{p:'writes 1'},T2:{p:'writes 1'},ob:{p:'refs 1',pt:'red'}},f:[{p:['T1','ob'],t:'lime',r:4},{p:['T2','ob'],t:'lime',r:4}],
+ what:'Each thread computes 2 − 1 = 1 and writes <b>1</b>. The counter should be 0 but says 1, so the list is <b>never freed</b>: a memory leak. The opposite race is worse: two threads add a reference at once, one increase is lost, the counter ends up too low, and later the object is freed while a thread still uses it, which is a crash. This is the race condition of subtopic 4.',
+ say:'Without protection, two threads updating a reference count can lose an update, causing leaks or use-after-free crashes.',
+ ask:['Why not put a small lock on every object instead?','People tried. An early free-threading patch in the late 1990s locked each update, and ordinary single-threaded Python became much slower. Since almost all Python code then was single-threaded, one big lock was the cheaper deal.']},
+{title:'With the GIL: one thread at a time',m:[['Threads using it','1'],['Counter says','1'],['GIL','T1'],['Result','correct so far']],o:{gil:{p:'held by T1',pt:'pink'},T1:{p:'reads 2, writes 1'},T2:{g:1,p:'waits'},ob:{p:'refs 1',pt:''}},f:[{p:['ob','T1','ob'],t:'pink',r:3}],
+ what:'Now the real CPython. T1 holds the GIL, so only T1 runs: it reads 2 and writes 1. T2 must wait for the GIL (dashed), so the two can never be halfway through an update together. One lock protects <b>every</b> counter and every built-in object, and it costs almost nothing when only one thread is running.',
+ say:'The GIL is one big lock that keeps all of CPython’s internal updates safe, at almost no cost to single-threaded code.',
+ ask:['Does the GIL make my own code thread-safe?','No. It protects the interpreter’s internals, not your logic. counter += 1 in your code is several bytecode steps, and the GIL can switch threads between them, so your shared data still needs a lock.']},
+{title:'T2’s turn: freed correctly',m:[['Threads using it','0'],['Counter says','0'],['GIL','T2'],['Result','freed ✓']],o:{gil:{p:'held by T2'},T1:{g:1,p:'done'},T2:{g:0,p:'reads 1, writes 0'},ob:{g:1,p:'=list · freed'}},f:[{p:['T2','ob','T2'],t:'pink',r:3}],
+ what:'T2 gets the GIL, reads 1 and writes <b>0</b>, so CPython frees the list straight away (dashed). The result is correct: no leak and no crash. The price is the one you saw earlier: only one thread runs Python code at any moment.',
+ say:'The GIL trades multi-core speed for simple, safe memory management and fast single-threaded code.',
+ ask:['So how does Java manage without a GIL?','The JVM does not keep a reference count on each object. A tracing garbage collector finds unused objects later, by following references from live data, so threads never fight over counters. The JVM was also built for threads from the start, with a defined memory model and thread-safe internals.']}
+]},
+gilrace:{vb:[420,190],label:'Two threads taking turns with the GIL while selling from a shared stock count, showing how updates still go wrong',
+mean:{lime:'Thread',pink:'Shared memory: the stock count',red:'Wrong value',gray:'Paused, without the GIL (dashed)'},
+objects:[
+ {id:'gil',type:'tag',x:210,y:26,name:'GIL'},
+ {id:'T1',type:'box',x:70,y:110,w:.9,d:.9,h:1.2,t:'lime',name:'T1'},
+ {id:'T2',type:'box',x:350,y:110,w:.9,d:.9,h:1.2,t:'lime',name:'T2'},
+ {id:'st',type:'box',x:210,y:140,w:1.6,d:1.6,h:1.1,t:'pink',name:'stock',pb:1}],
+steps:[
+{title:'T1 has the GIL and checks',m:[['GIL held by','T1'],['T1 is at','check: 1 left'],['T2 is at','waiting'],['Stock','1']],o:{gil:{p:'held by T1',pt:'pink'},T1:{p:'if stock > 0'},T2:{g:1,p:'waits for GIL'},st:{p:'1'}},f:[{p:['st','T1'],t:'pink',r:3}],
+ what:'In standard CPython only one thread runs Python at a time. T1 holds the <b>GIL</b> and checks the stock (1 left) while T2 waits for the GIL. So far it looks safe. But the GIL is not a lock around your code: it is handed over <b>between bytecode instructions</b>, whenever the running thread waits or its turn runs out.',
+ say:'The GIL guarantees one thread runs at a time, not that your multi-step logic runs without interruption.',
+ ask:['What exactly does the GIL protect?','The interpreter’s own internals: reference counts and the inside of built-in objects like dicts and lists, one bytecode step at a time. It does not protect a sequence of steps in your code.']},
+{title:'T1 pays: the GIL is released',m:[['GIL held by','T2'],['T1 is at','charging card'],['T2 is at','starting'],['Stock','1']],o:{T1:{g:1,p:'paying, no GIL'},T2:{g:0,p:'gets the GIL'},gil:{p:'held by T2'}},f:[],
+ what:'T1 now calls the payment service and waits. Any blocking I/O (network, disk, <code>time.sleep</code>) <b>releases the GIL</b>, because a waiting thread shouldn’t hold everyone else up. T1 is paused in the middle of its check-then-act, and T2 picks up the GIL.',
+ say:'Blocking I/O releases the GIL, so another thread can run in the middle of your logic.',
+ ask:['Is releasing the GIL during I/O a bad thing?','No, it is what makes Python threads useful for I/O. It just means any I/O inside your critical section is a point where other threads will run.']},
+{title:'T2 checks: still 1',m:[['GIL held by','T2'],['T1 is at','charging card'],['T2 is at','!check: 1 left'],['Stock','1']],o:{T2:{p:'if stock > 0'}},f:[{p:['st','T2'],t:'pink',r:3}],
+ what:'T2 runs the same check. T1 hasn’t subtracted yet, so T2 also sees <b>1 left</b>. At every instant only one thread ran Python, and still both threads passed the check. The GIL put the steps in a single line, just in the wrong order.',
+ say:'Both threads passed the check, even though they never ran at the same instant.',
+ ask:['So can a race happen on a single-core machine?','Yes. Races need interleaving, not parallelism. One core switching between threads at the wrong moment is enough, which is exactly what happened here.']},
+{title:'T2 pays too, T1 resumes',m:[['GIL held by','T1'],['T1 is at','stock -= 1'],['T2 is at','charging card'],['Stock','0']],o:{T2:{g:1,p:'paying, no GIL'},T1:{g:0,p:'stock -= 1'},gil:{p:'held by T1'},st:{p:'0'}},f:[{p:['T1','st'],t:'lime',r:3}],
+ what:'T2 waits for its own payment and releases the GIL. T1’s payment has finished, so T1 takes the GIL back and runs <code>stock -= 1</code>: the stock is now 0.',
+ say:'Each thread resumes exactly where it paused, with the decision it already made.',
+ ask:['Why doesn’t T1 re-check the stock when it resumes?','Its code already passed the if. A thread continues from where it paused and has no idea anything changed meanwhile. That is why the check and the update must be protected together.']},
+{title:'T2 resumes: oversold',m:[['GIL held by','T2'],['T1 is at','done'],['T2 is at','stock -= 1'],['Stock','!-1']],o:{T1:{p:'done'},T2:{g:0,p:'stock -= 1'},gil:{p:'held by T2'},st:{p:'-1',pt:'red'}},f:[{p:['T2','st'],t:'lime',r:3}],
+ what:'T2 gets the GIL back and also runs <code>stock -= 1</code>: the stock is <b>−1</b>. Oversold, with the GIL on the whole time. This is exactly what happened in the ticket code: 15 to 17 tickets sold out of 10.',
+ say:'The GIL doesn’t stop check-then-act races; only a lock around the whole sequence does.',
+ ask:['Does threading.Lock still help when there is already a GIL?','Yes. Your lock stays held across the I/O and the update, so T2 can’t even start the check until T1 is done. The GIL is released during I/O; your lock is not.']},
+{title:'No I/O: a forced switch mid-update',m:[['GIL held by','T2 (forced)'],['T1 is at','read 5, paused'],['T2 is at','wrote 4'],['Stock','4']],o:{T1:{g:1,p:'read 5, paused'},T2:{p:'read 5, wrote 4'},gil:{p:'held by T2'},st:{p:'4',pt:''}},f:[{p:['st','T2','st'],t:'pink',r:3}],
+ what:'Even with <b>no I/O</b>, CPython takes the GIL from a running thread about every <b>5 ms</b> so the others get a turn. <code>stock -= 1</code> is four bytecode steps: load stock, load 1, subtract, store. Here T1 read 5 and was paused before storing; then T2 ran a whole update, 5 → 4.',
+ say:'Even a one-line update is several bytecodes, and a forced GIL switch can land between the read and the write.',
+ ask:['Exactly where can CPython switch threads?','Only at certain points between bytecodes. In recent versions that is mainly at loop jumps and function calls; older versions could switch almost anywhere. Never rely on the exact points: they change between versions, and the free-threaded build has no GIL at all.']},
+{title:'T1 writes a stale value',m:[['GIL held by','T1'],['T1 is at','wrote 4 (stale)'],['T2 is at','done'],['Stock','!4, not 3']],o:{T1:{g:0,p:'writes 4'},T2:{p:'done'},gil:{p:'held by T1'},st:{p:'4, should be 3',pt:'red'}},f:[{p:['T1','st'],t:'lime',r:3}],
+ what:'T1 resumes with its old value 5, subtracts 1 and stores <b>4</b>, wiping out T2’s update. Two sales, but the stock only went down by one: a <b>lost update</b>. In a test, with a function call between the read and the write, 4 threads × 1,000,000 sales left the stock at <b>1.7 to 2.9 million</b> instead of 0.',
+ say:'A forced switch between read and write causes lost updates, even with the GIL.',
+ ask:['So is counter += 1 safe in Python?','Don’t rely on it. In Python 3.13 a bare counter += 1 in a loop happened not to lose updates in a test, because switches only land at loop jumps and calls. Put one function call between the read and the write and updates vanish; older versions lost them anyway; and the free-threaded build has no GIL. Use a lock or an atomic structure.']}
+]}
+};
+
+const QA=[
+{g:'Program vs process',q:'What is the difference between a program and a process?',a:'A program is a passive file of instructions on disk. A process is one running instance of it: the OS gives it a PID, its own private memory (code, globals, heap, stack), its own open files and a state. One program can run as many processes at once.'},
+{g:'Program vs process',q:'What does the OS do when you run a program?',a:'It creates a process record (the PCB) with a new PID, sets up a private virtual address space, loads the code from disk into memory, opens the standard files, and puts the process in the scheduler’s queue so a CPU core can run it.'},
+{g:'Program vs process',q:'Can one process read another process’s memory?',a:'No. Each process sees only its own virtual address space; the OS and the CPU’s memory hardware block anything else (a segmentation fault in C). To share data, processes use IPC: pipes, sockets, OS shared-memory segments, or a store such as Redis.'},
+{g:'Program vs process',q:'What happens when a process crashes or exits?',a:'The OS takes back everything it held: memory, open files, sockets and its PID. Other processes keep running untouched, which is why Chrome tabs and Gunicorn workers are separate processes. The program file on disk is unchanged.'},
+{g:'Threads',q:'What is a thread?',a:'A unit of execution inside a process: one sequence of instructions with its own stack, program counter, registers and thread ID. It shares the process’s heap, global variables and open files with the other threads. Every process starts with one, the main thread.'},
+{g:'Threads',q:'Why use threads at all?',a:'So a process can keep working while some threads wait on I/O, and (outside CPython’s GIL) use several cores at once. One thread that waits 50 ms per request serves at most 20 requests a second; more threads overlap those waits.'},
+{g:'Threads',q:'Each request needs 2 ms of CPU and 50 ms of waiting on a database. How many threads keep one core busy?',a:'threads ≈ cores × (1 + wait ÷ compute) = 1 × (1 + 50 ÷ 2) = 26. Each thread finishes about 19 requests a second, so 26 threads give about 500 a second, which is 1,000 ms of CPU work per second: one full core.'},
+{g:'Threads',q:'Is a local variable inside a function shared between threads?',a:'No. Locals live on the stack of the thread running the function, so each thread has its own. Globals and objects on the heap are shared; if a local points to a heap object another thread can reach, that object is shared.'},
+{g:'Process vs thread',q:'What is the difference between a process and a thread?',a:'A process is a running instance of a program with its own memory space, PID and open files, isolated from other processes. A thread is a unit of execution inside a process with its own stack, program counter and registers, sharing the process’s heap and globals. So processes give isolation; threads give cheap sharing.'},
+{g:'Process vs thread',q:'Does each process get its own kernel?',a:'No. All processes share the one OS kernel. What a process owns is its own virtual memory space, its PID, its open-file table and its resource limits.'},
+{g:'Process vs thread',q:'How expensive is each to create?',a:'On a 2-core Linux test machine with Python 3.13: starting and finishing a thread took about 80 µs and an idle thread used about 20 KB of RAM; a process took about 2 ms with fork and about 40 ms with spawn, and a bare Python process used about 14 MB.'},
+{g:'Process vs thread',q:'When would you choose processes over threads?',a:'When you need isolation (a crash or memory bug must not take down the rest, untrusted code) or, in Python, CPU-heavy work on several cores, since each process has its own GIL. Choose threads when tasks share a lot of data, memory is tight, or the work mostly waits on I/O. Real servers often combine them, for example Gunicorn worker processes each running several threads.'},
+{g:'Process vs thread',q:'Your API loads a 2 GB model and runs 4 workers. Processes or threads?',a:'4 processes load 4 copies: about 8 GB. 4 threads share one copy: about 2 GB, and they still run in parallel if the model runs in native code that releases the GIL (PyTorch, ONNX Runtime). Fork after loading shares pages through copy-on-write, but CPython’s reference counting slowly dirties pages of small objects. Many systems run one model server and keep the API workers light.'},
+{g:'Races and locks',q:'Two threads each run counter += 1 a million times, and the total is below two million. Why, and how do you fix it?',a:'counter += 1 is read, add, write. Both threads can read the same old value and both write old + 1, so one update is lost: a race condition. Fix: hold a lock around the read and the write so only one thread does it at a time, keeping the locked part short; or make the update atomic in the store (Redis INCR, a SQL UPDATE), which also works across many servers. The GIL doesn’t prevent this.'},
+{g:'Races and locks',q:'What is a critical section?',a:'The part of the code that touches shared data and must never run in two threads at once. A lock (mutex) guards it: only the thread holding the lock may enter.'},
+{g:'Races and locks',q:'How would you sell the last ticket safely without slowing everyone down?',a:'Keep the lock short. Inside the lock: check stock > 0 and reserve (stock − 1). Release it, then charge the card; if the payment fails, give the ticket back. In a database, use one atomic UPDATE … SET stock = stock − 1 WHERE id = ? AND stock > 0 and check that one row changed.'},
+{g:'Races and locks',q:'Does Python’s GIL make your code thread-safe?',a:'No. The GIL only lets one thread run bytecode at a time; it can switch threads between any two bytecodes, during I/O or when a 5 ms time slice ends. Multi-step logic like check-then-act or counter += 1 can still interleave, so shared data needs a lock, an atomic operation or a thread-safe queue.'},
+{g:'Thread lifecycle',q:'A thread is waiting for a database reply. What state is it in, and does it run as soon as the reply arrives?',a:'It is BLOCKED and uses no CPU. When the reply arrives it becomes RUNNABLE, not running: it waits in the ready queue until the scheduler gives it a core, so on a busy machine that wait adds latency.'},
+{g:'Thread lifecycle',q:'What is the difference between start() and run()?',a:'start() creates a new OS thread, and that thread calls run() for you, so the work happens concurrently. Calling run() yourself creates no thread: it is a normal function call in the current thread. A thread can be started only once; a second start() raises an error.'},
+{g:'Thread lifecycle',q:'What are Java’s thread states?',a:'NEW, RUNNABLE (ready or running), BLOCKED (waiting for a monitor lock), WAITING (wait() or join() with no timeout), TIMED_WAITING (sleep() or a timed wait) and TERMINATED.'},
+{g:'Thread lifecycle',q:'What does join() do?',a:'It blocks the calling thread until the target thread terminates, so the caller can safely use its results.'},
+{g:'Python’s GIL',q:'A Python service does heavy pure-Python number crunching. Four threads on four cores: four times faster?',a:'No. In standard CPython the GIL (global interpreter lock) lets only one thread run Python bytecode at a time, so the threads take turns. Use multiple processes (one GIL each), move the hot loop into NumPy or C code that releases the GIL, or try the free-threaded build if your libraries support it.'},
+{g:'Python’s GIL',q:'Why does CPython have a GIL, and why doesn’t Java need one?',a:'CPython frees memory by reference counting, so every object’s counter changes constantly; one global lock keeps those updates safe without slowing single-threaded code, and it made C extensions easy to write. The JVM uses a tracing garbage collector and was designed for threads from the start, so its threads run in parallel and programmers synchronise their own shared data.'},
+{g:'Python’s GIL',q:'Why is Python the language of AI if it is slow and has a GIL?',a:'In AI work the heavy maths runs in C++ and CUDA on the GPU (PyTorch, NumPy), which releases the GIL; Python just orchestrates. Add easy C bindings, maths that reads like maths, notebooks for experiments and a huge research ecosystem. Use Java or Go when your own code is the CPU-heavy part, such as high-throughput payment or matching services.'}
+];
+
+ISO.start({scenes:SCENES,qa:QA});
+}
+</script>
+</body>
+</html>

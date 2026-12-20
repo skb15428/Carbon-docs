@@ -5,9 +5,9 @@ window.ISO=(()=>{
 try{if(window.parent!==window&&window.parent.document.getElementById('carbonShell'))document.documentElement.classList.add('embedded')}catch(e){}
 const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const U=17,C=0.866,S=0.5,EX=[C*U,S*U],EY=[-C*U,S*U];
-const PAL={blue:['#3e5a86','#2d4466','#223552','#9cc3f5','#1d2940'],red:['#8a3a3a','#6a2b2b','#542121','#ff9b9b','#3b1d1d'],gray:['#3a3834','#2e2c29','#252321','#9a958c','#2a2826'],purple:['#5e4f8c','#483c6e','#3a3058','#c9b8ff','#2a2342'],teal:['#2f7566','#235a4e','#1b473e','#8fe3cc','#173530'],amber:['#8a6a24','#6b511b','#553f15','#ffd27a','#3a2d10'],coral:['#94503a','#74402e','#5d3325','#ffb39a','#3d2119']};
-const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff',coral:'#ff9f80'};
-const MEAN={blue:'App server, and a request on its way',purple:'Routes traffic (load balancer, pooler)',teal:'Database',amber:'Redis (cache or session store)',red:'Overloaded, error or down',gray:'Booting, draining or off (dashed)',ink:'One person’s own request',coral:'CPU cache (L1, L2, L3)'};
+const PAL={blue:['#3e5a86','#2d4466','#223552','#9cc3f5','#1d2940'],red:['#8a3a3a','#6a2b2b','#542121','#ff9b9b','#3b1d1d'],gray:['#3a3834','#2e2c29','#252321','#9a958c','#2a2826'],purple:['#5e4f8c','#483c6e','#3a3058','#c9b8ff','#2a2342'],teal:['#2f7566','#235a4e','#1b473e','#8fe3cc','#173530'],amber:['#8a6a24','#6b511b','#553f15','#ffd27a','#3a2d10'],coral:['#94503a','#74402e','#5d3325','#ffb39a','#3d2119'],pink:['#8e4a78','#703a5f','#5a2e4c','#ffa8dd','#3e1f35'],lime:['#5b7d2e','#47632a','#384f20','#c6ef8a','#26331a']};
+const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff',coral:'#ff9f80',pink:'#ff8fd0',lime:'#b9f27a'};
+const MEAN={blue:'App server, and a request on its way',purple:'Routes traffic (load balancer, pooler)',teal:'Database',amber:'Redis (cache or session store)',red:'Overloaded, error or down',gray:'Booting, draining or off (dashed)',ink:'One person’s own request',coral:'CPU cache (L1, L2, L3)',pink:'Process memory: code, globals, heap',lime:'Thread'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const r1=n=>Math.round(n*10)/10;
 const pp=p=>r1(p[0])+','+r1(p[1]);
@@ -54,15 +54,15 @@ function crowdSVG(o,st){
 function queueSVG(o,st){
  const n=st.n??0,items=[];for(let i=0;i<n;i++)items.push([o.x+i*o.dx,o.y+i*o.dy]);
  items.sort((a,b)=>a[1]-b[1]);
- return items.map(([x,y])=>boxSVG({x,y,w:.42,d:.42,h:.42,type:'cube'},{t:st.t||'blue'})).join('')}
+ return items.map(([x,y])=>boxSVG({x,y,w:.42,d:.42,h:.42,type:'cube'},{t:st.t||o.t||'blue'})).join('')}
 function pillSVG(x,y,text,tone,align,VW){
  const w=Math.round(text.length*6.9+18),h=20,col=PAL[tone]||PAL.gray;let x0=align==='l'?x:x-w/2;x0=Math.max(3,Math.min(VW-w-3,x0));
  return '<g><rect x="'+r1(x0)+'" y="'+r1(y)+'" width="'+w+'" height="'+h+'" rx="10" fill="'+col[4]+'" stroke="'+col[3]+'" stroke-width="1.1"/><text x="'+r1(x0+w/2)+'" y="'+r1(y+14)+'" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f1ede6" font-family="'+MONO+'">'+esc(text)+'</text></g>'}
 function gridSVG(id,W,H){
  const t=Math.tan(Math.PI/6),g=U;let d='';
- for(let c=Math.floor(-W*t/g)-1;c<=Math.ceil(H/g)+1;c++){const y=c*g;d+='M0,'+r1(y)+'L'+W+','+r1(y+W*t)}
- for(let c=-1;c<=Math.ceil((H+W*t)/g)+1;c++){const y=c*g;d+='M0,'+r1(y)+'L'+W+','+r1(y-W*t)}
- return '<defs><radialGradient id="gf-'+id+'" cx="50%" cy="50%" r="70%"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient><mask id="gm-'+id+'"><rect width="'+W+'" height="'+H+'" fill="url(#gf-'+id+')"/></mask></defs><path d="'+d+'" stroke="#ffffff" stroke-opacity=".11" stroke-width=".8" fill="none" mask="url(#gm-'+id+')"/>'}
+ for(let c=Math.floor(-W*t/g)-1;c<=Math.ceil(H/g)+1;c++){const y0=c*g,a=Math.max(0,-y0/t),b=Math.min(W,(H-y0)/t);if(b-a>.5)d+='M'+r1(a)+','+r1(y0+a*t)+'L'+r1(b)+','+r1(y0+b*t)}
+ for(let c=0;c<=Math.ceil((H+W*t)/g)+1;c++){const y0=c*g,a=Math.max(0,(y0-H)/t),b=Math.min(W,y0/t);if(b-a>.5)d+='M'+r1(a)+','+r1(y0-a*t)+'L'+r1(b)+','+r1(y0-b*t)}
+ return '<defs><radialGradient id="gf-'+id+'" cx="50%" cy="50%" r="70%"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient><mask id="gm-'+id+'" maskUnits="userSpaceOnUse" x="0" y="0" width="'+W+'" height="'+H+'"><rect width="'+W+'" height="'+H+'" fill="url(#gf-'+id+')"/></mask></defs><path d="'+d+'" stroke="#ffffff" stroke-opacity=".11" stroke-width=".8" fill="none" mask="url(#gm-'+id+')"/>'}
 function frameSVG(o){return '<rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+o.h+'" rx="12" fill="#ffffff" fill-opacity=".025" stroke="#ffffff" stroke-opacity=".24" stroke-width="1"/>'+(o.name?'<text x="'+(o.x+10)+'" y="'+(o.y+o.h-9)+'" font-size="11.5" font-weight="700" fill="#a7a196" font-family="'+MONO+'">'+esc(o.name)+'</text>':'')}
 function pillFor(o,st,VW){
  let t;if(st.p&&st.p[0]==='=')t=st.p.slice(1);else t=[st.nm??o.name,st.p].filter(Boolean).join(' · ');
@@ -129,9 +129,9 @@ function curveSVG(b){
  return s}
 function legendHTML(sc){
  const used=new Set(),M=Object.assign({},MEAN,sc.mean||{});
- sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue')used.add('blue')});
+ sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue')used.add(b.t||'blue')});
  sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v)continue;if(v.t)used.add(v.t);if(v.dead)used.add('red');if(v.g)used.add('gray');if(v.pt==='red')used.add('red')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
- return ['blue','purple','coral','teal','amber','red','gray','ink'].filter(t=>used.has(t)).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+M[t]+'</span>').join('')}
+ return ['blue','pink','lime','purple','coral','teal','amber','red','gray','ink'].filter(t=>used.has(t)).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+M[t]+'</span>').join('')}
 function build(host,sc){
  sc.byId={};sc.objects.forEach(b=>sc.byId[b.id]=b);sc.i=0;
  const svg='<svg viewBox="0 0 '+sc.vb[0]+' '+sc.vb[1]+'" role="img" aria-label="'+esc(sc.label)+'">'+gridSVG(sc.key,sc.vb[0],sc.vb[1])+'<g></g><g></g><g></g></svg>';
