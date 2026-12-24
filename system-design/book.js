@@ -1046,6 +1046,7 @@
   "70": "pages/70-query-optimization.html",
   "71": "pages/71-connection-pooling-and-database-performance.html",
   "72": "pages/72-replication-in-depth.html",
-  "73": "pages/73-sharding-in-depth.html"
+  "73": "pages/73-sharding-in-depth.html",
+  "74": "pages/74-consistent-hashing-in-depth.html"
  }
 };

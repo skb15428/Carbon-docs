@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consistent hashing in depth</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-74">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 74</p>
+  <h1>Consistent hashing in depth</h1>
+  <p class="sub">Add an 11th node to a cache with 10: with <code>hash % N</code> 90.9% of the keys move, with a ring 9.4%. But a ring with one point per node gives one node 2.3 times the average. This page puts numbers on virtual nodes, shows what happens when a node fails, and when jump hash, rendezvous or fixed slots are better.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One point per node: uneven</h3><p>Large and small pieces, by pure chance.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>100 points per node: nearly even</h3><p>Many small pieces balance out.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Calculated with 200,000 keys and real hash functions. The basics (what the ring is, and what’s wrong with modulo) are in topic 33.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#vn">1 Virtual nodes</a><a href="#fail">2 Failure, weights, copies</a><a href="#alt">3 Alternatives</a><a href="#load">4 Keys vs load</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>10 nodes, 200,000 keys</th><th>Fullest node</th><th>Emptiest</th><th>Move when an 11th joins (ideal 9.1%)</th></tr></thead><tbody><tr><th>hash % N</th><td>1.01 ×</td><td>0.99 ×</td><td><b>90.9%</b></td></tr><tr><th>Ring, 1 point per node</th><td><b>2.31 ×</b></td><td>0.30 ×</td><td>13.7%</td></tr><tr><th>Ring, 10 points</th><td>1.19 ×</td><td>0.75 ×</td><td>11.9%</td></tr><tr><th>Ring, 100 points</th><td>1.14 ×</td><td>0.88 ×</td><td>9.4%</td></tr><tr><th>Ring, 1,000 points</th><td>1.07 ×</td><td>0.94 ×</td><td>8.5%</td></tr><tr><th>Jump hash</th><td><b>1.01 ×</b></td><td>0.99 ×</td><td>9.1%</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Consistent means: when a node comes or goes, only 1/N of the keys move, and only to or from this node.</li><li>Virtual nodes: 100 to 200 points per node, and the load is within about 10–15%.</li><li>They also distribute the load of a failed node over all the others instead of onto one.</li><li>Even distribution of keys isn’t even load. Hot keys need something else.</li><li>Many databases take fixed slots instead of a ring: Redis Cluster 16,384, others 1,024 logical shards.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Which method for what?</h3>
+  <div class="frame"><div><b>1. Cache, nodes come and go</b><span>Ring with 100+ points</span></div><div><b>2. Numbered shards</b><span>Jump hash</span></div><div><b>3. Few nodes, choose the best n</b><span>Rendezvous hashing</span></div><div><b>4. Database, movable by hand</b><span>Fixed slots + table</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Consistent hashing distributes the load evenly.” No. It makes sure that <b>little moves</b>. The basic version even distributes badly: 0.30 to 2.31 times the average with 10 nodes. The evenness comes from virtual nodes, and against a single hot key not even they help.</p>
+ </div>
+</section>
+
+<section class="band topic" id="vn">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Virtual nodes: how many points are enough?</h2>
+  <p class="lede">Cut a cake with 10 random cuts, and the pieces are very different. With 1,000 random cuts and 100 pieces each, everybody gets nearly the same.</p>
+  <div class="scene" data-scene="vn"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 point: 0.30 to 2.31 ×. 100 points: <b>0.88 to 1.14 ×</b>.</li><li>Deviation ~ 1/√points.</li><li>Cache: 100–200. Database: few, but <b>placed</b> on purpose (16).</li><li>Plan 20% reserve per node.</li></ul></div>
+  <details class="code"><summary>Python: five methods, 200,000 keys</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: consistent hashing with numbers: how evenly do keys spread with more virtual nodes, how many move, and what do rendezvous, jump and bounded load do?</span>
+import bisect, hashlib, statistics, sys, time
+def h(s): return int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest())
+KEYS = [f"user:{i}" for i in range(200_000)]; HASH = [h(k) for k in KEYS]
+
+class Ring:
+    def __init__(self, nodes, vnodes): self.points = sorted((h(f"{n}#{v}"), n) for n, w in nodes.items() for v in range(vnodes * w)); self.at = [p for p, _ in self.points]
+    def find(self, x): return self.points[bisect.bisect(self.at, x) % len(self.points)][1]
+def ring(nodes, v): r = Ring(nodes, v); return [r.find(x) for x in HASH]
+def modulo(nodes, _): names = list(nodes); return [names[x % len(names)] for x in HASH]
+def jump(x, n):                                                                      <span class="c"># Google, 2014: no memory at all, but only for numbered buckets</span>
+    b, j = -1, 0
+    while j &lt; n: b = j; x = (x * 2862933555777941757 + 1) &amp; (2 ** 64 - 1); j = int((b + 1) * (2 ** 31 / ((x &gt;&gt; 33) + 1)))
+    return b
+def load(owner): c = {}; [c.__setitem__(o, c.get(o, 0) + 1) for o in owner]; return c
+
+nodes = {f"node{i}": 1 for i in range(10)}; more = nodes | {"node10": 1}
+print("10 nodes, 200,000 keys; then an 11th node is added (ideal: 9.1% move)")
+for name, f, v in (("hash % N", modulo, 0), ("ring, 1 point per node", ring, 1), ("ring, 10 points", ring, 10), ("ring, 100 points", ring, 100), ("ring, 1,000 points", ring, 1000), ("jump hash", lambda n, _: [f"node{jump(x, len(n))}" for x in HASH], 0)):
+    a, b = f(nodes, v), f(more, v); c = load(a).values(); moved = [x != y for x, y in zip(a, b)]
+    print(f"{name:24} fullest node {max(c) / 20_000:4.2f} x, emptiest {min(c) / 20_000 if len(c) == 10 else 0:4.2f} x average   {100 * sum(moved) / len(a):5.1f}% move, of these to the new node: {100 * sum(1 for x, y in zip(a, b) if x != y and y == 'node10') / sum(moved):3.0f}%")
+
+without = {n: 1 for n in nodes if n != "node3"}; print("\nnode3 fails, who takes over its keys?")
+for v in (1, 100): a, b = ring(nodes, v), ring(without, v); got = load([y for x, y in zip(a, b) if x == "node3"]); print(f"ring, {v:3} points per node: {len(got)} nodes share them, the largest share is {100 * max(got.values()) / sum(got.values()):.0f}%")
+big = load(ring({"small": 1, "medium": 2, "large": 4}, 200)); print("\nweights 1 : 2 : 4 -&gt;", {n: f"{100 * c / len(KEYS):.0f}%" for n, c in big.items()})
+
+def bounded(nodes, v, eps):                                                          <span class="c"># nobody gets more than (1 + eps) x average: go on to the next point</span>
+    r, cap, c, out = Ring(nodes, v), (1 + eps) * len(KEYS) / len(nodes), {n: 0 for n in nodes}, []
+    for x in HASH:
+        i = bisect.bisect(r.at, x)
+        while c[r.points[i % len(r.points)][1]] &gt;= cap: i += 1
+        n = r.points[i % len(r.points)][1]; c[n] += 1
+    return c
+c = bounded(nodes, 10, .1).values(); print(f"\nring, 10 points, limit 1.1 x average: fullest {max(c) / 20_000:.2f} x, emptiest {min(c) / 20_000:.2f} x")
+r = Ring({f"n{i}": 1 for i in range(100)}, 1000); t = time.perf_counter(); [r.find(x) for x in HASH]; print(f"100 nodes with 1,000 points: {len(r.points):,} entries, {1e6 * (time.perf_counter() - t) / len(HASH):.2f} us per lookup")
+
+<span class="c"># Output:</span>
+<span class="c"># 10 nodes, 200,000 keys; then an 11th node is added (ideal: 9.1% move)</span>
+<span class="c"># hash % N                 fullest node 1.01 x, emptiest 0.99 x average    90.9% move, of these to the new node:  10%</span>
+<span class="c"># ring, 1 point per node   fullest node 2.31 x, emptiest 0.30 x average    13.7% move, of these to the new node: 100%</span>
+<span class="c"># ring, 10 points          fullest node 1.19 x, emptiest 0.75 x average    11.9% move, of these to the new node: 100%</span>
+<span class="c"># ring, 100 points         fullest node 1.14 x, emptiest 0.88 x average     9.4% move, of these to the new node: 100%</span>
+<span class="c"># ring, 1,000 points       fullest node 1.07 x, emptiest 0.94 x average     8.5% move, of these to the new node: 100%</span>
+<span class="c"># jump hash                fullest node 1.01 x, emptiest 0.99 x average     9.1% move, of these to the new node: 100%</span>
+<span class="c"># </span>
+<span class="c"># node3 fails, who takes over its keys?</span>
+<span class="c"># ring,   1 points per node: 1 nodes share them, the largest share is 100%</span>
+<span class="c"># ring, 100 points per node: 9 nodes share them, the largest share is 17%</span>
+<span class="c"># </span>
+<span class="c"># weights 1 : 2 : 4 -&gt; {'medium': '31%', 'large': '55%', 'small': '13%'}</span>
+<span class="c"># </span>
+<span class="c"># ring, 10 points, limit 1.1 x average: fullest 1.10 x, emptiest 0.77 x</span>
+<span class="c"># 100 nodes with 1,000 points: 100,000 entries, 0.56 us per lookup</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fail">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>When a node fails: who takes over?</h2>
+  <p class="lede">A colleague is ill. If all their work goes to one person, that person is ill tomorrow too. If nine people each take a little, nobody notices.</p>
+  <div class="scene" data-scene="fail"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 point: the neighbour gets <b>100%</b> → domino effect.</li><li>100 points: 9 nodes share, at most <b>17%</b>.</li><li>Weight = number of points. New nodes slowly up.</li><li>Copies: next <b>different</b> machines, different zones.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="alt">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Jump hash, rendezvous and fixed slots</h2>
+  <p class="lede">A ring isn’t the only way to share something out. You can also roll dice for each guest, or number the seats once and for all.</p>
+  <div class="scene" data-scene="alt"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th></th><th>Even</th><th>Moves</th><th>Any node can go</th><th>Memory</th></tr></thead><tbody><tr><th>Ring, 100 points</th><td>±15%</td><td>~1/N</td><td>yes</td><td>table</td></tr><tr><th>Jump hash</th><td>±1%</td><td>exactly 1/N</td><td><b>no</b></td><td>none</td></tr><tr><th>Rendezvous</th><td>±2%</td><td>exactly 1/N</td><td>yes</td><td>none, O(N)</td></tr><tr><th>Fixed slots</th><td>as you like</td><td>as you like</td><td>yes</td><td>table for all</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>Jump</b>: ideal numbers, no memory, only adding at the end.</li><li><b>Rendezvous</b>: highest score wins, simple, O(N).</li><li><b>Slots</b>: calculated once, then a table. Steerable.</li><li><b>Maglev</b>: 1 access per packet.</li><li>For your own system: slots, if you want to steer. Ring, if nodes come and go.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="load">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Even keys, uneven load: bounded loads</h2>
+  <p class="lede">Every checkout has the same number of customers. But at one of them somebody’s buying for a whole hotel.</p>
+  <div class="scene" data-scene="load"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Even <b>keys</b> ≠ even <b>load</b>.</li><li><b>Bounded loads</b>: at most (1 + ε) × average, then the next node.</li><li>Hot keys: several copies, or a local cache.</li><li>Measure requests per node <b>and</b> per key.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “you have a cache with 10 servers, and one more is added. What happens, and how do you keep the damage small?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. hash % N</b><span>91% of keys move → DB collapses</span></div><div><b>2. Ring</b><span>only 1/N, only to the new one</span></div><div><b>3. Virtual nodes</b><span>100+: even, failure shared</span></div><div><b>4. Limit</b><span>Hot keys need more</span></div></div>
+  <div class="say"><b>Say it in the interview</b>With hash modulo N nearly all keys change their server: from 10 to 11 it was 91% in my test. The cache is practically empty, and the database gets everything at once. With consistent hashing only about one eleventh moves, and only to the new server. The basic version is uneven, though: with one point per server the fullest had 2.3 times the average. So I give each server 100 or more virtual nodes; then the deviation is around 15 percent. This also helps when one fails: its keys are distributed over all the others instead of doubling the load of one neighbour. Bigger servers get more points, and I raise the points of a new one gradually so that it can warm up. What it doesn’t solve are hot keys, because one key is always on one server. For that I use several copies or a small local cache. For a database I’d rather take fixed slots with a table, like Redis Cluster, because then I can decide what moves.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why do virtual nodes improve the distribution?</li><li>What happens on the ring when a node fails?</li><li>Why does Cassandra use only 16 virtual nodes today?</li><li>How does rendezvous hashing work?</li><li>What does “bounded loads” mean?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Plan the move, not only the formula</th><td>1/N of 40 TB is still 4 TB over the network. Limit the bandwidth, move at quiet times, serve reads from the old node until the new one has caught up.</td></tr><tr><th>Adding is an incident for the database</th><td>Even 9% more cache misses can be a doubling of the DB load: with a hit rate of 95%, 5% misses become 14%. So warm up: ask the old node on a miss for some minutes.</td></tr><tr><th>All clients must agree</th><td>Two services with different node lists or hash functions see different caches: old values that nobody deletes. Distribute the list centrally with a version, never by hand in configs.</td></tr><tr><th>Flapping nodes</th><td>A node that disappears and returns every 30 seconds makes keys wander back and forth, and serves outdated values after returning. So: remove slowly, take back later, empty it first.</td></tr><tr><th>Hash quality</th><td>A weak hash (Java’s hashCode, sum of characters) ruins everything. murmur3, xxhash, blake2. And no key-dependent patterns such as “all keys end with 0”.</td></tr><tr><th>Hash tags</th><td>In Redis Cluster {user42}:cart and {user42}:profile end up in the same slot, so that transactions and Lua scripts work. But {global}:… puts everything on one node: check this in reviews.</td></tr><tr><th>Slots or ring?</th><td>If you’re choosing for a system with state: slots. Observable, steerable, moving can be interrupted. The ring is elegant for stateless clients and caches.</td></tr><tr><th>Say where it’s used</th><td>Dynamo, Cassandra, Riak, memcached clients (ketama), Envoy ring hash, Akamai (where it was invented in 1997), Discord’s routing. Naming one with a reason is worth more than the drawing of the ring.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What happens when a node joins or leaves?</h2>
+  <p class="lede">Keys that move, and the load on the database behind it.</p>
+  <div class="calc">
+   <div>
+    <label for="vN">Cache nodes now<input id="vN" type="number" inputmode="decimal" min="1" step="any" value="10"></label>
+    <label for="vH">Hit rate (%)<input id="vH" type="number" inputmode="decimal" min="0" step="any" value="95"></label>
+    <label for="vR">Requests per second<input id="vR" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="vD">Database can do (/s)<input id="vD" type="number" inputmode="decimal" min="1" step="any" value="12000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10,95,100000,12000">10 → 11</button><button class="chip" type="button" data-p="3,95,100000,12000">3 → 4</button><button class="chip" type="button" data-p="100,99,1000000,30000">100 → 101</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>90.9% vs 9.4%</b><span>Moved keys, modulo vs ring</span></div><div><b>2.31 ×</b><span>1 point per node</span></div><div><b>1.14 ×</b><span>100 points per node</span></div><div><b>1/√points</b><span>How the deviation falls</span></div><div><b>100% vs 17%</b><span>Load of a failed node</span></div><div><b>Weight = points</b><span>Bigger machine, more points</span></div><div><b>3 different machines</b><span>Copies on the ring</span></div><div><b>Jump hash</b><span>1.01 ×, add only at the end</span></div><div><b>Rendezvous</b><span>Highest score wins</span></div><div><b>16,384 slots</b><span>Redis Cluster</span></div><div><b>1 + ε</b><span>Bounded loads</span></div><div><b>Hot key</b><span>Stays on one node</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 74 in System Design, Volume 2. Next: topic 75, NoSQL in depth: Cassandra, DynamoDB, MongoDB, graph and time-series databases, each for its own job.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Bars showing uneven load with one point per node","objects":[{"id":"b1","type":"box","x":36,"y":96.6,"w":0.75,"d":0.75,"h":2.5410000000000004,"t":"red","name":""},{"id":"b2","type":"box","x":68,"y":96.6,"w":0.75,"d":0.75,"h":0.44000000000000006,"t":"teal","name":""},{"id":"b3","type":"box","x":100,"y":96.6,"w":0.75,"d":0.75,"h":1.4300000000000002,"t":"teal","name":""},{"id":"b4","type":"box","x":132,"y":96.6,"w":0.75,"d":0.75,"h":0.33,"t":"teal","name":""},{"id":"b5","type":"box","x":164,"y":96.6,"w":0.75,"d":0.75,"h":1.2100000000000002,"t":"teal","name":""},{"id":"b6","type":"box","x":196,"y":96.6,"w":0.75,"d":0.75,"h":0.77,"t":"teal","name":""},{"id":"b7","type":"box","x":228,"y":96.6,"w":0.75,"d":0.75,"h":1.7600000000000002,"t":"teal","name":""},{"id":"b8","type":"box","x":260,"y":96.6,"w":0.75,"d":0.75,"h":0.55,"t":"teal","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Bars showing even load with many virtual nodes","objects":[{"id":"b1","type":"box","x":36,"y":85.2,"w":0.75,"d":0.75,"h":1.254,"t":"lime","name":""},{"id":"b2","type":"box","x":68,"y":85.2,"w":0.75,"d":0.75,"h":1.045,"t":"lime","name":""},{"id":"b3","type":"box","x":100,"y":85.2,"w":0.75,"d":0.75,"h":1.1330000000000002,"t":"lime","name":""},{"id":"b4","type":"box","x":132,"y":85.2,"w":0.75,"d":0.75,"h":0.9680000000000001,"t":"lime","name":""},{"id":"b5","type":"box","x":164,"y":85.2,"w":0.75,"d":0.75,"h":1.1,"t":"lime","name":""},{"id":"b6","type":"box","x":196,"y":85.2,"w":0.75,"d":0.75,"h":1.067,"t":"lime","name":""},{"id":"b7","type":"box","x":228,"y":85.2,"w":0.75,"d":0.75,"h":1.1660000000000001,"t":"lime","name":""},{"id":"b8","type":"box","x":260,"y":85.2,"w":0.75,"d":0.75,"h":1.0230000000000001,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"vn":{"vb":[420,194],"label":"Load per node with one, ten and a hundred points","mean":{"red":"Far too full","amber":"Uneven","lime":"Good","gray":"Average"},"objects":[{"id":"b1","type":"box","x":28,"y":143,"w":0.6,"d":0.6,"h":2.31,"t":"amber","name":""},{"id":"b2","type":"box","x":53,"y":143,"w":0.6,"d":0.6,"h":0.4,"t":"amber","name":""},{"id":"b3","type":"box","x":78,"y":143,"w":0.6,"d":0.6,"h":1.3,"t":"amber","name":""},{"id":"b4","type":"box","x":103,"y":143,"w":0.6,"d":0.6,"h":0.3,"t":"amber","name":""},{"id":"b5","type":"box","x":128,"y":143,"w":0.6,"d":0.6,"h":1.1,"t":"amber","name":""},{"id":"b6","type":"box","x":153,"y":143,"w":0.6,"d":0.6,"h":0.7,"t":"amber","name":""},{"id":"b7","type":"box","x":178,"y":143,"w":0.6,"d":0.6,"h":1.6,"t":"amber","name":""},{"id":"b8","type":"box","x":203,"y":143,"w":0.6,"d":0.6,"h":0.5,"t":"amber","name":""},{"id":"b9","type":"box","x":228,"y":143,"w":0.6,"d":0.6,"h":0.9,"t":"amber","name":""},{"id":"b10","type":"box","x":253,"y":143,"w":0.6,"d":0.6,"h":0.89,"t":"amber","name":""},{"id":"k","type":"card","x":272,"y":11,"w":140,"name":"fullest / emptiest","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":140,"y":173,"name":""}],"steps":[{"title":"1 point per node","m":[["Pieces","10, by chance"],["Fullest","!2.31 × average"],["Emptiest","0.30 ×"],["Consequence","!full at 43%"]],"o":{"b1":{"t":"red"},"k":{"t":"red","rows":["  1:  2.31 / 0.30"],"hl":{"0":"red"}},"m":{"p":"=1 point per node","pt":"red"}},"f":[],"what":"Each node has one place on the ring and gets the piece up to there. The pieces are <b>randomly<\/b> large. The fullest has 2.31 times the average, so the cluster is full when it’s really only 43% used.","say":"With one token per node, arc lengths vary wildly.","ask":["Is that bad luck?","No, normal. The largest of N random pieces is on average about ln(N) + 0.6 times the average: with 10 nodes 2.9, with 100 even 5.2."]},{"title":"10 points","m":[["Pieces","100"],["Fullest","1.19 ×"],["Emptiest","0.75 ×"],["Deviation","falls with 1/√points"]],"o":{"b1":{"h":1.19,"t":"amber"},"b2":{"h":0.8,"t":"amber"},"b3":{"h":1.1,"t":"amber"},"b4":{"h":0.75,"t":"amber"},"b5":{"h":1.05,"t":"amber"},"b6":{"h":0.95,"t":"amber"},"b7":{"h":1.15,"t":"amber"},"b8":{"h":0.9,"t":"amber"},"b9":{"h":1.02,"t":"amber"},"b10":{"h":1.09,"t":"amber"},"k":{"t":"amber","rows":["  1:  2.31 / 0.30"," 10:  1.19 / 0.75"],"hl":{"0":null,"1":"amber"}},"m":{"p":"=10 points per node","pt":"gray"}},"f":[],"what":"Each node now has 10 places. Large and small pieces average out. The deviation falls with the <b>square root<\/b>: 100 times as many points, 10 times as even.","say":"Variance shrinks with the square root of the number of virtual nodes.","ask":["Where do the points come from?","hash(“node3#0”), hash(“node3#1”), … So every client calculates the same ring without agreement."]},{"title":"100 points: enough","m":[["Fullest","1.14 ×"],["Emptiest","0.88 ×"],["Moves","9.4%, ideal 9.1%"],["Usual","100–256"]],"o":{"b1":{"h":1.14,"t":"lime"},"b2":{"h":0.95,"t":"lime"},"b3":{"h":1.03,"t":"lime"},"b4":{"h":0.88,"t":"lime"},"b5":{"h":1,"t":"lime"},"b6":{"h":0.97,"t":"lime"},"b7":{"h":1.06,"t":"lime"},"b8":{"h":0.93,"t":"lime"},"b9":{"h":1.02,"t":"lime"},"b10":{"h":1.02,"t":"lime"},"k":{"t":"lime","rows":["  1:  2.31 / 0.30"," 10:  1.19 / 0.75","100:  1.14 / 0.88"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=100 points per node","pt":"teal"}},"f":[],"what":"With 100 points everything is within about ±15%. That’s good enough to plan with: calculate each node with 20% reserve.","say":"100 to 200 vnodes per server gives roughly 10% imbalance.","ask":["Why not 10,000?","The table: 100 nodes × 1,000 points = 100,000 entries, 0.56 µs per lookup, a few MB per client. And in databases each piece costs something when repairing and moving."]},{"title":"Too many are bad for a database","m":[["Cassandra earlier","256 per node"],["Repair","!256 × more ranges"],["2 nodes fail","!always some data"],["Today","16, chosen cleverly"]],"o":{"k":{"t":"gray","nm":"Cassandra","rows":["before: 256 random","now:     16 chosen"],"hl":{"1":"lime","2":null}},"m":{"p":"=not random, but placed","pt":"gray"}},"f":[],"what":"In a cache many points cost nothing. In a database each piece is replicated and repaired separately. And with 256 pieces per node, <b>any<\/b> two failed nodes share data. Cassandra now uses 16, chosen on purpose to be even.","say":"Many vnodes raise repair cost and the chance that two failures hit the same data.","ask":["How do you choose them on purpose?","A new node takes half of each of the largest pieces instead of random places."]}]},"fail":{"vb":[420,195],"label":"Load of a failed node taken over by one or many","mean":{"red":"Failed","amber":"Has to take over","lime":"Normal load","ink":"Takes over keys","purple":"Bigger machine"},"objects":[{"id":"n1","type":"server","x":46,"y":47.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n2","type":"server","x":94,"y":47.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n3","type":"server","x":142,"y":47.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n4","type":"server","x":190,"y":47.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n5","type":"server","x":238,"y":47.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n6","type":"server","x":46,"y":127.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n7","type":"server","x":94,"y":127.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n8","type":"server","x":142,"y":127.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n9","type":"server","x":190,"y":127.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"n10","type":"server","x":238,"y":127.4,"w":0.85,"d":0.85,"h":0.9,"t":"lime","name":""},{"id":"k","type":"card","x":290,"y":27.4,"w":122,"name":"node 3 fails","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":145,"y":173.4,"name":""}],"steps":[{"title":"1 point: the neighbour gets everything","m":[["Failed","node 3"],["Takes over","!1 node, 100%"],["Its load","!doubles"],["Then","!it falls over too"]],"o":{"n3":{"t":"red","dead":1},"n4":{"t":"amber"},"k":{"t":"red","rows":["1 point:","1 node: 100%"],"hl":{"1":"red"}},"m":{"p":"=domino effect","pt":"red"}},"f":[{"p":["n3","n4"],"t":"red","r":4}],"what":"On the ring the <b>next<\/b> node takes over the whole piece. It now has twice the load, falls over, and the next one gets three times as much. The classic domino effect.","say":"Without vnodes the failed node’s whole arc lands on its single successor.","ask":["Is that cascading failure?","Exactly. Consistent hashing without virtual nodes practically builds it in."]},{"title":"100 points: all help","m":[["Takes over","all 9 others"],["Largest share","17%"],["Extra load","2% to 17% of a node"],["Nobody","falls over"]],"o":{"n4":{"t":"lime"},"n1":{"t":"lime"},"n2":{"t":"lime"},"n5":{"t":"lime"},"n6":{"t":"lime"},"n7":{"t":"lime"},"n8":{"t":"lime"},"n9":{"t":"lime"},"n10":{"t":"lime"},"k":{"t":"lime","rows":["1 point:","1 node: 100%","100 points:","9 nodes, ≤ 17%"],"hl":{"1":null,"3":"lime"}},"m":{"p":"=shared by all","pt":"teal"}},"f":[{"p":["n3","n1"],"t":"ink","r":1},{"p":["n3","n5"],"t":"ink","r":1},{"p":["n3","n7"],"t":"ink","r":1},{"p":["n3","n9"],"t":"ink","r":1},{"p":["n3","n10"],"t":"ink","r":1}],"what":"The 100 pieces of node 3 have different neighbours. <b>All nine<\/b> take over something, at most 17%. The same when a new one joins: it gets a little from everybody.","say":"With vnodes the lost load is spread over all survivors.","ask":["What about the cache contents?","They’re gone: the 10% of keys on node 3 go to the database first. So a node fewer in the cache means more load on the database for some minutes."]},{"title":"Weights: bigger machines","m":[["Small, medium, large","1 : 2 : 4"],["Points","200, 400, 800"],["Share","13, 31, 55%"],["Also for","gradually adding"]],"o":{"n3":{"t":"lime","dead":0},"n5":{"t":"purple","h":1.6},"n10":{"t":"purple","h":1.6},"k":{"t":"gray","nm":"weights","rows":["small  1:  13%","medium 2:  31%","large  4:  55%"],"hl":{"1":null,"3":null}},"m":{"p":"=more points = more load","pt":"gray"}},"f":[],"what":"A machine with twice as much memory gets <b>twice as many points<\/b>. And a new node starts with 10 points and gets more every minute, so the cache behind it doesn’t have to be refilled all at once.","say":"Weights are just proportional vnode counts; ramp them up for warm-up.","ask":["Do load balancers do that too?","Yes, as “slow start”: Envoy and Nginx Plus raise the weight of a new server gradually."]},{"title":"Copies: the next different ones","m":[["3 copies","next 3 nodes"],["But different","!skip own points"],["And zones","1 copy per zone"],["Name","preference list"]],"o":{"n5":{"t":"lime","h":0.9},"n10":{"t":"lime","h":0.9},"n1":{"t":"amber"},"n4":{"t":"amber"},"n7":{"t":"amber"},"k":{"t":"gray","nm":"key X, 3 copies","rows":["node 1  zone a","node 4  zone b","node 7  zone c"],"hl":{"0":"amber","1":"amber","2":"amber"}},"m":{"p":"=3 machines, 3 zones"}},"f":[],"what":"For replication you walk on along the ring and take the next <b>three different<\/b> machines. Skip points of the same machine, and make sure they’re in different zones, or all three copies fail together.","say":"Replicas go to the next N distinct physical nodes, spread over zones.","ask":["Where’s this from?","Amazon’s Dynamo paper from 2007. Cassandra and Riak do it exactly like this."]}]},"alt":{"vb":[420,184],"label":"Four alternative hashing schemes","mean":{"lime":"Being explained","gray":"Others"},"objects":[{"id":"a","type":"card","x":14,"y":11,"w":190,"name":"jump hash","rows":["5 lines, 0 memory","1.01 × even","only add at the end"],"t":"gray"},{"id":"b","type":"card","x":216,"y":11,"w":190,"name":"rendezvous (HRW)","rows":["score = hash(key, node)","highest score wins","O(nodes) per lookup"],"t":"gray"},{"id":"c","type":"card","x":14,"y":99,"w":190,"name":"fixed slots","rows":["16,384 slots","table slot → node","Redis Cluster"],"t":"gray"},{"id":"d","type":"card","x":216,"y":99,"w":190,"name":"Maglev","rows":["table of 65,537","1 access per packet","Google, Cloudflare"],"t":"gray"}],"steps":[{"title":"Jump hash","m":[["Memory","none"],["Evenness","1.01 ×"],["Moves","9.1%: exactly ideal"],["Drawback","!only numbered 0…N−1"]],"o":{"a":{"t":"lime"}},"f":[],"what":"Five lines of arithmetic, no table, perfectly even. But the nodes are only <b>numbers<\/b>, and you can only add or remove at the end. If node 3 fails, you can’t take it out. Good for shards, bad for caches.","say":"Jump hash is perfectly even and memory-free, but only supports appending buckets.","ask":["When do you use it?","For the number of a shard (shard 7 is a replicated group and doesn’t “fail”). Google uses it for data storage."]},{"title":"Rendezvous: the highest number wins","m":[["For each node","hash(key + node)"],["Winner","highest value"],["Node gone","2nd highest wins"],["Effort","O(N) per key"]],"o":{"a":{"t":"gray"},"b":{"t":"lime"}},"f":[],"what":"Calculate a score for <b>every<\/b> node and take the highest. If the winner fails, the second takes over, and that’s a different one for each key: distributed evenly without virtual nodes. The top 3 are your three copies.","say":"Rendezvous hashing picks the node with the highest hash(key, node) score.","ask":["What’s it good for?","Up to some hundred nodes: simple, no state, weights possible. Used in GitHub’s load balancer and in many CDNs."]},{"title":"Fixed slots: hash and table","m":[["slot = f(key)","never changes"],["Table","slot → node"],["Move","slot by slot"],["Used by","Redis Cluster"]],"o":{"b":{"t":"gray"},"c":{"t":"lime"}},"f":[],"what":"The number of <b>slots<\/b> is fixed for ever, much larger than the number of nodes. Key → slot is calculated, slot → node is in a table. You decide which slot moves when. No chance involved, everything can be steered.","say":"Fixed slots decouple key hashing from placement; an explicit map assigns slots to nodes.","ask":["Why do databases prefer that?","They can move hot slots on purpose, balance by size and load, and see at any time where everything is. The price: the table has to be the same everywhere (consensus or gossip)."]},{"title":"Maglev: for packets","m":[["Question","for each packet"],["Table","65,537 entries"],["Lookup","1 memory access"],["Server gone","few break"]],"o":{"c":{"t":"gray"},"d":{"t":"lime"}},"f":[],"what":"Load balancers have to decide for millions of packets a second. Google’s <b>Maglev<\/b> fills a table in advance: one access per packet. When a server fails, almost all other connections stay where they are, a few change.","say":"Maglev precomputes a lookup table: one memory access per packet, minimal disruption.","ask":["Why does a balancer need consistent hashing at all?","So that all balancers send the same connection to the same server without talking to each other."]}]},"load":{"vb":[420,194],"label":"A hot key overloading a node and spilling to the next","mean":{"lime":"Normal","red":"Overloaded","amber":"Takes the overflow","purple":"Limit","ink":"Overflow"},"objects":[{"id":"b1","type":"box","x":44,"y":137,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""},{"id":"b2","type":"box","x":86,"y":137,"w":0.9,"d":0.9,"h":0.95,"t":"lime","name":""},{"id":"b3","type":"box","x":128,"y":137,"w":0.9,"d":0.9,"h":2.6,"t":"red","name":""},{"id":"b4","type":"box","x":170,"y":137,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":""},{"id":"b5","type":"box","x":212,"y":137,"w":0.9,"d":0.9,"h":1.05,"t":"lime","name":""},{"id":"b6","type":"box","x":254,"y":137,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""},{"id":"k","type":"card","x":276,"y":11,"w":136,"name":"node 3","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":150,"y":173,"name":""}],"steps":[{"title":"Keys are even, load isn’t","m":[["Keys per node","1.0 ×"],["One key","!40% of its load"],["Node 3","!2.6 × average"],["Virtual nodes","don’t help"]],"o":{"k":{"t":"red","rows":["keys   1.0 ×","load   2.6 ×"],"hl":{"1":"red"}},"m":{"p":"=1 hot key","pt":"red"}},"f":[],"what":"The method counts <b>keys<\/b>, not requests. A viral post is a single key and stays a single point on the ring. More virtual nodes change nothing.","say":"Consistent hashing balances keys, not request load.","ask":["How often does it happen?","In every large system. Access follows a power law: a few keys make up a large part."]},{"title":"Bounded loads: a limit per node","m":[["Limit","1.1 × average"],["Node full","on to the next"],["Fullest","1.10 ×"],["Google","in its load balancer"]],"o":{"b3":{"h":1.1,"t":"lime"},"b4":{"h":1.7,"t":"amber"},"b5":{"h":1.3,"t":"amber"},"k":{"t":"lime","rows":["limit 1.1 ×","overflow: next one"],"hl":{"0":"lime","1":null}},"m":{"p":"=on to the next one","pt":"gray"}},"f":[{"p":["b3","b4"],"t":"ink","r":3}],"what":"No node takes more than <b>(1 + ε) times<\/b> the average. If it’s full, the request walks on to the next point on the ring. With ε = 0.1 the fullest had 1.10 times, even with only 10 points.","say":"Consistent hashing with bounded loads caps each node and spills to the next.","ask":["Who uses it?","Google Cloud Pub/Sub, HAProxy (hash-balance-factor) and Vimeo, who reduced their cache bandwidth by a factor of 8 with it."]},{"title":"For caches: several copies of hot keys","m":[["Hot key","on 3 nodes"],["Read","a random one"],["Write","delete all 3"],["Detect","count, at the client"]],"o":{"b4":{"h":0.95,"t":"lime"},"b5":{"h":1.05,"t":"lime"},"b1":{"h":1.4,"t":"amber"},"b3":{"h":1.4,"t":"amber"},"b6":{"h":1.4,"t":"amber"},"k":{"t":"lime","nm":"1 hot key","rows":["key#0 → node 1","key#1 → node 3","key#2 → node 6"],"hl":{"0":null}},"m":{"p":"=3 copies","pt":"teal"}},"f":[],"what":"Store the few hot keys under several names: <code>key#0<\/code> to <code>key#2<\/code>. Reads choose one at random. That spreads the reads over three nodes, but on a change all three have to go.","say":"Replicate hot keys under salted names and read a random copy.","ask":["What about 10 minutes of fame?","For that a small cache directly in the application process is even better: 1 second TTL, and the hot key hardly reaches the network."]}]}};
+const QA=[{"g":"Basics","q":"What does “consistent” mean here?","a":"When the number of nodes changes, only about 1/N of the keys move, instead of almost all."},{"g":"Basics","q":"What happens with hash % N when a node is added?","a":"Nearly every key gets a different remainder. From 10 to 11 it was 90.9%. For a cache that means: practically empty."},{"g":"Virtual nodes","q":"What are virtual nodes?","a":"Each server gets many points on the ring instead of one. That makes the pieces small, and the load averages out."},{"g":"Virtual nodes","q":"How many do you take?","a":"100 to 200 for caches: about ±15%. For databases fewer, but placed on purpose, for example 16 in Cassandra."},{"g":"Virtual nodes","q":"What’s the second advantage?","a":"If a server fails, all the others share its load. With one point the neighbour would get everything."},{"g":"Virtual nodes","q":"How do you handle machines of different size?","a":"Points in proportion to capacity: twice the memory, twice the points."},{"g":"Failure","q":"What’s the domino effect?","a":"The neighbour takes over all the load of the failed node, collapses as well, and so on. Virtual nodes prevent it."},{"g":"Failure","q":"How are copies placed on the ring?","a":"On the next N different physical machines clockwise, if possible in different zones."},{"g":"Failure","q":"What happens to the database behind a cache when a node fails?","a":"The keys of this node are missing, 1/N of the requests go to the database. It must have reserve for that."},{"g":"Alternatives","q":"What is jump hash?","a":"A formula without memory, perfectly even, but only for numbered buckets to which you add at the end."},{"g":"Alternatives","q":"What is rendezvous hashing?","a":"For each key calculate a score with every node and take the highest. Simple and even, effort proportional to the number of nodes."},{"g":"Alternatives","q":"How does Redis Cluster do it?","a":"16,384 fixed slots: slot = CRC16(key) mod 16384. A table says which node has which slot. Moving goes slot by slot."},{"g":"Alternatives","q":"Ring or fixed slots?","a":"Ring if nodes come and go and nobody wants to steer (cache). Slots if you want to decide and see what lies where (database)."},{"g":"Load","q":"Does consistent hashing solve hot keys?","a":"No. It distributes keys, and a hot key stays on one node. Copies, local cache or bounded loads help."},{"g":"Load","q":"What are bounded loads?","a":"No node takes more than (1 + ε) times the average. The surplus goes to the next node on the ring."},{"g":"Load","q":"Why must all clients have the same node list?","a":"Otherwise they look for the same key in different places: cache misses, and values that aren’t deleted."},{"g":"Leading","q":"Your cache cluster has to grow from 20 to 40 nodes before a big sale. What’s your plan?","a":"Not all at once: doubling moves half of the keys. In steps of 2 nodes, or with weights rising over an hour. On a miss ask the old node first (double read) and copy the value over. Before that a load test: how many misses can the database take? Do it a week before at a quiet time, watch hit rate and DB load as stop criteria, and have a way back. Then freeze changes until after the sale."},{"g":"Leading","q":"A team wants to build its own ring library. What do you ask?","a":"What’s missing in the existing ones (ketama clients, Envoy, Redis Cluster)? Who distributes the node list, and how do all agree at the same time? How are failures detected without flapping? How are hot keys handled? Usually the hash is 50 lines, and everything around it is the project. My suggestion: Envoy or the cluster mode of the cache, and put the time into warming up and monitoring."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["vN","vH","vR","vD"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,h,r,d,f)=>{const m0=1-h/100,mod=n/(n+1),ring=1/(n+1),a=r*(m0+(h/100)*mod),b=r*(m0+(h/100)*ring);return [f(100*ring)+'% move','with consistent hashing, '+f(100*mod)+'% with modulo','Database normally: '+f(r*m0)+' queries per second.','Right after adding: '+f(b)+' /s with a ring, <b>'+f(a)+' /s</b> with modulo.',b>d?'<b>Even with a ring it’s too much for the database.</b> Raise the points of the new node slowly, or ask the old node on a miss.':a>d?'With the ring it copes, with modulo it would collapse.':'Both would work here, but the ring spares the database.','If one of the '+f(n)+' fails, each other one gets '+f(100/(n-1))+'% more on average.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
