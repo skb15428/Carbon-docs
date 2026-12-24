@@ -1020,6 +1020,7 @@
   "44": "pages/44-kubernetes-basics.html",
   "45": "pages/45-ci-cd-and-deployments.html",
   "46": "pages/46-security-basics.html",
-  "47": "pages/47-how-a-system-design-interview-runs.html"
+  "47": "pages/47-how-a-system-design-interview-runs.html",
+  "48": "pages/48-talking-about-trade-offs.html"
  }
 };
