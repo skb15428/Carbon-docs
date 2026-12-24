@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thread pools and executors</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-54">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.1 Concurrency and OS internals / Topic 54</p>
+  <h1>Thread pools and executors</h1>
+  <p class="sub">With 2 threads the machine computes 398 jobs a second, with 200 threads 364. But if the jobs only wait, 200 threads manage 9,114 instead of 99. This page shows how a pool works, how to choose its size, why an endless queue is dangerous, how pools get stuck, and how to shut them down cleanly.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Queue in front, threads behind</h3><p>Jobs wait, a few threads work them off.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>An endless queue hides the problem</h3><p>No error. Only longer and longer waiting.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with Java 21 on 2 cores. Computing jobs take 5 ms of CPU, waiting jobs sleep for 20 ms.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#how">1 How a pool works</a><a href="#size">2 Pool size</a><a href="#full">3 Queue and overload</a><a href="#stuck">4 Starvation, isolation</a><a href="#stop">5 Shutting down</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Threads (2 cores)</th><th>Computing, jobs/s</th><th>Waiting 20 ms, jobs/s</th></tr></thead><tbody><tr><th>1</th><td>198</td><td>50</td></tr><tr><th>2</th><td><b>398</b></td><td>99</td></tr><tr><th>4</th><td>397</td><td>191</td></tr><tr><th>16</th><td>391</td><td>787</td></tr><tr><th>64</th><td>391</td><td>3,039</td></tr><tr><th>200</th><td>364</td><td><b>9,114</b></td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Computing: as many threads as cores. Waiting: cores × (1 + waiting time / computing time).</li><li>A queue always needs a limit. And you have to decide what happens when it’s full.</li><li>Separate pools for separate kinds of work, or one slow partner takes everything.</li><li>Never wait inside a pool for a task of the same pool.</li><li>Shut down: accept nothing new, let running jobs finish, set a limit, then interrupt.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Four questions for every pool</h3>
+  <div class="frame"><div><b>1. Size</b><span>CPU or waiting? Then calculate.</span></div><div><b>2. Queue</b><span>How long? What if it’s full?</span></div><div><b>3. Isolation</b><span>Who shares the pool with whom?</span></div><div><b>4. End</b><span>What happens to jobs at shutdown?</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>Executors.newFixedThreadPool(10)</code> in a server. It has an <b>endless</b> queue: under overload nothing is refused, memory fills up, and each answer comes later, until the program dies. In the test the wait was 2.9 seconds after only 3 seconds, without a single error message.</p>
+ </div>
+</section>
+
+<section class="band topic" id="how">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>How a pool works, and in which order</h2>
+  <p class="lede">A bank with 2 permanent counters, 20 chairs, and 2 emergency counters that open only when all chairs are taken.</p>
+  <div class="scene" data-scene="how"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Order in Java: <b>core → queue → extra → refuse</b>.</li><li>Endless queue = never more than core threads, never a refusal.</li><li><code>keepAlive</code>: extra threads disappear after a while.</li><li>Full: exception, <code>CallerRunsPolicy</code>, or throw away. Decide on purpose.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="size">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>How many threads? It depends on the waiting</h2>
+  <p class="lede">A cook with 2 hands can’t chop faster with 10 colleagues at one board. But 10 can wait for 10 ovens.</p>
+  <div class="scene" data-scene="size"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Computing: <b>cores</b>. More makes it slower.</li><li>Waiting: <b>cores × (1 + W/C)</b>, or rate × duration.</li><li>The next bottleneck (connections!) sets the upper limit.</li><li>In a container: the CPU limit counts.</li><li>Virtual threads: for waiting jobs no pool size is needed any more, only limits per target (topic 61).</li></ul></div>
+  <details class="code"><summary>Java: size, queue, standstill and shutdown</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: how many threads are right for computing and for waiting, what an endless queue hides, and how a pool deadlocks and shuts down.</span>
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class T54 {
+    static volatile double sink;
+    static void compute() { double x = 1; for (int i = 0; i &lt; 900_000; i++) x = Math.sqrt(x + i); sink = x; }                  <span class="c">// a few ms of CPU</span>
+    static void io() { try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }      <span class="c">// 20 ms waiting</span>
+
+    static double perSecond(int threads, int jobs, Runnable job) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(threads); long t = System.nanoTime();
+        for (int i = 0; i &lt; jobs; i++) pool.execute(job);
+        pool.shutdown(); pool.awaitTermination(1, TimeUnit.MINUTES); return jobs * 1e9 / (System.nanoTime() - t);
+    }
+    public static void main(String[] a) throws Exception {
+        int cores = Runtime.getRuntime().availableProcessors(); perSecond(cores, 200, T54::compute);
+        System.out.println(cores + " cores.   threads   computing/s   waiting 20 ms/s");
+        for (int n : new int[]{1, 2, 4, 16, 64, 200}) System.out.printf("%19d %12.0f %15.0f%n", n, perSecond(n, 400, T54::compute), perSecond(n, Math.max(50, n * 10), T54::io));
+
+        <span class="c">// 100 jobs/s can be done, 200/s arrive, for 3 seconds: endless queue against 20 places</span>
+        for (int places : new int[]{Integer.MAX_VALUE, 20}) {
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS, new LinkedBlockingQueue&lt;&gt;(places));
+            LongAdder refused = new LongAdder(); List&lt;Long&gt; waits = Collections.synchronizedList(new ArrayList&lt;&gt;());
+            for (int i = 0; i &lt; 600; i++) { long in = System.nanoTime();
+                try { pool.execute(() -&gt; { waits.add((System.nanoTime() - in) / 1_000_000); io(); }); } catch (RejectedExecutionException e) { refused.increment(); }
+                Thread.sleep(5); }
+            int left = pool.getQueue().size(); pool.shutdown(); pool.awaitTermination(1, TimeUnit.MINUTES); Collections.sort(waits);
+            System.out.printf("%-14s %3d refused at once, %3d still queued after 3 s, longest wait %,5d ms%n", places == 20 ? "20 places:" : "endless queue:", refused.sum(), left, waits.get(waits.size() - 1)); }
+
+        ExecutorService two = Executors.newFixedThreadPool(2);                        <span class="c">// tasks that wait for tasks of the same pool</span>
+        List&lt;Future&lt;String&gt;&gt; outer = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 2; i++) outer.add(two.submit(() -&gt; { Thread.sleep(50); return two.submit(() -&gt; "done").get(); }));
+        try { System.out.println(outer.get(0).get(1, TimeUnit.SECONDS)); } catch (TimeoutException e) { System.out.println("task waits for a subtask in the same pool of 2: stuck (time limit after 1 s)"); }
+        two.shutdown(); System.out.println("shutdown() finished in time: " + two.awaitTermination(300, TimeUnit.MILLISECONDS) + "; shutdownNow() interrupts, finished: " + (two.shutdownNow() != null &amp;&amp; two.awaitTermination(1, TimeUnit.SECONDS)));
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 2 cores.   threads   computing/s   waiting 20 ms/s</span>
+<span class="c">//                   1          198              50</span>
+<span class="c">//                   2          398              99</span>
+<span class="c">//                   4          397             191</span>
+<span class="c">//                  16          391             787</span>
+<span class="c">//                  64          391            3039</span>
+<span class="c">//                 200          364            9114</span>
+<span class="c">// endless queue:   0 refused at once, 294 still queued after 3 s, longest wait 2,950 ms</span>
+<span class="c">// 20 places:     272 refused at once,  20 still queued after 3 s, longest wait   201 ms</span>
+<span class="c">// task waits for a subtask in the same pool of 2: stuck (time limit after 1 s)</span>
+<span class="c">// shutdown() finished in time: false; shutdownNow() interrupts, finished: true</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="full">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The queue: a limit, and what happens when it’s full</h2>
+  <p class="lede">A doctor who accepts everybody is not kind. The last one sits there until midnight and then still doesn’t get his turn.</p>
+  <div class="scene" data-scene="full"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Every queue gets a <b>limit</b>: tolerable wait × throughput.</li><li>Endless: 294 waiting, 2.9 s. 20 places: at most 0.2 s, with the same throughput.</li><li>A quick “no” is better than a late “yes”.</li><li>Metrics: queue length and <b>time in the queue</b>.</li><li>Deadline into the job, drop what’s too old.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="stuck">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>When the pool gets stuck: starvation and isolation</h2>
+  <p class="lede">All waiters stand in the kitchen and wait for food. And nobody is left to bring the order to the kitchen.</p>
+  <div class="scene" data-scene="stuck"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One slow partner can occupy the whole pool.</li><li><b>Separate</b> pools or semaphores per kind of work.</li><li>Time limits for everything that waits.</li><li>Never wait for a job in the same pool.</li><li>Don’t block in <code>commonPool</code>.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="stop">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Shutting down cleanly</h2>
+  <p class="lede">A shop closes: lock the door, serve whoever is still inside, and after ten minutes switch off the light.</p>
+  <div class="scene" data-scene="stop"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Order: inflow → pools → connections.</li><li><code>shutdown()</code> → <code>awaitTermination(limit)</code> → <code>shutdownNow()</code>.</li><li>Limit shorter than that of Kubernetes (30 s).</li><li>Don’t swallow interrupts.</li><li>Correct even with a hard end: confirm later, idempotent.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “how large should the thread pool of this service be?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Kind of work</b><span>5 ms computing, 45 ms waiting.</span></div><div><b>2. Size</b><span>8 cores × (1 + 45/5) = 80.</span></div><div><b>3. Limit</b><span>Queue: 200 ms × throughput, then 503.</span></div><div><b>4. Isolation</b><span>Own pool or semaphore per partner.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>That depends on whether the jobs compute or wait. For computing I take as many threads as cores; in my test 200 threads on 2 cores were 9% slower than 2. For waiting I use cores times one plus waiting time over computing time. With 5 ms of computing and 45 ms of waiting on 8 cores that’s 80 threads, and I compare it with Little’s law: rate times duration. The upper limit is the next bottleneck, usually database connections. The queue gets a limit, calculated from the waiting time I can accept, and when it’s full I answer 503 at once. An endless queue hides overload until memory is full. Each slow partner gets its own pool or a semaphore, so that a hanging mail server doesn’t block orders. And at shutdown: stop the inflow, let running jobs finish with a limit, then interrupt.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why are 200 threads for computing slower than 2 on 2 cores?</li><li>In which order does ThreadPoolExecutor use core, queue and maximum?</li><li>What is wrong with newFixedThreadPool in a server?</li><li>How can a thread pool deadlock without a lock?</li><li>What happens to running jobs when Kubernetes replaces a pod?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Little’s law first</th><td>Busy threads = requests per second × duration. If the partner’s answer time doubles, you need twice as many threads for the same load. That’s why pools are suddenly full though nobody changed anything.</td></tr><tr><th>Measure the pool</th><td>Busy threads, queue length, time in the queue, refusals, for each pool. Alarm on time in the queue, not on CPU. Give pools and threads names, or no thread dump helps.</td></tr><tr><th>Chain of limits</th><td>HTTP threads 200 → DB connections 20 → database 100 for 5 servers. The waiting happens at the narrowest point. Make every wait there limited: connectionTimeout 1 s and not 30 s.</td></tr><tr><th>Virtual threads</th><td>For waiting jobs in Java 21+ no pool is needed: one virtual thread per task. The limits move from the pool size to semaphores per target. For computing nothing changes.</td></tr><tr><th>The common pool</th><td>parallelStream and CompletableFuture.supplyAsync without an executor share one pool for the whole JVM with cores − 1 threads. One blocking call there slows down everything. In code review: always pass the executor.</td></tr><tr><th>Context gets lost</th><td>Trace IDs, user and transaction hang on ThreadLocal and don’t come along into the pool. Wrap the tasks (context propagation), and clean up afterwards, or the next job sees foreign data: a security problem.</td></tr><tr><th>Exceptions disappear</th><td>With submit() an exception is in the Future, and if nobody calls get(), nobody sees it. With scheduleAtFixedRate an exception silently ends all further runs. So catch and log inside the job.</td></tr><tr><th>Adapt instead of fixed</th><td>Fixed numbers become outdated. Adaptive limits (Netflix concurrency-limits, TCP-like) measure the answer time and lower the limit as soon as it rises. Worth it for central services, not for each pool.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many threads does your pool need?</h2>
+  <p class="lede">Formula from the cores, and a check with Little’s law.</p>
+  <div class="calc">
+   <div>
+    <label for="tC">Cores (container limit)<input id="tC" type="number" inputmode="decimal" min="1" step="any" value="8"></label>
+    <label for="tP">Computing per job (ms)<input id="tP" type="number" inputmode="decimal" min="0.01" step="any" value="5"></label>
+    <label for="tW">Waiting per job (ms)<input id="tW" type="number" inputmode="decimal" min="0" step="any" value="45"></label>
+    <label for="tR">Jobs per second<input id="tR" type="number" inputmode="decimal" min="0" step="any" value="400"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="8,5,45,400">API with DB</button><button class="chip" type="button" data-p="8,200,0,30">Pictures</button><button class="chip" type="button" data-p="2,1,199,300">Calls partner</button><button class="chip" type="button" data-p="2,1,1999,300">Slow partner</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>398 → 364</b><span>Computing: 2 vs 200 threads</span></div><div><b>99 → 9,114</b><span>Waiting: 2 vs 200 threads</span></div><div><b>cores × (1 + W/C)</b><span>Pool size</span></div><div><b>rate × duration</b><span>Little’s law</span></div><div><b>core → queue → max</b><span>Order in Java</span></div><div><b>2,950 ms</b><span>Wait in an endless queue</span></div><div><b>201 ms</b><span>Wait with 20 places</span></div><div><b>Wait × throughput</b><span>Length of the queue</span></div><div><b>CallerRuns</b><span>Slows down the sender</span></div><div><b>Bulkhead</b><span>Own pool per partner</span></div><div><b>.get() in the pool</b><span>Can deadlock</span></div><div><b>30 s</b><span>Kubernetes grace period</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 54 in System Design, Volume 2. Next: topic 55, async I/O and event loops: ten thousand connections with a single thread.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A queue feeding worker threads","objects":[{"id":"q","type":"queue","x":20,"y":79.2,"dx":22,"dy":0,"t":"amber"},{"id":"a","type":"server","x":220,"y":39.2,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""},{"id":"b","type":"server","x":220,"y":83.2,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""},{"id":"c","type":"server","x":220,"y":127.2,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""}],"steps":[{"o":{"q":{"n":6}},"f":[{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1},{"p":["q","c"],"t":"teal","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A growing queue in front of two threads","objects":[{"id":"q","type":"queue","x":14,"y":78.2,"dx":20,"dy":0,"t":"red"},{"id":"a","type":"server","x":256,"y":58.2,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""},{"id":"b","type":"server","x":256,"y":108.2,"w":0.9,"d":0.9,"h":1,"t":"lime","name":""}],"steps":[{"o":{"q":{"n":11}},"f":[{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1}]}]},"how":{"vb":[420,195],"label":"A thread pool executor accepting tasks","mean":{"lime":"Core thread","amber":"Extra thread","blue":"Waiting job","red":"Refused","ink":"New job","teal":"Gets a job"},"objects":[{"id":"i","type":"tag","x":36,"y":103.2,"name":""},{"id":"q","type":"queue","x":104,"y":103.2,"dx":22,"dy":0,"t":"blue"},{"id":"a","type":"server","x":330,"y":61.2,"w":1,"d":1,"h":1.1,"t":"lime","name":"core 1"},{"id":"b","type":"server","x":330,"y":115.2,"w":1,"d":1,"h":1.1,"t":"lime","name":"core 2","pb":1},{"id":"c","type":"server","x":392,"y":61.2,"w":1,"d":1,"h":1.1,"t":"amber","name":"+1","off":1},{"id":"d","type":"server","x":392,"y":115.2,"w":1,"d":1,"h":1.1,"t":"amber","name":"+2","off":1,"pb":1},{"id":"m","type":"tag","x":165,"y":63.2,"name":""},{"id":"n","type":"tag","x":190,"y":173.2,"name":""}],"steps":[{"title":"1. Core threads first","m":[["Core","2 threads"],["Queue","empty"],["Extra threads","0"],["New job","starts at once"]],"o":{"i":{"p":"=jobs"},"q":{"n":0},"n":{"p":"=directly to a thread"}},"f":[{"p":["i","a"],"t":"teal","r":1},{"p":["i","b"],"t":"teal","r":1}],"what":"A pool keeps threads ready, so none has to be created for each job (60 µs, topic 50). As long as fewer than <code>corePoolSize<\/code> are running, a new job gets its own thread.","say":"A pool reuses threads, so jobs don’t pay for creation, and it limits how many run at once.","ask":["Why not simply one thread per job?","Creation costs, memory (stack), and above all: no upper limit. With 10,000 requests you would have 10,000 threads."]},{"title":"2. Then the queue","m":[["Both","busy"],["Queue","7 of 7 places"],["Extra threads","still 0"],["New job","waits"]],"o":{"i":{"p":"=jobs"},"q":{"n":7},"m":{"p":"=7 places"},"n":{"p":"=only then the queue"}},"f":[{"p":["i","q"],"t":"ink","r":2},{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1}],"what":"If all core threads are busy, the job goes into the <b>queue<\/b>. Surprising for many: the pool does <b>not<\/b> grow yet, even though maximumPoolSize would allow it.","say":"Java fills the queue before it grows beyond the core size.","ask":["What does that mean with an endless queue?","The queue is never full, so maximumPoolSize never counts. A pool “from 2 to 50” then always has 2 threads. A classic mistake."]},{"title":"3. Extra threads only if it’s full","m":[["Queue","full"],["Threads","up to max (4)"],["After 60 s idle","gone again"],["New job","gets an extra one"]],"o":{"i":{"p":"=jobs"},"q":{"n":7},"c":{"off":0},"d":{"off":0},"m":{"p":"=full","pt":"red"},"n":{"p":"=now up to maximum"}},"f":[{"p":["i","q"],"t":"ink","r":3},{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1},{"p":["q","c"],"t":"teal","r":1},{"p":["q","d"],"t":"teal","r":1}],"what":"Only when the queue is <b>full<\/b> do extra threads start, up to <code>maximumPoolSize<\/code>. If they have nothing to do for a while (<code>keepAlive<\/code>), they disappear.","say":"Growth to max happens only when the queue rejects.","ask":["Is it the same everywhere?","No. Tomcat turns it around: first threads up to the maximum, then queue. That suits web servers better, because requests mostly wait."]},{"title":"4. Then somebody has to say no","m":[["Queue and threads","full"],["AbortPolicy","exception (default)"],["CallerRuns","sender does it"],["Discard","!silently away"]],"o":{"i":{"p":"=jobs","pt":"red"},"q":{"n":7},"c":{"off":0},"d":{"off":0},"m":{"p":"=full","pt":"red"},"n":{"p":"=RejectedExecution","pt":"red"}},"f":[{"p":["i","n"],"t":"red","r":3},{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1},{"p":["q","c"],"t":"teal","r":1},{"p":["q","d"],"t":"teal","r":1}],"what":"Everything is full: the <b>rejection policy<\/b> decides. An exception (then you answer 503), or <code>CallerRunsPolicy<\/code>: whoever submits does the job himself and is slowed down by it. That’s natural backpressure.","say":"When saturated, I either fail fast or let the caller run the job, which slows the producer.","ask":["When is CallerRuns dangerous?","If the caller is a thread that must not block, such as an event loop or the thread that accepts connections. Then the whole server stands still."]}]},"size":{"vb":[420,174],"label":"Bar chart of throughput for different pool sizes","mean":{"lime":"Computing","blue":"Waiting (I/O)","amber":"Best choice","red":"Too many"},"objects":[{"id":"c","type":"card","x":14,"y":11,"w":190,"name":"computing: jobs/s","rows":["  1 thread    198","  2 threads   398","  4 threads   397"," 64 threads   391","200 threads   364"],"t":"lime"},{"id":"w","type":"card","x":216,"y":11,"w":190,"name":"waiting 20 ms: jobs/s","rows":["  1 thread     50","  2 threads    99"," 16 threads   787"," 64 threads  3,039","200 threads  9,114"],"t":"blue"},{"id":"t","type":"tag","x":210,"y":153,"name":""}],"steps":[{"title":"Computing: number of cores","m":[["Cores","2"],["2 threads","398 per second"],["64 threads","!391"],["200 threads","!364"]],"o":{"c":{"hl":{"1":"amber","4":"red"}},"w":{"g":1},"t":{"p":"=threads = cores (+1)"}},"f":[],"what":"If jobs really <b>compute<\/b>, more threads than cores bring nothing. They take turns at the same 2 cores, and switching costs a bit extra: with 200 threads <b>9% less<\/b>.","say":"For CPU-bound work: threads ≈ cores.","ask":["Why do some say cores + 1?","In case one thread stops for a moment, for example because of a page fault. Then the extra one uses the core."]},{"title":"Waiting: many more","m":[["2 threads","!99 per second"],["200 threads","9,114 per second"],["CPU","nearly idle"],["Each thread","50 per second"]],"o":{"c":{"g":1},"w":{"g":0,"hl":{"1":"red","4":"amber"}},"t":{"p":"=threads × 50 per second"}},"f":[],"what":"If jobs <b>wait<\/b> (database, network), a thread uses no core in the meantime. Each manages 1000 ÷ 20 = 50 a second, no matter how many there are. 200 threads: 92 times as much as 2.","say":"For I/O-bound work, throughput is threads ÷ duration, until something else is the bottleneck.","ask":["So as many as possible?","Until the database can’t keep up any more. 200 threads with 10 connections only wait at a different place (topic 71)."]},{"title":"The formula","m":[["Threads =","cores × (1 + W/C)"],["Waiting W","45 ms"],["Computing C","5 ms"],["8 cores","80 threads"]],"o":{"c":{"g":1},"w":{"nm":"your service","t":"amber","hl":{"1":null,"4":"amber"},"rows":["cores        8","waiting     45 ms","computing    5 ms","1 + W/C     10","threads     80"]},"t":{"p":"=8 × (1 + 45/5) = 80"}},"f":[],"what":"<b>Cores × (1 + waiting time ÷ computing time).<\/b> With 5 ms of computing and 45 ms of waiting, one core can look after 10 jobs at the same time. With 8 cores: 80 threads.","say":"Threads = cores × (1 + wait/compute): Goetz’s formula from Java Concurrency in Practice.","ask":["And if you know the load instead?","Little’s law: threads = requests per second × duration. 400 per second × 50 ms = 20 occupied on average. Plus reserve for peaks."]},{"title":"In the container","m":[["Machine","64 cores"],["Container limit","2 CPU"],["Pool made for 64","!throttled"],["Check","JVM sees 2 cores?"]],"o":{"c":{"g":0,"nm":"pool for 64 cores","t":"red","rows":["64 threads compute","on 2 CPUs","quota used up in","3 ms, then 97 ms","pause"],"hl":{"1":null,"4":null}},"w":{"g":0,"hl":{"4":null},"nm":"pool for 2 cores","t":"lime","rows":["2 threads","run evenly","no pause","",""]},"t":{"p":"=count the container’s cores","pt":"red"}},"f":[],"what":"In a container the <b>quota<\/b> counts and not the machine. 64 threads use up the 200 ms of CPU for a 100 ms period in 3 ms and then stand still. The JVM recognizes the limit, but Go before 1.25, Node libraries and native ones often don’t.","say":"In containers I size pools by the CPU limit, or the scheduler throttles me.","ask":["How do you check your choice?","With a load test and three numbers: threads busy, queue length, waiting time in the queue. The formula is only the start value."]}]},"full":{"vb":[420,168],"label":"Endless queue compared with a bounded queue under overload","mean":{"red":"Waits too long","amber":"Waits briefly","lime":"Worker","ink":"200 per second","teal":"100 per second"},"objects":[{"id":"i","type":"tag","x":30,"y":49,"name":""},{"id":"q","type":"queue","x":70,"y":55,"dx":17,"dy":0,"t":"red"},{"id":"a","type":"server","x":330,"y":61,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"2 threads"},{"id":"j","type":"tag","x":30,"y":133,"name":""},{"id":"r","type":"queue","x":70,"y":139,"dx":17,"dy":0,"t":"amber"},{"id":"b","type":"server","x":330,"y":145,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"2 threads"},{"id":"m","type":"tag","x":180,"y":21,"name":""},{"id":"n","type":"tag","x":180,"y":105,"name":""}],"steps":[{"title":"Twice as much as possible","m":[["Arrives","200 per second"],["Possible","100 per second"],["Too many","!100 per second"],["After 3 s","300 too many"]],"o":{"i":{"p":"=200/s"},"j":{"p":"=200/s"},"q":{"n":6},"r":{"n":3},"m":{"p":"=endless"},"n":{"p":"=20 places"}},"f":[{"p":["i","q"],"t":"ink","r":4},{"p":["q","a"],"t":"teal","r":2},{"p":["j","r"],"t":"ink","r":4},{"p":["r","b"],"t":"teal","r":2}],"what":"Both pools have 2 threads and can do 100 jobs a second. 200 come in. Above: endless queue. Below: 20 places.","say":"With arrivals above capacity, a queue only postpones the decision.","ask":["Isn’t a queue there exactly for that?","For short peaks, yes. Not for lasting overload: then it grows for ever, however long it is."]},{"title":"Endless: nobody notices","m":[["Refused","0"],["In the queue","!294"],["Longest wait","!2,950 ms"],["Error messages","none"]],"o":{"i":{"p":"=200/s"},"j":{"p":"=200/s"},"q":{"n":14},"r":{"n":3},"m":{"p":"=294 are waiting","pt":"red"},"n":{"p":"=20 places"}},"f":[{"p":["i","q"],"t":"ink","r":4},{"p":["q","a"],"t":"teal","r":2}],"what":"After 3 seconds <b>294<\/b> jobs are waiting, the last one for nearly 3 seconds. After a minute it would be 6,000 and 60 seconds. Users gave up long ago, but the server is still computing for them.","say":"An unbounded queue turns overload into latency and, finally, into out-of-memory.","ask":["How would you notice?","Queue length and waiting time in the queue as metrics. CPU and error rate look perfectly normal."]},{"title":"With a limit: a quick no","m":[["Refused","272, at once"],["In the queue","20 at most"],["Longest wait","201 ms"],["The others","get good answers"]],"o":{"i":{"p":"=200/s"},"j":{"p":"=200/s"},"q":{"n":14},"r":{"n":5},"m":{"p":"=294 are waiting","pt":"red"},"n":{"p":"=272 × “no”"}},"f":[{"p":["j","r"],"t":"ink","r":4},{"p":["r","b"],"t":"teal","r":2}],"what":"With 20 places nobody waits longer than <b>0.2 seconds<\/b>. 272 of 600 hear “no” at once and can try elsewhere or later. The same throughput, but the answers are useful.","say":"A bounded queue keeps latency predictable and rejects the rest immediately.","ask":["How long should the queue be?","Tolerable waiting time × throughput. If 200 ms are ok and you manage 100 per second: 20 places."]},{"title":"Throw away what’s too old","m":[["Deadline in the job","valid until 12:00:01"],["When taking it","check"],["Too old","drop, don’t compute"],["Alternative","newest first"]],"o":{"i":{"p":"=200/s"},"j":{"p":"=200/s"},"q":{"n":14},"r":{"n":5},"m":{"p":"=worked for nobody","pt":"red"},"n":{"p":"=check the deadline","pt":"teal"}},"f":[{"p":["j","r"],"t":"ink","r":4},{"p":["r","b"],"t":"teal","r":2}],"what":"Whoever gives up after 1 second doesn’t need an answer after 3. So put the <b>deadline<\/b> into the job and check it before the work starts. Under overload some even take the <b>newest<\/b> job first.","say":"I drop work whose deadline has passed, so capacity goes to requests someone still waits for.","ask":["Why newest first?","In an overload the oldest ones have mostly given up already. With LIFO at least some get a fast answer, with FIFO none at all. Facebook described this as adaptive LIFO."]}]},"stuck":{"vb":[420,215],"label":"A shared pool blocked by one slow dependency","mean":{"lime":"Works","red":"Blocked","gray":"Idle","teal":"Healthy service","ink":"Call","amber":"Waiting job"},"objects":[{"id":"q","type":"queue","x":20,"y":111.1,"dx":18,"dy":0,"t":"amber"},{"id":"t1","type":"server","x":170,"y":53.1,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":""},{"id":"t2","type":"server","x":170,"y":99.1,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":""},{"id":"t3","type":"server","x":170,"y":145.1,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":""},{"id":"t4","type":"server","x":170,"y":191.1,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":""},{"id":"a","type":"server","x":340,"y":73.1,"w":1.4,"d":1.4,"h":1.6,"t":"teal","name":"orders"},{"id":"b","type":"server","x":340,"y":167.1,"w":1.4,"d":1.4,"h":1.6,"t":"teal","name":"mail","pb":1},{"id":"m","type":"tag","x":70,"y":67.1,"name":""},{"id":"n","type":"tag","x":70,"y":167.1,"name":""}],"steps":[{"title":"One pool for everything","m":[["Threads","4"],["Work for","orders and mail"],["Both","quick"],["Works","fine"]],"o":{"q":{"n":2},"m":{"p":"=one shared pool"}},"f":[{"p":["q","t2","a"],"t":"ink","r":2},{"p":["q","t3","b"],"t":"ink","r":1},{"p":["q","t1","a"],"t":"ink","r":2}],"what":"One pool serves all kinds of jobs. As long as everything is quick, that’s efficient.","say":"A shared pool is efficient, but it couples unrelated work.","ask":["Which shared pools exist without you noticing?","ForkJoinPool.commonPool in Java: parallel streams and CompletableFuture without an executor all share it. In Node the 4 libuv threads for files and DNS."]},{"title":"Mail hangs, and everything stands still","m":[["Mail server","!30 s per answer"],["Threads at mail","!4 of 4"],["Orders","!stand still"],["CPU","0%"]],"o":{"q":{"n":7},"b":{"t":"red"},"t1":{"t":"red"},"t2":{"t":"red"},"t3":{"t":"red"},"t4":{"t":"red"},"m":{"p":"=orders wait","pt":"red"},"n":{"p":"=all at mail","pt":"red"}},"f":[{"p":["t1","b"],"t":"red","r":1},{"p":["t2","b"],"t":"red","r":1},{"p":["t3","b"],"t":"red","r":1},{"p":["t4","b"],"t":"red","r":1}],"what":"The mail server hangs. One thread after the other gets stuck there, until <b>none<\/b> is left for orders. The unimportant thing has brought down the important one.","say":"One slow dependency exhausts the shared pool: thread pool starvation.","ask":["What would have helped at once?","A time limit of 1 second for the mail call instead of 30. Then each thread would be free again quickly."]},{"title":"Separate pools: bulkheads","m":[["Orders","3 threads"],["Mail","1 thread"],["Mail hangs","only mail waits"],["Orders","go on"]],"o":{"q":{"n":2},"b":{"t":"red"},"t1":{"t":"lime"},"t2":{"t":"lime"},"t3":{"t":"lime"},"t4":{"t":"red"},"m":{"p":"=orders: own pool","pt":"teal"},"n":{"p":"=mail: 1 thread","pt":"gray"}},"f":[{"p":["q","t1","a"],"t":"ink","r":2},{"p":["q","t2","a"],"t":"ink","r":2},{"p":["t4","b"],"t":"red","r":1}],"what":"Each kind of work gets <b>its own<\/b> pool, or at least a semaphore with a limit. If mail hangs, one thread is blocked. In a ship that’s called a <b>bulkhead<\/b>.","say":"Bulkheads: one pool or semaphore per dependency, so failures stay local.","ask":["What is the price?","Some threads are idle while others have work. And more numbers to configure. So separate by importance and by dependency, not by every method."]},{"title":"Waiting inside the pool: standstill","m":[["Task","waits for a subtask"],["Subtask","in the same queue"],["Pool of 2, 2 tasks","!stuck for ever"],["Better","thenCompose, 2 pools"]],"o":{"q":{"n":4,"t":"red"},"a":{"g":1},"b":{"g":1},"t1":{"t":"red"},"t2":{"t":"red"},"t3":{"t":"red"},"t4":{"t":"red"},"m":{"p":"=subtasks in here","pt":"red"},"n":{"p":"=nobody is free","pt":"red"}},"f":[],"what":"A task calls <code>pool.submit(…).get()<\/code> on its <b>own<\/b> pool. If all threads do that, all wait for jobs that nobody can start. In the test with 2 threads it was stuck immediately.","say":"Never block in a pool on work queued in the same pool.","ask":["Why do tests not find that?","With one request there’s always a thread free. Only with as many simultaneous requests as threads does it happen: in production."]}]},"stop":{"vb":[420,153],"label":"The phases of a graceful shutdown","mean":{"lime":"Works","amber":"Is still being finished","red":"Interrupted","gray":"Finished","ink":"New job"},"objects":[{"id":"i","type":"tag","x":36,"y":67.1,"name":""},{"id":"q","type":"queue","x":104,"y":67.1,"dx":20,"dy":0,"t":"amber"},{"id":"a","type":"server","x":290,"y":41.1,"w":1.1,"d":1.1,"h":1.1,"t":"lime","name":""},{"id":"b","type":"server","x":290,"y":101.1,"w":1.1,"d":1.1,"h":1.1,"t":"lime","name":""},{"id":"c","type":"card","x":326,"y":27.1,"w":86,"name":"SIGTERM","rows":["0 s"],"t":"gray"},{"id":"m","type":"tag","x":160,"y":131.1,"name":""}],"steps":[{"title":"1. Accept nothing new","m":[["SIGTERM","arrives"],["Load balancer","sends no more"],["shutdown()","new job → refused"],["In the queue","still there"]],"o":{"i":{"p":"=closed","pt":"red"},"q":{"n":5},"m":{"p":"=pool.shutdown()"}},"f":[{"p":["q","a"],"t":"teal","r":1},{"p":["q","b"],"t":"teal","r":1}],"what":"First stop the <b>inflow<\/b>: the readiness check fails, the load balancer sends nothing more. <code>shutdown()<\/code> refuses new jobs, but everything already accepted is still done.","say":"shutdown() stops intake and lets queued work finish.","ask":["In which order?","From outside to inside: first the inflow (HTTP, queue consumers), then the pools, at the end database connections and logging. The other way round, running jobs lose their connection."]},{"title":"2. Finish, with a limit","m":[["awaitTermination","20 s"],["Queue","gets empty"],["Longer than that","not allowed"],["Kubernetes","kills after 30 s"]],"o":{"i":{"p":"=closed","pt":"red"},"q":{"n":1},"c":{"rows":["8 s"]},"m":{"p":"=awaitTermination(20 s)"}},"f":[{"p":["q","a"],"t":"teal","r":1}],"what":"Wait for the running jobs, but <b>with a limit<\/b> below that of the environment. Kubernetes gives 30 seconds and then kills the process without asking.","say":"I wait with a deadline shorter than the platform’s grace period.","ask":["What if jobs take minutes?","Then they mustn’t depend on this process: job in a durable queue, progress saved, somebody else goes on (topic 21)."]},{"title":"3. Then interrupt","m":[["shutdownNow()","sends an interrupt"],["Returns","the unstarted jobs"],["Thread must","react to it"],["Otherwise","!runs on"]],"o":{"i":{"p":"=closed","pt":"red"},"q":{"n":0},"a":{"t":"red"},"b":{"t":"gray","g":1},"c":{"rows":["20 s"],"t":"red"},"m":{"p":"=shutdownNow()","pt":"red"}},"f":[],"what":"If the time is over, <code>shutdownNow()<\/code> interrupts the threads and returns the jobs that never started: save them or report them. It only works if the code <b>reacts<\/b> to interruption, and a swallowed <code>InterruptedException<\/code> prevents that.","say":"shutdownNow interrupts workers and returns unstarted tasks; code must honor interruption.","ask":["What do you do with a caught InterruptedException?","Clean up and go, or set the flag again with Thread.currentThread().interrupt(), so the caller finds out."]},{"title":"4. No job may get lost","m":[["Killed in the middle","always possible"],["Confirm","only after the work"],["Work twice","must be harmless"],["So","idempotent jobs"]],"o":{"i":{"p":"=closed","pt":"red"},"q":{"n":0},"a":{"t":"gray","g":1},"b":{"g":1},"c":{"rows":["done"],"t":"lime"},"m":{"p":"=plan for the hard end too","pt":"teal"}},"f":[],"what":"A clean end is a courtesy, not a guarantee: a machine can fail at any moment. So confirm messages only <b>after<\/b> the work and make jobs <b>repeatable<\/b> without harm (topic 34).","say":"Graceful shutdown is an optimization; correctness comes from ack-after-work and idempotency.","ask":["How do you test it?","Restart in the middle of a load test and count: requests sent, answers received, jobs done. The number of errors should be 0."]}]}};
+const QA=[{"g":"Basics","q":"Why thread pools?","a":"Threads are created once and reused, and their number is limited. So no creation costs per job, and no 10,000 threads during a peak."},{"g":"Basics","q":"In which order does ThreadPoolExecutor proceed?","a":"Fewer than core: new thread. Then queue. If it’s full: more threads up to maximum. If that’s full too: refuse."},{"g":"Basics","q":"Why does maximumPoolSize often have no effect?","a":"Because the queue is endless and never gets full. The pool then stays at corePoolSize."},{"g":"Size","q":"How many threads for computing jobs?","a":"As many as cores, perhaps one more. More only take turns: 200 threads on 2 cores were 9% slower in the test."},{"g":"Size","q":"And for waiting jobs?","a":"Cores × (1 + waiting time ÷ computing time). Or from the load: jobs per second × duration. Upper limit: what the database or the partner can take."},{"g":"Size","q":"40 ms waiting, 10 ms computing, 4 cores: how many?","a":"4 × (1 + 40/10) = 20 threads. They manage 400 jobs per second, since each core computes 100 per second."},{"g":"Size","q":"What changes in a container?","a":"The CPU limit counts, not the machine’s cores. Too many computing threads use up the quota at once and are then paused (throttling)."},{"g":"Queue","q":"What’s dangerous about an endless queue?","a":"Overload stays invisible: no errors, but ever longer waiting and more memory, until the program dies. In the test 2.9 s after 3 s."},{"g":"Queue","q":"How long should a queue be?","a":"Acceptable waiting time × throughput. 200 ms at 100 per second: 20 places."},{"g":"Queue","q":"What is CallerRunsPolicy?","a":"If the pool is full, the submitting thread does the job itself. It can’t deliver anything new in the meantime: natural braking. Not in an event loop."},{"g":"Stuck","q":"What is thread pool starvation?","a":"All threads are blocked, usually by one slow partner, and other jobs don’t get a turn although the CPU is idle."},{"g":"Stuck","q":"What is a bulkhead?","a":"Separate pools or limits per kind of work, so a problem in one place doesn’t take away the threads from the others."},{"g":"Stuck","q":"How does a pool deadlock without a lock?","a":"Tasks wait for subtasks in the queue of the same pool. If all threads wait, nobody can start the subtasks."},{"g":"End","q":"Difference between shutdown() and shutdownNow()?","a":"shutdown: accept nothing new, finish the rest. shutdownNow: interrupt running jobs and return those not started."},{"g":"End","q":"How does a server end cleanly on SIGTERM?","a":"Stop the inflow, finish running jobs with a limit below the grace period, then interrupt, close connections last."},{"g":"End","q":"Why does an exception disappear in submit()?","a":"It’s stored in the Future. Without get() nobody sees it. So log inside the job, or use execute with an UncaughtExceptionHandler."},{"g":"Leading","q":"P99 rises to 5 s at noon, CPU is at 20%. Where do you look?","a":"At waiting: busy threads and queue length per pool, waiting for DB connections, answer times of the partners. Take a thread dump: where are most of them? Often one partner is slower than usual and Little’s law does the rest. At once: shorter time limits, switch off the unimportant. Then: separate pools, limits for queues, alarm on time in the queue."},{"g":"Leading","q":"Should the team convert all pools to virtual threads?","a":"For services that mostly wait: usually yes, the code stays simple and pool sizes disappear. But check: limits must come from somewhere else (semaphores for DB and partners), Java 24+ or no blocking in synchronized, ThreadLocal caches, native libraries. Computing jobs keep a small pool. One service first, compare under load, then the others."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["tC","tP","tW","tR"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(c,p,w,r,f)=>{const n=Math.ceil(c*(1+w/p)),cap=c*1000/p,busy=r*(p+w)/1000;return [f(n)+' threads','keep '+f(c)+' cores busy (cores × (1 + W/C))','At most '+f(cap)+' jobs per second, then the CPU is the limit.','For '+f(r)+' per second '+f(busy)+' are busy on average (rate × duration).',r>cap?'<b>More threads won’t help: the CPU isn’t enough.</b> You need '+Math.ceil(r*p/1000/.7)+' cores.':busy*1.3>n?'It’s tight: hardly any reserve for peaks.':'Sensible start: '+f(Math.max(c,Math.ceil(busy*1.5)))+' threads (busy + 50%), then a load test.'+(w>p*50?' With so much waiting, think of virtual threads or async.':'')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

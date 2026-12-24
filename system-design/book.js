@@ -1026,6 +1026,7 @@
   "50": "pages/50-creating-and-running-threads.html",
   "51": "pages/51-mutex-semaphore-and-monitors.html",
   "52": "pages/52-deadlocks.html",
-  "53": "pages/53-lock-free-programming.html"
+  "53": "pages/53-lock-free-programming.html",
+  "54": "pages/54-thread-pools-and-executors.html"
  }
 };
