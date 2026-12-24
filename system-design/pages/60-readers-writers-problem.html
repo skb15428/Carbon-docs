@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Readers-writers problem</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-60">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.1 Concurrency and OS internals / Topic 60</p>
+  <h1>Readers-writers problem</h1>
+  <p class="sub">Many want to read, a few want to write. Who goes first? In the test with “readers first”, 8 readers got in 7,473 times in 2 seconds, and the writer exactly once. With “writers first” it’s the other way round. This page shows the three classic solutions with code, what they cost, and how databases avoid the question altogether.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Readers first</h3><p>There’s always one inside. The writer never gets in.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Fair: in the order of arrival</h3><p>Nobody waits for ever, but fewer read at once.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with Java 21 on 2 cores. Each access holds the lock for 2 ms, and everybody comes back at once, so the lock is never quiet. That’s the worst case, on purpose.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rf">1 Readers first</a><a href="#wf">2 Writers first</a><a href="#fair">3 Fair</a><a href="#cont">4 Lock contention</a><a href="#sys">5 In real systems</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>8 readers, 1 writer, 2 s</th><th>Reads</th><th>Writes</th><th>Longest wait: reader</th><th>Longest wait: writer</th></tr></thead><tbody><tr><th>Readers first</th><td><b>7,473</b></td><td>1</td><td>0 ms</td><td><b>1,991 ms</b></td></tr><tr><th>Writers first</th><td>22</td><td>934</td><td><b>2,000 ms</b></td><td>2 ms</td></tr><tr><th>Fair (order of arrival)</th><td>3,591</td><td>449</td><td>6 ms</td><td>6 ms</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Reading together is safe, writing needs to be alone.</li><li>Readers first: the most throughput, but writers can starve.</li><li>Writers first: always up to date, but readers can starve.</li><li>Fair: nobody starves, for about half the reads.</li><li>Often better: readers need no lock at all (copy, versions, MVCC).</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">What you should clarify first</h3>
+  <div class="frame"><div><b>1. Ratio?</b><span>Reads to writes: 1,000 : 1 or 3 : 1?</span></div><div><b>2. Duration?</b><span>ns, µs or ms inside the lock?</span></div><div><b>3. How old?</b><span>May a reader see the previous value?</span></div><div><b>4. Starving?</b><span>Who may wait, and how long at most?</span></div></div>
+  <p class="trap"><b>Common trap:</b> offering a read-write lock as the solution without talking about <b>starvation</b>. That’s exactly the point of this question. Name all three variants, say who can starve in which, and then ask which one suits the case.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rf">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Readers first: fast, but the writer starves</h2>
+  <p class="lede">A cleaner wants to clean the museum when it’s empty. But a new visitor always comes in before the last one has gone.</p>
+  <div class="scene" data-scene="rf"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Counter for readers, flag for the writer.</li><li>Overlapping readers → counter never 0 → <b>writer starves</b>.</li><li>7,473 reads, 1 write in 2 s.</li><li>Only if there are quiet moments or old values don’t matter.</li></ul></div>
+  <details class="code"><summary>Java: three rules under constant load</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: three rules for readers and writers under constant load: who gets in how often, and who waits how long?</span>
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+public class T60 {
+    interface RW { void lockRead() throws InterruptedException; void unlockRead(); void lockWrite() throws InterruptedException; void unlockWrite(); }
+
+    static class ReadersFirst implements RW {                               <span class="c">// 1st readers-writers problem</span>
+        int readers; boolean writing;
+        public synchronized void lockRead() throws InterruptedException { while (writing) wait(); readers++; }
+        public synchronized void unlockRead() { if (--readers == 0) notifyAll(); }
+        public synchronized void lockWrite() throws InterruptedException { while (writing || readers &gt; 0) wait(); writing = true; }
+        public synchronized void unlockWrite() { writing = false; notifyAll(); }
+    }
+    static class WritersFirst implements RW {                               <span class="c">// 2nd problem: a waiting writer stops new readers</span>
+        int readers, waitingWriters; boolean writing;
+        public synchronized void lockRead() throws InterruptedException { while (writing || waitingWriters &gt; 0) wait(); readers++; }
+        public synchronized void unlockRead() { if (--readers == 0) notifyAll(); }
+        public synchronized void lockWrite() throws InterruptedException { waitingWriters++; try { while (writing || readers &gt; 0) wait(); writing = true; } finally { waitingWriters--; } }
+        public synchronized void unlockWrite() { writing = false; notifyAll(); }
+    }
+    static class Fair implements RW {                                       <span class="c">// 3rd: in order of arrival</span>
+        final ReentrantReadWriteLock l = new ReentrantReadWriteLock(true);
+        public void lockRead() throws InterruptedException { l.readLock().lockInterruptibly(); } public void unlockRead() { l.readLock().unlock(); }
+        public void lockWrite() throws InterruptedException { l.writeLock().lockInterruptibly(); } public void unlockWrite() { l.writeLock().unlock(); }
+    }
+    static void test(String name, RW lock, int readers, int writers) throws Exception {
+        LongAdder[] n = {new LongAdder(), new LongAdder()}; AtomicLongArray longest = new AtomicLongArray(2); long end = System.nanoTime() + 2_000_000_000L; List&lt;Thread&gt; all = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; readers + writers; i++) { boolean w = i &gt;= readers; int k = w ? 1 : 0;
+            Thread t = new Thread(() -&gt; { long since = System.nanoTime(); try { while (System.nanoTime() &lt; end) { since = System.nanoTime(); if (w) lock.lockWrite(); else lock.lockRead();
+                    longest.accumulateAndGet(k, System.nanoTime() - since, Math::max); n[k].increment(); try { Thread.sleep(2); } finally { if (w) lock.unlockWrite(); else lock.unlockRead(); } } }
+                catch (InterruptedException e) { longest.accumulateAndGet(k, System.nanoTime() - since, Math::max); } }); all.add(t); t.start(); }
+        Thread.sleep(2000); for (Thread t : all) t.interrupt(); for (Thread t : all) t.join();
+        System.out.printf("%-14s %5d reads %5d writes   longest wait: reader %5d ms, writer %5d ms%n", name, n[0].sum(), n[1].sum(), longest.get(0) / 1_000_000, longest.get(1) / 1_000_000);
+    }
+    public static void main(String[] a) throws Exception {
+        System.out.println("8 readers and 1 writer, each holds the lock for 2 ms, no breaks, 2 s:");
+        test("readers first", new ReadersFirst(), 8, 1); test("writers first", new WritersFirst(), 8, 1); test("fair", new Fair(), 8, 1);
+        System.out.println("8 readers and 3 writers:");
+        test("readers first", new ReadersFirst(), 8, 3); test("writers first", new WritersFirst(), 8, 3); test("fair", new Fair(), 8, 3);
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 8 readers and 1 writer, each holds the lock for 2 ms, no breaks, 2 s:</span>
+<span class="c">// readers first   7473 reads     1 writes   longest wait: reader     0 ms, writer  1991 ms</span>
+<span class="c">// writers first     22 reads   934 writes   longest wait: reader  2000 ms, writer     2 ms</span>
+<span class="c">// fair            3591 reads   449 writes   longest wait: reader     6 ms, writer     6 ms</span>
+<span class="c">// 8 readers and 3 writers:</span>
+<span class="c">// readers first   7584 reads     2 writes   longest wait: reader     0 ms, writer  2000 ms</span>
+<span class="c">// writers first     11 reads   936 writes   longest wait: reader  1999 ms, writer  2000 ms</span>
+<span class="c">// fair            1828 reads   682 writes   longest wait: reader     9 ms, writer     9 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wf">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Writers first: up to date, but now the readers starve</h2>
+  <p class="lede">As soon as the cleaner is standing at the door, nobody else is let in. If there are three cleaners taking turns, the museum stays closed.</p>
+  <div class="scene" data-scene="wf"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One more condition for readers: <code>waitingWriters > 0</code>.</li><li>Writer waits 2 instead of 1,991 ms.</li><li>With many writers the <b>readers</b> starve: 22 reads.</li><li>Good for rare but urgent writing.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="fair">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Fair: in the order of arrival</h2>
+  <p class="lede">A ticket machine at the entrance. Visitors with neighbouring numbers go in together, and when the cleaner’s number comes, it’s his turn.</p>
+  <div class="scene" data-scene="fair"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One queue; neighbouring readers go in <b>together</b>.</li><li>Longest wait 6 ms for all, half the reads.</li><li><code>new ReentrantReadWriteLock(true)</code></li><li>Go: <code>sync.RWMutex</code> blocks new readers as soon as a writer is waiting, and then lets the waiting readers in.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cont">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Lock contention: hold it shorter, split it, or do without</h2>
+  <p class="lede">One toilet for 16 people. You can hurry up, build three more, or let everyone go home.</p>
+  <div class="scene" data-scene="cont"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>16 threads, 1 ms of work each</th><th>Per second</th><th>Waiting for the lock</th></tr></thead><tbody><tr><th>1 lock, all inside</th><td>899</td><td>16.68 ms</td></tr><tr><th>1 lock, only 0.2 ms inside</th><td>3,134</td><td>3.91 ms</td></tr><tr><th>4 locks</th><td>3,251</td><td>3.82 ms</td></tr><tr><th>64 locks</th><td><b>12,634</b></td><td>0.15 ms</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Throughput ≤ 1 ÷ time in the lock.</li><li>Shorter: 0.2 instead of 1 ms → 3.5×.</li><li>Split (64 locks) → 14×.</li><li>Best: readers without a lock (copy, versions).</li><li>Measure waiting time, not the number of locks.</li></ul></div>
+  <details class="code"><summary>Java: hold it shorter, or split it</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: how waiting for a lock grows, and what helps: hold it shorter, or split it into several locks.</span>
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+public class T60b {
+    static void test(String name, int stripes, int insideMicros, int outsideMicros) throws Exception {
+        ReentrantLock[] locks = new ReentrantLock[stripes]; for (int i = 0; i &lt; stripes; i++) locks[i] = new ReentrantLock();
+        LongAdder n = new LongAdder(), waited = new LongAdder(); Thread[] ts = new Thread[16]; long end = System.nanoTime() + 1_500_000_000L;
+        for (int i = 0; i &lt; ts.length; i++) (ts[i] = new Thread(() -&gt; { while (System.nanoTime() &lt; end) {
+                ReentrantLock l = locks[ThreadLocalRandom.current().nextInt(1 &lt;&lt; 20) &amp; (stripes - 1)];                      <span class="c">// the key decides which lock</span>
+                LockSupport.parkNanos(outsideMicros * 1000L); long t = System.nanoTime(); l.lock(); waited.add(System.nanoTime() - t);
+                try { LockSupport.parkNanos(insideMicros * 1000L); } finally { l.unlock(); } n.increment(); } })).start();
+        for (Thread t : ts) t.join(); System.out.printf("%-34s %,7.0f per second, %5.2f ms of waiting for the lock%n", name, n.sum() / 1.5, waited.sum() / 1e6 / n.sum());
+    }
+    public static void main(String[] a) throws Exception {                    <span class="c">// 16 threads, each needs 1 ms per job in total</span>
+        test("1 lock, 1.0 ms inside", 1, 1000, 0); test("1 lock, 0.2 ms inside, 0.8 outside", 1, 200, 800);
+        test("4 locks, 1.0 ms inside", 4, 1000, 0); test("64 locks, 1.0 ms inside", 64, 1000, 0);
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 1 lock, 1.0 ms inside                  899 per second, 16.68 ms of waiting for the lock</span>
+<span class="c">// 1 lock, 0.2 ms inside, 0.8 outside   3,134 per second,  3.91 ms of waiting for the lock</span>
+<span class="c">// 4 locks, 1.0 ms inside               3,251 per second,  3.82 ms of waiting for the lock</span>
+<span class="c">// 64 locks, 1.0 ms inside             12,634 per second,  0.15 ms of waiting for the lock</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sys">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>The same question in databases and services</h2>
+  <p class="lede">A newspaper: while the editors work on tomorrow’s issue, everyone reads today’s in peace.</p>
+  <div class="scene" data-scene="sys"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>MVCC: readers see a version, writers create a new one. Nobody waits.</li><li><code>ALTER TABLE</code> + long query = <b>everybody</b> waits. <code>lock_timeout</code>!</li><li>Replicas, caches, CDN: copies instead of locks.</li><li>Must see the latest value? Then go to the original, with a lock.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “implement a read-write lock. What happens to the writer?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. State</b><span>readers, writing, waitingWriters</span></div><div><b>2. Variant 1</b><span>Readers first: writer starves.</span></div><div><b>3. Variant 2</b><span>Writers first: readers starve.</span></div><div><b>4. Variant 3</b><span>Fair queue: bounded waiting.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Reading together is safe, writing has to be alone. I keep a counter of readers and a flag for the writer, both under one lock with a condition. A reader waits while somebody is writing, a writer waits while anybody is inside. The problem with this simple version: if readers overlap, the counter never reaches zero, and the writer starves. In my test there were 7,473 reads and one write in two seconds. If I also stop new readers as soon as a writer is waiting, writers get in at once, but with many writers the readers starve. A fair version uses one queue: neighbouring readers go in together, a writer alone. This gives about half the reads, but nobody waits longer than a few milliseconds. In practice I’d first ask how long the reading takes and whether slightly old values are fine, because then an immutable copy behind a reference is better: readers need no lock at all. That’s also how databases do it with MVCC.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why can the writer starve with “readers first”?</li><li>What single condition turns it into “writers first”?</li><li>How does a fair version limit the waiting time?</li><li>When is a read-write lock slower than a normal one?</li><li>Why can an ALTER TABLE block all SELECTs in Postgres?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>First question the lock</th><td>Can readers live with a value that’s a few ms old? Then a snapshot: volatile reference to an immutable object. No starvation, no contention, no deadlock. For most configuration and routing data that’s the answer.</td></tr><tr><th>Bounded waiting is the goal</th><td>Not “fair” as such but “nobody waits longer than x”. Write x down. Then a time limit (tryLock) plus an old value from the cache can be better than strict order.</td></tr><tr><th>Measured, not assumed</th><td>The read-write lock only pays off with long reads and many cores (topic 57: 7 times slower with short ones). Always compare with the simple lock under the real load.</td></tr><tr><th>Migrations</th><td>lock_timeout 2 s, several attempts, at quiet times, and look for long transactions first. Tools such as pg_repack or gh-ost copy in the background and need the lock only for a moment.</td></tr><tr><th>Hot key</th><td>Striping doesn’t help if everyone wants the same key: the famous account, the counter of a viral post. Split the value itself (10 partial counters), collect writes in batches, or let one owner work through a queue.</td></tr><tr><th>Distributed read-write locks</th><td>Technically possible with etcd or ZooKeeper, but a crashed reader blocks all writers until his lease ends. Better: versions and compare-and-set, or a single writer per partition.</td></tr><tr><th>Lock convoy</th><td>If the holder is paused, all pile up behind him, and afterwards they move on one after another, each with a context switch. Throughput stays low long after the cause has gone. Short sections and unfair locks help.</td></tr><tr><th>Show it in the metrics</th><td>Waiting time for the lock as a histogram, number waiting, longest holding time. In Postgres log_lock_waits = on and an alarm for transactions over 5 minutes.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What can your lock take?</h2>
+  <p class="lede">The time in the lock limits the throughput. Splitting multiplies it.</p>
+  <div class="calc">
+   <div>
+    <label for="lH">Time in the lock (ms)<input id="lH" type="number" inputmode="decimal" min="0.0001" step="any" value="1"></label>
+    <label for="lR">Accesses per second<input id="lR" type="number" inputmode="decimal" min="1" step="any" value="800"></label>
+    <label for="lS">Number of locks (stripes)<input id="lS" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="lW">Share of writes (%)<input id="lW" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1,800,1,10">Tight</button><button class="chip" type="button" data-p="0.2,800,1,10">Shorter</button><button class="chip" type="button" data-p="1,8000,16,10">Split</button><button class="chip" type="button" data-p="2,2000,1,1">Mostly reading</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>7,473 : 1</b><span>Reads to writes, readers first</span></div><div><b>22 : 934</b><span>Writers first</span></div><div><b>3,591 : 449</b><span>Fair</span></div><div><b>6 ms</b><span>Longest wait, fair</span></div><div><b>waitingWriters > 0</b><span>Makes writers first</span></div><div><b>R R R | W | R R</b><span>Groups in a fair queue</span></div><div><b>1 ÷ holding time</b><span>Upper limit of a lock</span></div><div><b>899 → 3,134</b><span>Hold it shorter</span></div><div><b>899 → 12,634</b><span>64 locks instead of 1</span></div><div><b>Copy + swap</b><span>Readers without a lock</span></div><div><b>MVCC</b><span>Versions instead of waiting</span></div><div><b>lock_timeout</b><span>For every migration</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 60 in System Design, Volume 2. Next: topic 61, green threads and goroutines: a million threads on a laptop.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Overlapping readers keep the writer out","objects":[{"id":"r1","type":"server","x":130,"y":60.9,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r2","type":"server","x":164,"y":78.9,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r3","type":"server","x":198,"y":96.9,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"w","type":"server","x":50,"y":100.9,"w":1,"d":1,"h":1.1,"t":"red","name":"writer"}],"steps":[{"o":{},"f":[{"p":["w","r1"],"t":"red","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A queue mixing readers and writers","objects":[{"id":"q1","type":"box","x":40,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"q2","type":"box","x":70,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"q3","type":"box","x":100,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"amber","name":""},{"id":"q4","type":"box","x":130,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"q5","type":"box","x":160,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"amber","name":""},{"id":"q6","type":"box","x":190,"y":89.2,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"d","type":"box","x":255,"y":93.2,"w":1.1,"d":1.1,"h":0.9,"t":"pink","name":"data"}],"steps":[{"o":{},"f":[{"p":["q6","d"],"t":"teal","r":2}]}]},"rf":{"vb":[420,207],"label":"Readers entering continuously while a writer waits","mean":{"blue":"Reader inside","gray":"Reader coming next","red":"Writer waiting","pink":"Data","teal":"Reads","ink":"Wants to write"},"objects":[{"id":"r1","type":"server","x":66,"y":33.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r2","type":"server","x":66,"y":77.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r3","type":"server","x":66,"y":121.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r4","type":"server","x":66,"y":165.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"d","type":"box","x":205,"y":105.4,"w":1.6,"d":1.6,"h":1,"t":"pink","name":"data"},{"id":"w","type":"server","x":330,"y":161.4,"w":1.1,"d":1.1,"h":1.1,"t":"red","name":"writer","pb":1},{"id":"c","type":"card","x":290,"y":19.4,"w":120,"name":"counter","rows":["readers = 4","writing = no"],"t":"gray"},{"id":"t","type":"tag","x":205,"y":163.4,"name":""}],"steps":[{"title":"The idea","m":[["First reader","locks writers out"],["More readers","just come in"],["Last reader","lets writers in"],["State","1 counter, 1 flag"]],"o":{},"f":[{"p":["r1","d"],"t":"teal","r":2},{"p":["r2","d"],"t":"teal","r":2},{"p":["r3","d"],"t":"teal","r":2},{"p":["r4","d"],"t":"teal","r":2},{"p":["w","d"],"t":"ink","r":1}],"what":"A counter for the readers inside. As long as it’s above 0, no writer gets in. New readers <b>always<\/b> get in, unless somebody is writing.","say":"Readers share via a counter; the writer waits until it drops to zero.","ask":["How would you do it with semaphores?","A mutex for the counter and a semaphore “room empty”: the first reader takes it, the last one gives it back. The writer takes it alone. That’s the textbook solution of Courtois, 1971."]},{"title":"There’s always somebody inside","m":[["Reader 1 leaves","reader 5 is inside"],["Counter","3, 4, 3, 4 …"],["Zero","!never"],["Writer","!waits"]],"o":{"r1":{"t":"gray"},"c":{"rows":["readers = 3","never 0"],"hl":{"1":"red"},"t":"red"},"t":{"p":"=never empty","pt":"red"}},"f":[{"p":["r2","d"],"t":"teal","r":3},{"p":["r3","d"],"t":"teal","r":3},{"p":["r4","d"],"t":"teal","r":3},{"p":["w","d"],"t":"red","r":1}],"what":"If the readers <b>overlap<\/b>, the counter never reaches zero. One goes, the next is already there. The writer stands at the door.","say":"With overlapping readers the count never hits zero, so writers starve.","ask":["From what load does that happen?","As soon as on average more than a few readers are inside at the same time: arrivals per second × duration. With 1,000 a second of 2 ms, two are inside on average, and the lock is rarely quiet."]},{"title":"The result","m":[["Reads","7,473 in 2 s"],["Writes","!1"],["Writer waited","!1,991 ms"],["Readers waited","0 ms"]],"o":{"r1":{"t":"blue"},"c":{"nm":"2 seconds","t":"red","rows":["7,473 reads","    1 write"],"hl":{"1":"red"}},"t":{"p":"=starvation","pt":"red"}},"f":[{"p":["r1","d"],"t":"teal","r":3},{"p":["r2","d"],"t":"teal","r":3},{"p":["r3","d"],"t":"teal","r":3},{"p":["r4","d"],"t":"teal","r":3}],"what":"The maximum for readers: 8 at the same time, nobody waits. But the writer got in <b>once<\/b>, and that only right at the beginning. A price change would never take effect.","say":"Maximum read concurrency, at the price of unbounded writer delay.","ask":["When is that acceptable?","If writing is rare and there are certain to be quiet moments, or if old values do no harm. For a cache for example."]}]},"wf":{"vb":[420,207],"label":"A waiting writer blocking new readers","mean":{"blue":"Reader inside, finishing","red":"Reader stopped at the door","amber":"Writer","pink":"Data","ink":"Writes","teal":"Reads"},"objects":[{"id":"r1","type":"server","x":66,"y":33.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r2","type":"server","x":66,"y":77.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r3","type":"server","x":66,"y":121.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"r4","type":"server","x":66,"y":165.4,"w":0.8,"d":0.8,"h":0.8,"t":"blue","name":""},{"id":"d","type":"box","x":205,"y":105.4,"w":1.6,"d":1.6,"h":1,"t":"pink","name":"data"},{"id":"w","type":"server","x":330,"y":161.4,"w":1.1,"d":1.1,"h":1.1,"t":"amber","name":"writer","pb":1},{"id":"c","type":"card","x":280,"y":19.4,"w":130,"name":"lockRead()","rows":["while (writing ||","  waiting > 0)","  wait();"],"t":"gray"},{"id":"t","type":"tag","x":205,"y":163.4,"name":""}],"steps":[{"title":"One more condition","m":[["New","waitingWriters"],["Reader","waits if > 0"],["Those inside","may finish"],["Then","writer’s turn"]],"o":{"r3":{"t":"red"},"r4":{"t":"red"},"c":{"hl":{"1":"amber"}},"t":{"p":"=no new readers"}},"f":[{"p":["r1","d"],"t":"teal","r":2},{"p":["r2","d"],"t":"teal","r":2},{"p":["r3","d"],"t":"red","r":1},{"p":["r4","d"],"t":"red","r":1}],"what":"A single additional condition: if a writer is <b>waiting<\/b>, no new readers get in. Those already inside finish, then the counter is at zero.","say":"Writer preference: new readers also wait while a writer is queued.","ask":["How long does the writer wait at most?","Until the last reader who’s inside has finished. In the test 2 ms."]},{"title":"Writes at once","m":[["Writer waited","2 ms at most"],["Writes","934 in 2 s"],["Values","always current"],["Readers","wait outside"]],"o":{"r1":{"t":"red"},"r2":{"t":"red"},"c":{"nm":"writing","t":"amber","rows":["934 writes","2 ms of waiting",""],"hl":{"1":null}},"t":{"p":"=alone inside"}},"f":[{"p":["w","d"],"t":"ink","r":3}],"what":"The writer now waits 2 instead of 1,991 ms. New prices take effect at once.","say":"Writers get bounded latency, so data stays fresh.","ask":["Where do you want that?","Changes in configuration, blocking lists, prices: rare but urgent."]},{"title":"And now the readers starve","m":[["Writer returns","at once"],["Reads","!22 in 2 s"],["Reader waited","!2,000 ms"],["3 writers","!only 11 reads"]],"o":{"r1":{"t":"red"},"r2":{"t":"red"},"r3":{"t":"red"},"r4":{"t":"red"},"c":{"nm":"2 seconds","t":"red","rows":["934 writes","22 reads",""],"hl":{"1":"red"}},"t":{"p":"=readers starve","pt":"red"}},"f":[{"p":["w","d"],"t":"ink","r":3},{"p":["r2","d"],"t":"red","r":1}],"what":"If the writer comes back again and again, there’s <b>always<\/b> one waiting, and the readers never get in. 22 reads in 2 seconds. We’ve only moved the problem.","say":"Writer preference just moves the starvation to the readers.","ask":["Is that realistic?","With rare writers no, then it’s a good choice. With a write share of more than a few percent, yes."]}]},"fair":{"vb":[420,177],"label":"A fair queue alternating batches of readers and writers","mean":{"blue":"Reader","amber":"Writer","pink":"Data","gray":"Finished","teal":"A group of readers together","ink":"Writer alone"},"objects":[{"id":"q1","type":"box","x":230,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"q2","type":"box","x":198,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"q3","type":"box","x":166,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"q4","type":"box","x":134,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"amber","name":""},{"id":"q5","type":"box","x":102,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"q6","type":"box","x":70,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"q7","type":"box","x":38,"y":71,"w":0.9,"d":0.9,"h":0.8,"t":"amber","name":""},{"id":"d","type":"box","x":320,"y":77,"w":1.5,"d":1.5,"h":1,"t":"pink","name":"data"},{"id":"m","type":"tag","x":130,"y":21,"name":""},{"id":"t","type":"tag","x":320,"y":137,"name":""},{"id":"c","type":"card","x":14,"y":107,"w":170,"name":"2 seconds","rows":["3,591 reads","449 writes"],"t":"gray","off":1}],"steps":[{"title":"A single queue","m":[["Order","of arrival"],["Neighbouring readers","go in together"],["Writer","alone"],["Name","third problem"]],"o":{"m":{"p":"=W R R W R R R →"}},"f":[{"p":["q1","d"],"t":"teal","r":2},{"p":["q2","d"],"t":"teal","r":2},{"p":["q3","d"],"t":"teal","r":2}],"what":"Everybody queues in <b>one<\/b> line. Readers standing directly one behind the other go in together. If a writer is next, he waits for them to finish.","say":"One FIFO queue: consecutive readers enter as a batch, a writer enters alone.","ask":["How do you build that with semaphores?","An additional semaphore as a turnstile: everybody passes through it. A waiting writer keeps hold of it, so later readers queue behind him."]},{"title":"Then the writer","m":[["First group","has finished"],["Writer","alone"],["Behind him","2 readers wait"],["Afterwards","they go in together"]],"o":{"q1":{"t":"gray","g":1},"q2":{"t":"gray","g":1},"q3":{"t":"gray","g":1},"m":{"p":"=W R R W →"},"t":{"p":"=alone"}},"f":[{"p":["q4","d"],"t":"ink","r":2}],"what":"Now it’s the writer’s turn, whether more readers come or not. They have a higher number.","say":"Nobody can overtake, so waiting is bounded by the queue ahead.","ask":["How long does somebody wait at most?","The time of all groups in front of him. In the test 6 ms at most, instead of 2 seconds."]},{"title":"The price","m":[["Reads","3,591, not 7,473"],["Writes","449, not 1"],["Longest wait","6 ms for all"],["Groups","smaller"]],"o":{"q4":{"t":"gray","g":1},"c":{"off":0,"hl":{"0":"teal","1":"teal"}},"m":{"p":"=W R R →"},"t":{"p":"=6 ms at most","pt":"teal"}},"f":[{"p":["q5","d"],"t":"teal","r":2},{"p":["q6","d"],"t":"teal","r":2}],"what":"Each writer cuts through a group of readers, so fewer read at the same time: about <b>half<\/b> the reads. In return nobody waits more than 6 ms.","say":"Fairness costs read throughput but bounds everyone’s wait.","ask":["Does Java do that by default?","No. new ReentrantReadWriteLock() is unfair, but with a rule of thumb: if a writer is first in line, new readers wait. This usually prevents starvation. Strictly fair only with true."]}]},"cont":{"vb":[420,189],"label":"Throughput with one lock, shorter holding and split locks","mean":{"red":"Slow","amber":"Better","lime":"Fast"},"objects":[{"id":"a","type":"box","x":60,"y":141,"w":1.3,"d":1.3,"h":0.3,"t":"red","name":"1 lock","pb":1},{"id":"b","type":"box","x":150,"y":141,"w":1.3,"d":1.3,"h":0.9,"t":"amber","name":"shorter","pb":1},{"id":"c","type":"box","x":240,"y":141,"w":1.3,"d":1.3,"h":0.9,"t":"amber","name":"4 locks","pb":1},{"id":"d","type":"box","x":330,"y":141,"w":1.3,"d":1.3,"h":3.6,"t":"lime","name":"64 locks","pb":1},{"id":"m","type":"tag","x":150,"y":21,"name":""}],"steps":[{"title":"Starting point","m":[["16 threads","1 ms in the lock"],["Possible","1,000 per second"],["Measured","!899"],["Waiting","!16.7 ms for 1 ms"]],"o":{"b":{"g":1},"c":{"g":1},"d":{"g":1},"m":{"p":"=899 per second","pt":"red"}},"f":[],"what":"16 threads, one lock, 1 ms inside. More than 1,000 a second is impossible, no matter how many threads or cores. Each waits nearly 17 ms for 1 ms of work.","say":"One lock held for 1 ms caps the system at 1,000 per second.","ask":["How do you recognize contention?","Low CPU, high waiting time, threads BLOCKED on the same lock. async-profiler with -e lock, JFR event “Java Monitor Blocked”, pg_stat_activity with wait_event_type = Lock."]},{"title":"Hold it shorter","m":[["Inside","0.2 ms, not 1"],["Outside","0.8 ms"],["Throughput","3,134 per second"],["Factor","3.5"]],"o":{"b":{"g":0},"m":{"p":"=3,134 per second","pt":"gray"}},"f":[],"what":"Take everything out that doesn’t need protection: calculations, logging, building objects, network. The same work, but only 0.2 ms in the lock: <b>3.5 times<\/b> as much.","say":"First shrink the critical section: compute outside, publish inside.","ask":["What’s typically inside without need?","Log output, JSON, formatting strings, a database call, new objects. Prepare beforehand, then only assign inside."]},{"title":"Split it up","m":[["4 locks","3,251 per second"],["64 locks","12,634 per second"],["Factor","14"],["By","hash of the key"]],"o":{"c":{"g":0},"d":{"g":0},"m":{"p":"=12,634 per second","pt":"teal"}},"f":[],"what":"Who works on different keys doesn’t need the same lock. With 64 locks (<b>lock striping<\/b>) 16 threads hardly meet: 12,634 a second, 14 times as much.","say":"Lock striping: hash the key to one of n locks.","ask":["What’s the disadvantage?","Operations over everything (size, sum, clear) need all locks, always in the same order. And a single hot key isn’t helped at all."]},{"title":"Or do without","m":[["Copy-on-write","readers: no lock"],["MVCC","old version visible"],["One hot key","split the counter"],["One owner","queue, no lock"]],"o":{"a":{"g":1},"b":{"g":1},"c":{"g":1},"d":{"t":"lime","nm":"copy"},"m":{"p":"=best: no lock for readers","pt":"teal"}},"f":[],"what":"The best solutions let readers go <b>without a lock<\/b>: they see a complete old state while the writer builds a new one and then swaps it in one step.","say":"The strongest fix is letting readers use an immutable snapshot, so there’s nothing to contend for.","ask":["Isn’t the data outdated then?","By milliseconds, yes. But the reader who holds a read lock also sees a value that’s old as soon as he lets go. What counts is that it’s complete and consistent."]}]},"sys":{"vb":[420,200],"label":"MVCC readers and writers, and a lock queue in Postgres","mean":{"blue":"Reader","amber":"Writer","teal":"Old version","lime":"New version","red":"Everybody waits","ink":"Reads or writes"},"objects":[{"id":"r","type":"server","x":56,"y":62.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"reader"},{"id":"w","type":"server","x":56,"y":154.1,"w":1.1,"d":1.1,"h":1.1,"t":"amber","name":"writer","pb":1},{"id":"v1","type":"box","x":190,"y":74.1,"w":1.4,"d":1.4,"h":0.8,"t":"teal","name":"version 1"},{"id":"v2","type":"box","x":190,"y":160.1,"w":1.4,"d":1.4,"h":0.8,"t":"lime","name":"version 2"},{"id":"c","type":"card","x":260,"y":48.1,"w":150,"name":"MVCC","rows":["reader: version 1","writer: version 2","nobody waits"],"t":"gray"},{"id":"m","type":"tag","x":335,"y":152.1,"name":""}],"steps":[{"title":"MVCC: both at the same time","m":[["Reader","sees version 1"],["Writer","creates version 2"],["Waiting","none"],["Price","clean up versions"]],"o":{"m":{"p":"=no lock for reading","pt":"teal"}},"f":[{"p":["r","v1"],"t":"ink","r":2},{"p":["w","v2"],"t":"ink","r":2}],"what":"Postgres and InnoDB keep several <b>versions<\/b> of a row. Readers see the state from the start of their query, writers create a new one. “Readers don’t block writers, and writers don’t block readers.”","say":"MVCC sidesteps readers-writers by giving readers a snapshot.","ask":["What does it cost?","Storage for old versions and cleaning up (VACUUM). A transaction that stays open for hours prevents the cleanup. Topic 67."]},{"title":"The trap: queue behind ALTER TABLE","m":[["Long SELECT","holds a small lock"],["ALTER TABLE","!waits for it"],["All new SELECTs","!wait behind it"],["Result","!table is blocked"]],"o":{"r":{"t":"red","nm":"new SELECTs"},"w":{"nm":"ALTER TABLE","t":"amber"},"v1":{"nm":"long SELECT"},"v2":false,"c":{"nm":"lock queue","t":"red","rows":["1 long SELECT","2 ALTER (waits)","3 SELECT (waits)","4 SELECT (waits)"],"hl":{"2":"red","3":"red"}},"m":{"p":"=fair, and therefore stuck","pt":"red"}},"f":[{"p":["w","v1"],"t":"ink","r":1},{"p":["r","v1"],"t":"red","r":1}],"what":"Here fairness hurts: <code>ALTER TABLE<\/code> needs the table alone and waits for one long query. Postgres is <b>fair<\/b>, so all later, harmless SELECTs queue <b>behind<\/b> it. The site stands still, although nobody is changing anything.","say":"A fair lock queue means one waiting ALTER blocks all later reads.","ask":["What helps?","SET lock_timeout = ’2s’ before every migration and try again. Then ALTER gives up instead of blocking everyone."]},{"title":"Between services","m":[["Many readers","replicas, cache, CDN"],["Writer","primary"],["Readers see","older by ms to s"],["Own changes","from the primary"]],"o":{"r":{"t":"blue","nm":"readers"},"w":{"nm":"writer","t":"amber"},"v1":{"nm":"replica"},"v2":{"nm":"primary"},"c":{"nm":"on a large scale","t":"gray","rows":["reads → replicas","writes → primary","lag: ms to s"],"hl":{"2":null,"3":null}},"m":{"p":"=the same idea","pt":"gray"}},"f":[{"p":["r","v1"],"t":"ink","r":3},{"p":["w","v2"],"t":"ink","r":1},{"p":["v2","v1"],"t":"teal","r":1}],"what":"Read replicas, caches and CDNs are the same answer on a large scale: readers get a slightly older <b>copy<\/b>, writers have the original to themselves.","say":"Replicas and caches are readers-writers solved with copies instead of locks.","ask":["Where does it stop working?","When a reader has to see the very latest value, such as an account balance before a booking. Then he has to go to the original and take a lock, like a writer."]}]}};
+const QA=[{"g":"Basics","q":"What is the readers-writers problem?","a":"Any number may read shared data at the same time, but writing must be alone. The question is who has priority, and whether anybody waits for ever."},{"g":"Basics","q":"Name the three variants.","a":"Readers first (writer can starve), writers first (readers can starve), fair (nobody starves, less reading at the same time)."},{"g":"Basics","q":"How do you implement the simple version?","a":"A counter for readers and a flag for writing under a lock. lockRead: while writing wait, then counter + 1. unlockRead: counter − 1, at 0 wake up. lockWrite: while writing or counter > 0 wait."},{"g":"Basics","q":"Why does the writer starve?","a":"If a new reader comes in before the last one leaves, the counter never reaches zero. In the test 1 write next to 7,473 reads."},{"g":"Variants","q":"What changes for “writers first”?","a":"Readers also wait if a writer is waiting. One more counter, waitingWriters, and one more condition."},{"g":"Variants","q":"And how does fair work?","a":"One queue for all. Readers next to each other in the queue go in together, a writer alone. Nobody overtakes."},{"g":"Variants","q":"What does fairness cost?","a":"Writers cut through the groups of readers. In the test 3,591 instead of 7,473 reads, but at most 6 ms of waiting."},{"g":"Variants","q":"How does ReentrantReadWriteLock behave by default?","a":"Unfair, but new readers wait if a writer is at the front of the queue. This largely prevents starvation. With true strictly in order."},{"g":"Contention","q":"What is lock contention, and how do you see it?","a":"Several threads want the same lock at the same time. Signs: low CPU, long response times, many threads BLOCKED on the same address in the dump."},{"g":"Contention","q":"How do you reduce it?","a":"Hold shorter (everything unnecessary outside), split (stripes by key), or do without (copies, atomics, one owner)."},{"g":"Contention","q":"What is lock striping?","a":"n locks instead of one, chosen by the hash of the key. With 64 instead of 1 the throughput rose from 899 to 12,634 per second in the test."},{"g":"Contention","q":"What’s the upper limit of a lock held for 1 ms?","a":"1,000 per second, no matter how many threads or cores. Throughput ≤ 1 ÷ holding time."},{"g":"Systems","q":"How do databases solve this?","a":"With MVCC: several versions per row. Readers see a snapshot, writers create new versions. Reading and writing don’t block each other."},{"g":"Systems","q":"Why can ALTER TABLE paralyze a Postgres table?","a":"It waits for running queries, and all later queries queue behind it because the lock queue is fair. Remedy: lock_timeout and repeat."},{"g":"Systems","q":"When is copy-on-write better than a read-write lock?","a":"If reading is frequent and writing rare and the data isn’t huge: readers need no lock, writers swap a reference."},{"g":"Systems","q":"What do read replicas have to do with it?","a":"The same idea on a large scale: readers get a copy that’s slightly older, writers work on the original."},{"g":"Leading","q":"A price service: 50,000 reads/s, 1 change per second, P99 jumps with each change. What do you do?","a":"Presumably a lock over the whole price list: during the change all readers wait. Solution: build a new immutable map and swap a volatile reference. Readers never wait. If the list is too large to copy: ConcurrentHashMap with one entry per article, or by category. Clarify: do several prices have to change together? Then the swap is right, because it’s one step."},{"g":"Leading","q":"A deployment with a small migration has brought the shop to a standstill for 4 minutes. How do you prevent a repetition?","a":"Cause: ALTER TABLE waited for a long report, and all queries behind it. Rules for all: lock_timeout 2 s with repetition in the migration tool, a check for long transactions before, statement_timeout for reports, and these on a replica. Technically enforced in CI (a linter such as squawk), not as a page in the wiki. And an alarm on waiting locks, so that it takes 1 minute and not 4."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["lH","lR","lS","lW"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(h,r,s,w,f)=>{const cap=s*1000/h,u=r/cap,q=u<1?h*u/(1-u):Infinity,inside=r*(1-w/100)*h/1000/s;return [f(cap)+' /s','is the most that '+f(s)+(s>1?' locks':' lock')+' can take (exclusive)',u<1?'Busy '+f(100*u)+'% of the time, about '+f(q)+' ms of waiting on average.':'<b>Overloaded:</b> the queue grows without end.','With a read lock: on average '+f(inside)+' readers inside at the same time per lock.',inside>1?'<b>Hardly ever empty.</b> With “readers first” a writer would starve. Fair, or readers without a lock.':'Often empty, so writers get their turn even with “readers first”.',u>.5?'To stay at 50%: '+Math.ceil(s*u/.5)+' locks, or '+f(h*.5/u)+' ms inside.':'']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
