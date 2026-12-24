@@ -1015,6 +1015,7 @@
   "39": "pages/39-batch-vs-stream-processing.html",
   "40": "pages/40-availability-and-redundancy.html",
   "41": "pages/41-timeouts-retries-and-circuit-breakers.html",
-  "42": "pages/42-observability.html"
+  "42": "pages/42-observability.html",
+  "43": "pages/43-docker.html"
  }
 };
