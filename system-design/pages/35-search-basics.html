@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search basics</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-35">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.6 Storing data / Topic 35</p>
+  <h1>Search basics</h1>
+  <p class="sub">Why can Google find a word in billions of pages while your database takes half a second for LIKE? Because it doesn’t read the texts, it looks up the word. This page builds an inverted index, ranks results with BM25, shows how Elasticsearch works, and how to keep it in step with your database.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Normal: from the text to its words</h3><p>To find a word you must read every text.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Inverted: from the word to its texts</h3><p>Look up “shoe”: 1, 2, 4. Done.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The small search engine on this page runs on 200,006 texts. The Postgres comparison uses 1 million rows: 456 ms with ILIKE, 6.4 ms with a full-text index.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#inv">1 The inverted index</a><a href="#ana">2 The analyzer</a><a href="#rank">3 Ranking</a><a href="#es">4 Elasticsearch</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Step</th><th>What happens</th><th>Example</th></tr></thead><tbody><tr><th>1. Analyze</th><td>Split into words, lower case, drop filler words, reduce to stems</td><td>“Running Shoes” → run, shoe</td></tr><tr><th>2. Index</th><td>For each word a sorted list of documents</td><td>shoe → 1, 2, 4, 6</td></tr><tr><th>3. Search</th><td>Analyze the query the same way, combine the lists</td><td>run ∩ shoe → 1, 2, 6</td></tr><tr><th>4. Rank</th><td>Score by rarity, frequency and length (BM25)</td><td>short text with both words first</td></tr><tr><th>5. Return</th><td>The best 10, with highlighted words and counts</td><td>“red (1), blue (1)”</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Inverted index: word → list of documents. Like the index at the back of a book.</li><li>Text and query go through the same analyzer, or nothing matches.</li><li>BM25: rare words count more, repetition counts less and less, short texts win.</li><li>For small things Postgres is enough: 6 ms instead of 456.</li><li>The search engine is a copy. The database stays the truth.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any “add search” question</h3>
+  <div class="frame"><div><b>1. What for?</b><span>Words, filters, typos, ranking, how many documents?</span></div><div><b>2. Where?</b><span>Postgres first, a search engine if ranking and size demand it.</span></div><div><b>3. Fed how?</b><span>Events or CDC, never double writes.</span></div><div><b>4. How fresh?</b><span>≈ 1 s is normal. Plan the full rebuild.</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>WHERE name LIKE '%shoe%'</code>. It reads every row, doesn’t find “shoes” when you search for “running shoe”, also finds “horseshoe”, and can’t say which result is the best.</p>
+ </div>
+</section>
+
+<section class="band topic" id="inv">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>The inverted index: look up the word, not the text</h2>
+  <p class="lede">The index at the back of a book: “photosynthesis: pages 12, 87, 203”.</p>
+  <div class="scene" data-scene="inv"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Inverted index: <b>word → documents</b>, sorted.</li><li>Work when writing, speed when reading.</li><li>AND = cross the lists, OR = merge them. Positions for phrases.</li><li>1 million rows in Postgres: ILIKE <b>456 ms</b>, full-text index <b>6.4 ms</b>.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ana">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>The analyzer: the same treatment for text and query</h2>
+  <p class="lede">If you file “Müller” under M-U and look under M-U-E, you find nothing.</p>
+  <div class="scene" data-scene="ana"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Split → lower case → filler words out → <b>stem</b>.</li><li>The <b>same</b> analyzer for text and query.</li><li>Codes, e-mails, tags: not analyzed, exact.</li><li>New analyzer = index everything again.</li><li>Typos: fuzzy search. While typing: beginnings of words.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="rank">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Ranking: which hit comes first?</h2>
+  <p class="lede">100 books contain the word “whale”. You want Moby Dick, not the cookbook with one whale joke.</p>
+  <div class="scene" data-scene="rank"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>BM25</b> = rarity × frequency (saturating) ÷ length.</li><li>k1 = 1.2 and b = 0.75 are good defaults.</li><li>Fields with weights: title × 3.</li><li>Shops: multiply by popularity, stars and stock, then <b>measure clicks</b>.</li><li>Words + vectors = hybrid search.</li></ul></div>
+  <details class="code"><summary>Python: a search engine in 30 lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: builds a tiny search engine: an inverted index with BM25 ranking, and compares it with reading every text.</span>
+import math, random, re, time
+from collections import Counter, defaultdict
+random.seed(4)
+
+STOP = {"the", "a", "for", "and", "with", "in", "of"}
+def words(text):                                               <span class="c"># the analyzer: lower case, split, drop filler words, cut endings</span>
+    return [re.sub(r"(ing|s)$", "", w) for w in re.findall(r"[a-z]+", text.lower()) if w not in STOP]
+
+docs = ["Red running shoes for women", "Blue running shoe, light and fast", "Rain jacket with hood", "Shoes for the rain",
+        "Running socks", "The history of running, running clubs and running records, with a chapter about shoes and many other things"]
+nouns = ["jacket", "shirt", "sock", "lamp", "phone", "table", "chair", "book", "bottle", "bag"]
+adjectives = ["green", "small", "large", "old", "new", "soft", "cheap", "heavy", "quiet", "round"]
+docs += [" ".join(random.choices(adjectives, k=3) + random.choices(nouns, k=2)) for _ in range(200_000)]
+
+index, lengths = defaultdict(dict), []                         <span class="c"># word -&gt; {document: how often}</span>
+for number, text in enumerate(docs):
+    found = words(text); lengths.append(len(found))
+    for word, times in Counter(found).items(): index[word][number] = times
+average = sum(lengths) / len(lengths)
+
+def search(query, top=4, k1=1.2, b=0.75):
+    score = defaultdict(float)
+    for word in words(query):
+        hits = index.get(word, {})
+        rare = math.log(1 + (len(docs) - len(hits) + 0.5) / (len(hits) + 0.5))              <span class="c"># rare words count more</span>
+        for number, times in hits.items():                                                  <span class="c"># more often counts more, but less and less;</span>
+            score[number] += rare * times * (k1 + 1) / (times + k1 * (1 - b + b * lengths[number] / average))   <span class="c"># long texts count less</span>
+    return sorted(score.items(), key=lambda x: -x[1])[:top]
+
+start = time.perf_counter(); scan = [n for n, t in enumerate(docs) if "running" in t.lower() and "shoe" in t.lower()]
+print(f"reading all {len(docs):,} texts: {(time.perf_counter() - start) * 1000:6.1f} ms")
+start = time.perf_counter(); result = search("running shoes")
+print(f"inverted index:            {(time.perf_counter() - start) * 1000:6.2f} ms")
+print("index entry for 'shoe':", index["shoe"])
+for number, points in result: print(f"  {points:5.2f}  {docs[number][:60]}")
+
+<span class="c"># Output:</span>
+<span class="c"># reading all 200,006 texts:   12.8 ms</span>
+<span class="c"># inverted index:              0.05 ms</span>
+<span class="c"># index entry for 'shoe': {0: 1, 1: 1, 3: 1, 5: 1}</span>
+<span class="c">#   23.31  Red running shoes for women</span>
+<span class="c">#   21.40  Blue running shoe, light and fast</span>
+<span class="c">#   19.74  The history of running, running clubs and running records, w</span>
+<span class="c">#   14.18  Running socks</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="es">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Elasticsearch, and how it stays in step</h2>
+  <p class="lede">The library catalogue isn’t the library. When a book is moved, somebody has to update the card.</p>
+  <div class="scene" data-scene="es"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Postgres full text first: <b>6.4 ms</b>, no second system.</li><li>Elasticsearch: shards of 10–50 GB, ask all, merge.</li><li><b>No double writes</b>. Outbox or CDC → worker → index.</li><li>New documents after about 1 s (refresh).</li><li>Rebuild: <code>products_v2</code> next to it, then switch the alias.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “how would you add search to our shop?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Need</b><span>What do people type? Filters, typos, languages, size.</span></div><div><b>2. Index</b><span>Inverted index, same analyzer for text and query.</span></div><div><b>3. Rank</b><span>BM25 × popularity × stock, then measure.</span></div><div><b>4. Sync</b><span>Outbox or CDC, alias for rebuilds.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I wouldn’t use LIKE: it reads every row and knows no ranking. A search uses an inverted index, a map from each word to the products that contain it. Text and query pass through the same analyzer, so “Running Shoes” finds “running shoe”. Ranking is BM25: rare words count more, repetition saturates, and short texts win. For a shop I combine that with popularity and stock, and measure clicks. For a few hundred thousand products Postgres full-text search is enough, it took 6 milliseconds in my test instead of 456. Beyond that, or for typos, suggestions and counts per filter, I use Elasticsearch. It’s a copy, and Postgres stays the truth. I feed it by CDC or an outbox, about a second behind, and never by writing to both. For a new mapping I build a second index and switch the alias.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why isn’t a B-tree index enough for LIKE '%shoe%'?</li><li>What happens if text and query use different analyzers?</li><li>Why does the short text win although the long one has more hits?</li><li>A product was saved but can’t be found. Where do you look?</li><li>How do you change the analyzer without downtime?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>The search box is a product</th><td>Look at the queries people really type, above all those with zero results and those that get reworked. This list tells you what to do next, better than any relevance formula.</td></tr><tr><th>Relevance needs a test</th><td>Collect 200 real queries with rated results, calculate one figure (nDCG@10) for each change, then an A/B test. Without it every change is a matter of opinion.</td></tr><tr><th>Deep pages are expensive</th><td>Page 1,000 means that each shard sorts and sends 10,000 hits. Limit to 100 pages, or use search_after with a cursor. Nobody reads page 1,000 except bots.</td></tr><tr><th>Not a primary database</th><td>No transactions, visible after a delay, and mappings that can’t be changed. Everything in the index must be reproducible from the database, and the full rebuild must be practised: how many hours does it take?</td></tr><tr><th>Permissions</th><td>Filter in the query (tenant_id, visibility) and not afterwards in the app, or page sizes and counts betray what the user may not see. Check again when opening the document.</td></tr><tr><th>Cost</th><td>Search clusters live in memory. Rule of thumb: half of the RAM for the file cache. Store only the fields needed for search and the result list; the detail page comes from the database.</td></tr><tr><th>Vectors as an addition</th><td>Meaning finds “jogging” for “running”, but is weak with article numbers and names. Combine both lists (reciprocal rank fusion), and check that the extra cost of the vectors brings measurable clicks.</td></tr><tr><th>Load tests with real queries</th><td>One wildcard at the beginning or a huge aggregation can occupy the whole cluster. Limit query types, set timeouts, and give analytics a separate cluster.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How big does the search cluster get?</h2>
+  <p class="lede">A rough size for the index and its shards.</p>
+  <div class="calc">
+   <div>
+    <label for="sN">Documents (million)<input id="sN" type="number" inputmode="decimal" min="0.001" step="any" value="10"></label>
+    <label for="sB">Text per document (KB)<input id="sB" type="number" inputmode="decimal" min="0.01" step="any" value="1.5"></label>
+    <label for="sQ">Searches per second at peak<input id="sQ" type="number" inputmode="decimal" min="0" step="any" value="300"></label>
+    <label for="sC">Copies of each shard<input id="sC" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10,1.5,300,1">Shop</button><button class="chip" type="button" data-p="0.02,8,5,1">Blog</button><button class="chip" type="button" data-p="2000,0.5,20,1">Log search</button><button class="chip" type="button" data-p="50,5,1000,2">News archive</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>shoe → 1, 2, 4</b><span>Inverted index</span></div><div><b>456 → 6.4 ms</b><span>ILIKE or full text, 1 million rows</span></div><div><b>Analyzer</b><span>The same for text and query</span></div><div><b>BM25</b><span>Rare × frequent ÷ long</span></div><div><b>k1 1.2, b 0.75</b><span>Its usual settings</span></div><div><b>text / keyword</b><span>Analyzed / exact</span></div><div><b>GIN + tsvector</b><span>Search in Postgres</span></div><div><b>10–50 GB</b><span>Per shard</span></div><div><b>≈ 1 s</b><span>Until a document can be found</span></div><div><b>CDC / outbox</b><span>Feeds the index</span></div><div><b>Alias</b><span>Rebuild without a stop</span></div><div><b>Hybrid</b><span>Words + meaning</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 35 in System Design, Volume 1. That completes module 1.6. Next: topic 36, monolith vs microservices: one program or many.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Documents listing their words","objects":[{"id":"a","type":"card","x":18,"y":30.5,"w":262,"name":"texts","rows":["1  Red running shoes","2  Blue running shoe","3  Rain jacket","4  Shoes for the rain"],"t":"teal"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Words listing their documents","objects":[{"id":"a","type":"card","x":18,"y":30.5,"w":262,"name":"inverted index","rows":["rain     → 3, 4","red      → 1","run      → 1, 2","shoe     → 1, 2, 4"],"t":"lime"}],"steps":[{"o":{"a":{"hl":{"3":"lime"}}},"f":[]}]},"inv":{"vb":[420,186],"label":"Texts being turned into an inverted index","mean":{"teal":"Texts","lime":"Inverted index","red":"Read without need","gray":"Search","ink":"Lookup"},"objects":[{"id":"t","type":"card","x":12,"y":11,"w":190,"name":"texts","rows":["1  Red running shoes","2  Blue running shoe","3  Rain jacket","4  Shoes for the rain"],"t":"teal"},{"id":"i","type":"card","x":228,"y":11,"w":180,"name":"inverted index","rows":["jacket  → 3","rain    → 3, 4","run     → 1, 2","shoe    → 1, 2, 4"],"t":"lime","off":true},{"id":"m","type":"tag","x":210,"y":133,"name":""},{"id":"n","type":"tag","x":210,"y":165,"name":""}],"steps":[{"title":"Without: read everything","m":[["Query","shoe"],["Texts read","!all"],["1 million rows","!456 ms"],["And “shoes”?","!luck"]],"o":{"t":{"hl":{"0":"red","1":"red","2":"red","3":"red"}},"m":{"p":"=LIKE '%shoe%'","pt":"red"},"n":{"p":""}},"f":[],"what":"To find “shoe”, <code>LIKE<\/code> reads every text letter by letter. In our test with a million short texts this took <b>456 ms<\/b>, and it grows with each new text. A B-tree doesn’t help, because it only knows the beginning.","say":"Searching for a word inside text means reading all texts, unless there is an inverted index.","ask":["How large does it get in practice?","Ten million products with descriptions of 1 KB are 10 GB to read per search. No memory speed saves you there."]},{"title":"Turn it around","m":[["For each word","a list of texts"],["Sorted","by number"],["Built","when saving"],["Size","10–30% of the text"]],"o":{"t":{"hl":{}},"i":{},"m":{"p":"=word → texts","pt":"gray"}},"f":[{"p":["t","i"],"t":"ink","r":4}],"what":"When saving, each text is divided into words, and for <b>each word<\/b> its number is added to a list. That is the <b>inverted index<\/b>. The work is done once when writing instead of at every search.","say":"An inverted index maps each word to the sorted list of documents that contain it.","ask":["What else is in the lists?","How often the word occurs and at which positions. The positions are needed for phrases: “red shoes” only if both stand next to each other."]},{"title":"Search = look up and cross","m":[["run","1, 2"],["shoe","1, 2, 4"],["Both","1, 2"],["200,006 texts","0.05 ms"]],"o":{"i":{"hl":{"2":"lime","3":"lime"}},"t":{"hl":{"0":"lime","1":"lime"}},"m":{"p":"=run ∩ shoe = 1, 2","pt":"teal"},"n":{"p":""}},"f":[{"p":["i","t"],"t":"ink","r":3}],"what":"“running shoe” becomes two lookups. Both lists are <b>sorted<\/b>, so they can be crossed in one pass. Our mini engine needs 0.05 ms for 200,006 texts. Reading them all takes 13 ms.","say":"A query looks up each word and intersects or merges the sorted lists.","ask":["And with a word that occurs in every text?","Its list is as long as the collection. Very common words (“the”) are left out or skipped, and lists contain jump marks so that long ones can be crossed quickly with short ones."]}]},"ana":{"vb":[420,162],"label":"A text and a query passing through the same analyzer","mean":{"teal":"Text","gray":"Query","purple":"Analyzer","lime":"Terms that match","red":"Terms that don’t match","ink":"Words"},"objects":[{"id":"t","type":"card","x":12,"y":11,"w":150,"name":"text","rows":["Red Running Shoes!"],"t":"teal"},{"id":"q","type":"card","x":12,"y":107,"w":150,"name":"query","rows":["running shoe"],"t":"gray"},{"id":"a","type":"lb","x":215,"y":79,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Analyzer"},{"id":"x","type":"card","x":272,"y":11,"w":136,"name":"terms in the index","rows":["red, run, shoe"],"t":"lime"},{"id":"y","type":"card","x":272,"y":107,"w":136,"name":"terms searched","rows":["run, shoe"],"t":"lime"}],"steps":[{"title":"Without it: no match","m":[["Text","Red Running Shoes!"],["Query","running shoe"],["“Shoes!” = “shoe”?","!no"],["Results","!0"]],"o":{"a":{"g":1},"x":{"t":"red","rows":["Red Running Shoes!"]},"y":{"t":"red","rows":["running shoe"]}},"f":[{"p":["t","x"],"t":"teal","r":2},{"p":["q","y"],"t":"red","r":2}],"what":"For a computer “Shoes!” and “shoe” are two different words, and “Running” and “running” too. Compared exactly, the search finds <b>nothing<\/b>.","say":"Exact words rarely match what people type.","ask":["Is that good for anything?","Yes, for article numbers, e-mail addresses and tags. These fields aren’t analyzed (type keyword in Elasticsearch), and only the exact value matches."]},{"title":"Clean up in four steps","m":[["Split","Red, Running, Shoes"],["Lower case","red, running, shoes"],["Filler words","the, a, for: out"],["Stem","red, run, shoe"]],"o":{"a":{"g":0},"x":{"t":"lime","rows":["red, run, shoe"]},"y":{"g":1}},"f":[{"p":["t","a","x"],"t":"ink","r":4}],"what":"The <b>analyzer<\/b> splits the text, makes it lower case, throws out filler words and reduces each word to its <b>stem<\/b>: running, runs → run. These terms go into the index.","say":"The analyzer turns text into normalized terms: split, lower-case, stop words, stemming.","ask":["Can stemming go wrong?","Yes: “university” and “universe” may get the same stem, or “news” becomes “new”. Each language needs its own rules, and for names you use none."]},{"title":"The query as well","m":[["Query","running shoe"],["Becomes","run, shoe"],["Same terms","match"],["Different analyzers","!nothing found"]],"o":{"y":{"g":0,"t":"lime","rows":["run, shoe"]}},"f":[{"p":["q","a","y"],"t":"ink","r":4}],"what":"The query passes through <b>the same<\/b> analyzer. Now run meets run and shoe meets shoe. The most frequent mistake is to change the analyzer for one side only. Then the old texts don’t fit the new queries, and you have to index everything again.","say":"Index and query must use the same analyzer; changing it means reindexing.","ask":["How do you handle typos such as “runing”?","Fuzzy search: words within one or two changed letters (edit distance). For suggestions while typing, the beginnings of words are indexed too (edge n-grams)."]}]},"rank":{"vb":[420,152],"label":"Search hits with their scores","mean":{"teal":"Hit","lime":"Best hit","red":"Low score","gray":"Search","ink":"Score"},"objects":[{"id":"r","type":"card","x":14,"y":11,"w":392,"name":"“running shoes”: hits","rows":["score  text","23.3   Red running shoes for women","21.4   Blue running shoe, light and fast","19.7   The history of running, running clubs … (long)","14.2   Running socks"],"t":"teal"},{"id":"m","type":"tag","x":210,"y":131,"name":""}],"steps":[{"title":"Rare words count more","m":[["shoe","in 4 of 200,006"],["the","in nearly all"],["Rare","high weight"],["Name","IDF"]],"o":{"r":{"hl":{}},"m":{"p":"=rare word = strong signal"}},"f":[],"what":"If a word is in nearly every text, it says little. If only 4 texts contain it, it’s a strong sign. This weight is called <b>IDF<\/b>, inverse document frequency.","say":"A rare word tells more about relevance than a common one.","ask":["What does TF-IDF mean?","Term frequency times inverse document frequency: how often in this text, times how rare overall. BM25 is the improved version and today’s default."]},{"title":"More often counts, but less and less","m":[["1×","clearly relevant"],["2×","a bit more"],["100×","!≈ like 10×"],["Protects from","“shoe shoe shoe”"]],"o":{"r":{"hl":{"3":"teal"}},"m":{"p":"=saturation"}},"f":[],"what":"A text with “running” three times is more relevant than one with it once. But the hundredth mention adds almost nothing. This <b>saturation<\/b> keeps people from tricking the search by repeating words.","say":"Term frequency saturates, so repeating a word a hundred times doesn’t help.","ask":["Which knob is that?","k1 in BM25, usually 1.2. b, usually 0.75, sets how strongly long texts are held back. You rarely need to change them."]},{"title":"Short texts win","m":[["Text 1","4 words, 2 hits"],["Long text","many words, 4 hits"],["Score","23.3 against 19.7"],["Reason","length"]],"o":{"r":{"hl":{"1":"lime","2":"lime","3":"red"}},"m":{"p":"=2 of 4 words beats 4 of 12","pt":"teal"}},"f":[],"what":"“Red running shoes for women” is about running shoes. The long story mentions them in passing. So BM25 divides by the <b>length<\/b>: the short text wins, although the long one contains the words more often. These are the real scores from our snippet.","say":"BM25 favours short documents, where the match says more.","ask":["And if the title should count more than the description?","Then you search in several fields with weights: title × 3, brand × 2, description × 1."]},{"title":"Real shops need more than words","m":[["Text score","only one part"],["Also","sales, stars, stock"],["Personal","size, brand"],["Measure","clicks, top 3"]],"o":{"r":{"rows":["score  text","31.2   Blue running shoe   ★ 4.8, 2,100 sold","24.0   Red running shoes   ★ 3.9, 12 sold","19.7   The history of running …","14.2   Running socks"],"hl":{"1":"lime"}},"m":{"p":"=text × popularity × stock","pt":"gray"}},"f":[],"what":"A shop doesn’t want the best text, but the best <b>product<\/b>: popular, well rated, in stock. So the text score is multiplied by such signals. Whether that is better is decided by measuring: what do people click, how often do they change their query?","say":"I combine text relevance with business signals and measure with real clicks.","ask":["And search by meaning?","“shoes for jogging” should find “running shoes”. For this texts are turned into vectors and the nearest ones are searched. The best results usually come from both together: words plus meaning (hybrid search)."]}]},"es":{"vb":[420,221],"label":"An app, a database as the truth and a search cluster fed by events","mean":{"blue":"App server","teal":"Database: the truth","purple":"Events","lime":"Search cluster: a copy","red":"Different, or lost","ink":"Request","gray":"User"},"objects":[{"id":"a","type":"server","x":52,"y":127.8,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"App","pb":1},{"id":"d","type":"cyl","x":165,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"Postgres"},{"id":"q","type":"lb","x":275,"y":67.8,"w":1.2,"d":1.2,"h":0.5,"t":"purple","name":"Events"},{"id":"n1","type":"box","x":245,"y":169.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"S1","pb":1},{"id":"n2","type":"box","x":303,"y":169.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"S2","pb":1},{"id":"n3","type":"box","x":361,"y":169.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"S3","pb":1},{"id":"m","type":"tag","x":110,"y":199.8,"name":""}],"steps":[{"title":"Do you need it at all?","m":[["Postgres full text","6.4 ms for 1 million"],["Has","stems, ranking"],["Lacks","typo tolerance"],["Costs","no new system"]],"o":{"q":{"g":1},"n1":{"g":1},"n2":{"g":1},"n3":{"g":1},"m":{"p":"=Postgres first"}},"f":[{"p":["a","d"],"t":"ink","r":5},{"p":["d","a"],"t":"teal","r":5}],"what":"Postgres has an inverted index of its own (<code>GIN<\/code> on <code>tsvector<\/code>): 6.4 ms instead of 456. For a blog, a help centre or an admin tool that’s enough, and there is <b>no second system<\/b> to keep in step.","say":"I start with Postgres full-text search and move on when ranking, typos or size require it.","ask":["When do you switch?","With many millions of texts, tolerant search with suggestions, counts per category (“red (42)”), several languages, or when the search load disturbs the database."]},{"title":"A cluster of shards","m":[["Index","3 shards + copies"],["Query","goes to all 3"],["Each gives","its top 10"],["Merged","the best 10"]],"o":{"q":{"g":0},"n1":{"g":0},"n2":{"g":0},"n3":{"g":0},"m":{"p":"=scatter, gather"}},"f":[{"p":["a",["n1","n2","n3"]],"t":"ink","r":9},{"p":["n1","a"],"t":"lime","r":2},{"p":["n3","a"],"t":"lime","r":2}],"what":"<b>Elasticsearch<\/b> and OpenSearch divide the index into shards, each a small search engine of its own (Lucene). A query goes to all shards, each returns its top 10, and one node merges them.","say":"Elasticsearch shards the inverted index, asks every shard and merges the best hits.","ask":["How many shards?","10 to 50 GB each. Too many small ones are the most frequent mistake, because each costs memory and every query has to visit them all."]},{"title":"Don’t write to both","m":[["App writes","Postgres ✓"],["Then","!Elasticsearch ✗"],["Result","!product is missing"],["Error","!nobody notices"]],"o":{"n2":{"t":"red","p":""},"m":{"p":"=double write","pt":"red"}},"f":[{"p":["a","d"],"t":"ink","r":4},{"p":["a","n2"],"t":"red","r":4,"x":1}],"what":"The tempting way: the app writes to both. If the second write fails, or two changes overtake each other, the two <b>differ for ever<\/b>. There’s no transaction over both.","say":"Writing to the database and the search engine separately makes them drift apart.","ask":["Isn’t a retry enough?","Not if the app crashes in between. And two retries in the wrong order leave the older version in the index."]},{"title":"From the database by events","m":[["App writes","only Postgres"],["Change","from log or outbox"],["Worker","updates the index"],["Behind by","≈ 1–2 s"]],"o":{"n2":{"t":"lime","p":""},"m":{"p":"=CDC → index","pt":"teal"}},"f":[{"p":["a","d"],"t":"ink","r":4},{"p":["d","q"],"t":"purple","r":4},{"p":["q",["n1","n2","n3"]],"t":"purple","r":4}],"what":"The app writes only to the database. A worker reads the changes from an <b>outbox<\/b> or the database log (CDC) and updates the index. If the worker is down, it catches up later. A document appears in the search after about <b>1 to 2 seconds<\/b>: Elasticsearch makes new ones visible once a second.","say":"Search is fed asynchronously from the database, so it’s eventually consistent by a second or two.","ask":["And when the mapping or analyzer changes?","You can’t change an existing index. Build a new one, products_v2, fill it completely, let changes flow into both, and then switch the alias products to it. The switch takes a moment, and the way back stays open."]}]}};
+const QA=[{"g":"Basics","q":"What is an inverted index?","a":"A map from each word to the sorted list of documents that contain it, often with frequency and positions. A search looks up the words and crosses or merges the lists."},{"g":"Basics","q":"Why is LIKE '%shoe%' a bad search?","a":"It reads every row, finds “horseshoe” but not other forms of the word, doesn’t forgive typos, and doesn’t know which hit is best. In the test 456 ms against 6.4 ms with a full-text index."},{"g":"Basics","q":"What does an analyzer do?","a":"It turns text into terms: split, lower case, remove filler words, reduce to stems, perhaps add synonyms. The query has to pass through the same one."},{"g":"Basics","q":"What is the difference between text and keyword fields?","a":"text is analyzed and good for searching words. keyword is stored as it is, for exact values, filters, sorting and counting: SKU, status, brand."},{"g":"Ranking","q":"Explain BM25.","a":"For each word: how rare it is, times how often it occurs in this text, with saturation, held back by the length of the text. The sum over all words is the score."},{"g":"Ranking","q":"What is TF-IDF, and what does BM25 do better?","a":"TF-IDF multiplies frequency by rarity. With it the score rises without limit when a word is repeated. BM25 saturates and handles text length in a more controlled way."},{"g":"Ranking","q":"How do you make popular products appear higher?","a":"Multiply the text score by a function of sales, stars and stock, for example a logarithm of the sales. Then compare in a test whether people click and buy more."},{"g":"Ranking","q":"How do you handle “jogging shoes” when only “running shoes” exist?","a":"Synonyms in the analyzer for known cases. More generally vector search: texts with similar meaning are close to each other. Best combined with the word search."},{"g":"Elasticsearch","q":"How does a search work in the cluster?","a":"The node that receives it asks one copy of every shard. Each returns ids and scores of its best hits. The node merges them, fetches the contents of the best ten, and answers."},{"g":"Elasticsearch","q":"Why isn’t a new document found immediately?","a":"New documents become searchable only with the next refresh, by default once a second. Plus the delay of the event path. For the author you can show the item from the database."},{"g":"Elasticsearch","q":"How many shards do you choose?","a":"So that each has 10 to 50 GB. The number is fixed when the index is created. Too many small ones cost memory and make each query slower."},{"g":"Elasticsearch","q":"Why is page 1,000 so expensive?","a":"Each shard has to find and sort the top 10,000, and the coordinating node merges them all. Use search_after with the last sort value, or limit the depth."},{"g":"Sync","q":"How do you keep the index in step with the database?","a":"The app writes only to the database. Changes come through an outbox or CDC to a worker, which updates the index. Plus a regular comparison and a complete rebuild that has been practised."},{"g":"Sync","q":"What is wrong with writing to both from the app?","a":"If one write fails or two overtake each other, they differ permanently, and nobody notices. There’s no transaction across both systems."},{"g":"Sync","q":"How do you prevent an older version from overwriting a newer one?","a":"Send a version with each change, such as updated_at or a counter from the database. Elasticsearch refuses writes with a lower external version."},{"g":"Sync","q":"How do you change the mapping without a stop?","a":"Create a new index, fill it completely, let live changes flow into both, compare numbers and samples, then switch the alias. Delete the old one days later."},{"g":"Leading","q":"The team wants Elasticsearch for 50,000 help articles. What do you say?","a":"Postgres does that in milliseconds, with stems and ranking. I’d first build it there in two days and collect the queries. If typo tolerance and suggestions turn out to matter, we decide with data. An extra cluster costs operation every month, a small search extension doesn’t."},{"g":"Leading","q":"Customers complain: “Your search is bad.” How do you go about it?","a":"From opinion to data: the 100 most frequent queries, those without results, and those after which people leave. Usually it’s synonyms, typos, products out of stock at the top, and missing weights for the title. Rate 200 queries as a test set, improve in small steps, confirm with an A/B test, and report a number each week."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["sN","sB","sQ","sC"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,b,q,c,f)=>{const gb=n*b*1.1,sh=Math.max(1,Math.ceil(gb/30)),tot=gb*(1+c);if(n<=0.5&&q<100)return ['Postgres','is enough: no second system','Index: about '+f(gb*300)+' MB. Full-text search in Postgres does this in a few milliseconds.'];const nodes=Math.max(3,Math.ceil(tot/500),Math.ceil(q*Math.max(1,sh/4)/800));return [f(sh)+' shard'+(sh>1?'s':''),'of about '+f(gb/sh)+' GB each','Index: '+f(gb)+' GB, with copies '+f(tot)+' GB.','Every search asks all '+sh+' shards: '+f(q*sh)+' shard queries per second.','Start with about '+nodes+' data nodes (at least 3 for failures), then test with real queries.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

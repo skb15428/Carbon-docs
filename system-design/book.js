@@ -1007,6 +1007,7 @@
   "31": "pages/31-replication.html",
   "32": "pages/32-partitioning-and-sharding.html",
   "33": "pages/33-consistent-hashing.html",
-  "34": "pages/34-object-block-and-file-storage.html"
+  "34": "pages/34-object-block-and-file-storage.html",
+  "35": "pages/35-search-basics.html"
  }
 };
