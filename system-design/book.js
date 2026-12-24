@@ -1040,6 +1040,7 @@
   "64": "pages/64-concurrency-mock-interviews.html",
   "65": "pages/65-how-a-relational-database-stores-data.html",
   "66": "pages/66-isolation-levels-and-anomalies.html",
-  "67": "pages/67-mvcc.html"
+  "67": "pages/67-mvcc.html",
+  "68": "pages/68-indexes-in-depth.html"
  }
 };
