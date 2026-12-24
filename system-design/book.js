@@ -979,6 +979,8 @@
   "3": "pages/03-concurrency-parallelism-sync-and-async.html",
   "4": "pages/04-client-and-server.html",
   "5": "pages/05-ip-addresses-ports-and-dns.html",
+  "6": "pages/06-tcp-vs-udp.html",
+  "7": "pages/07-tls-and-https.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };

@@ -6,7 +6,7 @@ try{if(window.parent!==window&&window.parent.document.getElementById('carbonShel
 const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const U=17,C=0.866,S=0.5,EX=[C*U,S*U],EY=[-C*U,S*U];
 const PAL={blue:['#3e5a86','#2d4466','#223552','#9cc3f5','#1d2940'],red:['#8a3a3a','#6a2b2b','#542121','#ff9b9b','#3b1d1d'],gray:['#3a3834','#2e2c29','#252321','#9a958c','#2a2826'],purple:['#5e4f8c','#483c6e','#3a3058','#c9b8ff','#2a2342'],teal:['#2f7566','#235a4e','#1b473e','#8fe3cc','#173530'],amber:['#8a6a24','#6b511b','#553f15','#ffd27a','#3a2d10'],coral:['#94503a','#74402e','#5d3325','#ffb39a','#3d2119'],pink:['#8e4a78','#703a5f','#5a2e4c','#ffa8dd','#3e1f35'],lime:['#5b7d2e','#47632a','#384f20','#c6ef8a','#26331a'],cream:['#8f8568','#71694f','#59523d','#f5e9c8','#302c20']};
-const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff',coral:'#ff9f80',pink:'#ff8fd0',lime:'#b9f27a',cream:'#f5e9c8'};
+const DOTC={blue:'#7ab4ff',amber:'#ffc95c',teal:'#5fe0c0',red:'#ff6b6b',ink:'#ffffff',coral:'#ff9f80',pink:'#ff8fd0',lime:'#b9f27a',cream:'#f5e9c8',purple:'#b9a2ff'};
 const MEAN={blue:'App server, and a request on its way',purple:'Routes traffic (load balancer, pooler)',teal:'Database',amber:'Redis (cache or session store)',red:'Overloaded, error or down',gray:'Booting, draining or off (dashed)',ink:'One person’s own request',coral:'CPU cache (L1, L2, L3)',pink:'Process memory: code, globals, heap',lime:'Thread',cream:'Task or job in progress'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const r1=n=>Math.round(n*10)/10;
