@@ -987,6 +987,7 @@
   "11": "pages/11-latency-throughput-and-percentiles.html",
   "12": "pages/12-rest-and-json.html",
   "13": "pages/13-grpc-and-graphql.html",
+  "14": "pages/14-real-time-updates.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
