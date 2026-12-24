@@ -1054,6 +1054,7 @@
   "78": "pages/78-object-storage-cdn-depth.html",
   "79": "pages/79-caching-patterns.html",
   "80": "pages/80-eviction-and-invalidation.html",
-  "81": "pages/81-cache-failures.html"
+  "81": "pages/81-cache-failures.html",
+  "82": "pages/82-redis-in-depth.html"
  }
 };

@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis in depth</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-82">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.3 Caching in depth / Topic 82</p>
+  <h1>Redis in depth</h1>
+  <p class="sub">Redis is more than a box for keys and values. The right structure finds a player’s rank among 1 million in 66 µs instead of 31 ms. This page also shows what is left after a crash, how a cluster divides the keys, and why 107 tickets were sold when only 100 existed.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Structures, not just strings</h3><p>Sorted set, hash, stream: the work is done where the data is.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>One command after another</h3><p>A single thread. That makes it simple, fast and sensitive.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything ran on a real Redis 7.0: a leaderboard with 1 million players, four kinds of persistence with kill -9 in the middle, and a cluster of six nodes in which we killed a master. Valkey, the free fork, works the same way.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ds">1 Data structures</a><a href="#atom">2 One thread and Lua</a><a href="#pers">3 Persistence</a><a href="#clu">4 Cluster and failover</a><a href="#msg">5 Pub/sub, lists, streams</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Structure</th><th>What for</th><th>Typical commands</th><th>Measured</th></tr></thead><tbody><tr><th>String</th><td>cache, counter, lock</td><td>SET NX PX, INCR</td><td>110,000 GET/s</td></tr><tr><th>Hash</th><td>object with fields</td><td>HSET, HGET</td><td>18 instead of 44 MB</td></tr><tr><th>Sorted set</th><td>leaderboard, timeline, delayed jobs</td><td>ZADD, ZREVRANK</td><td>rank in 66 µs</td></tr><tr><th>Set / HyperLogLog</th><td>unique visitors, exact / estimated</td><td>SADD / PFADD</td><td>37.9 MB / 14 kB</td></tr><tr><th>Bitmap</th><td>active today? by number</td><td>SETBIT, BITCOUNT</td><td>164 kB</td></tr><tr><th>Stream</th><td>queue with confirmation</td><td>XADD, XREADGROUP</td><td>1,000 of 1,000 done</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Pick the structure by the question: rank → sorted set, object → hash, queue → stream.</li><li>One thread runs one command after another. So each command is atomic, and a slow one stops all.</li><li>Steps that belong together: a Lua script. GET and then DECR sold 107 of 100 tickets.</li><li>AOF everysec: at most about 1 second lost in a power failure. Snapshots alone: minutes.</li><li>Cluster: 16,384 slots. Keys that are used together need the same {tag}.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Four questions before you use Redis</h3>
+  <div class="frame"><div><b>1. 1. Which structure?</b><span>start with the question</span></div><div><b>2. 2. May it be lost?</b><span>persistence, replicas</span></div><div><b>3. 3. Does it fit?</b><span>memory, then cluster</span></div><div><b>4. 4. Atomic?</b><span>one command or Lua</span></div></div>
+  <p class="trap"><b>Common trap:</b> treating Redis as a <b>lossless database</b>. Replication is asynchronous: the master says OK, dies, and the replica that takes over never saw the write. Even with AOF always. For money the truth belongs in a database with real transactions.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ds">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Data structures: let Redis do the work</h2>
+  <p class="lede">A sports referee keeps the ranking sorted while the runners come in. Someone who only collects slips of paper has to sort all of them for every question.</p>
+  <div class="scene" data-scene="ds"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Rank, time, ranges → <b>sorted set</b>.</li><li>Objects → <b>hash</b>, small ones are tightly packed.</li><li>Unique: set, bitmap or HyperLogLog, by accuracy and memory.</li><li>Never KEYS in production. SCAN.</li><li>A top 10 alone doesn’t need Redis.</li></ul></div>
+  <details class="code"><summary>Python: leaderboard, unique visitors, memory</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the right data structure for the job: a leaderboard, unique visitors, memory for small objects, a queue with confirmation. Real Redis, compared with Postgres or the naive way.</span>
+import random, time, psycopg, redis
+r = redis.Redis(port=6399, decode_responses=True); r.flushall(); db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); random.seed(1)
+def us(f, n=300): t = time.perf_counter(); [f() for _ in range(n)]; return (time.perf_counter() - t) / n * 1e6
+def fill(cmds, size=5_000):
+    p = r.pipeline(transaction=False)
+    for i, c in enumerate(cmds, 1): p.execute_command(*c); i % size or p.execute()
+    p.execute()
+N = 1_000_000; score = [random.randrange(10**7) for _ in range(N)]
+fill(["ZADD", "board", s, f"p{i}"] for i, s in enumerate(score)); db.execute("DROP TABLE IF EXISTS board"); db.execute("CREATE TABLE board (id int PRIMARY KEY, score int)")
+with db.cursor().copy("COPY board FROM STDIN") as c: [c.write_row((i, s)) for i, s in enumerate(score)]
+db.execute("CREATE INDEX ON board (score)"); db.execute("VACUUM ANALYZE board"); mine = sorted(score, reverse=True).index(score[42])
+print("leaderboard with 1,000,000 players                    Redis sorted set   Postgres with an index")
+print(f"  top 10                                               {us(lambda: r.zrevrange('board', 0, 9, withscores=True)):8.0f} µs        {us(lambda: db.execute('SELECT id, score FROM board ORDER BY score DESC LIMIT 10').fetchall()):8.0f} µs")
+print(f"  my rank (player 42: place {mine + 1:,})                 {us(lambda: r.zrevrank('board', 'p42')):8.0f} µs        {us(lambda: db.execute('SELECT count(*) FROM board WHERE score &gt; %s', (score[42],)).fetchone(), 10):8.0f} µs")
+print(f"  +10 points                                           {us(lambda: r.zincrby('board', 10, 'p42')):8.0f} µs        {us(lambda: db.execute('UPDATE board SET score = score + 10 WHERE id = 42'), 5):8.0f} µs")
+visits = [f"user{random.randrange(1_000_000)}" for _ in range(1_000_000)]; fill(["SADD", "exact", *visits[i:i + 100]] for i in range(0, N, 100)); fill(["PFADD", "about", *visits[i:i + 100]] for i in range(0, N, 100)); fill(["SETBIT", "bits", int(v[4:]), 1] for v in visits)
+print("\nunique visitors, 1 million visits")
+for name, k, n in (("set (exact)", "exact", r.scard("exact")), ("bitmap (exact, needs numbers as IDs)", "bits", r.bitcount("bits")), ("HyperLogLog (estimate)", "about", r.pfcount("about"))): print(f"  {name:40}{n:9,}   {r.memory_usage(k, samples=0) / 1e3:9,.0f} kB   error {100 * abs(n - len(set(visits))) / len(set(visits)):.2f}%")
+r.flushall(); print("\n100,000 users with 5 fields each"); base = r.info("memory")["used_memory"]
+def mem(): return (r.info("memory")["used_memory"] - base) / 1e6
+fill(["SET", f"u:{i}:{f}", f"value{i}"] for i in range(100_000) for f in ("name", "mail", "city", "lang", "plan")); a = mem(); r.flushall()
+fill(["HSET", f"u:{i}"] + [x for f in ("name", "mail", "city", "lang", "plan") for x in (f, f"value{i}")] for i in range(100_000)); b, enc = mem(), r.object("encoding", "u:1"); r.flushall()
+fill(["HSET", f"u:{i // 100}"] + [i, f'{{"name":"value{i}","mail":"value{i}","city":"value{i}","lang":"value{i}","plan":"value{i}"}}'] for i in range(100_000)); c = mem()
+print(f"  5 keys per user: {a:5.0f} MB\n  1 hash per user: {b:5.0f} MB  (stored as {enc})\n  JSON, 100 users in one hash: {c:4.0f} MB"); r.flushall()
+
+<span class="c"># Output:</span>
+<span class="c"># leaderboard with 1,000,000 players                    Redis sorted set   Postgres with an index</span>
+<span class="c">#   top 10                                                    102 µs              73 µs</span>
+<span class="c">#   my rank (player 42: place 963,789)                       66 µs           30643 µs</span>
+<span class="c">#   +10 points                                                 74 µs             460 µs</span>
+<span class="c"># </span>
+<span class="c"># unique visitors, 1 million visits</span>
+<span class="c">#   set (exact)                               632,827      37,896 kB   error 0.00%</span>
+<span class="c">#   bitmap (exact, needs numbers as IDs)      632,827         164 kB   error 0.00%</span>
+<span class="c">#   HyperLogLog (estimate)                    629,162          14 kB   error 0.58%</span>
+<span class="c"># </span>
+<span class="c"># 100,000 users with 5 fields each</span>
+<span class="c">#   5 keys per user:    44 MB</span>
+<span class="c">#   1 hash per user:    18 MB  (stored as listpack)</span>
+<span class="c">#   JSON, 100 users in one hash:   16 MB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="atom">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>One thread: why each command is atomic, and two aren’t</h2>
+  <p class="lede">One cashier serves one customer after another. Nobody pushes in during a purchase. But if you first ask “are there any left?” and then join the queue again, somebody else may have bought it.</p>
+  <div class="scene" data-scene="atom"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One command = atomic. Two = a race.</li><li>First look for <b>one</b> command: DECR, SET NX, ZADD GT.</li><li>Otherwise <b>Lua</b>, short.</li><li>WATCH: only with few conflicts.</li><li>Pipeline: 674 → 51 ms.</li></ul></div>
+  <details class="code"><summary>Python: 20 buyers, 100 tickets, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: several steps that belong together. 20 threads buy the last 100 tickets: read-then-write, WATCH/MULTI, and a Lua script.</span>
+import threading, time, redis
+r = redis.Redis(port=6399, decode_responses=True, max_connections=100)
+def naive(u):                                                     <span class="c"># between GET and DECR others come in between</span>
+    if int(r.get("left")) &gt; 0: r.decr("left"); r.rpush("sold", u); return 0
+def watch(u):                                                     <span class="c"># optimistic: if "left" has changed, EXEC does nothing, and we try again</span>
+    with r.pipeline() as p:
+        for tries in range(10_000):
+            try:
+                p.watch("left"); n = int(p.get("left"))
+                if n &lt;= 0: return tries
+                p.multi(); p.decr("left"); p.rpush("sold", u); p.execute(); return tries
+            except redis.WatchError: continue
+LUA = r.register_script("""
+local left = tonumber(redis.call('GET', KEYS[1]))
+if left &lt;= 0 then return 0 end                                    -- nobody comes in between: Redis runs one script at a time
+redis.call('DECR', KEYS[1]); redis.call('RPUSH', KEYS[2], ARGV[1]); return 1""")
+def lua(u): LUA(["left", "sold"], [u]); return 0
+print("100 tickets, 20 threads with 100 attempts each      sold   left  repeats    time")
+for name, f in (("GET, then DECR", naive), ("WATCH / MULTI / EXEC", watch), ("Lua script", lua)):
+    r.flushall(); r.set("left", 100); again = [0] * 20
+    def buyer(j):
+        for i in range(100): again[j] += f(f"{j}-{i}") or 0
+    ts = [threading.Thread(target=buyer, args=(j,)) for j in range(20)]; t = time.perf_counter(); [x.start() for x in ts]; [x.join() for x in ts]
+    print(f"  {name:46}{r.llen('sold'):7}{r.get('left'):&gt;7}{sum(again):9}{(time.perf_counter() - t) * 1e3:6.0f} ms")
+n = 10_000; t = time.perf_counter(); [r.set(f"k{i}", i) for i in range(n)]; a = time.perf_counter() - t; t = time.perf_counter(); p = r.pipeline(transaction=False); [p.set(f"k{i}", i) for i in range(n)]; p.execute(); b = time.perf_counter() - t
+print(f"\n10,000 SET one by one: {a * 1e3:.0f} ms, in one pipeline: {b * 1e3:.0f} ms"); slow = r.register_script("local s = 0 for i = 1, 50000000 do s = s + i end return s"); lat = []
+th = threading.Thread(target=slow); th.start(); time.sleep(.02); t = time.perf_counter(); r.get("k1"); print(f"a GET while a long Lua script is running: {(time.perf_counter() - t) * 1e3:.0f} ms"); th.join(); r.flushall()
+
+<span class="c"># Output:</span>
+<span class="c"># 100 tickets, 20 threads with 100 attempts each      sold   left  repeats    time</span>
+<span class="c">#   GET, then DECR                                    107     -7        0   232 ms</span>
+<span class="c">#   WATCH / MULTI / EXEC                              100      0      659   587 ms</span>
+<span class="c">#   Lua script                                        100      0        0   217 ms</span>
+<span class="c"># </span>
+<span class="c"># 10,000 SET one by one: 674 ms, in one pipeline: 51 ms</span>
+<span class="c"># a GET while a long Lua script is running: 190 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pers">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Persistence: what is left after a crash?</h2>
+  <p class="lede">A photo of the desk every hour, or a diary with every movement. The photo is quickly restored, the diary is more complete.</p>
+  <div class="scene" data-scene="pers"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Cache: RDB or nothing. Data: <b>AOF everysec</b> + RDB as a backup.</li><li>kill -9 ≠ power failure.</li><li>fork: a short stop, extra memory.</li><li>Replication is <b>asynchronous</b>: OK can still be lost.</li><li>Practise restoring.</li></ul></div>
+  <details class="code"><summary>Python: four settings, kill -9 in the middle</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: what survives a crash? The same writes with each kind of persistence, then kill -9 in the middle, restart, count.</span>
+import os, re, shutil, signal, subprocess, tempfile, threading, time, redis
+def start(d, *a): p = subprocess.Popen(["redis-server", "--port", "6397", "--dir", d, *a], stdout=subprocess.DEVNULL); wait(); return p
+def speed(): o = subprocess.run(["redis-benchmark", "-p", "6397", "-t", "set", "-d", "100", "-r", "100000", "-n", "200000", "-c", "50", "-q"], capture_output=True, text=True).stdout; return float(re.findall(r"([\d.]+) requests per second", o)[-1])
+def wait():
+    for _ in range(600):
+        try: redis.Redis(port=6397).ping(); return
+        except (redis.ConnectionError, redis.BusyLoadingError): time.sleep(.05)
+print("persistence                SET/s with 50 clients   acknowledged   there after kill -9 and restart     lost")
+for name, a in (("none", ["--save", ""]), ("snapshot (RDB) every 2 s", ["--save", "2 1"]), ("AOF everysec", ["--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]), ("AOF always", ["--save", "", "--appendonly", "yes", "--appendfsync", "always"])):
+    d = tempfile.mkdtemp(dir="/home/claude/pg"); p = start(d, *a); done = [0] * 8
+    def writer(j):
+        c = redis.Redis(port=6397)
+        try:
+            while True: c.set(f"{j}:{done[j]}", "x" * 100); done[j] += 1
+        except redis.RedisError: pass
+    ts = [threading.Thread(target=writer, args=(j,)) for j in range(8)]; [t.start() for t in ts]; time.sleep(7.3); os.kill(p.pid, signal.SIGKILL); [t.join() for t in ts]; p.wait()
+    p = start(d, *a); n = redis.Redis(port=6397).dbsize(); lost = sum(done) - min(n, sum(done)); redis.Redis(port=6397).flushall(); v = speed()
+    print(f"{name:26}{v:22,.0f}{sum(done):15,}{min(n, sum(done)):34,}{lost:9,}"); p.kill(); p.wait(); shutil.rmtree(d)
+d = tempfile.mkdtemp(dir="/home/claude/pg"); p = start(d, "--save", ""); r = redis.Redis(port=6397)
+q = r.pipeline(transaction=False)
+for i in range(3_000_000):
+    q.set(f"key:{i}", b"x" * 200)
+    if i % 10_000 == 9_999: q.execute()
+size = r.info("memory")["used_memory"] / 1e6; worst = 0; r.bgsave(); end = time.time() + 6
+while time.time() &lt; end: t = time.perf_counter(); r.get("key:1"); worst = max(worst, time.perf_counter() - t)
+i = r.info("persistence"); print(f"\nsnapshot of {size:,.0f} MB: fork stops everyone for {r.info('stats')['latest_fork_usec'] / 1e3:.0f} ms, the slowest GET meanwhile {worst * 1e3:.0f} ms, writing the file {i['rdb_last_bgsave_time_sec']} s, file {os.path.getsize(d + '/dump.rdb') / 1e6:.0f} MB"); p.kill(); p.wait()
+t = time.time(); p = start(d, "--save", ""); print(f"loading it again after a restart: {time.time() - t:.1f} s in which Redis answers nothing"); p.kill(); p.wait(); shutil.rmtree(d)
+
+<span class="c"># Output:</span>
+<span class="c"># persistence                SET/s with 50 clients   acknowledged   there after kill -9 and restart     lost</span>
+<span class="c"># none                                     157,233         63,453                                 0   63,453</span>
+<span class="c"># snapshot (RDB) every 2 s                 143,164         62,963                            50,819   12,144</span>
+<span class="c"># AOF everysec                             160,901         63,691                            63,691        0</span>
+<span class="c"># AOF always                                86,994         75,358                            75,358        0</span>
+<span class="c"># </span>
+<span class="c"># snapshot of 899 MB: fork stops everyone for 8 ms, the slowest GET meanwhile 2 ms, writing the file 3 s, file 77 MB</span>
+<span class="c"># loading it again after a restart: 2.8 s in which Redis answers nothing</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="clu">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Replica, Sentinel, Cluster: grow and survive</h2>
+  <p class="lede">A dictionary in several volumes: A–F, G–M, N–Z. Everybody knows which volume to take. And there’s a copy of each in the cellar.</p>
+  <div class="scene" data-scene="clu"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>16,384 slots, MOVED corrects the client.</li><li>Several keys: the same <b>{tag}</b>.</li><li>Failover: some seconds, here 4.4.</li><li>At least 3 masters, in different zones.</li><li>First Sentinel, Cluster only when needed.</li></ul></div>
+  <details class="code"><summary>Python: a cluster of six nodes, one master is killed</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a real cluster of 3 masters and 3 replicas: where does a key live, what is MOVED, which commands fail, and how long is it gone when a master dies?</span>
+import os, shutil, signal, subprocess, tempfile, time, redis
+from redis.cluster import RedisCluster
+PORTS = range(7001, 7007); base = tempfile.mkdtemp(dir="/home/claude/pg"); procs = {}
+for p in PORTS: os.mkdir(f"{base}/{p}"); procs[p] = subprocess.Popen(["redis-server", "--port", str(p), "--dir", f"{base}/{p}", "--cluster-enabled", "yes", "--cluster-node-timeout", "2000", "--save", ""], stdout=subprocess.DEVNULL)
+time.sleep(1); subprocess.run(["redis-cli", "--cluster", "create", *[f"127.0.0.1:{p}" for p in PORTS], "--cluster-replicas", "1", "--cluster-yes"], stdout=subprocess.DEVNULL); time.sleep(5)
+one = redis.Redis(port=7001, decode_responses=True); rc = RedisCluster(host="127.0.0.1", port=7001, decode_responses=True)
+def slot(k): return one.execute_command("CLUSTER KEYSLOT", k)
+ranges = [(int(l.split("-")[0]), int(l.split("-")[1]), n["node"]) for n in [{"node": k, **v} for k, v in one.cluster("nodes").items()] if "master" in n["flags"] for l in ["-".join(s) if isinstance(s, list) else s for s in n["slots"]]]
+def node(k): return next(n for a, b, n in ranges if a &lt;= slot(k) &lt;= b)
+print("key                      slot   master"); [print(f"  {k:20}{slot(k):7,}   {node(k)}") for k in ("user:1", "user:2", "user:3", "{user:1}:cart", "{user:1}:orders")]
+other = next(k for k in (f"user:{i}" for i in range(99)) if not node(k).endswith("7001"))
+try: one.get(other)
+except redis.ResponseError as e: print(f"\nGET {other} at the wrong node: {type(e).__name__}: MOVED {e}")
+for name, ks in (("MGET user:1 user:2", ("user:1", "user:2")), ("MGET {user:1}:cart {user:1}:orders", ("{user:1}:cart", "{user:1}:orders"))):
+    try: redis.Redis(port=int(node(ks[0]).split(":")[1])).mget(ks); print(f"{name:38} ok, same slot")
+    except redis.ResponseError as e: print(f"{name:38} error: {e}")
+home = int(node("user:1").split(":")[1]); me = one.cluster("myid") if home == 7001 else next(v["node_id"] for k, v in one.cluster("nodes").items() if k.endswith(str(home)))
+rep = next(int(k.split(":")[1].split("@")[0]) for k, v in one.cluster("nodes").items() if v["master_id"] == me); rc.set("user:1", "Mia"); time.sleep(.5)
+t = time.time(); procs[home].send_signal(signal.SIGKILL); c, tries = redis.Redis(port=rep, decode_responses=True), 0
+while time.time() - t &lt; 30:                                       <span class="c"># ask its replica again and again until it may write itself</span>
+    try: c.set("user:2", "written after the change"); break
+    except redis.RedisError: tries += 1; time.sleep(.1)
+print(f"\nmaster {home} killed: its replica {rep} takes over after {time.time() - t:.1f} s (cluster-node-timeout 2 s); until then {tries} failed writes. user:1 = {c.get('user:1')}")
+[p.kill() for p in procs.values()]; [p.wait() for p in procs.values()]; shutil.rmtree(base)
+
+<span class="c"># Output:</span>
+<span class="c"># key                      slot   master</span>
+<span class="c">#   user:1               10,778   127.0.0.1:7002</span>
+<span class="c">#   user:2                6,777   127.0.0.1:7002</span>
+<span class="c">#   user:3                2,648   127.0.0.1:7001</span>
+<span class="c">#   {user:1}:cart        10,778   127.0.0.1:7002</span>
+<span class="c">#   {user:1}:orders      10,778   127.0.0.1:7002</span>
+<span class="c"># </span>
+<span class="c"># GET user:0 at the wrong node: MovedError: MOVED 14907 127.0.0.1:7003</span>
+<span class="c"># MGET user:1 user:2                     error: Keys in request don't hash to the same slot</span>
+<span class="c"># MGET {user:1}:cart {user:1}:orders     ok, same slot</span>
+<span class="c"># </span>
+<span class="c"># master 7002 killed: its replica 7004 takes over after 4.4 s (cluster-node-timeout 2 s); until then 44 failed writes. user:1 = Mia</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="msg">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Passing on work: pub/sub, lists, streams</h2>
+  <p class="lede">Pub/sub is a loudspeaker announcement: whoever isn’t in the room doesn’t hear it. A list is a pile of slips to take away. A stream is a pile where each slip has to be signed off.</p>
+  <div class="scene" data-scene="msg"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Pub/sub: live only, <b>loses</b> everything else.</li><li>List: simple, a crash loses the task.</li><li><b>Stream</b> + group: confirm, take over.</li><li>At least once → idempotent.</li><li>Separate Redis from the cache.</li></ul></div>
+  <details class="code"><summary>Python: a worker crashes, three kinds of queue</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three ways to pass on work with Redis. One worker crashes in the middle of its work, and one is not connected for a moment. Who still gets all 1,000 tasks?</span>
+import threading, time, redis
+r = redis.Redis(port=6399, decode_responses=True); r.flushall(); N = 1_000
+def crash(i): return i == 300                                     <span class="c"># the worker dies while working on task 300 and comes back a little later</span>
+got = set(); stop = threading.Event()
+def subscriber():
+    while not stop.is_set():
+        s = r.pubsub(ignore_subscribe_messages=True); s.subscribe("tasks")
+        while not stop.is_set():
+            m = s.get_message(timeout=.1)
+            if m and crash(int(m["data"])): break
+            if m: got.add(int(m["data"]))
+        s.close(); time.sleep(.05)
+t = threading.Thread(target=subscriber); t.start(); time.sleep(.2)
+for i in range(N): r.publish("tasks", i); time.sleep(.0005)
+time.sleep(.6); stop.set(); t.join(); print(f"pub/sub:                 {len(got):5} of 1,000 tasks done")
+r.rpush("list", *range(N)); got = set(); dead = 0
+while (x := r.lpop("list")) is not None:
+    if crash(int(x)) and not dead: dead = 1; continue             <span class="c"># taken out of the list, and then the worker dies</span>
+    got.add(int(x))
+print(f"list with LPOP:          {len(got):5} of 1,000 tasks done")
+p = r.pipeline(); [p.xadd("stream", {"task": i}) for i in range(N)]; p.execute(); r.xgroup_create("stream", "workers", id="0"); got, twice, dead = set(), 0, 0
+def work(name, entries):
+    global twice, dead
+    for id, f in entries:
+        i = int(f["task"])
+        if crash(i) and not dead: dead = 1; return False          <span class="c"># crash: no XACK for this one and the rest of its batch</span>
+        twice += i in got; got.add(i); r.xack("stream", "workers", id)
+    return True
+while (b := r.xreadgroup("workers", "A", {"stream": "&gt;"}, count=10)): work("A", b[0][1])
+open_ = r.xpending("stream", "workers")["pending"]; time.sleep(.1); _, old, *_ = r.xautoclaim("stream", "workers", "B", min_idle_time=50, start_id="0-0", count=100); work("B", old)
+print(f"stream with a group:     {len(got):5} of 1,000 tasks done; {open_} were unconfirmed after the crash and were taken over by worker B; still open: {r.xpending('stream', 'workers')['pending']}")
+r.flushall()
+
+<span class="c"># Output:</span>
+<span class="c"># pub/sub:                   930 of 1,000 tasks done</span>
+<span class="c"># list with LPOP:            999 of 1,000 tasks done</span>
+<span class="c"># stream with a group:      1000 of 1,000 tasks done; 10 were unconfirmed after the crash and were taken over by worker B; still open: 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “why is Redis so fast, and what would you use it for?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Why fast</b><span>Memory, one thread, simple</span></div><div><b>2. Structures</b><span>Sorted set, hash, stream</span></div><div><b>3. Safety</b><span>AOF, replicas, async</span></div><div><b>4. Limits</b><span>RAM, slow commands, slots</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Redis keeps everything in memory and executes one command after another in a single thread. So there are no locks and no waiting for the disk, and one instance manages over 100,000 commands per second. Most of the time you see is the network, which is why pipelines help a lot. I use it mainly as a cache, and then where its data structures fit: sorted sets for leaderboards or delayed jobs, where finding a rank among a million players took 66 microseconds instead of 31 milliseconds in SQL. Hashes for sessions, counters and rate limits with a small Lua script, because a script runs as one step. For small queues I use streams with consumer groups, not pub/sub, which loses messages. The price: everything has to fit in RAM, one slow command stops everyone, and replication is asynchronous, so an acknowledged write can be lost in a failover. With AOF everysec I lose about a second at most on a single machine. That’s fine for sessions and counters, but for payments the truth is in Postgres. If it gets too big for one node, I’d go to Redis Cluster and put keys that belong together under the same hash tag.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How does a sorted set work inside?</li><li>RDB or AOF?</li><li>What happens when a master dies?</li><li>Why Lua instead of MULTI?</li><li>Why does MGET fail in a cluster?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Name the role</th><td>Cache, session store, queue, lock, leaderboard: each has different rules for loss and eviction. One Redis per role (or at least per class “may be lost” and “may not”). Otherwise a full cache throws out the sessions.</td></tr><tr><th>Restart = a test</th><td>How long does it load? 899 MB took 2.8 s here, 50 GB take minutes. Limit instances to 10–25 GB, and practise failover once a quarter: do all clients reconnect? Old clients with fixed IPs don’t.</td></tr><tr><th>Max memory with a fork</th><td>Rule: maxmemory at 60–75% of RAM, vm.overcommit_memory=1, switch off transparent huge pages. Make snapshots on the replica. Without this Linux kills Redis exactly when the load is highest.</td></tr><tr><th>What to monitor</th><td>used_memory and fragmentation, evicted_keys, SLOWLOG, blocked_clients, replication lag, connected_clients, hit rate per prefix. And latency measured at the client, because Redis itself doesn’t see the queue in front of it.</td></tr><tr><th>Connections</th><td>Thousands of pods × pool of 50 = tens of thousands of connections. Each costs memory and makes Redis slower. Smaller pools, multiplexing (Lettuce), or a proxy such as Envoy or Twemproxy.</td></tr><tr><th>Split brain</th><td>In a network split the old master can go on accepting writes that are thrown away later. min-replicas-to-write 1 and min-replicas-max-lag 10 limit this: without a reachable replica it refuses.</td></tr><tr><th>Licence and forks</th><td>Redis changed its licence in 2024, whereupon <b>Valkey</b> was created as a free fork under the Linux Foundation; Redis 8 is again also available under AGPL. Commands are nearly the same. AWS and Google offer Valkey more cheaply. A question for the lawyers and the purchasing department.</td></tr><tr><th>When not Redis</th><td>Data larger than RAM, complex queries, transactions over many keys, or if Postgres is fast enough. Often a table with an index is simpler than one more system that has to be backed up and monitored.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much memory, how many nodes?</h2>
+  <p class="lede">Keys, size, copies, load → size of the Redis cluster.</p>
+  <div class="calc">
+   <div>
+    <label for="rK">Keys (million)<input id="rK" type="number" inputmode="decimal" min="0.001" step="any" value="20"></label>
+    <label for="rB">Bytes per value<input id="rB" type="number" inputmode="decimal" min="1" step="any" value="500"></label>
+    <label for="rO">Commands per second<input id="rO" type="number" inputmode="decimal" min="1" step="any" value="150000"></label>
+    <label for="rR">Replicas per master<input id="rR" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="5,1000,30000,1">Sessions</button><button class="chip" type="button" data-p="200,800,400000,1">Large cache</button><button class="chip" type="button" data-p="10,30,50000,1">Leaderboard</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>66 µs vs 31 ms</b><span>Rank among 1 million</span></div><div><b>44 → 18 MB</b><span>Keys → hash</span></div><div><b>14 kB, 0.58%</b><span>HyperLogLog</span></div><div><b>1 thread</b><span>One command after another</span></div><div><b>107 of 100</b><span>GET, then DECR</span></div><div><b>Lua</b><span>Check and act in one step</span></div><div><b>674 → 51 ms</b><span>Pipeline</span></div><div><b>~1 s</b><span>AOF everysec, power failure</span></div><div><b>OK ≠ safe</b><span>Replication is asynchronous</span></div><div><b>16,384 slots</b><span>{tag} keeps keys together</span></div><div><b>4.4 s</b><span>Failover in the cluster</span></div><div><b>930 / 999 / 1,000</b><span>Pub/sub, list, stream</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 82 in System Design, Volume 2. Next: topic 83, CAP, PACELC and consistency models. A new module begins: distributed systems theory.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Sorted set as a leaderboard","objects":[{"id":"b1","type":"box","x":56,"y":105,"w":1.1,"d":1.1,"h":3.5,"t":"lime","name":""},{"id":"b2","type":"box","x":86,"y":105,"w":1.1,"d":1.1,"h":2.8,"t":"teal","name":""},{"id":"b3","type":"box","x":116,"y":105,"w":1.1,"d":1.1,"h":2.0999999999999996,"t":"teal","name":""},{"id":"b4","type":"box","x":146,"y":105,"w":1.1,"d":1.1,"h":1.4,"t":"teal","name":""},{"id":"b5","type":"box","x":176,"y":105,"w":1.1,"d":1.1,"h":0.7,"t":"teal","name":""},{"id":"k","type":"card","x":212,"y":33,"w":84,"name":"ZSET","rows":["1 Mia","2 Ben","3 Eva"],"t":"lime"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Single-threaded command execution","objects":[{"id":"a","type":"box","x":40,"y":46.6,"w":0.8,"d":0.8,"h":0.9,"t":"blue","name":""},{"id":"b","type":"box","x":40,"y":82.6,"w":0.8,"d":0.8,"h":0.9,"t":"blue","name":""},{"id":"c","type":"box","x":40,"y":118.6,"w":0.8,"d":0.8,"h":0.9,"t":"blue","name":""},{"id":"q","type":"queue","x":92,"y":86.6,"dx":12,"dy":0,"t":"gray"},{"id":"r","type":"server","x":210,"y":86.6,"w":1.4,"d":1.4,"h":1.3,"t":"coral","name":"Redis"}],"steps":[{"o":{"q":{"n":6}},"f":[{"p":["a","q"],"t":"blue","r":2},{"p":["b","q"],"t":"blue","r":2},{"p":["c","q"],"t":"blue","r":2},{"p":["q","r"],"t":"ink","r":3}]}]},"ds":{"vb":[420,170],"label":"Choosing a Redis structure","mean":{"lime":"Good choice","teal":"Data","amber":"Estimate","gray":"The naive way"},"objects":[{"id":"b1","type":"box","x":68,"y":119,"w":1.05,"d":1.05,"h":2.8499999999999996,"t":"teal","name":""},{"id":"b2","type":"box","x":96,"y":119,"w":1.05,"d":1.05,"h":2.3,"t":"teal","name":""},{"id":"b3","type":"box","x":124,"y":119,"w":1.05,"d":1.05,"h":1.7499999999999998,"t":"teal","name":""},{"id":"b4","type":"box","x":152,"y":119,"w":1.05,"d":1.05,"h":1.1999999999999997,"t":"teal","name":""},{"id":"b5","type":"box","x":180,"y":119,"w":1.05,"d":1.05,"h":0.6499999999999999,"t":"teal","name":""},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"ZADD board 9810 mia","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Sorted set: always in order","m":[["Players","1,000,000"],["My rank","66 µs"],["Postgres, counting","31 ms"],["Inside","skip list + hash"]],"o":{"b2":{"t":"lime"},"k":{"t":"lime","nm":"ZSET: score + member","rows":["ZINCRBY board 10 mia","ZREVRANK board mia","ZREVRANGE board 0 9"],"hl":{"1":"lime"}},"m":{"p":"=rank in O(log n)","pt":"teal"}},"f":[],"what":"Every entry has a score, and Redis keeps them <b>sorted<\/b>. For “what’s my rank?” a database has to count all the better ones: 31 ms. The sorted set knows it in 66 µs. For the top 10, though, Postgres with an index is just as fast.","say":"Sorted set: skip list plus hash map, so rank and range are O(log n).","ask":["What else is a sorted set good for?","Delayed jobs (score = time), a sliding window for rate limits (topic 24), timelines, and geo search (GEOADD uses a geohash as score, topic 76)."]},{"title":"Hash: one object, little memory","m":[["100,000 users","5 fields each"],["5 keys per user","44 MB"],["1 hash per user","18 MB"],["Reason","listpack"]],"o":{"b3":false,"b4":false,"b5":false,"b1":{"t":"gray","h":3.2,"p":"44 MB"},"b2":{"t":"lime","h":1.3,"p":"18 MB"},"k":{"nm":"HSET u:1 name … mail …","rows":["small hash = listpack:","all in one memory block","> 128 fields or > 64 bytes","→ becomes a real table"],"hl":{"1":"lime"}},"m":{"p":"=60% less memory","pt":"teal"}},"f":[],"what":"Each key costs about 50 to 90 bytes for administration alone. A <b>hash<\/b> with few small fields is stored tightly packed in one block. That saves 60%, and you can still change a single field.","say":"Small hashes are listpacks: compact, no per-field overhead.","ask":["And JSON in a string?","Also compact, but for one field you read and write everything, and two writers overwrite each other. Good if you always need the whole object."]},{"title":"Count unique visitors","m":[["Set, exact","37.9 MB"],["Bitmap, exact","164 kB"],["HyperLogLog","14 kB"],["Its error","0.58%"]],"o":{"b1":{"t":"gray","h":3.4,"p":"set"},"b2":{"t":"teal","h":0.5,"p":"bits"},"b3":false,"b4":{"t":"amber","h":0.2,"p":"HLL"},"k":{"t":"amber","nm":"632,827 unique visitors","rows":["SADD    37,896 kB  exact","SETBIT     164 kB  exact","PFADD       14 kB  ≈"],"hl":{"1":"lime","2":"amber"}},"m":{"p":"=2,700 × smaller","pt":"amber"}},"f":[],"what":"HyperLogLog remembers only <b>how rare the hashes were<\/b> that it has seen: 14 kB, whether it’s a thousand or a billion visitors. The estimate was 0.58% off. A bitmap is exact, but needs numbers as IDs.","say":"HyperLogLog: fixed 12 kB, about 0.8% standard error, mergeable.","ask":["Visitors per week from days?","PFMERGE or PFCOUNT over 7 keys. That works because it’s “unique across all”. Adding the 7 numbers would count people several times."]},{"title":"The wrong command","m":[["KEYS *","!reads everything"],["HGETALL of 1 million","!blocks"],["Instead","SCAN, HSCAN"],["Find them","SLOWLOG"]],"o":{"b1":{"t":"red","h":3.4,"p":"KEYS"},"b2":{"t":"lime","h":0.6,"p":"SCAN"},"b3":false,"b4":false,"k":{"t":"red","nm":"one thread for everyone","rows":["KEYS user:*     O(n)","SMEMBERS big    O(n)","LRANGE 0 -1     O(n)","→ everyone else waits"],"hl":{"1":null,"2":null,"3":"red"}},"m":{"p":"=look at the O(…)","pt":"red"}},"f":[],"what":"In the documentation every command shows its <b>complexity<\/b>. O(1) and O(log n) are harmless. O(n) with a large n stops all other clients during that time, because there’s only one thread.","say":"Check the big-O of each command; O(n) on a large key blocks everyone.","ask":["How do you forbid KEYS?","With ACLs: a user for the app without @dangerous commands. And FLUSHALL and CONFIG go with them."]}]},"atom":{"vb":[420,173],"label":"Atomic operations in Redis","mean":{"blue":"Buyer","coral":"Redis","red":"Wrong","lime":"Right"},"objects":[{"id":"a","type":"box","x":36,"y":37.7,"w":0.9,"d":0.9,"h":1,"t":"blue","name":""},{"id":"b","type":"box","x":36,"y":87.7,"w":0.9,"d":0.9,"h":1,"t":"blue","name":""},{"id":"c","type":"box","x":36,"y":137.7,"w":0.9,"d":0.9,"h":1,"t":"blue","name":""},{"id":"q","type":"queue","x":78,"y":93.7,"dx":11,"dy":0,"t":"gray"},{"id":"r","type":"server","x":160,"y":93.7,"w":1.4,"d":1.4,"h":1.3,"t":"coral","name":"Redis"},{"id":"k","type":"card","x":212,"y":13.7,"w":200,"name":"100 tickets","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":151.7,"name":""}],"steps":[{"title":"GET, then DECR","m":[["Tickets","100"],["Sold","!107"],["Left","!−7"],["Reason","gap between the two"]],"o":{"q":{"n":5},"k":{"t":"red","rows":["A: GET left → 1","B: GET left → 1","A: DECR    → 0","B: DECR    → −1"],"hl":{"3":"red"}},"m":{"p":"=107 of 100 sold","pt":"red"}},"f":[{"p":["a","q"],"t":"blue","r":3},{"p":["b","q"],"t":"blue","r":3},{"p":["c","q"],"t":"blue","r":3},{"p":["q","r"],"t":"ink","r":4}],"what":"Each command alone is atomic. But between GET and DECR others get their <b>turn<\/b>. Two read “1 left” and both buy. The same race as in a database without a lock (topic 30).","say":"Single commands are atomic; a read followed by a write is not.","ask":["Doesn’t DECR alone solve it?","Yes! DECR and look at the result: below 0 → sold out, INCR again. If one command is enough, it’s always the best solution."]},{"title":"WATCH / MULTI: try again","m":[["Sold","100"],["Repeats","!659"],["Time","587 ms"],["Principle","optimistic lock"]],"o":{"q":{"n":6},"k":{"t":"amber","nm":"WATCH / MULTI / EXEC","rows":["WATCH left; GET left","MULTI; DECR; RPUSH; EXEC","changed? → does nothing","→ again from the start"],"hl":{"2":"amber","3":null}},"m":{"p":"=659 repeats","pt":"amber"}},"f":[{"p":["a","q"],"t":"blue","r":3},{"p":["b","q"],"t":"blue","r":3},{"p":["c","q"],"t":"blue","r":3},{"p":["q","r"],"t":"ink","r":4,"x":0.4}],"what":"WATCH observes the key. If somebody changes it before EXEC, <b>nothing<\/b> happens, and you start again. Correct, but with 20 buyers at the same time there were 659 repeats.","say":"WATCH/MULTI/EXEC is optimistic locking: retries grow with contention.","ask":["Is MULTI a transaction as in SQL?","Only half: all commands run without interruption, but there’s no rollback. If one fails, the others remain executed."]},{"title":"Lua: one step","m":[["Sold","100"],["Repeats","0"],["Time","217 ms"],["Network trips","1"]],"o":{"q":{"n":3},"r":{"t":"lime"},"k":{"t":"lime","nm":"Lua script","rows":["if GET left <= 0: return","DECR left","RPUSH sold, me","→ nobody in between"],"hl":{"2":null,"3":"lime"}},"m":{"p":"=all in one piece","pt":"teal"}},"f":[{"p":["a","q"],"t":"blue","r":2},{"p":["b","q"],"t":"blue","r":2},{"p":["c","q"],"t":"blue","r":2},{"p":["q","r"],"t":"lime","r":3}],"what":"The script runs <b>inside<\/b> Redis, as one command. Nobody comes in between, and only one trip over the network is needed. That’s how rate limiters, locks and stock are built.","say":"A Lua script runs atomically on the server: check-and-act in one round trip.","ask":["What must you watch out for?","Keep it short: while it runs, everybody waits. Pass all keys as KEYS (for the cluster). And if it fails halfway, what’s already been written stays."]},{"title":"What the one thread means","m":[["10,000 SET singly","674 ms"],["In a pipeline","51 ms"],["A long Lua script","!all wait 190 ms"],["Limit","~100,000 per s"]],"o":{"q":{"n":8,"t":"red"},"r":{"t":"red"},"k":{"t":"gray","nm":"where the time goes","rows":["mostly: the network","→ pipeline: 13 × faster","slow command → all wait"],"hl":{"1":"lime","2":"red","3":null}},"m":{"p":"=short commands, bundled","pt":"gray"}},"f":[{"p":["a","q"],"t":"blue","r":5},{"p":["b","q"],"t":"blue","r":5},{"p":["c","q"],"t":"blue","r":5}],"what":"Redis itself needs about a microsecond per command; the rest is the way there. A <b>pipeline<\/b> sends many commands at once: 13 times faster. But a single slow command stops everyone.","say":"Latency is mostly network: pipeline. One slow command blocks all clients.","ask":["Is Redis really single-threaded?","Commands yes. Reading and writing on the network can use several threads (io-threads, since version 6), as can deleting in the background. The execution remains one after another."]}]},"pers":{"vb":[420,170],"label":"RDB snapshots and AOF log","mean":{"coral":"In memory","teal":"On disk","red":"Lost","lime":"Kept"},"objects":[{"id":"r","type":"server","x":50,"y":91,"w":1.4,"d":1.4,"h":1.3,"t":"coral","name":"Redis"},{"id":"d","type":"cyl","x":150,"y":107,"r":0.95,"h":1.2,"t":"teal","name":"disk"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"63,453 writes, kill -9","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Without anything: empty","m":[["Writes confirmed","63,453"],["After the restart","!0"],["OK for","a pure cache"],["Remember","then it’s cold"]],"o":{"d":{"t":"gray","g":1},"k":{"t":"red","rows":["save \"\"","appendonly no","after restart: 0 keys"],"hl":{"2":"red"}},"m":{"p":"=everything in memory","pt":"red"}},"f":[],"what":"Everything is in memory. After a restart Redis is <b>empty<\/b>. For a pure cache that’s allowed, but then the database gets the full load (topic 81).","say":"With no persistence a restart gives you an empty, cold cache.","ask":["So always persistence?","For a cache a snapshot now and then is enough, so that it starts warm. Old values are limited by the TTL."]},{"title":"RDB: a photo now and then","m":[["Snapshot","every 2 s (test)"],["Lost","!12,144 of 62,963"],["Default","60 s to 1 hour"],["File","small, loads quickly"]],"o":{"d":{"t":"teal","g":0},"k":{"t":"amber","nm":"RDB snapshot","rows":["fork → child writes","since the last photo: gone","899 MB → file 77 MB"],"hl":{"1":"red","2":null}},"m":{"p":"=photo","pt":"amber"}},"f":[{"p":["r","d"],"t":"teal","r":1}],"what":"Redis makes a copy of itself (<b>fork<\/b>), and the copy writes everything into a file, while the original keeps working. What came after the last photo is lost. Good for backups and quick restarts.","say":"RDB: fork plus copy-on-write snapshot; you lose everything since the last one.","ask":["What does the fork cost?","A short stop (8 ms with 899 MB, more with 50 GB), and up to twice the memory if many keys are changed while it’s writing. So leave memory free."]},{"title":"AOF: write down every command","m":[["everysec","to disk each second"],["After kill -9","0 lost"],["Power failure","~1 s lost"],["Speed","the same as without"]],"o":{"k":{"t":"lime","nm":"AOF everysec (standard)","rows":["every write → log file","fsync: once per second","161,000 SET/s"],"hl":{"1":"lime","2":null}},"m":{"p":"=diary","pt":"teal"}},"f":[{"p":["r","d"],"t":"teal","r":5}],"what":"Every write command goes into a log. With <b>everysec<\/b> it’s really forced onto the disk once a second. A crash of the process lost nothing in the test, because the operating system still had the data. In a <b>power failure<\/b> about the last second is missing.","say":"AOF everysec: lose about one second on power loss, near-full throughput.","ask":["Doesn’t the file grow endlessly?","Redis rewrites it regularly: instead of 1,000 × INCR just one SET 1000. Since version 7 it consists of a base (RDB) and small additions."]},{"title":"AOF always, and the catch","m":[["always","fsync each time"],["SET per second","161,000 → 87,000"],["Failover","!can still lose"],["So","no money in Redis"]],"o":{"k":{"t":"amber","nm":"OK doesn’t mean safe","rows":["client ← OK","master dies","replica never got it","→ write is gone"],"hl":{"1":null,"3":"red"}},"m":{"p":"=replication is async","pt":"red"}},"f":[{"p":["r","d"],"t":"teal","r":7}],"what":"With <b>always<\/b> every write waits for the disk: about half the speed here. But that only protects a single machine. If a replica takes over, the last writes it hadn’t received yet are missing, no matter how AOF is set.","say":"Even with AOF always, async replication can lose acknowledged writes on failover.","ask":["Isn’t there WAIT?","WAIT 1 100 waits until 1 replica has it, up to 100 ms. That makes losses rarer but isn’t consensus: a wrong replica can still be chosen. For strong guarantees etcd or a database (topic 85)."]}]},"clu":{"vb":[420,204],"label":"Redis Cluster with slots","mean":{"blue":"Client","coral":"Master","gray":"Replica","red":"Dead","lime":"New master"},"objects":[{"id":"c","type":"box","x":34,"y":118.1,"w":0.9,"d":0.9,"h":1.1,"t":"blue","name":"client"},{"id":"m1","type":"server","x":108,"y":56.1,"w":1,"d":1,"h":0.8,"t":"coral","name":"M1"},{"id":"m2","type":"server","x":108,"y":118.1,"w":1,"d":1,"h":0.8,"t":"coral","name":"M2"},{"id":"m3","type":"server","x":108,"y":180.1,"w":1,"d":1,"h":0.8,"t":"coral","name":"M3"},{"id":"r1","type":"server","x":172,"y":56.1,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":""},{"id":"r2","type":"server","x":172,"y":118.1,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":""},{"id":"r3","type":"server","x":172,"y":180.1,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":""},{"id":"k","type":"card","x":212,"y":30.1,"w":200,"name":"16,384 slots","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":182.1,"name":""}],"steps":[{"title":"Where does a key live?","m":[["slot","CRC16(key) mod 16384"],["user:1","10,778 → M2"],["user:3","2,648 → M1"],["Client","knows the map"]],"o":{"k":{"rows":["M1:     0 –  5,460","M2: 5,461 – 10,922","M3: 10,923 – 16,383"],"hl":{"1":"lime"}},"m":{"p":"=fixed slots"}},"f":[{"p":["c","m2"],"t":"blue","r":4},{"p":["m1","r1"],"t":"coral","r":1},{"p":["m2","r2"],"t":"coral","r":1},{"p":["m3","r3"],"t":"coral","r":1}],"what":"There are <b>16,384 slots<\/b>. The key’s hash gives the slot, and each master owns a range. When you add a node, slots move over, not single keys (topic 74).","say":"16,384 hash slots map keys to masters; resharding moves slots.","ask":["Who tells the client?","It loads the map at the start. If it asks the wrong node, that answers “MOVED 14907 …:7003”, and the client updates its map."]},{"title":"Keys together: {tag}","m":[["MGET user:1 user:2","!error"],["{user:1}:cart","slot 10,778"],["{user:1}:orders","slot 10,778"],["So","works together"]],"o":{"k":{"t":"lime","nm":"hash tag","rows":["MGET user:1 user:2","  → not the same slot!","MGET {user:1}:cart","     {user:1}:orders  ok"],"hl":{"1":"red","2":null,"3":"lime"}},"m":{"p":"=only {…} is hashed","pt":"teal"}},"f":[{"p":["c","m2"],"t":"lime","r":4}],"what":"Commands and scripts with several keys only work if all are in the <b>same slot<\/b>. Put the common part in curly brackets, then only that is hashed. But not everything under one tag, or you build a hot shard.","say":"Multi-key ops need one slot; hash tags {user:1} co-locate related keys.","ask":["And if I need MGET over 100 products?","The client divides it by node and sends a pipeline to each. Good libraries do that by themselves."]},{"title":"A master dies","m":[["M2","killed"],["Failed writes","44"],["Back after","4.4 s"],["Setting","node-timeout 2 s"]],"o":{"m2":{"dead":1,"t":"red","p":"dead"},"k":{"t":"red","nm":"M2 is gone","rows":["0.0 s  killed","2.0 s  others: “suspect”","       majority: “failed”","4.4 s  replica elected"],"hl":{"0":null,"1":null,"3":"lime"}},"m":{"p":"=4.4 s without writes","pt":"red"}},"f":[{"p":["c","m2"],"t":"red","r":4,"x":1},{"p":["c","m1"],"t":"blue","r":2},{"p":["c","m3"],"t":"blue","r":2}],"what":"The others don’t hear from M2 for 2 seconds. If the <b>majority<\/b> of the masters agrees, a replica takes over its slots. A third of the keys couldn’t be written for 4.4 seconds. The rest kept working.","say":"A majority of masters marks it failed, then a replica is promoted.","ask":["Why at least 3 masters?","For a majority. With 2 the survivor alone isn’t a majority, and nobody may take over. And masters belong in different zones."]},{"title":"Sentinel or Cluster?","m":[["Fits on one machine","Sentinel"],["> 25–50 GB","Cluster"],["> 100,000 writes/s","Cluster"],["Managed","the provider does it"]],"o":{"m2":{"dead":0,"t":"gray","p":""},"r2":{"t":"lime"},"k":{"t":"gray","nm":"choose","rows":["copies only:  Sentinel","size, writes: Cluster","both: async, may lose"],"hl":{"1":"lime","3":null}},"m":{"p":"=start small","pt":"gray"}},"f":[{"p":["c","r2"],"t":"lime","r":4},{"p":["c","m1"],"t":"blue","r":2},{"p":["c","m3"],"t":"blue","r":2}],"what":"<b>Sentinel<\/b>: one master, replicas, and guards that arrange the change. All commands work. <b>Cluster<\/b>: divided over several masters, for size and writes, with the {tag} restriction. As long as it fits on one machine, stay with one.","say":"Sentinel for HA on one shard, Cluster when memory or writes outgrow a node.","ask":["Why not one Redis with 200 GB?","Fork and loading take too long: a restart of minutes, and the snapshot needs a lot of extra memory. Better many of 10 to 25 GB."]}]},"msg":{"vb":[420,179],"label":"Pub/sub, list and stream with a crashing worker","mean":{"coral":"Redis","amber":"Worker","red":"Lost","lime":"Done"},"objects":[{"id":"p","type":"server","x":34,"y":99.8,"w":1,"d":1,"h":1,"t":"blue","name":"sender"},{"id":"r","type":"server","x":106,"y":99.8,"w":1.3,"d":1.3,"h":1.1,"t":"coral","name":"Redis"},{"id":"a","type":"server","x":172,"y":57.8,"w":1,"d":1,"h":0.9,"t":"amber","name":"A"},{"id":"b","type":"server","x":172,"y":141.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"B","off":1},{"id":"k","type":"card","x":212,"y":19.8,"w":200,"name":"1,000 tasks, A crashes","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":157.8,"name":""}],"steps":[{"title":"Pub/sub: not stored","m":[["Done","!930 of 1,000"],["While A was away","!all lost"],["Stored","nothing"],["Good for","live notices"]],"o":{"a":{"t":"red","dead":1},"k":{"t":"red","rows":["PUBLISH tasks 300","A crashes, comes back","what came in between: gone"],"hl":{"2":"red"}},"m":{"p":"=whoever listens, hears","pt":"red"}},"f":[{"p":["p","r"],"t":"ink","r":4},{"p":["r","a"],"t":"red","r":4,"x":1}],"what":"Redis passes the message on to everyone who’s connected <b>right now<\/b>, and forgets it. Our worker was away for a moment: 70 tasks were lost. Good for “the chat has something new”, not for work.","say":"Pub/sub is fire-and-forget: disconnected subscribers miss messages.","ask":["Where do you use it, then?","To tell WebSocket servers about new messages (topic 14) or to empty local caches (topic 79). Always with a way to catch up."]},{"title":"List: taken is gone","m":[["LPUSH / BRPOP","a simple queue"],["Done","!999 of 1,000"],["Task 300","!died with A"],["Better","LMOVE to “in work”"]],"o":{"a":{"t":"amber","dead":1},"k":{"t":"amber","nm":"LPOP","rows":["A: LPOP → task 300","A crashes","nobody knows about 300"],"hl":{"2":"red"}},"m":{"p":"=one task lost","pt":"amber"}},"f":[{"p":["p","r"],"t":"ink","r":4},{"p":["r","a"],"t":"amber","r":3}],"what":"The list keeps tasks until somebody takes them. But whoever takes one removes it, and if he then <b>crashes<\/b>, it’s gone. With LMOVE you move it to a second list, “in work”, and have to clean up yourself.","say":"LPOP is at-most-once: a crash after the pop loses the task.","ask":["Do people use that?","Yes, many job libraries (Sidekiq, Celery, RQ) are based on lists, with their own protection. Read how they behave in a crash."]},{"title":"Stream: sign for each task","m":[["Done","1,000 of 1,000"],["Not confirmed","10 after the crash"],["Taken over by","worker B"],["Still open","0"]],"o":{"a":{"t":"red","dead":1},"b":{"t":"lime"},"k":{"t":"lime","nm":"stream + consumer group","rows":["XREADGROUP workers A","… XACK after the work","XAUTOCLAIM → B takes over"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=nothing lost","pt":"teal"}},"f":[{"p":["p","r"],"t":"ink","r":4},{"p":["r","b"],"t":"lime","r":3}],"what":"Entries stay in the stream. Redis notes who got what. Only <b>XACK<\/b> confirms it. If A dies, B takes over whatever has been unconfirmed for too long. So some may be done twice: make the work idempotent (topic 16).","say":"Streams with consumer groups: ack per entry, reclaim after a timeout, at-least-once.","ask":["How do you prevent it from growing for ever?","XADD … MAXLEN ~ 100000 cuts off the old end. And watch the number of unconfirmed entries (XPENDING)."]},{"title":"Or straight to Kafka?","m":[["Redis stream","memory, small"],["Kafka","disk, days, TB"],["RabbitMQ, SQS","routing, finished"],["Decide by","how long to keep"]],"o":{"a":{"t":"amber","dead":0},"b":{"t":"amber"},"k":{"t":"gray","nm":"which one?","rows":["minutes, < 10,000/s Redis","replay days         Kafka","no operation        SQS"],"hl":{"0":"lime","2":null}},"m":{"p":"=the smallest that fits","pt":"gray"}},"f":[{"p":["p","r"],"t":"ink","r":4},{"p":["r","a"],"t":"amber","r":2},{"p":["r","b"],"t":"amber","r":2}],"what":"If Redis is there anyway and the queue is short, a stream is enough. If events have to be kept for days and read several times, take <b>Kafka<\/b> (topic 91). And remember: a Redis failover can lose confirmed entries.","say":"Redis Streams for small, short-lived queues; Kafka for durable replayable logs.","ask":["May the queue live in the cache Redis?","No. With allkeys-lru the stream can be thrown out when memory is full. Separate instance with noeviction."]}]}};
+const QA=[{"g":"Structures","q":"Why is Redis so fast?","a":"Everything in memory, simple structures, one thread without locks. Most of the time goes to the network."},{"g":"Structures","q":"How does a sorted set work?","a":"A hash map for the score of an entry, plus a skip list that keeps everything in order. Rank and range in O(log n)."},{"g":"Structures","q":"Hash or JSON string?","a":"Hash if you change or read single fields. JSON if you always need everything. Many small keys cost the most memory."},{"g":"Structures","q":"What is a HyperLogLog?","a":"An estimate of the number of unique elements with a fixed 12 kB and about 0.8% error."},{"g":"Atomic","q":"Is Redis atomic?","a":"Each command and each Lua script is. Several commands one after another are not."},{"g":"Atomic","q":"Lua or MULTI?","a":"Lua can read, decide and write in one step. MULTI only bundles commands and can’t decide in between."},{"g":"Atomic","q":"What does a pipeline do?","a":"It sends many commands without waiting for each answer. 10,000 SET: 674 → 51 ms. It isn’t atomic."},{"g":"Atomic","q":"Why is KEYS dangerous?","a":"It goes through all keys, and nobody else gets a turn in the meantime. Use SCAN."},{"g":"Safety","q":"RDB or AOF?","a":"RDB: snapshots, small and quick to load, but minutes of loss. AOF: every command, about 1 second of loss. Usually both."},{"g":"Safety","q":"What does AOF everysec lose?","a":"In a crash of the process practically nothing, in a power failure about the last second."},{"g":"Safety","q":"Can a confirmed write be lost?","a":"Yes. Replication is asynchronous: if the master dies before the replica has it, the write is gone."},{"g":"Cluster","q":"How are keys distributed?","a":"CRC16 of the key modulo 16,384 gives the slot. Each master owns a range of slots."},{"g":"Cluster","q":"What are hash tags?","a":"Only the part in curly brackets is hashed. So {user:1}:cart and {user:1}:orders are in the same slot."},{"g":"Cluster","q":"What happens in a failover?","a":"A majority of the masters declares the node dead, one of its replicas is elected and takes over the slots. In the test 4.4 s."},{"g":"Queues","q":"Pub/sub or streams?","a":"Pub/sub stores nothing: whoever isn’t connected misses it. Streams keep entries, with confirmation and takeover."},{"g":"Queues","q":"What does XAUTOCLAIM do?","a":"It hands entries that have been unconfirmed for too long to another worker."},{"g":"Leading","q":"One Redis (60 GB) holds cache, sessions, job queue and locks. Failover takes 5 minutes. How do you rebuild it?","a":"First separate by risk, without a big bang: the queue moves to its own instance (new jobs there, let the old one run empty), then sessions (write to both, read new then old, after 30 days switch off), locks last. The cache stays and gets allkeys-lfu. Each instance below 25 GB, with a replica in another zone and its own alarm. Each step with a way back. Result: a full cache can’t endanger the jobs any more, and failover takes seconds. Cost: a few more nodes, but smaller ones."},{"g":"Leading","q":"A developer wants to store customer balances in Redis because it’s so fast. How do you answer?","a":"I take the goal seriously: which latency is needed? Then the facts: replication is asynchronous, a failover can swallow confirmed bookings, there are no constraints and no rollback. For money that isn’t acceptable. Suggestion: the bookings in Postgres as an unchangeable ledger, the balance as a sum in the same transaction. For the display a copy in Redis, clearly marked as a copy and deleted after each booking. A payment always checks in Postgres. If 5 ms are too slow for that, we measure first, because it’s rarely the database."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["rK","rB","rO","rR"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(k,b,o,r,f)=>{const gb=k*1e6*(b+90)/1e9,need=gb/.65,byMem=Math.ceil(need/25),byOps=Math.ceil(o/70000),m=Math.max(1,byMem,byOps),n=m>1?Math.max(3,m):1;return [f(gb)+' GB of data',n===1?'fits on one master: Sentinel or a managed Redis is enough':'cluster with '+n+' masters',"With room for forks and fragmentation (65%): <b>"+f(need)+" GB</b> of RAM, plus "+f(need*r)+" GB for replicas.","Masters because of memory (25 GB each): "+byMem+", because of load (70,000/s each): "+byOps+".","Machines in total: "+f(n*(1+r))+".","After a restart one node loads for about "+f(gb/n/.3)+" s.",o>100000&&byOps>byMem?"<b>Load decides: check pipelines and a local cache first.</b>":"Memory decides: check TTLs and smaller values first."]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
