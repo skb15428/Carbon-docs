@@ -1001,6 +1001,7 @@
   "25": "pages/25-databases-101.html",
   "26": "pages/26-normalization-and-denormalization.html",
   "27": "pages/27-sql-vs-nosql.html",
-  "28": "pages/28-indexes.html"
+  "28": "pages/28-indexes.html",
+  "29": "pages/29-transactions-and-acid.html"
  }
 };
