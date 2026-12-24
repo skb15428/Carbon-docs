@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reverse proxies</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-21">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.5 From one server to many / Topic 21</p>
+  <h1>Reverse proxies</h1>
+  <p class="sub">A reverse proxy stands in front of your app and does the jobs the app is bad at: encryption, compression, slow clients, static files, and answering the same question a thousand times. This page shows each job with a real, tested Nginx configuration, and what happened when a one-second cache was switched on: 185,500 requests, and the app was asked three times.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Forward proxy: stands before the clients</h3><p>The office uses it to reach the internet. Servers see the proxy.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Reverse proxy: stands before the servers</h3><p>The website uses it. Clients see the proxy, not the app.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The Nginx configuration on this page was run and tested: Nginx 1.24 with two small Python servers that need 50 ms per request, 100 clients at once, for 5 seconds.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#what">1 What it is</a><a href="#buffer">2 TLS and slow clients</a><a href="#bytes">3 Compression and files</a><a href="#micro">4 One second of cache</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Job</th><th>What it does</th><th>What it saves</th></tr></thead><tbody><tr><th>End TLS</th><td>Decrypts once, at one place</td><td>Certificates in one place, CPU of the app</td></tr><tr><th>Compress</th><td>186 KB of JSON → 18 KB</td><td>130 ms on a 10 Mbit/s line</td></tr><tr><th>Buffer slow clients</th><td>Takes the answer at once, feeds it out slowly</td><td>App workers stay free</td></tr><tr><th>Serve static files</th><td>Reads them from disk itself</td><td>Requests that never reach the app</td></tr><tr><th>Cache</th><td>Answers repeats without the app</td><td>185,500 requests, 3 app calls</td></tr><tr><th>Protect</th><td>Size limits, timeouts, hides the inside</td><td>Attacks and mistakes stop early</td></tr><tr><th>Route</th><td>Path or host → the right app</td><td>One address for many apps</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Forward proxy: for clients. Reverse proxy: for servers.</li><li>It ends TLS, compresses, serves files, buffers slow clients, caches and routes.</li><li>Buffering is the hidden hero: a slow phone holds the proxy, not your app worker.</li><li>Even one second of caching turns thousands of requests into one.</li><li>Behind a proxy the app sees only the proxy. Use X-Forwarded-For, and trust only your own proxy.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any reverse proxy question</h3>
+  <div class="frame"><div><b>1. Why</b><span>Which work does the app do badly or repeatedly?</span></div><div><b>2. Which jobs</b><span>TLS, compression, files, buffering, cache, routing.</span></div><div><b>3. Traps</b><span>Real client address, timeouts, buffering of streams, stale pages.</span></div><div><b>4. Number</b><span>186 → 18 KB; 1,940 → 37,100 requests/s.</span></div></div>
+  <p class="trap"><b>Common trap:</b> putting a Python or Node server directly on the internet “because it also speaks HTTP”. It does, but a few hundred slow phones or one attacker sending a byte per second can hold all of its workers. A proxy in front absorbs that.</p>
+ </div>
+</section>
+
+<section class="band topic" id="what">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Forward and reverse, and why the app hides</h2>
+  <p class="lede">A film star’s agent: everybody talks to the agent, who filters, arranges and answers the usual questions alone.</p>
+  <div class="scene" data-scene="what"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Forward</b> proxy: for clients. <b>Reverse</b> proxy: for servers.</li><li>It holds tens of thousands of connections; the app gets clean requests.</li><li>The app belongs in a <b>private network</b>.</li><li>Route by host and path: one address, many apps.</li><li><b>X-Forwarded-For</b>: trust only what your own proxy added.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="buffer">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Encryption, and the slow phone problem</h2>
+  <p class="lede">A customer who counts out the money in small coins shouldn’t block the only cashier.</p>
+  <div class="scene" data-scene="buffer"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>TLS ends at the proxy; pass <code>X-Forwarded-Proto</code>, or you get redirect loops.</li><li>2 MB to a 1 Mbit/s phone = <b>16 s</b> per worker without a proxy.</li><li>With <b>buffering</b> the worker is free after its 50 ms.</li><li>“Slowloris”: one laptop can block an app without a proxy.</li><li>Switch buffering <b>off</b> for SSE and LLM streams.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bytes">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Fewer bytes: compression and static files</h2>
+  <p class="lede">You wouldn’t post a duvet without a vacuum bag, or ask the chef to hand out the napkins.</p>
+  <div class="scene" data-scene="bytes"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>186 KB of JSON → <b>18 KB</b>: 149 ms → 15 ms on a 10 Mbit/s line, 1.2 ms of CPU.</li><li>Middle level for live answers; <b>Brotli</b> at the best level for files, once.</li><li>Don’t compress images, video, archives, or tiny answers.</li><li>Static files come from the proxy or a CDN, never from the app.</li><li>Fingerprinted names + one year of caching.</li></ul></div>
+  <details class="code"><summary>Python: what gzip saves, and what it costs</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: compresses a typical JSON reply at different levels, to show what compression saves on the line and what it costs in CPU.</span>
+import gzip, json, random, time
+random.seed(3)
+
+items = [{"id": 100000 + i, "name": random.choice(["Running shoe", "Rain jacket", "Wool socks", "Backpack"]),
+          "price": random.randint(499, 9999), "currency": "INR", "in_stock": random.random() &lt; 0.8,
+          "rating": round(random.uniform(2, 5), 1), "seller_id": random.randint(1, 5000)} for i in range(1500)]
+reply = json.dumps(items).encode()
+LINE = 10_000_000 / 8                              <span class="c"># a 10 Mbit/s mobile connection, in bytes per second</span>
+
+def cpu_ms(level):                                 <span class="c"># best of 20 tries</span>
+    best = float("inf")
+    for _ in range(20):
+        start = time.perf_counter()
+        gzip.compress(reply, level)
+        best = min(best, time.perf_counter() - start)
+    return best * 1000
+
+print(f"not compressed  {len(reply) / 1000:4.0f} KB   CPU  0.0 ms   line {len(reply) / LINE * 1000:4.0f} ms")
+for level in (1, 6, 9):
+    size = len(gzip.compress(reply, level))
+    print(f"gzip level {level}    {size / 1000:4.0f} KB   CPU {cpu_ms(level):4.1f} ms   line {size / LINE * 1000:4.0f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># not compressed   186 KB   CPU  0.0 ms   line  149 ms</span>
+<span class="c"># gzip level 1      24 KB   CPU  0.4 ms   line   19 ms</span>
+<span class="c"># gzip level 6      18 KB   CPU  1.2 ms   line   15 ms</span>
+<span class="c"># gzip level 9      17 KB   CPU  2.6 ms   line   14 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="micro">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>What one second of caching can do</h2>
+  <p class="lede">A museum guide answers “Where is the toilet?” 200 times a day. A small sign would do.</p>
+  <div class="scene" data-scene="micro"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Test, 100 clients: without cache <b>1,940/s</b>; with 1 s of cache <b>37,100/s</b> and 3 app calls in 5 s.</li><li>Only for pages that are the <b>same for everyone</b>.</li><li><b>Cache lock</b>: one request refreshes, the others wait or get the old page.</li><li><b>Stale on error</b>: public pages survive an outage of the app.</li><li>Alert on stale answers, or nobody notices.</li></ul></div>
+  <details class="code"><summary>Nginx: the tested configuration, line by line</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the usual Nginx set-up in front of an app: TLS, compression, static files, a one-second cache and honest headers.</span>
+proxy_cache_path /tmp/ngx/cache keys_zone=pages:10m;    <span class="c"># 10 MB of memory remembers about 80,000 cached pages</span>
+
+upstream app {
+    least_conn;                                         <span class="c"># send to the app server with the fewest open requests</span>
+    server 127.0.0.1:9001;
+    server 127.0.0.1:9002;
+    keepalive 32;                                       <span class="c"># keep connections to the app open and reuse them</span>
+}
+
+server {
+    listen 8443 ssl;
+    server_name shop.example;
+    ssl_certificate     /tmp/ngx/cert.pem;
+    ssl_certificate_key /tmp/ngx/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    gzip on;                                            <span class="c"># level 1 by default: fast, and already 85% smaller</span>
+    gzip_types application/json text/css application/javascript;
+    client_max_body_size 10m;                           <span class="c"># refuse larger uploads before the app sees them</span>
+
+    location /assets/ {                                 <span class="c"># files never touch the app</span>
+        root /tmp/ngx/site;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location /products {                                <span class="c"># public pages: cached for one second</span>
+        proxy_pass http://app;
+        proxy_cache pages;
+        proxy_cache_valid 200 1s;
+        proxy_cache_lock on;                            <span class="c"># many ask at once: only one request goes to the app</span>
+        proxy_cache_use_stale error timeout updating;   <span class="c"># app down: an old page is better than none</span>
+    }
+
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;                         <span class="c"># these two lines are needed for keepalive above</span>
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;    <span class="c"># the user's real address</span>
+        proxy_set_header X-Forwarded-Proto https;       <span class="c"># the app must know that the user came over HTTPS</span>
+        proxy_read_timeout 10s;                         <span class="c"># not the default of 60</span>
+    }
+}
+
+<span class="c"># Output:</span>
+<span class="c"># nginx -t: the configuration file syntax is ok, test is successful</span>
+<span class="c"># 100 clients for 5 s   /account  (not cached)   1,940 answers/s, app called 9,700 times, median 51 ms</span>
+<span class="c"># 100 clients for 5 s   /products (cached 1 s)  37,100 answers/s, app called     3 times, median 2.3 ms</span>
+<span class="c"># both apps stopped     /products  200 from the cache,  /account  502</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “why do you put Nginx in front of your app?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Shield</b><span>The app is private; the proxy takes connections, limits and slow clients.</span></div><div><b>2. Save work</b><span>TLS, compression, static files, caching.</span></div><div><b>3. Route</b><span>One address, many apps, easy replacement.</span></div><div><b>4. Number</b><span>186 → 18 KB; 1,940 → 37,100/s with 1 s of cache.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>A reverse proxy takes over everything around HTTP that an app server does badly. It ends TLS, so certificates are in one place. It buffers slow clients: a phone on a bad line holds a cheap connection at the proxy and not one of my few workers for 16 seconds. It compresses text, which made a 186-kilobyte reply 18, and serves static files without touching the app. For public pages even one second of caching is huge: in a test it answered 37,000 requests a second with three calls to the app, and kept answering when the app was down. The traps are the real client address, which I take only from my own proxy’s X-Forwarded-For, timeouts that must fit together, and buffering, which I turn off for token streams.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What is the difference between a forward and a reverse proxy?</li><li>Four slow phones take down your app at 0% CPU. How?</li><li>Your app redirects endlessly behind the proxy. Why?</li><li>How can a client fake its IP address, and how do you prevent it?</li><li>Your LLM stream arrives in one lump behind Nginx. What do you change?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Do you still need one?</th><td>Behind a CDN and a cloud load balancer much is already done. Go through the list: buffering, compression, size limits, caching, routing. If all is covered, one hop less is a gain. Decide on purpose, not by habit.</td></tr><tr><th>Agree on one chain of timeouts</th><td>Client > CDN > balancer > proxy > app > database. Write it down in one table. Nginx waits 60 seconds by default, which is far too long for an API and too short for some reports.</td></tr><tr><th>Limits belong here</th><td>Body size, header size, connections per address, minimum speed for uploads. Set them for the whole company, with exceptions per path that have an owner.</td></tr><tr><th>Cache with a safety catch</th><td>Private is the default; a path must be opened for caching explicitly, and a test checks that no answer with a cookie or an Authorization header is ever stored. One mistake here shows one customer’s page to another.</td></tr><tr><th>Configuration is code</th><td>Reviewed, tested with nginx -t in the build, rolled out to one machine first. Reload instead of restart, so that open connections survive.</td></tr><tr><th>What to watch</th><td>Requests and errors per upstream, time spent in the app against total time, active connections, cache hit rate, stale answers. The difference between the two times shows slow clients and queues.</td></tr><tr><th>Protect against request smuggling</th><td>Proxy and app must agree on where a request ends. Old combinations that treat Content-Length and Transfer-Encoding differently can be tricked. Keep both current, and refuse ambiguous requests.</td></tr><tr><th>Sidecars are the same idea</th><td>A service mesh puts a small reverse proxy (Envoy) next to each service, for TLS, retries and metrics. If you understand Nginx, you understand the mesh.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What do compression and slow clients cost?</h2>
+  <p class="lede">See how long an answer travels, and how many workers slow clients hold without a proxy.</p>
+  <div class="calc">
+   <div>
+    <label for="kS">Size of the answer (KB)<input id="kS" type="number" inputmode="decimal" min="0.1" step="any" value="186"></label>
+    <label for="kC">Compressed to (% of the size)<input id="kC" type="number" inputmode="decimal" min="1" step="any" value="10"></label>
+    <label for="kL">User’s line (Mbit/s)<input id="kL" type="number" inputmode="decimal" min="0.1" step="any" value="10"></label>
+    <label for="kR">Such requests per second<input id="kR" type="number" inputmode="decimal" min="0.1" step="any" value="50"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="186,10,10,50">Product list, 4G</button><button class="chip" type="button" data-p="186,10,1,50">Bad network</button><button class="chip" type="button" data-p="2000,15,1,5">Big report</button><button class="chip" type="button" data-p="500,100,10,50">Photo (no gain)</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>186 → 18 KB</b><span>JSON with gzip level 6</span></div><div><b>149 → 15 ms</b><span>The same on a 10 Mbit/s line</span></div><div><b>37,100 vs 1,940/s</b><span>With and without 1 s of cache</span></div><div><b>3 calls</b><span>For 185,500 requests in 5 s</span></div><div><b>16 s</b><span>A 2 MB answer to a 1 Mbit/s phone</span></div><div><b>X-Forwarded-For</b><span>The user’s address, if you trust the sender</span></div><div><b>X-Forwarded-Proto</b><span>Prevents redirect loops</span></div><div><b>X-Accel-Buffering: no</b><span>For SSE and token streams</span></div><div><b>proxy_cache_lock</b><span>One request refreshes the entry</span></div><div><b>use_stale</b><span>Old page instead of an error</span></div><div><b>60 s</b><span>Nginx’s default read timeout</span></div><div><b>nginx -t</b><span>Test before you reload</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 21 in System Design, Volume 1. Next: topic 22, caching basics: the same idea at every level, from the browser to the database.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,171],"label":"Several clients going out through one proxy","objects":[{"id":"a","type":"crowd","x":42,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":42,"y":146.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"p","type":"lb","x":150,"y":118.8,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Proxy","pb":1},{"id":"s","type":"server","x":255,"y":116.8,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"Website"}],"steps":[{"o":{},"f":[{"p":["a","p","s"],"t":"ink","r":2},{"p":["b","p","s"],"t":"ink","r":2}]}]},"heroB":{"bare":1,"vb":[300,163],"label":"A client reaching several apps through one proxy","objects":[{"id":"a","type":"crowd","x":42,"y":98.2,"size":1.5,"n":1,"name":"Asha"},{"id":"p","type":"lb","x":145,"y":108.2,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Proxy","pb":1},{"id":"s","type":"server","x":255,"y":61.2,"w":1,"d":1,"h":1.1,"t":"blue","name":"App 1"},{"id":"t","type":"server","x":255,"y":141.2,"w":1,"d":1,"h":1.1,"t":"blue","name":"App 2"}],"steps":[{"o":{},"f":[{"p":["a","p",["s","t"]],"t":"ink","r":4}]}]},"what":{"vb":[420,191],"label":"Clients, a reverse proxy and an app on a private network","mean":{"gray":"Client","purple":"Reverse proxy","blue":"App server","red":"Exposed or attacked","ink":"Request","lime":"Private network: not reachable from outside"},"objects":[{"id":"a","type":"crowd","x":46,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":46,"y":166.8,"size":1.5,"n":1,"name":"Attacker"},{"id":"p","type":"lb","x":180,"y":120.8,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Nginx","pb":1},{"id":"s","type":"server","x":335,"y":66.8,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App 1"},{"id":"t","type":"server","x":335,"y":164.8,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App 2"}],"steps":[{"title":"The app alone on the internet","m":[["App must do","!TLS, limits, files…"],["Written in","Python, Node"],["Slow phones","!hold its workers"],["Attackers","!talk to it directly"]],"o":{"p":{"g":1},"s":{"t":"red","p":"exposed"},"t":{"g":1}},"f":[{"p":["a","s"],"t":"ink","r":2},{"p":["b","s"],"t":"red","r":7}],"what":"The app answers the internet by itself. So it must handle TLS, huge uploads, half-open connections and nonsense from bots. Frameworks can do a little of all that, but it isn’t what they are good at, and each of their few <b>workers<\/b> is precious.","say":"App servers are built to run your code, not to face the internet.","ask":["What do the framework authors say?","The documentation of Gunicorn recommends a proxy such as Nginx in front, because its simple workers can easily be blocked by slow clients."]},{"title":"A specialist in front","m":[["Clients see","only Nginx"],["Written in","C, event loop"],["Holds","10,000s of clients"],["App is","in a private network"]],"o":{"p":{"g":0},"s":{"t":"blue","p":""},"t":{"g":0}},"f":[{"p":["a","p","s"],"t":"ink","r":3},{"p":["b","p"],"t":"red","r":6,"x":1}],"what":"A <b>reverse proxy<\/b> such as Nginx stands in front. It uses an event loop (topic 3), so one small process holds tens of thousands of connections. It passes only clean, complete requests on. The app sits in a private network and can’t be reached directly.","say":"A reverse proxy accepts everything from the internet and passes only complete, valid requests to the app.","ask":["Isn’t that the same as a load balancer or gateway?","They overlap. A load balancer is about choosing servers, a gateway about API rules, a reverse proxy about the work around HTTP. Nginx and Envoy can play all three roles."]},{"title":"One address, several apps","m":[["shop.example/","→ website"],["shop.example/api","→ API"],["blog.shop.example","→ blog"],["Move one","change one line"]],"o":{},"f":[{"p":["a","p","s"],"t":"ink","r":3},{"p":["a","p","t"],"t":"ink","r":3}],"what":"The proxy looks at host and path and sends <code>/api<\/code> to one app, everything else to another. Users see <b>one<\/b> website. You can move, replace or split an app by changing one line.","say":"Routing by host and path lets many apps share one address and be replaced separately.","ask":["How is this used for replacing an old system?","Put the proxy in front of the old app, then move one path after another to the new one. This is the strangler-fig pattern (topic 96)."]},{"title":"Who is really there?","m":[["App sees","!10.0.0.5, the proxy"],["Real address in","X-Forwarded-For"],["Anyone can","!fake that header"],["Trust it","only from your proxy"]],"o":{"s":{"p":"from 10.0.0.5?"}},"f":[{"p":["a","p","s"],"t":"ink","r":3}],"what":"For the app, <b>all<\/b> requests now come from the proxy’s address. So the proxy adds the real one in <code>X-Forwarded-For<\/code>. But a client can send that header too. If the app believes the first entry, an attacker can pretend to be anyone and walk around a rate limit.","say":"The app reads the client address from X-Forwarded-For, but only the part added by our own proxies.","ask":["Which entry is the right one?","Count from the right: with one proxy of yours, the last entry is the one your proxy added. Everything to the left came from outside and may be invented."]}]},"buffer":{"vb":[420,156],"label":"A slow phone, a proxy that buffers and an app with few workers","mean":{"gray":"Client","purple":"Reverse proxy","blue":"App","lime":"Free worker","red":"Worker held by a slow client","teal":"Answer","ink":"Request"},"objects":[{"id":"a","type":"crowd","x":46,"y":99,"size":1.5,"n":1,"name":"Slow phone"},{"id":"p","type":"lb","x":185,"y":107,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Nginx","pb":1},{"id":"w1","type":"box","x":315,"y":73,"w":0.8,"d":0.8,"h":0.9,"t":"lime","name":""},{"id":"w2","type":"box","x":371,"y":73,"w":0.8,"d":0.8,"h":0.9,"t":"lime","name":""},{"id":"w3","type":"box","x":315,"y":135,"w":0.8,"d":0.8,"h":0.9,"t":"lime","name":""},{"id":"w4","type":"box","x":371,"y":135,"w":0.8,"d":0.8,"h":0.9,"t":"lime","name":""},{"id":"m","type":"tag","x":340,"y":21,"name":""}],"steps":[{"title":"TLS ends here","m":[["Certificates","in 1 place"],["Handshake","by C code"],["Inside","plain, or TLS again"],["App learns via","X-Forwarded-Proto"]],"o":{"p":{"p":"🔒"},"m":{"p":"=4 workers","pt":"gray"}},"f":[{"p":["a","p"],"t":"ink","r":3},{"p":["p","w1"],"t":"ink","r":3}],"what":"The proxy does the TLS handshake and decrypts. Certificates live and are renewed in <b>one place<\/b>. The app gets plain HTTP over the private network, or a second TLS connection for sensitive data. It must be told that the user came over HTTPS, or it builds wrong links.","say":"TLS ends at the proxy, so certificates and handshakes are handled in one place.","ask":["What goes wrong without X-Forwarded-Proto?","The app thinks the visit was HTTP and redirects to HTTPS. The proxy again passes plain HTTP, and it redirects again: an endless loop."]},{"title":"Without a proxy: workers wait for phones","m":[["Answer","2 MB"],["Phone’s line","1 Mbit/s"],["Worker is held","!16 s"],["4 slow phones","!app is down"]],"o":{"p":{"g":1,"p":""},"w1":{"t":"red"},"w2":{"t":"red"},"w3":{"t":"red"},"w4":{"t":"red"},"m":{"p":"=4 of 4 held","pt":"red"}},"f":[{"p":["w1","a"],"t":"red","r":2},{"p":["w3","a"],"t":"red","r":2}],"what":"The app builds a 2 MB answer in 50 ms. But the phone receives 1 Mbit/s, so sending takes <b>16 seconds<\/b>, and a synchronous worker is held all that time. Four such phones, and an app with 4 workers is <b>dead<\/b>, at 0% CPU.","say":"A synchronous worker stays blocked for as long as the slowest client needs to receive the answer.","ask":["Does an attacker need many machines for this?","No, that is the point of the “Slowloris” attack: one laptop opens hundreds of connections and sends or reads a few bytes per second."]},{"title":"With buffering: free after 50 ms","m":[["Nginx takes 2 MB","in a few ms"],["Worker is free","after ≈ 50 ms"],["Nginx feeds the phone","for 16 s"],["That costs it","some memory"]],"o":{"p":{"g":0,"p":"holds 2 MB"},"w1":{"t":"lime"},"w2":{"t":"lime"},"w3":{"t":"lime"},"w4":{"t":"lime"},"m":{"p":"=4 of 4 free","pt":"teal"}},"f":[{"p":["w1","p"],"t":"teal","r":5},{"p":["p","a"],"t":"teal","r":2}],"what":"Nginx takes the whole answer over the fast inner network at once and <b>buffers<\/b> it. The worker is free after 50 ms, 300 times sooner. Nginx trickles the data to the phone, which costs it a little memory and no thread. The same works for slow <b>uploads<\/b>: the app gets the request only when it is complete.","say":"The proxy buffers requests and responses, so app workers are busy only while they compute.","ask":["Does this still matter with async servers?","Less, because a waiting connection costs them little. But the proxy still protects against slow uploads, too many connections, and big bodies in the app’s memory."]},{"title":"Where buffering hurts","m":[["LLM tokens, SSE","!arrive in one lump"],["Fix","1 response header"],["Big uploads","!stored twice"],["Better","direct to storage"]],"o":{"p":{"p":"collects…","t":"red"},"m":{"p":"=switch it off here","pt":"red"}},"f":[{"p":["w1","p"],"t":"teal","r":8}],"what":"Buffering means collecting, and for a <b>stream<\/b> that is exactly wrong: LLM tokens arrive all at once at the end. Turn it off for those paths. And a 2 GB video upload first fills the proxy’s disk, then the app’s: send large files directly to object storage (topic 34).","say":"I disable buffering for streams, and keep very large files away from the proxy.","ask":["How does the app switch it off for one response?","With the header X-Accel-Buffering: no. That is better than turning it off for the whole location, because ordinary answers keep the protection."]}]},"bytes":{"vb":[420,176],"label":"A proxy compressing answers and serving files itself","mean":{"gray":"Client","purple":"Reverse proxy","blue":"App","lime":"Files on disk","cream":"Bytes on the line","ink":"Request"},"objects":[{"id":"a","type":"crowd","x":46,"y":103.8,"size":1.5,"n":1,"name":"Client"},{"id":"q","type":"queue","x":92,"y":129.8,"dx":13,"dy":0,"t":"cream"},{"id":"p","type":"lb","x":245,"y":111.8,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Nginx","pb":1},{"id":"s","type":"server","x":365,"y":63.8,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"App"},{"id":"f","type":"box","x":365,"y":153.8,"w":1,"d":1,"h":0.6,"t":"lime","name":"Files"},{"id":"m","type":"tag","x":150,"y":33.8,"name":""}],"steps":[{"title":"A product list, not compressed","m":[["JSON","186 KB"],["Line","10 Mbit/s"],["On the way","!149 ms"],["Repeats","names, 1,500 times"]],"o":{"q":{"n":10},"m":{"p":"=186 KB","pt":"red"},"f":{"g":1}},"f":[{"p":["s","p","a"],"t":"cream","r":9}],"what":"A list of 1,500 products is 186 KB of JSON, and needs 149 ms on a 10 Mbit/s mobile line. Most of it is the same words again and again: “name”, “price”, “currency”.","say":"Text formats such as JSON and HTML repeat themselves, so they compress very well.","ask":["Does it matter inside the data centre?","Hardly: at 10 Gbit/s the same 186 KB take 0.15 ms, less than compressing them. Compress on the way to the user."]},{"title":"gzip: a tenth","m":[["Level 6","18 KB"],["On the way","15 ms"],["CPU","1.2 ms"],["Saved","134 ms"]],"o":{"q":{"n":1},"m":{"p":"=18 KB, gzip","pt":"teal"}},"f":[{"p":["s","p","a"],"t":"cream","r":2}],"what":"The proxy compresses with <b>gzip<\/b>: 18 KB instead of 186, <b>15 ms<\/b> instead of 149, for 1.2 ms of CPU. The browser said in its request that it can unpack this (<code>Accept-Encoding: gzip, br<\/code>).","say":"Compression turned 149 ms into 15 for about 1 ms of CPU.","ask":["Why not the highest level?","In the test level 9 gave 17 KB instead of 18 for twice the CPU, and level 1 gave 24 KB for a third of it. For answers made on the fly use a low or middle level. For files that never change, compress once with the best method (Brotli) and store the result."]},{"title":"What not to compress","m":[["JPEG, MP4, ZIP","already packed"],["Under ≈ 1 KB","not worth it"],["Secrets + user input","!BREACH attack"],["Rule","text only"]],"o":{"q":{"n":6},"m":{"p":"=photo.jpg: no gain","pt":"red"}},"f":[{"p":["s","p","a"],"t":"cream","r":5}],"what":"Photos, videos and archives are already compressed; doing it again only burns CPU. Tiny answers get bigger. And one security point: if a page contains a <b>secret and text from the visitor<\/b> at the same time, its compressed length can betray the secret (BREACH).","say":"I compress text formats above about a kilobyte, and leave media alone.","ask":["Is BREACH a practical concern?","It needs a special situation, and changing CSRF tokens per request plus SameSite cookies protect against it. It is good to know that such an attack exists."]},{"title":"Files without the app","m":[["/assets/app.a1f3.css","from disk"],["App calls","0"],["Cache-Control","1 year, immutable"],["New version","new file name"]],"o":{"f":{"g":0},"q":{"n":1},"m":{"p":"=/assets/ → disk","pt":"teal"}},"f":[{"p":["a","p"],"t":"ink","r":4},{"p":["p","f"],"t":"ink","r":4},{"p":["f","p","a"],"t":"cream","r":4}],"what":"Styles, scripts and images are served by Nginx <b>straight from disk<\/b>, thousands per second, without waking the app. File names carry a fingerprint, so browsers may keep them for a year (topic 8). For users far away, a CDN takes over this job.","say":"Static files are served by the proxy or a CDN and never reach the application.","ask":["So do I need Nginx for files if I have a CDN?","Only as the origin the CDN fetches from, and even that is often object storage today. The proxy’s other jobs remain."]}]},"micro":{"vb":[420,184],"label":"Many clients asking for the same page with and without a cache in the proxy","mean":{"gray":"Clients","purple":"Reverse proxy","blue":"App","red":"Overloaded or down","ink":"Request","teal":"Answer from the cache"},"objects":[{"id":"c","type":"crowd","x":55,"y":108.3,"size":2.4,"n":16,"name":"100 clients"},{"id":"p","type":"lb","x":205,"y":114.3,"w":1.5,"d":1.5,"h":0.5,"t":"purple","name":"Nginx","pb":1},{"id":"s","type":"server","x":355,"y":66.3,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App 1"},{"id":"t","type":"server","x":355,"y":160.3,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App 2"}],"steps":[{"title":"Without a cache","m":[["Answered","1,940/s"],["App calls","!1,940/s"],["Median","51 ms"],["Limit","the app’s 50 ms"]],"o":{},"f":[{"p":["c","p",["s","t"]],"t":"ink","r":12}],"what":"100 clients ask for the product page as fast as they can. Each request goes to the app, which needs 50 ms. In the test that made <b>1,940 answers a second<\/b>, and for each the app did exactly the same work.","say":"Without a cache every request costs a full app call, even if the answer is the same.","ask":["Isn’t this the job of Redis?","Redis saves database work, but the request still goes through the app. A cache in the proxy saves the app as well. They complement each other."]},{"title":"With one second of cache","m":[["Answered","37,100/s"],["App calls in 5 s","3"],["Median","2.3 ms"],["Data is at most","≈ 1 s old"]],"o":{"p":{"p":"cached 1 s"}},"f":[{"p":["c","p"],"t":"ink","r":14},{"p":["p","c"],"t":"teal","r":14},{"p":["p","s"],"t":"ink","r":0.4}],"what":"Now Nginx keeps the page for <b>one second<\/b>. In the same 5 seconds it answered 185,500 requests, 37,100 a second, and called the app <b>3 times<\/b>. 19 times more, 22 times faster, from two lines of configuration. This is called microcaching.","say":"A one-second cache in the proxy turned 185,500 requests into three app calls.","ask":["For which pages is that allowed?","Those that look the same for everyone: home page, product lists, news, scores. Never for pages with personal data, unless the key contains the user. By default Nginx doesn’t cache answers that set a cookie."]},{"title":"When it runs out: only one may ask","m":[["Page expires","100 clients waiting"],["Without a lock","!100 app calls"],["With a lock","1 app call"],["The others get","the old page"]],"o":{"p":{"p":"1 fetches"}},"f":[{"p":["c","p"],"t":"ink","r":12},{"p":["p","c"],"t":"teal","r":10},{"p":["p","s"],"t":"ink","r":1}],"what":"After a second the page expires, and 100 clients ask at once. Without care all 100 go to the app: a <b>stampede<\/b>. <code>proxy_cache_lock<\/code> lets <b>one<\/b> through, and <code>use_stale updating<\/code> gives the others the old page meanwhile.","say":"A cache lock lets one request refresh the entry while the others get the stale copy.","ask":["What is this technique called in general?","Request coalescing, or single flight. The same idea in the application and in Redis is in topic 81."]},{"title":"The app is down, the page isn’t","m":[["App 1, App 2","!dead"],["/products","200, from the cache"],["/account","!502"],["Users see","an old price list"]],"o":{"s":{"dead":1,"p":"dead"},"t":{"dead":1,"p":"dead"},"p":{"p":"serves old page"}},"f":[{"p":["c","p"],"t":"ink","r":10},{"p":["p","c"],"t":"teal","r":10}],"what":"We stopped both apps in the test. <code>/products<\/code> still answered with <b>200<\/b>, from the cache, thanks to <code>use_stale error timeout<\/code>. <code>/account<\/code>, which isn’t cached, gave a 502. A slightly old page is nearly always better than an error.","say":"Serving stale content on errors keeps public pages alive while the app is down.","ask":["What do you have to watch then?","That you notice at all: from outside everything looks fine. Alert on the number of stale answers and on errors from the app, not only on what users see."]}]}};
+const QA=[{"g":"Basics","q":"What is a reverse proxy?","a":"A server in front of your servers. Clients talk only to it, and it passes requests on. On the way it does TLS, compression, caching, routing, limits, and shields the app from slow or hostile clients."},{"g":"Basics","q":"Forward proxy or reverse proxy: what is the difference?","a":"A forward proxy works for the clients: a company sends its employees’ traffic through it, and websites see the proxy. A reverse proxy works for the servers: users see the proxy and not the app."},{"g":"Basics","q":"Why not put the app server directly on the internet?","a":"It has few workers, which slow clients can hold for seconds, and it isn’t built for TLS at scale, limits, static files and attacks. A proxy absorbs all that and passes on only complete requests."},{"g":"Buffering","q":"Explain how four slow phones can take down an app at 0% CPU.","a":"Four synchronous workers each send a 2 MB answer to a phone with 1 Mbit/s: 16 seconds each. During that time no worker is free. A buffering proxy takes each answer within milliseconds and feeds the phones itself."},{"g":"Buffering","q":"What is a Slowloris attack?","a":"Opening many connections and sending or reading a few bytes per second, so that workers stay busy forever. Defence: a proxy with an event loop, time limits for headers and bodies, and a cap on connections per address."},{"g":"Buffering","q":"When must you turn buffering off?","a":"For streams: Server-Sent Events, LLM tokens, long downloads made on the fly. Otherwise the proxy collects them, and the user sees everything at the end. Use X-Accel-Buffering: no for just those responses."},{"g":"Headers","q":"The app sees 10.0.0.5 for all users. Why, and what do you do?","a":"That is the proxy’s address. Read the client from X-Forwarded-For, but only the entry added by your own proxy, counted from the right. Configure the framework with the list of trusted proxies."},{"g":"Headers","q":"Why does the app redirect endlessly after you put a proxy in front?","a":"TLS ends at the proxy, the app sees plain HTTP and redirects to HTTPS, and so on forever. Send X-Forwarded-Proto: https, and tell the app to trust it."},{"g":"Compression","q":"What does compression save, and what does it cost?","a":"In the test 186 KB of JSON became 18 KB: 15 ms instead of 149 on a 10 Mbit/s line, for 1.2 ms of CPU. Text only, above about 1 KB, at a middle level; files that don’t change once with Brotli."},{"g":"Compression","q":"Why shouldn’t you compress images again?","a":"JPEG, PNG, WebP, MP4 and ZIP are already compressed. You spend CPU and gain nothing. Choose a better image format and the right size instead."},{"g":"Caching","q":"What is microcaching?","a":"Keeping answers for a second or so in the proxy. For popular pages thousands of requests become one app call: in the test 185,500 requests and 3 calls. Users see data that is at most about a second old."},{"g":"Caching","q":"What happens at the moment a popular entry expires?","a":"Without protection all waiting requests go to the app at once. A cache lock lets only one through, and the others get the old copy until the new one is there."},{"g":"Caching","q":"How can the proxy keep a site up while the app is down?","a":"By serving stale entries on errors and timeouts. Public pages remain available, personal ones fail. You need an alarm for it, because from outside nothing seems wrong."},{"g":"Caching","q":"How do you make sure that no personal page gets cached?","a":"Nothing is cached unless the path is explicitly allowed. Never store answers with Set-Cookie or to requests with Authorization, send Cache-Control: private from the app, and test it automatically with two users."},{"g":"Operation","q":"Users report 504 errors on a report page. Where do you look?","a":"504 comes from the proxy: the app didn’t answer within proxy_read_timeout. Check how long the app really takes. For reports, don’t raise the timeout; return 202 and make it a job. If all pages do it, the app’s workers are used up."},{"g":"Operation","q":"How do you change the Nginx configuration without dropping requests?","a":"Test with nginx -t, then reload: new workers start with the new configuration, and the old ones finish their connections and leave. Roll it out to one machine first."},{"g":"Leading","q":"Your cloud has a CDN and a load balancer. Do you still want Nginx?","a":"List the jobs: slow clients, compression, limits, micro-caching, routing. A CDN with a modern L7 balancer covers most of them. If the app is asynchronous too, I would leave Nginx out: one thing less to patch and to understand at night. If one job is missing, that is the reason to keep it."},{"g":"Leading","q":"A one-second cache makes the product team nervous: “our prices must be right!” What do you say?","a":"Page and checkout are different things. The page may be a second old, just as it is while the customer reads it. The price that counts is calculated on the server at checkout, never cached. Then show the numbers: 19 times the capacity, and the shop window stays open when the app fails."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["kS","kC","kL","kR"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(s,c,l,r,f)=>{c=Math.min(100,c);const t=k=>k*8/l,a=t(s),b=t(s*c/100);return [f(b)+' ms','on the line when compressed','Not compressed: '+f(a)+' ms. Saved: '+f(a-b)+' ms per answer.','Traffic: '+f(r*s*8/1000)+' Mbit/s without, '+f(r*s*c/100*8/1000)+' Mbit/s with compression.','Without a buffering proxy, synchronous workers held only by sending: '+f(r*a/1000)+' uncompressed, '+f(r*b/1000)+' compressed.','With a buffering proxy: practically 0.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
