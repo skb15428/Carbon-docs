@@ -997,6 +997,7 @@
   "21": "pages/21-reverse-proxies.html",
   "22": "pages/22-caching-basics.html",
   "23": "pages/23-cdns.html",
-  "24": "pages/24-rate-limiting.html"
+  "24": "pages/24-rate-limiting.html",
+  "25": "pages/25-databases-101.html"
  }
 };

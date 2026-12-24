@@ -104,7 +104,7 @@ function resolve(sc,fl,k){
    const rr=sc.rr[k];rr[j]=((rr[j]??-1)+1)%ok.length;id=ok[rr[j]]}
   const b=sc.byId[id],st=o[id];if(!b||!st||!st.on)return null;
   pts.push(anchor(b,st));if(b.type==='card')cards.push([pts.length-1,b,cardH(b,st)]);if(st.dead){dead=true;break}}
- for(const [k,b,h] of cards){const n=pts[k-1]||pts[k+1];if(n)pts[k]=[Math.max(b.x,Math.min(b.x+b.w,n[0])),Math.max(b.y+10,Math.min(b.y+h-8,n[1]))]}
+ const raw=pts.slice();for(const [k,b,h] of cards){const n=raw[k-1]||raw[k+1];if(n&&cards.some(c=>c[0]===(raw[k-1]?k-1:k+1))&&(n[0]<b.x||n[0]>b.x+b.w)&&(n[1]<b.y||n[1]>b.y+h))pts[k]=[b.x+b.w/2,n[1]<b.y?b.y:b.y+h];else if(n)pts[k]=[Math.max(b.x,Math.min(b.x+b.w,n[0])),Math.max(b.y+10,Math.min(b.y+h-8,n[1]))]}
  return {pts,dead}}
 function staticFlows(sc){
  let s='';(sc.cur.f||[]).forEach((fl,k)=>{for(let n=0;n<5;n++){const R=resolve(sc,fl,k);if(R&&R.pts.length>1)s+='<polyline points="'+R.pts.map(pp).join(' ')+'" fill="none" stroke="'+DOTC[fl.t||'blue']+'" stroke-width="2" stroke-dasharray="4 4" opacity=".6"/>'}});return s}
