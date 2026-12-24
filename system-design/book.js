@@ -1056,6 +1056,7 @@
   "80": "pages/80-eviction-and-invalidation.html",
   "81": "pages/81-cache-failures.html",
   "82": "pages/82-redis-in-depth.html",
-  "83": "pages/83-cap-pacelc-consistency.html"
+  "83": "pages/83-cap-pacelc-consistency.html",
+  "84": "pages/84-time-and-ordering.html"
  }
 };

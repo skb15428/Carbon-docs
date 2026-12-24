@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Time and ordering</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-84">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.4 Distributed systems theory / Topic 84</p>
+  <h1>Time and ordering</h1>
+  <p class="sub">“Which of the two changes came later?” sounds easy, until the clocks of two computers differ by 10 ms. Then in half of all cases the older change wins. This page shows why clocks lie, how to put events in order without a clock, and how Spanner uses clocks anyway.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Two clocks, two truths</h3><p>10 ms of difference, and the older change wins.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Order without a clock</h3><p>Count what you’ve seen, and pass the number on.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Drift and NTP are simulated with typical values for quartz clocks. The Lamport and vector clocks are real, complete programs of a few lines. TrueTime is calculated with 100,000 pairs of transactions.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#clk">1 Clocks lie</a><a href="#lww">2 Last write wins</a><a href="#lam">3 Lamport clocks</a><a href="#vec">4 Vector clocks</a><a href="#tt">5 HLC and TrueTime</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Clock</th><th>Shows</th><th>Can’t do</th><th>Used in</th></tr></thead><tbody><tr><th>Wall clock</th><td>date and time</td><td>order events of two machines</td><td>logs, display</td></tr><tr><th>Monotonic clock</th><td>elapsed time, never backwards</td><td>compare between machines</td><td>timeouts, measuring</td></tr><tr><th>Lamport counter</th><td>cause has a smaller number</td><td>detect concurrency</td><td>IDs, total order</td></tr><tr><th>Vector clock</th><td>before, after or concurrent</td><td>stay small with many nodes</td><td>Riak, version vectors</td></tr><tr><th>Hybrid clock (HLC)</th><td>close to real time, and causal</td><td>uncertainty in between</td><td>CockroachDB, MongoDB</td></tr><tr><th>TrueTime</th><td>an interval with a guarantee</td><td>without special hardware</td><td>Spanner</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ordinary quartz clocks are off by seconds per day. NTP reduces that to milliseconds, not to zero.</li><li>Measure durations with the monotonic clock, never with the wall clock.</li><li>Last write wins with wall clocks silently loses changes: 49.8% at 10 ms of difference.</li><li>Lamport: if A caused B, A’s number is smaller. The reverse doesn’t follow.</li><li>Vector clocks notice when two changes didn’t know of each other.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">What do I need?</h3>
+  <div class="frame"><div><b>1. 1. A duration?</b><span>monotonic clock</span></div><div><b>2. 2. One order for all?</b><span>Lamport, or one leader</span></div><div><b>3. 3. Notice conflicts?</b><span>vector clock / version</span></div><div><b>4. 4. Real time + order?</b><span>HLC, TrueTime</span></div></div>
+  <p class="trap"><b>Common trap:</b> sorting events from several servers by <code>created_at</code> and trusting the order. A reply then stands above the question, and a check such as “newer than the last one” throws away correct data. If the order matters, one place has to assign it: a sequence, a leader or an offset.</p>
+ </div>
+</section>
+
+<section class="band topic" id="clk">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Clocks lie: drift, NTP and jumps</h2>
+  <p class="lede">Two church towers in the village strike twelve, one half a minute after the other. Which is right? Perhaps neither. And once a week the sexton climbs up and turns the hands back.</p>
+  <div class="scene" data-scene="clk"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Drift: seconds per day. NTP: milliseconds.</li><li>Wall clocks can <b>jump</b>, even back.</li><li>Durations: always <b>monotonic</b>.</li><li>A pause (GC, VM) looks like a time jump.</li><li>Watch the offset of every server (chrony) and raise an alarm.</li></ul></div>
+  <details class="code"><summary>Python: drift, NTP and lost changes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three computers with ordinary quartz clocks. How wrong do they get, what does NTP repair, and how many changes does "last write wins" lose because of it?</span>
+import random, time
+random.seed(8)
+class Clock:                                                       <span class="c"># ppm = millionths of a second too fast per second; 50 ppm = 4.3 s per day</span>
+    def __init__(s, ppm): s.ppm, s.offset, s.at = ppm, 0.0, 0.0
+    def read(s, t): return t + s.offset + (t - s.at) * s.ppm / 1e6                   <span class="c"># all in ms</span>
+    def sync(s, t):                                                <span class="c"># NTP: ask, and assume that both ways took equally long. If not, it's wrong by half the difference</span>
+        there, back = 1 + random.expovariate(1 / 4), 1 + random.expovariate(1 / 4); sent, server, got = s.read(t), t + there, s.read(t + there + back)
+        s.offset, s.at = got + (server - (sent + got) / 2) - (t + there + back), t + there + back
+DAY = 86_400_000; ppm = (+40, -25, +10)
+free = [Clock(p) for p in ppm]; print("without NTP, after one day:   ", ", ".join(f"{(c.read(DAY) - DAY) / 1000:+.2f} s" for c in free))
+nodes, worst, t = [Clock(p) for p in ppm], [0, 0, 0], 0.0
+while t &lt; DAY: [c.sync(t) for c in nodes]; t += 64_000; worst = [max(w, abs(c.read(t) - t)) for w, c in zip(worst, nodes)]
+print("with NTP every 64 s, at worst:", ", ".join(f"{w:.1f} ms" for w in worst))
+
+def last_write_wins(skew, stamp):
+    """Somebody changes a value on one node, 5 ms later somebody who has SEEN that value changes it on another. The second change must win."""
+    lost, lamport = 0, [0, 0]
+    for i in range(100_000):
+        a, b = random.sample((0, 1), 2); off = (0, skew); t = i * 100
+        if stamp == "wall": first, second = (t + off[a], a), (t + 5 + off[b], b)
+        elif stamp == "lamport": lamport[a] += 1; first = (lamport[a], a); lamport[b] = max(lamport[b], lamport[a]) + 1; second = (lamport[b], b)
+        else:                                                      <span class="c"># hybrid: wall clock, but never smaller than what has already been seen</span>
+            first = (t + off[a], 0, a); w = t + 5 + off[b]; second = (w, 0, b) if w &gt; first[0] else (first[0], first[1] + 1, b)
+        lost += second &lt; first
+    return lost / 1000
+print("\nchange that builds on another one is lost       clocks differ by   1 ms   10 ms   100 ms")
+for name, s in (("time stamp of the computer", "wall"), ("Lamport counter", "lamport"), ("hybrid clock (HLC)", "hybrid")): print(f"  {name:62}" + "".join(f"{last_write_wins(k, s):7.1f}%" for k in (1, 10, 100)))
+a, b = time.time(), time.monotonic(); print("\ntime.time() may jump, time.monotonic() only ever goes forward:", time.get_clock_info("time").adjustable, time.get_clock_info("monotonic").adjustable)
+
+<span class="c"># Output:</span>
+<span class="c"># without NTP, after one day:    +3.46 s, -2.16 s, +0.86 s</span>
+<span class="c"># with NTP every 64 s, at worst: 16.5 ms, 14.3 ms, 12.8 ms</span>
+<span class="c"># </span>
+<span class="c"># change that builds on another one is lost       clocks differ by   1 ms   10 ms   100 ms</span>
+<span class="c">#   time stamp of the computer                                        0.0%   49.8%   49.7%</span>
+<span class="c">#   Lamport counter                                                   0.0%    0.0%    0.0%</span>
+<span class="c">#   hybrid clock (HLC)                                                0.0%    0.0%    0.0%</span>
+<span class="c"># </span>
+<span class="c"># time.time() may jump, time.monotonic() only ever goes forward: True False</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lww">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>“Last write wins”, with clocks that differ</h2>
+  <p class="lede">Two people correct a list. Eva corrects Ana’s entry, but her watch is slow. When the lists are put together, the later time counts, and Ana’s mistake is back.</p>
+  <div class="scene" data-scene="lww"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>LWW = the largest <b>stamp</b> wins, not the last one.</li><li>10 ms of difference are normal.</li><li>Losses are silent.</li><li>Dependent changes: <b>version</b>, not time.</li><li>LWW only where losing is allowed.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="lam">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Lamport: order without a clock</h2>
+  <p class="lede">In an exchange of letters you number every letter: always one higher than the highest number you’ve seen so far. An answer then always has a larger number than the question.</p>
+  <div class="scene" data-scene="lam"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Own event: n + 1. Receiving: max + 1.</li><li>Cause before effect ⇒ smaller number.</li><li>The reverse is <b>not</b> true.</li><li>Number + node name = one order for all.</li><li>A version number is a Lamport clock.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="vec">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Vector clocks: before, after, or at the same time?</h2>
+  <p class="lede">Instead of one number you write under every letter: “I know 2 letters of Ana, 1 of Ben, 0 of Eva.” Then anyone can see who knew what.</p>
+  <div class="scene" data-scene="vec"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One counter per <b>copy</b>, not per user.</li><li>Smaller or equal everywhere → before.</li><li>Mixed → <b>concurrent</b> → conflict.</li><li>Merge: maximum + 1.</li><li>Detects conflicts, doesn’t solve them.</li></ul></div>
+  <details class="code"><summary>Python: Lamport and vector clocks for a small chat</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: Lamport clocks and vector clocks, built in a few lines, for a small chat between three computers. Which event was before which, and which ones know nothing of each other?</span>
+class Node:
+    def __init__(s, name): s.name, s.lamport, s.vector = name, 0, {"A": 0, "B": 0, "C": 0}
+    def event(s, text, got=None):                                  <span class="c"># got = the message that the event reacts to</span>
+        if got: s.lamport = max(s.lamport, got["lamport"]); s.vector = {n: max(s.vector[n], got["vector"][n]) for n in s.vector}       <span class="c"># take over what the other one knew</span>
+        s.lamport += 1; s.vector[s.name] += 1; e = {"who": s.name, "text": text, "lamport": s.lamport, "vector": dict(s.vector)}; events.append(e); return e
+def before(x, y): return x["vector"] != y["vector"] and all(x["vector"][n] &lt;= y["vector"][n] for n in "ABC")
+events = []; A, B, C = Node("A"), Node("B"), Node("C")
+q = A.event("Lunch at 12?"); c1 = C.event("(C edits a document)"); a1 = B.event("Yes, 12 is fine", got=q); c2 = C.event("(C edits again)"); c3 = C.event("I'm coming, too", got=a1); a2 = A.event("Or 13 rather?")
+print("event                      Lamport   vector A,B,C")
+for e in events: print(f"  {e['who']}: {e['text']:23}{e['lamport']:5}     {list(e['vector'].values())}")
+print("\nin the order of the Lamport numbers:", " &lt; ".join(f"{e['who']}{e['lamport']}" for e in sorted(events, key=lambda e: (e["lamport"], e["who"]))))
+for x, y in ((q, a1), (a1, c3), (q, c3), (a1, a2), (c1, q)):
+    rel = "happened before" if before(x, y) else "happened after" if before(y, x) else "is concurrent with (neither knew of the other)"; print(f"  “{x['text']}” {rel} “{y['text']}”   Lamport {x['lamport']} and {y['lamport']}")
+
+<span class="c"># Output:</span>
+<span class="c"># event                      Lamport   vector A,B,C</span>
+<span class="c">#   A: Lunch at 12?               1     [1, 0, 0]</span>
+<span class="c">#   C: (C edits a document)       1     [0, 0, 1]</span>
+<span class="c">#   B: Yes, 12 is fine            2     [1, 1, 0]</span>
+<span class="c">#   C: (C edits again)            2     [0, 0, 2]</span>
+<span class="c">#   C: I'm coming, too            3     [1, 1, 3]</span>
+<span class="c">#   A: Or 13 rather?              2     [2, 0, 0]</span>
+<span class="c"># </span>
+<span class="c"># in the order of the Lamport numbers: A1 &lt; C1 &lt; A2 &lt; B2 &lt; C2 &lt; C3</span>
+<span class="c">#   “Lunch at 12?” happened before “Yes, 12 is fine”   Lamport 1 and 2</span>
+<span class="c">#   “Yes, 12 is fine” happened before “I'm coming, too”   Lamport 2 and 3</span>
+<span class="c">#   “Lunch at 12?” happened before “I'm coming, too”   Lamport 1 and 3</span>
+<span class="c">#   “Yes, 12 is fine” is concurrent with (neither knew of the other) “Or 13 rather?”   Lamport 2 and 2</span>
+<span class="c">#   “(C edits a document)” is concurrent with (neither knew of the other) “Lunch at 12?”   Lamport 1 and 1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tt">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Hybrid clocks and TrueTime: real time you can rely on</h2>
+  <p class="lede">“It’s 12:00, give or take 7 minutes.” Whoever says that can be trusted: just wait 14 minutes, then it’s after 12 on every watch.</p>
+  <div class="scene" data-scene="tt"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>HLC</b>: real time + counter, never backwards.</li><li><b>TrueTime</b>: interval with a guarantee.</li><li>Commit wait ≈ 2 × the uncertainty.</li><li>Good clocks make Spanner fast, not just right.</li><li>Without a guarantee: retry when reading (CockroachDB).</li></ul></div>
+  <details class="code"><summary>Python: transactions with and without waiting</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: TrueTime and "commit wait": if you know how wrong the clock can be, you can wait that long, and then the time stamps are right for everyone.</span>
+import random
+random.seed(3)
+def run(eps, wait, n=100_000):
+    """Transaction 1 ends, then (after 1 ms) transaction 2 starts somewhere else. Its time stamp must be larger. Each clock is wrong by at most eps ms."""
+    wrong, took = 0, 0.0
+    for _ in range(n):
+        e1, e2 = random.uniform(-eps, eps), random.uniform(-eps, eps); work = 3.0            <span class="c"># 3 ms of real work per transaction</span>
+        now = 0.0; s1 = now + e1 + eps                                                       <span class="c"># latest possible time: the time stamp of transaction 1</span>
+        end = max(work, 0.0)
+        if wait: end = max(end, s1 + eps - e1)                                               <span class="c"># until even the earliest possible time is past s1</span>
+        start2 = end + 1; s2 = start2 + e2 + eps; wrong += s2 &lt;= s1; took += end
+    return 100 * wrong / n, took / n
+print("clock wrong by at most     without waiting          with commit wait")
+for eps in (1, 4, 7, 100): (a, b), (c, d) = run(eps, False), run(eps, True); print(f"  ± {eps:3} ms            {a:5.2f}% wrong, {b:5.1f} ms   {c:5.2f}% wrong, {d:6.1f} ms per transaction")
+
+<span class="c"># Output:</span>
+<span class="c"># clock wrong by at most     without waiting          with commit wait</span>
+<span class="c">#   ±   1 ms             0.00% wrong,   3.0 ms    0.00% wrong,    3.0 ms per transaction</span>
+<span class="c">#   ±   4 ms            12.51% wrong,   3.0 ms    0.00% wrong,    8.0 ms per transaction</span>
+<span class="c">#   ±   7 ms            25.61% wrong,   3.0 ms    0.00% wrong,   14.0 ms per transaction</span>
+<span class="c">#   ± 100 ms            47.78% wrong,   3.0 ms    0.00% wrong,  200.0 ms per transaction</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “two servers write at the same time. How do you decide which write came last?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Not by the clock</b><span>Drift, NTP, jumps</span></div><div><b>2. One place decides</b><span>Leader, sequence, offset</span></div><div><b>3. Or logically</b><span>Lamport, vector, version</span></div><div><b>4. Clock with a guarantee</b><span>HLC, TrueTime</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Not with the clock of the servers. Ordinary clocks drift by seconds a day, and even with NTP some milliseconds of difference remain. I simulated “last write wins” with clocks 10 milliseconds apart: every second change that built on another one was silently lost. So first I ask whether one place can decide the order: a leader, a partition or a row in the database. Then there’s one sequence, and the question is gone. That’s what I’d do in most systems. If several places really have to write, I use logical clocks. A Lamport counter or a version number guarantees that the effect has a larger number than its cause. But it doesn’t show whether two writes knew of each other. For that there are vector clocks with one counter per copy: if neither covers the other, it’s a conflict, and then I have to merge it, for example with a CRDT or by asking the user. If I need real time as well, for example for snapshots, hybrid logical clocks are the usual way. Spanner goes a step further, knows the maximum error of its clocks and waits it out before confirming. And for timeouts and leases I always use the monotonic clock.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why does NTP never become exact?</li><li>What does a Lamport clock not tell you?</li><li>How do you see a conflict in a vector clock?</li><li>What does Spanner wait for?</li><li>Which clock do you use for a timeout?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Name the owner of the order</th><td>For every stream of events: who assigns the order? Kafka partition offset, database sequence, version per row. “created_at” isn’t an answer. Write it into the design, because every consumer will rely on it.</td></tr><tr><th>Two time fields</th><td><code>event_time</code> (when did it happen, from the device) and <code>ingest_time</code> (when did we receive it, from us). Phones have wrong clocks: values from the future and from 1970 are normal. Limit them on receipt.</td></tr><tr><th>Leases and pauses</th><td>A process believes its lease is still valid, but it was paused for 15 seconds. Checking the clock isn’t enough, because the pause can come after the check. Only a fencing token at the storage helps (topic 87).</td></tr><tr><th>Watch the clocks</th><td>Offset per server as a metric, alarm at 50 ms, and remove servers above 500 ms from the pool. CockroachDB nodes switch themselves off when the offset gets too large. TLS, JWT and TOTP also fail with wrong clocks.</td></tr><tr><th>Tests with false time</th><td>Inject the clock instead of calling now() everywhere. Then you can test: jump back, leap day, change to summer time, 2038. Most time bugs are found in minutes like that.</td></tr><tr><th>Store in UTC, but not only</th><td>Past events in UTC. Future appointments as local time + zone name (“9:00 Europe/Berlin”), because the rules for summer time can change before then.</td></tr><tr><th>Order costs throughput</th><td>A total order for everything means one bottleneck. Ask what really belongs together: per customer, per account, per document. Order within the key, freedom between the keys.</td></tr><tr><th>Trace IDs instead of times</th><td>For debugging across services: parent-child relationships of spans show causality, whereas times from two machines sometimes show an answer before its request. Tools correct that, but knowing about it saves hours.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How dangerous is “last write wins” here?</h2>
+  <p class="lede">Clock difference and rate of changes → lost changes, and the wait with TrueTime.</p>
+  <div class="calc">
+   <div>
+    <label for="tS">Clocks differ by up to (ms)<input id="tS" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="tG">Time between dependent changes (ms)<input id="tG" type="number" inputmode="decimal" min="0.1" step="any" value="5"></label>
+    <label for="tN">Such pairs per day<input id="tN" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="tH">Hours since the last NTP sync<input id="tH" type="number" inputmode="decimal" min="0" step="any" value="0.02"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1,50,100000,0.02">Same data centre</button><button class="chip" type="button" data-p="10,5,100000,0.02">Our test</button><button class="chip" type="button" data-p="10,1000,100000,168">NTP broken for a week</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>3.46 s per day</b><span>40 ppm of drift</span></div><div><b>16.5 ms</b><span>Worst with NTP</span></div><div><b>Monotonic</b><span>For every duration</span></div><div><b>49.8%</b><span>Lost with LWW at 10 ms</span></div><div><b>max + 1</b><span>Lamport on receiving</span></div><div><b>Cause < effect</b><span>But not the reverse</span></div><div><b>[1,1,0] ∥ [2,0,0]</b><span>Concurrent = conflict</span></div><div><b>One per copy</b><span>Size of a vector clock</span></div><div><b>(1010, 1)</b><span>Hybrid clock: time + counter</span></div><div><b>[earliest, latest]</b><span>TrueTime</span></div><div><b>± 7 ms → 14 ms</b><span>Commit wait</span></div><div><b>One leader</b><span>Simplest order of all</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 84 in System Design, Volume 2. Next: topic 85, consensus: how several machines agree on one value, with Raft.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Two servers with different clocks","objects":[{"id":"a","type":"server","x":76,"y":95.6,"w":1.2,"d":1.2,"h":1.2,"t":"amber","name":"12:00:00.020"},{"id":"b","type":"server","x":222,"y":95.6,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":"12:00:00.005"}],"steps":[{"o":{},"f":[{"p":["a","b"],"t":"ink","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Lamport counters travelling with messages","objects":[{"id":"a","type":"box","x":56,"y":100.6,"w":1,"d":1,"h":0.8,"t":"lime","name":"1"},{"id":"b","type":"box","x":150,"y":100.6,"w":1,"d":1,"h":1.3,"t":"lime","name":"2"},{"id":"c","type":"box","x":244,"y":100.6,"w":1,"d":1,"h":1.8,"t":"lime","name":"3"}],"steps":[{"o":{},"f":[{"p":["a","b"],"t":"lime","r":3},{"p":["b","c"],"t":"lime","r":3}]}]},"clk":{"vb":[420,174],"label":"Clock drift and NTP correction","mean":{"amber":"Runs fast","blue":"Runs slow","teal":"Time server","red":"Jump"},"objects":[{"id":"a","type":"server","x":50,"y":62.1,"w":1.1,"d":1.1,"h":1.1,"t":"amber","name":"A"},{"id":"b","type":"server","x":50,"y":144.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"B"},{"id":"n","type":"cyl","x":154,"y":110.1,"r":0.95,"h":1.2,"t":"teal","name":"NTP","off":1},{"id":"k","type":"card","x":212,"y":14.1,"w":200,"name":"after one day","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":152.1,"name":""}],"steps":[{"title":"Each quartz has its own speed","m":[["Typical error","10–50 ppm"],["40 ppm","3.46 s per day"],["Depends on","temperature, age"],["Two servers","5.6 s apart"]],"o":{"k":{"t":"amber","rows":["A  +40 ppm  +3.46 s","B  −25 ppm  −2.16 s","between them  5.62 s"],"hl":{"2":"red"}},"m":{"p":"=drift","pt":"amber"}},"f":[],"what":"Every computer has a small crystal that vibrates a bit too fast or too slowly. 40 millionths don’t sound like much, but that’s 3.5 seconds <b>per day<\/b>. Without correction servers drift apart without end.","say":"Quartz clocks drift by tens of ppm: seconds per day.","ask":["And virtual machines?","Worse: they get paused and moved. After a pause of 10 seconds the program doesn’t know that time has passed."]},{"title":"NTP: ask and halve","m":[["Ask","“what time is it?”"],["Assumption","equal both ways"],["Error","half the difference"],["In the simulation","up to 16.5 ms"]],"o":{"n":{"t":"teal"},"k":{"t":"teal","nm":"NTP every 64 s","rows":["there 2 ms, back 12 ms","NTP assumes 7 and 7","→ wrong by 5 ms"],"hl":{"1":null,"2":"amber"}},"m":{"p":"=better, not exact","pt":"teal"}},"f":[{"p":["a","n"],"t":"ink","r":2},{"p":["n","a"],"t":"teal","r":2},{"p":["b","n"],"t":"ink","r":2},{"p":["n","b"],"t":"teal","r":2}],"what":"NTP asks a time server and subtracts <b>half<\/b> the travel time. If the way there takes a different time from the way back, the result is off by half the difference. In a data centre usually below 1 ms, over the internet 10 to 100.","say":"NTP error is bounded by network asymmetry: ms, not zero.","ask":["Can it be better?","PTP with hardware time stamps reaches microseconds. AWS and Google offer clocks with less than 1 ms of guaranteed error (ClockBound, TrueTime)."]},{"title":"The clock jumps back","m":[["Large error","is set at once"],["12:00:05","→ !12:00:02"],["Duration","!negative"],["Leap second","a second twice"]],"o":{"a":{"t":"red"},"k":{"t":"red","nm":"end − start","rows":["start  12:00:05.1","       ← correction −3 s","end    12:00:02.4","duration = −2.7 s"],"hl":{"2":null,"3":"red"}},"m":{"p":"=time runs backwards","pt":"red"}},"f":[{"p":["n","a"],"t":"red","r":3}],"what":"If the clock is far off, it’s simply <b>set<\/b>, even backwards. A timeout calculated from it never ends, or a duration becomes negative. In 2017 a leap second caused an outage of Cloudflare’s DNS that way.","say":"Wall clocks can jump backwards: never compute durations with them.","ask":["How do operators avoid jumps?","Smearing: the leap second is distributed over 24 hours. And NTP usually lets the clock run a little slower or faster instead of setting it."]},{"title":"Two clocks in one computer","m":[["time.time()","date, may jump"],["time.monotonic()","only forward"],["Timeouts, latency","monotonic"],["Between machines","monotonic useless"]],"o":{"a":{"t":"lime"},"k":{"t":"lime","nm":"which one?","rows":["date in the log   wall","timeout, lease    mono","how long did it … mono"],"hl":{"1":"lime","2":"lime","3":null}},"m":{"p":"=monotonic for durations","pt":"teal"}},"f":[],"what":"Every operating system has a second clock that only counts forward, from some starting point. Use it for <b>everything<\/b> that measures a duration. Its number means nothing on another computer.","say":"Use the monotonic clock for elapsed time, the wall clock only for display.","ask":["What’s that called in Java and Go?","Java: System.nanoTime(). Go stores both in time.Now() since version 1.9 and uses the monotonic one when subtracting."]}]},"lww":{"vb":[420,182],"label":"Last write wins with skewed clocks","mean":{"amber":"Server A","blue":"Server B","teal":"Stored","red":"Lost"},"objects":[{"id":"a","type":"server","x":50,"y":62.1,"w":1.1,"d":1.1,"h":1.1,"t":"amber","name":"A: +10 ms"},{"id":"b","type":"server","x":50,"y":150.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"B: exact"},{"id":"d","type":"cyl","x":158,"y":114.1,"r":0.95,"h":1.2,"t":"teal","name":"merged"},{"id":"k","type":"card","x":212,"y":22.1,"w":200,"name":"price","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":160.1,"name":""}],"steps":[{"title":"Ana writes on A","m":[["True time","1,000"],["A’s clock","1,010"],["Stored","10 €, stamp 1,010"],["Everything","still fine"]],"o":{"k":{"t":"amber","rows":["A: price 10  stamp 1,010"],"hl":{"0":"amber"}},"m":{"p":"=A’s clock is 10 ms fast","pt":"amber"}},"f":[{"p":["a","d"],"t":"amber","r":3}],"what":"Ana sets the price to 10 on server A. A’s clock is only 10 milliseconds fast, a perfectly normal error. The change gets the time stamp 1,010.","say":"With LWW each write carries the writer’s wall-clock time stamp.","ask":["Who gives the stamp in Cassandra?","Usually the client or the coordinator. So it isn’t just the clocks of the servers that matter, but those of all app servers as well."]},{"title":"Eva corrects on B","m":[["True time","1,005, later"],["B’s clock","1,005"],["Stored","12 €, stamp 1,005"],["Eva has seen","Ana’s 10 €"]],"o":{"k":{"t":"blue","rows":["A: price 10  stamp 1,010","B: price 12  stamp 1,005"],"hl":{"0":null,"1":"blue"}},"m":{"p":"=later, but a smaller stamp","pt":"amber"}},"f":[{"p":["b","d"],"t":"blue","r":3}],"what":"5 ms later Eva sees the 10 and corrects it to 12. Her change is clearly <b>later<\/b> and builds on Ana’s. But her server has the correct time, and so the smaller stamp.","say":"The causally later write can carry the smaller time stamp.","ask":["Why does nobody notice?","Eva gets “saved”. No error, no log. The price is simply 10 again, and in the evening somebody asks why."]},{"title":"The older one wins","m":[["Compares","1,010 > 1,005"],["Result","!10 €"],["Lost at 10 ms","!49.8%"],["At 100 ms","!49.7%"]],"o":{"d":{"t":"red"},"k":{"t":"red","nm":"last write wins","rows":["A: 10  stamp 1,010 ← wins","B: 12  stamp 1,005","49.8% lost at 10 ms"],"hl":{"0":"red","1":null,"2":"red"}},"m":{"p":"=silently lost","pt":"red"}},"f":[{"p":["a","d"],"t":"amber","r":2},{"p":["b","d"],"t":"red","r":2,"x":1}],"what":"When merging, the larger stamp counts: the wrong 10 <b>wins<\/b>. As soon as the clocks differ by more than the distance between the changes (here 5 ms), every second dependent change is lost, namely each one in the wrong direction.","say":"LWW with skewed clocks drops causally later writes without an error.","ask":["So never LWW?","Yes, where a loss does no harm: caches, sensor values, “last seen”. And where each key only has one writer. But not for anything that users enter."]},{"title":"Better: carry the version along","m":[["Eva sends","“based on version 7”"],["New","version 8"],["Lost","0.0%"],["Someone was faster","visible conflict"]],"o":{"d":{"t":"lime"},"k":{"t":"lime","nm":"version instead of time","rows":["A: price 10  version 7","B: price 12  version 8","8 > 7 → 12 stays"],"hl":{"0":null,"1":null,"2":"lime"}},"m":{"p":"=0% lost","pt":"teal"}},"f":[{"p":["b","d"],"t":"lime","r":3}],"what":"A counter instead of a time: whoever changes something says which version he saw, and the new number is one higher. That’s the Lamport idea of the next section, in its simplest form. With <b>one<\/b> leader the database does it for you.","say":"Use versions (compare-and-set) instead of timestamps to order writes.","ask":["What’s the simplest solution overall?","Send all changes of one key through one place: a leader, a partition, a row. Then there’s one order, without discussing clocks."]}]},"lam":{"vb":[420,184],"label":"Lamport timestamps in a small chat","mean":{"lime":"Event with number","purple":"Message","gray":"Knows nothing of it"},"objects":[{"id":"a","type":"box","x":36,"y":57.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"A"},{"id":"b","type":"box","x":36,"y":109.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"B"},{"id":"c","type":"box","x":36,"y":161.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"C"},{"id":"a2","type":"box","x":150,"y":57.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"","off":1},{"id":"b2","type":"box","x":110,"y":109.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"","off":1},{"id":"c2","type":"box","x":182,"y":161.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"","off":1},{"id":"k","type":"card","x":224,"y":21.8,"w":188,"name":"own counter","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":318,"y":159.8,"name":""}],"steps":[{"title":"Rule 1: count your own events","m":[["Each node","has a counter"],["Every event","+ 1"],["A asks","“Lunch at 12?”"],["Its number","1"]],"o":{"a":{"p":"1","t":"lime"},"k":{"rows":["at every event:","  n = n + 1","A: “Lunch at 12?”  → 1"],"hl":{"2":"lime"}},"m":{"p":"=only a number"}},"f":[],"what":"No clock, just a <b>counter<\/b> on every computer. For everything that happens there, it goes up by one. A writes the question and gets number 1.","say":"Lamport rule 1: increment the local counter for every event.","ask":["What exactly is an “event”?","Writing something, sending or receiving. What matters is that there’s an order on one computer; that’s easy, because it does one thing after another."]},{"title":"Rule 2: learn from messages","m":[["Message carries","number 1"],["B had","0"],["B takes","max(0, 1) + 1 = 2"],["So","answer > question"]],"o":{"b2":{"p":"2","t":"lime"},"k":{"t":"lime","nm":"on receiving","rows":["n = max(n, received) + 1","B: “Yes, 12 is fine”","   max(0, 1) + 1 = 2"],"hl":{"0":"lime","2":null}},"m":{"p":"=take the maximum","pt":"teal"}},"f":[{"p":["a","b2"],"t":"purple","r":3}],"what":"With each message the number travels along. The receiver takes the <b>maximum<\/b> of its own and the received one, plus one. So everything that builds on something has a larger number.","say":"Rule 2: on receive, n = max(local, received) + 1.","ask":["Does it also work via a database?","Yes, the number is stored with the value. Whoever reads it takes it over. That’s exactly what a version is."]},{"title":"Cause → larger number","m":[["A 1 → B 2 → C 3","a chain"],["If X before Y","then L(X) < L(Y)"],["Ties","by node name"],["Gives","one order for all"]],"o":{"c2":{"p":"3","t":"lime"},"k":{"t":"lime","nm":"the same order everywhere","rows":["A1 < C1 < A2 < B2 < C2 < C3","equal numbers: A before B"],"hl":{"0":"lime","2":null}},"m":{"p":"=total order","pt":"teal"}},"f":[{"p":["a","b2"],"t":"purple","r":2},{"p":["b2","c2"],"t":"purple","r":2}],"what":"C joins in: 3. If you sort by number and, if equal, by name, <b>all<\/b> computers get the same order, without talking to each other. And no answer stands before its question.","say":"Lamport timestamps plus node id give a total order consistent with causality.","ask":["What’s that good for?","For a fair lock without a central office, for unique increasing IDs (number, node), and as the term in Raft (topic 85)."]},{"title":"But not the other way round","m":[["A writes “Or 13?”","number 2"],["B’s answer","also 2"],["Smaller number","!“before”? No"],["For that","vector clocks"]],"o":{"a2":{"p":"2","t":"lime"},"k":{"t":"red","nm":"what you can’t conclude","rows":["B2 “Yes, 12”","A2 “Or 13 rather?”","who knew of whom?  ???"],"hl":{"0":null,"2":"red"}},"m":{"p":"=doesn’t notice conflicts","pt":"red"}},"f":[],"what":"A suggests 13 without knowing B’s answer. Both have number 2. From the numbers nobody can see whether one knew of the other, or whether they acted <b>at the same time<\/b>. A conflict stays hidden.","say":"L(X) < L(Y) does not imply X happened before Y; concurrency is invisible.","ask":["Is that a problem?","For a common order no. For the question “may I overwrite this?” yes. Then you need to know what each one had seen."]}]},"vec":{"vb":[420,182],"label":"Vector clocks detect concurrency","mean":{"lime":"Before / after","red":"Concurrent","purple":"Message","gray":"Alone"},"objects":[{"id":"q","type":"box","x":44,"y":102.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"[1,0,0]"},{"id":"y","type":"box","x":124,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"[1,1,0]","off":1},{"id":"z","type":"box","x":124,"y":154.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"[2,0,0]","off":1},{"id":"w","type":"box","x":186,"y":102.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"[2,2,0]","off":1},{"id":"k","type":"card","x":224,"y":22.7,"w":188,"name":"one counter per node","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":318,"y":160.7,"name":""}],"steps":[{"title":"One counter per node","m":[["Vector","[A, B, C]"],["Own event","own place + 1"],["A asks","[1, 0, 0]"],["Meaning","what I know"]],"o":{"k":{"rows":["A: “Lunch at 12?”","   [1, 0, 0]","   A knows 1 of A"],"hl":{"1":"lime"}},"m":{"p":"=what I have seen"}},"f":[],"what":"Every event carries a whole list: one number <b>per computer<\/b>. It says how many events of each one the author knew at this moment.","say":"A vector clock stores one counter per node: what the author had seen.","ask":["How large does it get?","As many entries as writers. With 3 to 10 copies it’s harmless, with a million phones impossible. That’s why you count copies or servers, not clients."]},{"title":"Receive: the maximum at each place","m":[["B receives","[1, 0, 0]"],["B had","[0, 0, 0]"],["Maximum, + own","[1, 1, 0]"],["So","B knew the question"]],"o":{"y":{"t":"lime"},"k":{"t":"lime","nm":"on receiving","rows":["max at each place","+ 1 at your own","B: “Yes, 12”  [1, 1, 0]"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=B knew A’s question","pt":"teal"}},"f":[{"p":["q","y"],"t":"purple","r":3}],"what":"Take the larger number at <b>each<\/b> place, then add one at your own. The answer [1, 1, 0] is at least as large everywhere as the question [1, 0, 0]: so it came after it and builds on it.","say":"Merge by element-wise max, then increment your own entry.","ask":["When is one “before” the other?","If it’s smaller or equal in all places, and smaller in at least one."]},{"title":"Concurrent: neither covers the other","m":[["B’s answer","[1, 1, 0]"],["A meanwhile","[2, 0, 0]"],["Compare","1 < 2, but 1 > 0"],["So","!conflict"]],"o":{"y":{"t":"red"},"z":{"t":"red"},"k":{"t":"red","nm":"compare","rows":["“Yes, 12”   [1, 1, 0]","“Or 13?”    [2, 0, 0]","larger here, smaller there","→ concurrent"],"hl":{"2":null,"3":"red"}},"m":{"p":"=neither knew of the other","pt":"red"}},"f":[{"p":["q","y"],"t":"purple","r":2},{"p":["q","z"],"t":"purple","r":2}],"what":"One is larger in the first place, the other in the second. So <b>neither<\/b> knew of the other: a real conflict. Lamport showed 2 and 2 here and noticed nothing.","say":"If neither vector dominates, the events are concurrent: a conflict.","ask":["Which of the two wins then?","The vector doesn’t decide, it only tells you that you have to. Merge it, ask the user or use a CRDT (topic 72)."]},{"title":"The solution covers both","m":[["Somebody merges","maximum + 1"],["New vector","[2, 2, 0]"],["Larger than","both"],["So","conflict over"]],"o":{"y":{"t":"gray"},"z":{"t":"gray"},"w":{"t":"lime"},"k":{"t":"lime","nm":"merged","rows":["max: [2, 1, 0]","B + 1: [2, 2, 0]","replaces both"],"hl":{"1":null,"2":"lime","3":null}},"m":{"p":"=everyone may take it over","pt":"teal"}},"f":[{"p":["y","w"],"t":"purple","r":2},{"p":["z","w"],"t":"purple","r":2}],"what":"Whoever solves the conflict takes the maximum of both and adds one. The new version is <b>larger than both<\/b>, and every copy knows that it may throw away the old ones. That’s how Amazon’s Dynamo handled shopping baskets.","say":"A merge dominates both parents, so replicas can discard them safely.","ask":["Do people still use that?","Riak did, and Git works by the same principle: a merge commit has two parents. Many databases take the easier way: one leader per key or LWW."]}]},"tt":{"vb":[420,182],"label":"TrueTime intervals and commit wait","mean":{"teal":"Uncertainty","amber":"Waiting","lime":"Safe order","red":"Wrong order"},"objects":[{"id":"a","type":"server","x":50,"y":62.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"Europe"},{"id":"b","type":"server","x":50,"y":150.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"America"},{"id":"i1","type":"box","x":134,"y":70.1,"w":2.6,"d":0.6,"h":0.5,"t":"teal","name":"T1"},{"id":"i2","type":"box","x":158,"y":148.1,"w":2.6,"d":0.6,"h":0.5,"t":"teal","name":"T2"},{"id":"k","type":"card","x":216,"y":22.1,"w":196,"name":"hybrid clock","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":160.1,"name":""}],"steps":[{"title":"HLC: clock plus counter","m":[["Stamp","(time, counter)"],["Normally","the real time"],["Clock behind?","counter + 1"],["Lost","0.0%"]],"o":{"i1":false,"i2":false,"k":{"t":"lime","rows":["seen: (1010, 0)","own clock: 1005","→ (1010, 1)  larger!"],"hl":{"2":"lime"}},"m":{"p":"=causal and readable","pt":"teal"}},"f":[{"p":["a","b"],"t":"ink","r":2}],"what":"The hybrid clock takes the real time, but <b>never a smaller one<\/b> than what it has already seen. If its own clock is behind, only a small counter goes up. So it’s close to real time and still has no answer before its question.","say":"HLC: wall time that never falls behind what was observed, plus a logical counter.","ask":["What does it lack?","It only orders things that know of each other. If somebody changes something and phones a colleague, the system knows nothing of the phone call. TrueTime can do that as well."]},{"title":"TrueTime: an interval, not a point","m":[["TT.now()","[earliest, latest]"],["Hardware","GPS + atomic clocks"],["Uncertainty","± 1 to 7 ms"],["Guaranteed","the truth is inside"]],"o":{"i1":{"t":"teal"},"i2":{"t":"teal"},"k":{"t":"teal","nm":"TT.now()","rows":["earliest  12:00:00.003","latest    12:00:00.017","the truth is in between"],"hl":{"2":"teal"}},"m":{"p":"=honest about its error","pt":"teal"}},"f":[],"what":"Google’s clock doesn’t say “12:00” but “between 12:00:00.003 and .017”. Behind it are GPS receivers and atomic clocks in every data centre. The trick isn’t the precision but that the error is <b>known<\/b>.","say":"TrueTime returns an interval with a guaranteed error bound.","ask":["Is that only available at Google?","AWS has the Time Sync Service with ClockBound, which also gives an error bound. Aurora DSQL and others build on it."]},{"title":"Without waiting: wrong order","m":[["T1 ends in Europe","then T2 in America"],["T2’s stamp smaller","!25.6% at ± 7 ms"],["At ± 100 ms","!47.8%"],["Reader","sees T2 without T1"]],"o":{"i1":{"t":"red"},"i2":{"t":"red"},"k":{"t":"red","nm":"T2 starts after T1’s end","rows":["T1 gets  1,013","T2 gets  1,009  ← !","± 7 ms: 25.6% wrong"],"hl":{"1":"red","2":null}},"m":{"p":"=time and order disagree","pt":"red"}},"f":[{"p":["a","b"],"t":"ink","r":2}],"what":"T1 is finished, only then does T2 begin elsewhere. If each uses its own clock, T2 gets a <b>smaller<\/b> stamp in 25.6% of the cases. A backup “as of 1,010” then contains T2 but not T1.","say":"With skew, a later transaction may get an earlier commit timestamp.","ask":["Is that ever noticed?","When reading a snapshot across regions: the transfer has arrived but hasn’t left. That’s a violation of external consistency."]},{"title":"Commit wait: wait out the error","m":[["Stamp","latest = 1,013"],["Wait until","earliest > 1,013"],["Wrong","0.00%"],["Price","14 ms instead of 3"]],"o":{"i1":{"t":"amber"},"i2":{"t":"lime"},"k":{"t":"lime","nm":"commit wait","rows":["± 1 ms    3 ms   0% wrong","± 7 ms   14 ms   0% wrong","± 100   200 ms   0% wrong"],"hl":{"1":"lime","2":null}},"m":{"p":"=better clocks = faster","pt":"teal"}},"f":[{"p":["a","b"],"t":"ink","r":2}],"what":"Spanner takes the latest possible time as the stamp and <b>waits<\/b> before it answers, until this time has passed on every clock. Then every later transaction has a larger stamp, guaranteed. The better the clocks, the shorter the wait.","say":"Commit wait: hold the ack until the timestamp is in the past everywhere.","ask":["And CockroachDB without atomic clocks?","It assumes 500 ms at most (250 on its cloud) and doesn’t wait when writing, but a reader who meets a value in the uncertain range starts again with a later stamp."]}]}};
+const QA=[{"g":"Clocks","q":"Why can’t you compare time stamps of two servers?","a":"Their clocks differ by milliseconds or more and can jump. The later event may carry the smaller stamp."},{"g":"Clocks","q":"How large is the drift?","a":"10 to 50 ppm, that is about 1 to 4 seconds per day without correction."},{"g":"Clocks","q":"How does NTP work, and where does its error come from?","a":"Ask a server and subtract half the travel time. If there and back take different times, half the difference remains as an error."},{"g":"Clocks","q":"Wall clock or monotonic clock?","a":"Wall clock for the date. Monotonic for durations and timeouts, because it never runs backwards."},{"g":"Clocks","q":"What is a leap second, and why does it break things?","a":"An inserted second: the clock shows the same second twice or jumps back. Durations become 0 or negative."},{"g":"Last write wins","q":"What’s the problem with last write wins?","a":"The largest stamp wins, not the last change. With clocks 10 ms apart 49.8% of the dependent changes were lost."},{"g":"Last write wins","q":"When is it OK?","a":"When losing a value does no harm (cache, sensor), or if each key only has one writer."},{"g":"Logical clocks","q":"What does a Lamport clock guarantee?","a":"If X influenced Y, X’s number is smaller. Together with the node name you get one order for all."},{"g":"Logical clocks","q":"What does it not guarantee?","a":"A smaller number doesn’t mean “before”. Concurrent events can’t be recognized."},{"g":"Logical clocks","q":"How does a vector clock work?","a":"One counter per node. On receiving take the maximum at each place, then add 1 at your own."},{"g":"Logical clocks","q":"How do you recognize a conflict in it?","a":"If neither vector is greater than or equal to the other in all places."},{"g":"Logical clocks","q":"What’s the disadvantage of vector clocks?","a":"They grow with the number of writers, and they only show conflicts without solving them."},{"g":"Real time","q":"What’s a hybrid logical clock?","a":"The real time, but never smaller than what has been seen, plus a counter. Causal and still readable."},{"g":"Real time","q":"What’s special about TrueTime?","a":"It returns an interval that is guaranteed to contain the true time."},{"g":"Real time","q":"What is commit wait?","a":"Spanner waits before confirming until its stamp is in the past on all clocks. Then order and real time agree."},{"g":"Real time","q":"What did the “happened before” relation change?","a":"It defines order through cause (same process, message) instead of time. From Lamport’s paper of 1978."},{"g":"Leading","q":"A report shows that 0.3% of orders have “paid” before “created”. A bug?","a":"Probably clocks: created_at comes from the order service, paid_at from the payment service, and they’re some milliseconds apart. I compare the distribution of the differences: if all are a few ms, it’s skew. Then not “correct the clocks” as the solution but the order from the cause: a status sequence per order (version 1 created, 2 paid) assigned by one service, times only for display. In addition a metric for the clock offset. And in the report: sort by version, not by time."},{"g":"Leading","q":"The team wants to use Cassandra with last write wins for customer profiles in two regions. What do you say?","a":"I ask who writes where. If each customer has a home region and only it writes, LWW is fine, because there are no competing writers. If both write, changes get lost silently, and whole-profile updates also overwrite fields that the other one changed. So: store single fields instead of one blob, home region per customer, and for the rest compare-and-set (lightweight transactions) where it matters. Plus a test that writes in both regions and counts losses. If that isn’t acceptable to the team, another database is the more honest answer."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["tS","tG","tN","tH"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(s,g,n,h,f)=>{const dr=h*3600*1000*50e-6*2,t=s+dr,p=t<=g?0:.5*(1-g/t);return [f(Math.round(p*1000)/10)+'%','of dependent changes lost (if the difference is spread evenly up to the maximum)','That’s about <b>'+f(Math.round(p*n))+' per day</b>, without an error message.','Largest difference: '+f(Math.round(t*10)/10)+' ms, of which drift since the last sync '+f(Math.round(dr*10)/10)+' ms (2 × 50 ppm).','With commit wait each write would take about '+f(Math.round(2*t))+' ms longer.',p>0?'<b>Use versions or one leader per key.</b>':'The clocks are better than the distance of the changes. Still raise an alarm on the offset.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
