@@ -1044,6 +1044,7 @@
   "68": "pages/68-indexes-in-depth.html",
   "69": "pages/69-storage-engines-lsm-trees.html",
   "70": "pages/70-query-optimization.html",
-  "71": "pages/71-connection-pooling-and-database-performance.html"
+  "71": "pages/71-connection-pooling-and-database-performance.html",
+  "72": "pages/72-replication-in-depth.html"
  }
 };

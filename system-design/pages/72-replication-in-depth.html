@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replication in depth</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-72">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 72</p>
+  <h1>Replication in depth</h1>
+  <p class="sub">Three copies, and the question of who may write: one, several, or all. With R = 1 and W = 1 every fifth read was outdated in the simulation, with R = 2 and W = 2 none. This page shows single-leader, multi-leader and leaderless replication, what quorums promise and what they don’t, and how conflicts are resolved without losing data.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One, several, or all</h3><p>Who takes the writes?</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>R + W > N</h3><p>Reading and writing overlap in at least one copy.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Quorums: simulation with 200,000 writes and reads per row, network delays of about 1 ms and in 1% of cases 50 ms more. Conflicts: a small program that really applies the methods.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#one">1 Single-leader</a><a href="#multi">2 Multi-leader</a><a href="#less">3 Leaderless, quorums</a><a href="#conf">4 Resolving conflicts</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th></th><th>Single-leader</th><th>Multi-leader</th><th>Leaderless</th></tr></thead><tbody><tr><th>Who writes</th><td>one node</td><td>one per region</td><td>any node</td></tr><tr><th>Conflicts</th><td>none</td><td><b>yes, must be resolved</b></td><td><b>yes</b></td></tr><tr><th>Leader fails</th><td>failover, seconds</td><td>others go on</td><td>nothing to notice</td></tr><tr><th>Writes from far away</th><td>one trip around the world</td><td>local, fast</td><td>local or quorum</td></tr><tr><th>Reads</th><td>leader current, replicas older</td><td>older</td><td>depends on R and W</td></tr><tr><th>Found in</th><td>Postgres, MySQL, MongoDB</td><td>CouchDB, BDR, Google Docs</td><td>Cassandra, DynamoDB-style, Riak</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Single-leader is the standard: no conflicts, simple to understand.</li><li>Synchronous: no confirmed write is lost, but slower and dependent on the replica. Asynchronous: the other way round.</li><li>R + W > N: at least one node of the read quorum knows the last confirmed write.</li><li>Quorums aren’t a guarantee for “always the newest”: during a write you can see new and then old again.</li><li>Last write wins throws data away silently. Merge, or let nobody write at the same time.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Choosing replication</h3>
+  <div class="frame"><div><b>1. Normal case</b><span>1 leader + replicas</span></div><div><b>2. Write in several regions</b><span>Multi-leader, or split users by region</span></div><div><b>3. Must always be writable</b><span>Leaderless, tunable R and W</span></div><div><b>4. Always answer</b><span>What if two write at once?</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We do multi-leader so that we can write everywhere.” Then two people will change the same thing at the same time, and you need a rule for <b>every</b> kind of data: cart, balance, user name. Usually it’s simpler to give each user <b>one</b> home region: a leader per user, no conflicts.</p>
+ </div>
+</section>
+
+<section class="band topic" id="one">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Single-leader: one writes, the others copy</h2>
+  <p class="lede">One secretary keeps the minutes, everyone else gets a copy. Clear who is right. But if she’s ill, a new one has to be chosen.</p>
+  <div class="scene" data-scene="one"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One leader = no conflicts, clear order.</li><li>Physical log: exact. Logical: flexible.</li><li><b>Semi-sync</b>: one confirms, the rest follow.</li><li>Async failover loses what hadn’t been sent.</li><li>Replicas scale reading, not writing.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="multi">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Multi-leader: writing in several places</h2>
+  <p class="lede">Two offices, two minutes. As long as they write about different things, all is well. If both change the same sentence, somebody has to decide.</p>
+  <div class="scene" data-scene="multi"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Local writes, survives the failure of a region or line.</li><li>Conflicts are only noticed <b>after</b> “saved”.</li><li>Best: <b>avoid</b>. Home region per user or record.</li><li>Every phone app with offline mode is multi-leader.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="less">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Leaderless: quorums with N, R and W</h2>
+  <p class="lede">You tell three friends a secret. If two confirm that they’ve understood it, and later you ask two, at least one of them knows it.</p>
+  <div class="scene" data-scene="less"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>R / W (N = 3)</th><th>Stale right away</th><th>Write p99</th><th>Read p99</th><th>1 node dead</th></tr></thead><tbody><tr><th>1 / 1</th><td><b>19.62%</b></td><td>4.2 ms</td><td>4.2 ms</td><td>works</td></tr><tr><th>1 / 2</th><td>8.09%</td><td>7.9 ms</td><td>4.2 ms</td><td>works</td></tr><tr><th>2 / 1</th><td>2.38%</td><td>4.2 ms</td><td>7.8 ms</td><td>works</td></tr><tr><th><b>2 / 2</b></th><td><b>0%</b></td><td>7.8 ms</td><td>7.9 ms</td><td>works</td></tr><tr><th>1 / 3</th><td>0%</td><td>54.6 ms</td><td>4.2 ms</td><td><b>no writes</b></td></tr><tr><th>3 / 1</th><td>0%</td><td>4.2 ms</td><td>54.5 ms</td><td><b>no reads</b></td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Write to all, wait for <b>W</b>. Read from <b>R</b>. Highest version wins.</li><li><b>R + W > N</b>: overlap, no outdated finished writes.</li><li>3 / 2 / 2 is the usual choice: one node may fail.</li><li>W = N: slowest decides, one dead node blocks.</li><li>Not the same as strong consistency.</li></ul></div>
+  <details class="code"><summary>Python: quorums, stale reads and latency</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three copies, no leader: how often is a read stale, how slow is it, and does it survive a failed node? For different R and W.</span>
+import random
+random.seed(5); N, TRIES = 3, 200_000
+def hop(): return random.lognormvariate(0, 0.9) + (random.random() &lt; 0.01) * 50              <span class="c"># one way in ms: usually about 1, in 1% of cases 50 more</span>
+
+def trial(R, W, wait):
+    arrive = [hop() for _ in range(N)]; back = [hop() for _ in range(N)]                      <span class="c"># the write goes to all three</span>
+    acked = sorted(a + b for a, b in zip(arrive, back))[W - 1]                                <span class="c"># "ok" after W answers</span>
+    start = acked + wait; at = [start + hop() for _ in range(N)]; answers = sorted((t + hop(), t &gt;= arrive[i]) for i, t in enumerate(at))[:R]
+    return acked, answers[-1][0] - start, not any(new for _, new in answers)                  <span class="c"># stale: none of the R answers knew the write</span>
+def alive(need, p): from math import comb; return sum(comb(N, k) * (1 - p) ** k * p ** (N - k) for k in range(need, N + 1))
+
+print(" R  W   R+W&gt;N   stale at once   stale after 5 ms   write p99   read p99   survives 1 dead node   both work, if 1% of nodes are down")
+for R, W in ((1, 1), (1, 2), (2, 1), (2, 2), (1, 3), (3, 1)):
+    a = [trial(R, W, 0) for _ in range(TRIES)]; b = [trial(R, W, 5) for _ in range(TRIES)]; p99 = lambda i: sorted(x[i] for x in a)[int(TRIES * .99)]
+    print(f" {R}  {W}   {'yes' if R + W &gt; N else 'no ':5} {100 * sum(x[2] for x in a) / TRIES:12.2f}% {100 * sum(x[2] for x in b) / TRIES:17.2f}% {p99(0):10.1f} ms {p99(1):7.1f} ms   {'yes' if max(R, W) &lt; N else 'no':&gt;12} {100 * alive(max(R, W), .01):30.4f}%")
+
+back = 0                                                                                      <span class="c"># R = W = 2: is that really "always the newest"?</span>
+for _ in range(TRIES):
+    arrive = [hop() * 3 for _ in range(N)]                                                    <span class="c"># a write is on its way, not confirmed yet</span>
+    def read(t): return any(new for _, new in sorted((s + hop(), s &gt;= arrive[i]) for i, s in enumerate(t + hop() for _ in range(N)))[:2])
+    if read(0.5) and not read(4.0): back += 1                                                 <span class="c"># first the new value, then the old one again</span>
+print(f"R = W = 2, two reads one after the other while a write is running: new, then old again in {back} of {TRIES:,} cases")
+
+<span class="c"># Output:</span>
+<span class="c">#  R  W   R+W&gt;N   stale at once   stale after 5 ms   write p99   read p99   survives 1 dead node   both work, if 1% of nodes are down</span>
+<span class="c">#  1  1   no           19.62%              2.35%        4.2 ms     4.2 ms            yes                        99.9999%</span>
+<span class="c">#  1  2   no            8.09%              1.68%        7.9 ms     4.2 ms            yes                        99.9702%</span>
+<span class="c">#  2  1   no            2.38%              0.05%        4.2 ms     7.8 ms            yes                        99.9702%</span>
+<span class="c">#  2  2   yes           0.00%              0.00%        7.8 ms     7.9 ms            yes                        99.9702%</span>
+<span class="c">#  1  3   yes           0.00%              0.00%       54.6 ms     4.2 ms             no                        97.0299%</span>
+<span class="c">#  3  1   yes           0.00%              0.00%        4.2 ms    54.5 ms             no                        97.0299%</span>
+<span class="c"># R = W = 2, two reads one after the other while a write is running: new, then old again in 2587 of 200,000 cases</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="conf">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Resolving conflicts: LWW, version vectors, CRDTs</h2>
+  <p class="lede">Two shopping lists for the same household. Throw one away? Lay them side by side and ask? Or combine them so that it always comes out right?</p>
+  <div class="scene" data-scene="conf"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>LWW</b>: simple, loses data silently.</li><li><b>Version vectors</b>: notice “at the same time”.</li><li><b>Merge</b>: remember deletions, otherwise they come back.</li><li><b>CRDT</b>: any order, repeated, always the same result.</li><li>“Never below 0” can’t be merged, only coordinated.</li></ul></div>
+  <details class="code"><summary>Python: the same conflict, four solutions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: two leaders accept writes at the same time; what last-write-wins loses, what version vectors notice, and what a CRDT merges by itself.</span>
+import itertools
+
+print("shopping cart, edited in Mumbai and Frankfurt while the line between them is down")
+base = {"book"}; mumbai, frankfurt = (base | {"pen"}, 10.003), (base | {"lamp"}, 10.001)              <span class="c"># (cart, clock); the Frankfurt clock is 5 ms slow</span>
+winner = max(mumbai, frankfurt, key=lambda v: v[1]); print("last write wins:  ", sorted(winner[0]), "  &lt;- the lamp is gone, and nobody gets an error")
+
+def compare(a, b):                                                                                    <span class="c"># version vectors: who knew about whom?</span>
+    ab, ba = all(a[k] &lt;= b.get(k, 0) for k in a), all(b[k] &lt;= a.get(k, 0) for k in b); return "equal" if ab and ba else "older" if ab else "newer" if ba else "CONFLICT"
+print("version vectors:  ", "Mumbai {M: 2, F: 1} against Frankfurt {M: 1, F: 2}:", compare({"M": 2, "F": 1}, {"M": 1, "F": 2}), "| {M: 1, F: 1}:", compare({"M": 1, "F": 1}, {"M": 2, "F": 1}))
+print("merged by the app:", sorted(mumbai[0] | frankfurt[0]), "  &lt;- but something deleted would come back")
+
+class ORSet:                                                                                          <span class="c"># CRDT: every add has its own tag, a delete removes only tags it has seen</span>
+    ids = itertools.count()
+    def __init__(self, adds=(), gone=()): self.adds, self.gone = set(adds), set(gone)
+    def add(self, x): self.adds.add((x, next(self.ids)))
+    def remove(self, x): self.gone |= {t for t in self.adds if t[0] == x}
+    def merge(self, other): return ORSet(self.adds | other.adds, self.gone | other.gone)
+    def value(self): return sorted({x for x, _ in self.adds - self.gone})
+a = ORSet(); a.add("book"); b = a.merge(ORSet()); a.add("pen"); a.remove("book"); b.add("lamp")
+print("CRDT (OR-Set):    ", a.merge(b).value(), " in either order the same:", a.merge(b).value() == b.merge(a).value(), "| twice as well:", a.merge(b).merge(b).value() == a.merge(b).value())
+
+class GCounter(dict):                                                                                 <span class="c"># CRDT: each node counts only for itself</span>
+    def add(self, node, n): self[node] = self.get(node, 0) + n
+    def merge(self, o): return GCounter({k: max(self.get(k, 0), o.get(k, 0)) for k in self.keys() | o.keys()})
+m, f = GCounter(), GCounter(); m.add("M", 700); f.add("F", 300); lww = max(700, 300)
+print(f"likes counted in both places: last write wins {lww}, CRDT counter {sum(m.merge(f).values())}")
+
+<span class="c"># Output:</span>
+<span class="c"># shopping cart, edited in Mumbai and Frankfurt while the line between them is down</span>
+<span class="c"># last write wins:   ['book', 'pen']   &lt;- the lamp is gone, and nobody gets an error</span>
+<span class="c"># version vectors:   Mumbai {M: 2, F: 1} against Frankfurt {M: 1, F: 2}: CONFLICT | {M: 1, F: 1}: older</span>
+<span class="c"># merged by the app: ['book', 'lamp', 'pen']   &lt;- but something deleted would come back</span>
+<span class="c"># CRDT (OR-Set):     ['lamp', 'pen']  in either order the same: True | twice as well: True</span>
+<span class="c"># likes counted in both places: last write wins 700, CRDT counter 1000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “users in India and Europe should both be able to write quickly. How do you replicate?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Question</b><span>Do both change the same data?</span></div><div><b>2. Usually</b><span>Home region per user: 1 leader each</span></div><div><b>3. Really shared</b><span>Multi-leader + merge rule</span></div><div><b>4. Global rules</b><span>Consensus, accept the latency</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I ask whether people in both regions change the same data. Usually not: then each user gets a home region with a single leader there, and the other region only has a copy. Writes are local, and there are no conflicts. With data that’s really edited in both places I need multi-leader, and with it a rule for conflicts. Last write wins is simple but throws changes away silently, so I use it only for values that replace each other. For sets and counters there are CRDTs, which can be merged in any order. For things like a balance or unique names neither works; that needs one place that decides, with 120 milliseconds of latency. The third way is leaderless as in Cassandra: write to all copies, wait for a quorum. With three copies and two for reading and writing, a node may fail, and finished writes are always seen. But that’s not strict consistency: during a write you can see the new value and then the old one again.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What does R + W > N guarantee, and what not?</li><li>What’s lost in an asynchronous failover?</li><li>Why is last write wins dangerous?</li><li>What makes a data type a CRDT?</li><li>How do you prevent two leaders after a failover?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Name the RPO</th><td>Async in the same zone: up to seconds of confirmed writes. Semi-sync to another zone: 0 if one fails. State the number and the cost (1–2 ms per commit), and let the business decide per kind of data.</td></tr><tr><th>Practice failover</th><td>Once a quarter, during the day, on purpose. Measure: detection, promotion, DNS or proxy, reconnecting the pools. The first time it’s 10 minutes and not the 30 seconds from the documentation.</td></tr><tr><th>LOCAL_QUORUM</th><td>With 3 + 3 copies in two regions a normal QUORUM needs 4 and so goes across the ocean. LOCAL_QUORUM stays local, but reads in the other region may be older. The most common setting in Cassandra.</td></tr><tr><th>Clocks decide with LWW</th><td>A node whose clock is an hour ahead wins every conflict for an hour, and its values can’t be overwritten. Monitor clock skew, remove such nodes automatically (topic 84).</td></tr><tr><th>Topology</th><td>Circle and star break if one node fails, all-to-all may deliver changes in the wrong order (update before insert). So version vectors or a central log.</td></tr><tr><th>Repair is part of operation</th><td>Anti-entropy has to run regularly in Cassandra, within gc_grace_seconds. It costs I/O and is therefore often switched off, and a year later deleted data come back.</td></tr><tr><th>DynamoDB is different today</th><td>The Dynamo paper describes leaderless, the AWS service has a leader per partition with Paxos and offers strongly consistent reads. Don’t mix them up in the interview.</td></tr><tr><th>Cost of reading everywhere</th><td>Each additional region is a full copy plus transfer costs. Often a CDN and a cache in front are enough for reading, and the writing 5% can bear the 120 ms.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What do your N, R and W give you?</h2>
+  <p class="lede">Overlap, failures and availability at a glance.</p>
+  <div class="calc">
+   <div>
+    <label for="qN">Copies (N)<input id="qN" type="number" inputmode="decimal" min="1" step="any" value="3"></label>
+    <label for="qW">Confirmations when writing (W)<input id="qW" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="qR">Copies asked when reading (R)<input id="qR" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="qP">A node is down (% of the time)<input id="qP" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="3,2,2,1">Standard</button><button class="chip" type="button" data-p="3,1,1,1">Fast</button><button class="chip" type="button" data-p="3,3,1,1">Write all</button><button class="chip" type="button" data-p="5,3,3,1">5 copies</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>1 leader</b><span>No conflicts, standard</span></div><div><b>Semi-sync</b><span>One confirms, the rest follow</span></div><div><b>Async failover</b><span>Loses what wasn’t sent</span></div><div><b>R + W > N</b><span>Overlap</span></div><div><b>3 / 2 / 2</b><span>The usual setting</span></div><div><b>19.6%</b><span>Stale with 1 / 1</span></div><div><b>55 ms</b><span>p99 with W = 3</span></div><div><b>2,587</b><span>New, then old again</span></div><div><b>LWW</b><span>Loses silently</span></div><div><b>Version vector</b><span>Notices “at the same time”</span></div><div><b>CRDT</b><span>Merges in any order</span></div><div><b>Home region</b><span>Avoid conflicts</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 72 in System Design, Volume 2. Next: topic 73, sharding in depth: routing, hot shards, resharding and queries across shards.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Single leader, multi leader and leaderless groups","objects":[{"0":"l","1":"i","2":"m","3":"e","id":"a1","type":"cyl","x":50,"y":56.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"a2","type":"cyl","x":32,"y":112.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"a3","type":"cyl","x":70,"y":112.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"b1","type":"cyl","x":134,"y":68.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"b2","type":"cyl","x":172,"y":68.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"c1","type":"cyl","x":232,"y":56.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"c2","type":"cyl","x":214,"y":112.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"c3","type":"cyl","x":252,"y":112.8,"r":0.95,"h":1.2,"t":"teal","name":""}],"steps":[{"o":{"a1":{"t":"lime"},"b1":{"t":"lime"},"b2":{"t":"lime"},"c1":{"t":"lime"},"c2":{"t":"lime"},"c3":{"t":"lime"}},"f":[{"p":["a1","a2"],"t":"ink","r":1},{"p":["a1","a3"],"t":"ink","r":1},{"p":["b1","b2"],"t":"ink","r":1},{"p":["b2","b1"],"t":"ink","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Overlapping read and write quorums","objects":[{"id":"a","type":"cyl","x":70,"y":95.3,"r":0.95,"h":1.2,"t":"teal","name":"W"},{"id":"b","type":"cyl","x":150,"y":95.3,"r":0.95,"h":1.2,"t":"teal","name":"W + R"},{"id":"c","type":"cyl","x":230,"y":95.3,"r":0.95,"h":1.2,"t":"teal","name":"R"}],"steps":[{"o":{"a":{"t":"amber"},"b":{"t":"lime"},"c":{"t":"blue"}},"f":[]}]},"one":{"vb":[420,222],"label":"A leader with a synchronous and an asynchronous follower","mean":{"lime":"Leader","teal":"Follower","amber":"Behind","red":"Failed or lost","blue":"Client","ink":"Write","purple":"Log"},"objects":[{"id":"c","type":"server","x":46,"y":113.8,"w":1,"d":1,"h":1.1,"t":"blue","name":"client"},{"id":"l","type":"cyl","x":150,"y":119.8,"r":0.95,"h":1.2,"t":"teal","name":"leader"},{"id":"f1","type":"cyl","x":256,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"sync"},{"id":"f2","type":"cyl","x":256,"y":173.8,"r":0.95,"h":1.2,"t":"teal","name":"async","pb":1},{"id":"k","type":"card","x":288,"y":91.8,"w":124,"name":"state","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":160,"y":181.8,"name":""}],"steps":[{"title":"What’s sent?","m":[["The log","WAL, binlog"],["Physical","bytes per page"],["Logical","rows: id 7 → 50"],["SQL text","!now(), random()"]],"o":{"l":{"t":"lime"},"k":{"nm":"log","rows":["WAL: exact","rows: flexible","SQL: risky"],"hl":{"2":"red"}},"m":{"p":"=stream of changes"}},"f":[{"p":["c","l"],"t":"ink","r":2},{"p":["l","f1"],"t":"teal","r":2},{"p":["l","f2"],"t":"teal","r":2}],"what":"The leader sends its change log. <b>Physical<\/b> (Postgres WAL): exact copy, same version needed. <b>Logical<\/b> (rows): also to other versions or systems. Copying SQL statements breaks with <code>now()<\/code> or <code>random()<\/code>.","say":"Physical replication ships WAL bytes; logical replication ships row changes.","ask":["What do you need logical for?","Upgrades to a new major version without downtime, replicating only some tables, and change data capture (topic 94)."]},{"title":"Synchronous or not?","m":[["Sync","ok after leader + 1"],["Costs","1 round trip"],["Async","ok at once"],["Compromise","1 sync, rest async"]],"o":{"l":{"t":"lime"},"f2":{"t":"amber"},"k":{"nm":"COMMIT","rows":["sync:  +1 trip","async: at once"],"hl":{"2":null}},"m":{"p":"=semi-synchronous"}},"f":[{"p":["c","l"],"t":"ink","r":2},{"p":["l","f1"],"t":"teal","r":3},{"p":["f1","l"],"t":"teal","r":3},{"p":["l","f2"],"t":"ink","r":1}],"what":"If <b>all<\/b> followers have to confirm, a single slow one stops everything. Usual: <b>one<\/b> confirms synchronously (in another zone), the others follow asynchronously.","say":"Semi-sync: one synchronous follower guarantees a second copy; the rest are async.","ask":["What if the synchronous one fails?","Then writes stop, or another takes its place: synchronous_standby_names = ANY 1 (a, b)."]},{"title":"Failover: who takes over?","m":[["Leader dead","noticed in 10–30 s"],["New one","the most up to date"],["Async lag","!gone"],["Old one returns","!must not write"]],"o":{"l":{"dead":1},"f1":{"t":"lime","nm":"new leader"},"f2":{"t":"amber"},"k":{"nm":"failover","t":"red","rows":["2 s of lag =","2 s of writes","lost"],"hl":{"2":"red"}},"m":{"p":"=promote the newest","pt":"red"}},"f":[{"p":["c","f1"],"t":"ink","r":2},{"p":["f1","f2"],"t":"teal","r":2}],"what":"The most current follower becomes the leader. What the old one hadn’t sent yet <b>is missing<\/b>. And when it comes back, it must not go on writing: otherwise there are two truths (split brain, topic 86).","say":"Async failover loses the unreplicated tail; the old leader must be fenced.","ask":["GitHub in 2018?","A 43-second network failure led to two leaders with different writes, and to 24 hours of repair. A good example of why failover is the hard part."]},{"title":"Reading from the followers","m":[["Read capacity","× number"],["Lag","!ms to minutes"],["Own changes","!perhaps not visible"],["Cure","ask the leader"]],"o":{"l":{"dead":0,"t":"lime"},"f1":{"t":"teal","nm":"sync"},"f2":{"t":"amber"},"k":{"nm":"reading","t":"gray","rows":["replica: older","leader: current"],"hl":{"2":null}},"m":{"p":"=read your writes?","pt":"gray"}},"f":[{"p":["l","f1"],"t":"teal","r":1},{"p":["f1","c"],"t":"ink","r":2},{"p":["f2","c"],"t":"ink","r":2}],"what":"Followers multiply the <b>reading<\/b>, not the writing. Whoever has just changed something reads from the leader for a few seconds, or sends the log position along: “give me a state of at least 0/1C6D0B8”.","say":"Replicas scale reads; for read-your-writes, route to the leader or wait for an LSN.","ask":["What if the leader can’t cope with the writes?","Then replicas don’t help. That’s when you need sharding (topic 73): several leaders for different data."]}]},"multi":{"vb":[420,201],"label":"Two leaders in different regions with a conflict","mean":{"lime":"Leader","blue":"User in India","amber":"User in Germany","red":"Conflict","ink":"Write","teal":"Replication, 120 ms"},"objects":[{"id":"u","type":"server","x":46,"y":59.5,"w":1,"d":1,"h":1,"t":"blue","name":"Asha"},{"id":"v","type":"server","x":374,"y":59.5,"w":1,"d":1,"h":1,"t":"amber","name":"Max"},{"id":"a","type":"cyl","x":120,"y":129.5,"r":0.95,"h":1.2,"t":"teal","name":"Mumbai"},{"id":"b","type":"cyl","x":300,"y":129.5,"r":0.95,"h":1.2,"t":"teal","name":"Frankfurt"},{"id":"m","type":"tag","x":210,"y":69.5,"name":""},{"id":"n","type":"tag","x":210,"y":179.5,"name":""},{"id":"t","type":"tag","x":210,"y":33.5,"name":""}],"steps":[{"title":"Writing locally","m":[["Asha → Mumbai","2 ms"],["1 leader far away","!120 ms"],["Region fails","other one goes on"],["Also","offline apps"]],"o":{"a":{"t":"lime"},"b":{"t":"lime"},"m":{"p":"=both ways"},"n":{"p":"=120 ms apart"}},"f":[{"p":["u","a"],"t":"ink","r":2},{"p":["v","b"],"t":"ink","r":2},{"p":["a","b"],"t":"teal","r":1},{"p":["b","a"],"t":"teal","r":1}],"what":"Each region has its own leader. Writing is <b>local<\/b> and fast, and if a region or the line fails, both go on working. They exchange changes afterwards.","say":"Multi-leader gives local writes and survives a region or link failure.","ask":["Where do you use this without noticing?","A calendar on your phone and laptop: each device is a leader that also works offline. And Google Docs: each open tab."]},{"title":"Conflict","m":[["Asha","title = “Trip”"],["Max","title = “Holiday”"],["Both","confirmed, 2 ms"],["Then","!two truths"]],"o":{"a":{"t":"red"},"b":{"t":"red"},"t":{"p":"=same field"},"m":{"p":"=conflict","pt":"red"},"n":{"p":"=both are confirmed"}},"f":[{"p":["u","a"],"t":"ink","r":1},{"p":["v","b"],"t":"ink","r":1},{"p":["a","b"],"t":"red","r":1},{"p":["b","a"],"t":"red","r":1}],"what":"Both change the same field before the change of the other arrives. Both have already received “saved”. Only when replicating does it turn out: <b>two<\/b> values. With one leader this can’t happen: the second would have waited.","say":"Conflicts are detected after both writes were acknowledged.","ask":["Can’t you lock before?","Then every write would have to ask the other region: 120 ms and dependent on the line. Exactly what you wanted to avoid."]},{"title":"Avoid instead of resolve","m":[["Each user","1 home region"],["Asha’s data","always Mumbai"],["Conflict","impossible"],["Region fails","move the home"]],"o":{"a":{"t":"lime","nm":"users A–M"},"b":{"t":"lime","nm":"users N–Z"},"t":{"p":"=1 leader per user"},"m":{"p":"=copy only","pt":"teal"},"n":{"p":""}},"f":[{"p":["u","a"],"t":"ink","r":2},{"p":["v","b"],"t":"ink","r":2},{"p":["a","b"],"t":"teal","r":1},{"p":["b","a"],"t":"teal","r":1}],"what":"The best conflict resolution: <b>none<\/b>. Each user has a home region, all writes to their data go there. Then it’s a single leader per user, and still local for most.","say":"Avoid conflicts by giving every record a home leader.","ask":["And data that belong to several users?","A group chat gets a home of its own. For a few really common things (user name must be unique worldwide) one central place or a consensus database."]}]},"less":{"vb":[420,252],"label":"Quorum writes and reads over three replicas","mean":{"lime":"Knows the new value","amber":"Still has the old one","blue":"Client","red":"Not reachable","ink":"Write","teal":"Read"},"objects":[{"id":"c","type":"server","x":50,"y":131.8,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"client"},{"id":"a","type":"cyl","x":190,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"v1"},{"id":"b","type":"cyl","x":190,"y":133.8,"r":0.95,"h":1.2,"t":"teal","name":"v1"},{"id":"d","type":"cyl","x":190,"y":203.8,"r":0.95,"h":1.2,"t":"teal","name":"v1","pb":1},{"id":"k","type":"card","x":246,"y":49.8,"w":166,"name":"N = 3","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":335,"y":171.8,"name":""}],"steps":[{"title":"Write: W = 2 of 3","m":[["Sent to","all 3"],["“ok” after","2 answers"],["Third one","comes later"],["If one is dead","goes on"]],"o":{"a":{"t":"lime","nm":"v2"},"b":{"t":"lime","nm":"v2"},"d":{"t":"amber"},"k":{"rows":["write to 3","ok after W = 2"],"hl":{"1":"lime"}},"m":{"p":"=W = 2"}},"f":[{"p":["c","a"],"t":"ink","r":2},{"p":["c","b"],"t":"ink","r":2},{"p":["c","d"],"t":"ink","r":1}],"what":"The client (or a coordinator) sends the write to <b>all<\/b> copies and is satisfied with two confirmations. A dead or slow node doesn’t hold anybody up.","say":"Writes go to all N replicas and succeed after W acknowledgements.","ask":["How does the third one get it?","By hinted handoff (somebody keeps it and delivers it later), read repair, and a comparison in the background with Merkle trees."]},{"title":"Read: R = 2 of 3","m":[["Asked","2 of 3"],["Answers","v2 and v1"],["Valid","the higher version"],["Overlap","at least 1"]],"o":{"k":{"rows":["read from 2","v2, v1 → v2","R + W > N ✓"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=2 + 2 > 3","pt":"teal"}},"f":[{"p":["b","c"],"t":"teal","r":2},{"p":["d","c"],"t":"teal","r":2}],"what":"If two are written and two are read, out of three, at least <b>one<\/b> is in both groups. It knows the new value, and the version number shows which one is newer.","say":"If R + W > N, read and write sets overlap, so some replica has the latest acknowledged write.","ask":["What happens to the node with the old value?","The coordinator sends it the new one right away: read repair."]},{"title":"Turning the knobs","m":[["R 1, W 1","!19.6% stale"],["R 2, W 2","0%, p99 8 ms"],["R 1, W 3","!p99 55 ms"],["1 node dead","!W 3 fails"]],"o":{"k":{"nm":"R  W  stale  p99 w/r","rows":["1  1  19.6%  4 / 4 ms","2  2   0.0%  8 / 8 ms","1  3   0.0% 55 / 4 ms"],"hl":{"0":"red","1":"lime","2":"amber"}},"m":{"p":"=2 / 2 is the usual one","pt":"gray"}},"f":[{"p":["c","a"],"t":"ink","r":2},{"p":["c","b"],"t":"ink","r":2},{"p":["b","c"],"t":"teal","r":2}],"what":"<b>1/1<\/b> is fastest, but every fifth read right afterwards is outdated. <b>W = 3<\/b> has to wait for the slowest: p99 55 ms, and a single dead node stops all writes. <b>2/2<\/b> is the good middle.","say":"R and W trade staleness, tail latency and availability; 2/2 of 3 is the common choice.","ask":["What’s it called in Cassandra?","ONE, QUORUM, ALL, LOCAL_QUORUM (only within the own region). Per query, so “likes” with ONE and “balance” with QUORUM."]},{"title":"Quorum isn’t “always the newest”","m":[["Write running","only 1 node has it"],["Read 1","new"],["Read 2","!old again"],["In the test","!2,587 of 200,000"]],"o":{"a":{"t":"lime","nm":"v3"},"b":{"t":"amber","nm":"v2"},"d":{"t":"amber","nm":"v2"},"k":{"nm":"during a write","t":"red","rows":["read 1: v3","read 2: v2 !","R = W = 2"],"hl":{"0":null,"1":"red","2":null}},"m":{"p":"=new, then old again","pt":"red"}},"f":[{"p":["a","c"],"t":"teal","r":1},{"p":["b","c"],"t":"red","r":1},{"p":["d","c"],"t":"red","r":1}],"what":"While a write is still on its way, a read can catch the new value, and the next one doesn’t. Time seems to run <b>backwards<\/b>. R + W > N covers only <b>finished<\/b> writes. For real “newest value” you need consensus (topic 85).","say":"Quorums aren’t linearizable: concurrent writes can be seen, then unseen.","ask":["What else breaks it?","Sloppy quorums (other nodes step in), clocks that go wrong with last write wins, and a write that succeeded only on 1 of 3 but isn’t undone."]}]},"conf":{"vb":[420,184],"label":"Four ways to resolve a conflict between two carts","mean":{"red":"Something is lost","amber":"Somebody has to decide","lime":"Merges by itself","gray":"Not in use"},"objects":[{"id":"a","type":"card","x":14,"y":11,"w":190,"name":"last write wins","rows":["Mumbai:    book, pen","Frankfurt: book, lamp","→ book, pen"],"t":"gray"},{"id":"b","type":"card","x":216,"y":11,"w":190,"name":"version vector","rows":["M: {M:2, F:1}","F: {M:1, F:2}","→ CONFLICT, keep both"],"t":"gray"},{"id":"c","type":"card","x":14,"y":99,"w":190,"name":"app merges","rows":["union of both","book, lamp, pen","deleted comes back!"],"t":"gray"},{"id":"d","type":"card","x":216,"y":99,"w":190,"name":"CRDT","rows":["each add has a tag","delete removes tags seen","→ lamp, pen"],"t":"gray"}],"steps":[{"title":"Last write wins: loses silently","m":[["Winner","the higher timestamp"],["Lamp","!gone, no error"],["Clocks","!wrong by ms"],["Good for","cache, last position"]],"o":{"a":{"t":"red"}},"f":[],"what":"The one with the later <b>time<\/b> wins, the other is thrown away without anybody finding out. And “later” depends on clocks that differ by milliseconds. The default in Cassandra and DynamoDB Global Tables.","say":"LWW silently drops concurrent writes and trusts clocks.","ask":["When is that alright?","If each value is complete and replaces the old one: last seen position, status, cache. Never for sets, counters or balances."]},{"title":"Version vectors: notice the conflict","m":[["A counter","per node"],["Comparable","one is newer"],["Not comparable","!conflict"],["Then","keep both, ask"]],"o":{"a":{"t":"gray"},"b":{"t":"amber"}},"f":[],"what":"Each node counts its changes. If one vector is larger or equal in <b>every<\/b> place, it’s newer. If each is ahead in one place, neither knew about the other: a real <b>conflict<\/b>. Both values are kept.","say":"Version vectors distinguish “happened after” from “concurrent”.","ask":["And what then?","The application decides: merge, or show it to the user, as Git does with a merge conflict."]},{"title":"The application merges","m":[["Rule","per kind of data"],["Cart","union"],["Drawback","!deleted returns"],["Amazon’s cart","that’s what it did"]],"o":{"b":{"t":"gray"},"c":{"t":"amber"}},"f":[],"what":"For the cart: take <b>everything<\/b> from both. No sale is lost. But if somebody deleted the book in Mumbai, it comes back from Frankfurt, because a missing entry looks just like “never had it”.","say":"Merging sets by union resurrects deletions unless you track them.","ask":["What’s the solution?","Tombstones: note that it was deleted, as in LSM trees. That leads directly to CRDTs."]},{"title":"CRDTs: mathematics instead of rules","m":[["Order","doesn’t matter"],["Repetition","harmless"],["Counter","700 + 300 = 1,000"],["Used in","Redis, Riak"]],"o":{"c":{"t":"gray"},"d":{"t":"lime"}},"f":[],"what":"<b>CRDTs<\/b> are data types built so that merging always gives the same, in any order and also twice. A counter keeps a number per node; LWW would have made 700 out of 1,000 likes. The OR-Set remembers a tag for each add and thus deletes correctly.","say":"CRDT merges are commutative, associative and idempotent, so replicas converge.","ask":["What can’t they do?","Rules such as “balance never below 0” or “the name is taken only once”. For that both sides would have to know about each other: coordination."]}]}};
+const QA=[{"g":"Basics","q":"Which three kinds of replication are there?","a":"Single-leader: one takes all writes. Multi-leader: several do, for example one per region. Leaderless: any node, with quorums."},{"g":"Basics","q":"Synchronous or asynchronous?","a":"Sync: “ok” only when a replica has it too, no loss but slower. Async: “ok” at once, loss possible in a failover. Often: one sync, the rest async."},{"g":"Basics","q":"What’s the difference between physical and logical replication?","a":"Physical: bytes of the log, exact copy, same version. Logical: changed rows, also to other versions and systems, and only some tables if wanted."},{"g":"Basics","q":"Do replicas help with too many writes?","a":"No. Every replica has to do all the writes too. That needs sharding."},{"g":"Quorum","q":"What do N, R and W mean?","a":"N copies, W confirmations for a write, R copies asked when reading."},{"g":"Quorum","q":"What does R + W > N give you?","a":"Read and write sets overlap, so at least one copy asked knows the last confirmed write."},{"g":"Quorum","q":"Why not simply W = N?","a":"The slowest node determines the time (p99 55 instead of 8 ms in the test), and one dead node blocks all writes."},{"g":"Quorum","q":"Is R + W > N strong consistency?","a":"No. While a write is running, a read can see the new value and the next one the old one. For that you need consensus or additional read repair before answering."},{"g":"Quorum","q":"What are read repair and hinted handoff?","a":"Read repair: when reading, outdated copies are updated. Hinted handoff: another node keeps the write for one that’s down and delivers it later."},{"g":"Conflicts","q":"When do conflicts arise?","a":"When two nodes accept a write to the same data without knowing about each other: multi-leader and leaderless."},{"g":"Conflicts","q":"What’s the problem with last write wins?","a":"One of the two writes disappears without a message, and which one depends on clocks."},{"g":"Conflicts","q":"What are version vectors?","a":"A counter per node with every value. They show whether one version came after the other or whether both arose at the same time."},{"g":"Conflicts","q":"What is a CRDT?","a":"A data type whose copies can be merged in any order and repeatedly with the same result: counters, sets, texts."},{"g":"Conflicts","q":"What can CRDTs not guarantee?","a":"Rules across all copies such as “at most one” or “not below zero”. That needs coordination."},{"g":"Failover","q":"What happens in a failover?","a":"Detect the failure, choose the most current replica, make it the leader, redirect clients, keep the old one from writing."},{"g":"Failover","q":"What is lost?","a":"With asynchronous replication everything the old leader had confirmed but not yet sent."},{"g":"Leading","q":"Management wants “active-active in two regions”. What do you ask, and what do you suggest?","a":"Why: latency, failure of a region, or marketing? What failure time and data loss is acceptable? How much is written, and do both regions change the same data? Usually the result: home region per customer (active-active for the system, single leader for each customer), failover practiced within minutes. Real multi-leader only for the few data types where it’s necessary, with a documented merge rule. Show the cost: double infrastructure, complexity, tests."},{"g":"Leading","q":"After a failover 400 orders are missing. How do you deal with it?","a":"Immediately: keep the old leader isolated and its data (they’re still in its log!). Extract the missing transactions with pg_waldump or logical decoding, compare them with payments and emails, and enter them with an ID check. Inform customers openly. Then the cause: async replication with 3 s of lag at a peak. Decision: semi-sync for the orders database, alarm on lag > 1 s, block automatic failover with too much lag, and write the RPO into the service description."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["qN","qW","qR","qP"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,w,r,p,f)=>{const C=(n,k)=>{let x=1;for(let i=0;i<k;i++)x=x*(n-i)/(i+1);return x},al=m=>{let s=0;for(let k=m;k<=n;k++)s+=C(n,k)*Math.pow(1-p/100,k)*Math.pow(p/100,n-k);return s};if(w>n||r>n)return ['not possible','W and R can’t be larger than N'];const ok=r+w>n,wa=al(w),ra=al(r);return [ok?'overlap':'no overlap',f(r)+' + '+f(w)+(ok?' > ':' ≤ ')+f(n),ok?'A read always meets at least '+(r+w-n)+' copy that knows the last finished write.':'<b>Reads can be outdated</b>, although the write was confirmed.','Writing survives '+(n-w)+' failed node'+(n-w===1?'':'s')+', reading '+(n-r)+'.','Writing possible '+(100*wa).toFixed(4)+'% of the time, reading '+(100*ra).toFixed(4)+'%.',w*2<=n?'<b>Two writes at the same time</b> can be confirmed by different nodes: conflicts are possible.':'Two simultaneous writes always meet in at least one node.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
