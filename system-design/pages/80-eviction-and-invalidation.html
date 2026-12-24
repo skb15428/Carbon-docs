@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eviction and invalidation</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-80">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.3 Caching in depth / Topic 80</p>
+  <h1>Eviction and invalidation</h1>
+  <p class="sub">Two questions decide whether a cache is good: who has to leave when it’s full, and how does an old value disappear? We compared five eviction rules, asked a real Redis, and let 10 threads fight over 20 keys: with the wrong order 37% of the cached values were wrong, with the right one 0%.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Full: who goes?</h3><p>The oldest, the longest unused or the least used?</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Changed: who tells the cache?</h3><p>First the database, then delete. Never the other way round.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Eviction = thrown out because there’s no room. Expiry = thrown out because the time is up. Invalidation = thrown out because the value is wrong. All numbers come from our own runs; the cache holds 1,000 of 20,000 things.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#evict">1 FIFO, LRU, LFU</a><a href="#scan">2 Scans and trends</a><a href="#redis">3 Redis when it’s full</a><a href="#race">4 The races</a><a href="#what">5 What to delete</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Hit rate, cache for 1,000 of 20,000 things</th><th>FIFO</th><th>LRU</th><th>LFU</th><th>W-TinyLFU</th><th>Best possible</th></tr></thead><tbody><tr><th>A few things are popular</th><td>43.2%</td><td>47.6%</td><td>55.9%</td><td><b>57.0%</b></td><td>67.0%</td></tr><tr><th>+ a report reads 3,000 things once</th><td>32.5%</td><td>35.4%</td><td>43.0%</td><td><b>43.0%</b></td><td>51.5%</td></tr><tr><th>Popularity changes</th><td>43.0%</td><td>47.4%</td><td>32.9%</td><td><b>53.5%</b></td><td>66.3%</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>LRU: the longest unused goes. Simple, good, weak against scans.</li><li>LFU: the least used goes. Better with stable favourites, stuck when they change.</li><li>Modern caches combine both: W-TinyLFU (Caffeine), or LFU with ageing (Redis).</li><li>Changing data: database first, then delete. The other way round 37% were wrong.</li><li>No gaps at all only with a version or a lease, and a TTL on everything as a safety net.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Keeping cache and database together</h3>
+  <div class="frame"><div><b>1. 1. Database first</b><span>and wait for the commit</span></div><div><b>2. 2. Then delete</b><span>not overwrite</span></div><div><b>3. 3. Version or lease</b><span>against the last race</span></div><div><b>4. 4. TTL</b><span>for everything you forgot</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We delete the key and then update the database.” Between the two steps a reader fetches the <b>old</b> value and puts it back in the cache, where it stays until the TTL ends. In our test that hit 37% of the values.</p>
+ </div>
+</section>
+
+<section class="band topic" id="evict">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Full: who has to go?</h2>
+  <p class="lede">Your wardrobe is full and you buy a coat. What goes: the oldest item, the one you haven’t worn for longest, or the one you wear least often?</p>
+  <div class="scene" data-scene="evict"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>FIFO: age. LRU: last used. LFU: how often used.</li><li>LRU = hash map + doubly linked list, O(1).</li><li>47.6 → 55.9% through the rule alone.</li><li>Compare misses, not hits.</li><li>Simulate with your own log before you argue.</li></ul></div>
+  <details class="code"><summary>Python: five eviction rules, three kinds of traffic</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: which entry has to go when the cache is full? Five rules on three kinds of traffic, and the best possible result as a ruler.</span>
+import heapq, random
+from collections import OrderedDict, defaultdict, deque
+CAP, N, KEYS = 1_000, 300_000, 20_000
+def lru(cap, seq):
+    c, hits = OrderedDict(), 0
+    for k in seq:
+        if k in c: hits += 1; c.move_to_end(k)                    <span class="c"># used: to the back of the queue</span>
+        else:
+            c[k] = 1
+            if len(c) &gt; cap: c.popitem(last=False)                <span class="c"># the longest unused has to go</span>
+    return hits
+def fifo(cap, seq):
+    c, hits = OrderedDict(), 0
+    for k in seq:
+        if k in c: hits += 1
+        else:
+            c[k] = 1
+            if len(c) &gt; cap: c.popitem(last=False)                <span class="c"># the oldest has to go, used or not</span>
+    return hits
+def lfu(cap, seq):                                                <span class="c"># the least used has to go</span>
+    n, heap, inside, hits = defaultdict(int), [], set(), 0
+    for i, k in enumerate(seq):
+        n[k] += 1
+        if k in inside: hits += 1
+        else:
+            if len(inside) &gt;= cap:
+                while True:
+                    c, _, o = heapq.heappop(heap)
+                    if o in inside and n[o] == c: inside.discard(o); n.pop(o); break
+                    if o in inside: heapq.heappush(heap, (n[o], i, o))
+            inside.add(k); heapq.heappush(heap, (n[k], i, k))
+    return hits
+def tiny(cap, seq):                                               <span class="c"># W-TinyLFU (Caffeine): newcomers must be more popular than the one who'd have to go</span>
+    win, main, n, hits = OrderedDict(), OrderedDict(), defaultdict(int), 0
+    for i, k in enumerate(seq):
+        n[k] = min(15, n[k] + 1)
+        if i % (cap * 10) == 0:
+            for x in list(n): n[x] //= 2; n[x] or n.pop(x)        <span class="c"># halve all counters now and then: forget old fame</span>
+        if k in main: hits += 1; main.move_to_end(k); continue
+        if k in win: hits += 1; win.move_to_end(k); continue
+        win[k] = 1
+        if len(win) &gt; cap // 100:
+            new, _ = win.popitem(last=False)
+            if len(main) &lt; cap - cap // 100: main[new] = 1
+            else:
+                old = next(iter(main))
+                if n[new] &gt; n[old]: main.pop(old); main[new] = 1      <span class="c"># otherwise the newcomer goes</span>
+    return hits
+def best(cap, seq):                                               <span class="c"># Belady: throws out what is needed again last; only possible if you know the future</span>
+    nxt, last = [N * 2] * len(seq), {}
+    for i in range(len(seq) - 1, -1, -1): nxt[i] = last.get(seq[i], len(seq) * 2); last[seq[i]] = i
+    inside, heap, hits = {}, [], 0
+    for i, k in enumerate(seq):
+        if k in inside: hits += 1
+        elif len(inside) &gt;= cap:
+            while True:
+                t, o = heapq.heappop(heap)
+                if inside.get(o) == -t: del inside[o]; break
+        inside[k] = nxt[i]; heapq.heappush(heap, (-nxt[i], k))
+    return hits
+random.seed(3); w = [1 / (i + 1) ** .9 for i in range(KEYS)]; base = random.choices(range(KEYS), w, k=N)
+scan = []; [scan.extend(base[i:i + 10_000] + [10**6 + i + j for j in range(3_000)]) for i in range(0, N, 10_000)]        <span class="c"># every now and then a report reads 3,000 things once</span>
+shift = [(k + i // 60_000 * 5_000) % KEYS for i, k in enumerate(base)]                                                    <span class="c"># every 60,000 requests other things are popular</span>
+print(f"cache for {CAP:,} of {KEYS:,} things; hit rates:\n{'':24}{'FIFO':&gt;7}{'LRU':&gt;7}{'LFU':&gt;7}{'TinyLFU':&gt;9}{'best possible':&gt;15}")
+for name, s in (("few popular things", base), ("+ report reads all once", scan), ("popularity changes", shift)):
+    print(f"{name:24}" + "".join(f"{100 * f(CAP, s) / len(s):{x}.1f}" for f, x in ((fifo, 7), (lru, 7), (lfu, 7), (tiny, 9), (best, 15))))
+
+<span class="c"># Output:</span>
+<span class="c"># cache for 1,000 of 20,000 things; hit rates:</span>
+<span class="c">#                            FIFO    LRU    LFU  TinyLFU  best possible</span>
+<span class="c"># few popular things         43.2   47.6   55.9     57.0           67.0</span>
+<span class="c"># + report reads all once    32.5   35.4   43.0     43.0           51.5</span>
+<span class="c"># popularity changes         43.0   47.4   32.9     53.5           66.3</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="scan">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Where LRU and LFU fail, and what modern caches do</h2>
+  <p class="lede">A coach full of tourists visits the village pub for one evening. If all the regulars have to leave their seats for that, the landlord has chosen the wrong rule.</p>
+  <div class="scene" data-scene="scan"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Scan: LRU loses 12 points.</li><li>Change: LFU loses 23 points.</li><li>Good rules count <b>and</b> forget.</li><li>Admission: not everything belongs in the cache.</li><li>Caffeine, Ristretto, Redis LFU instead of your own.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="redis">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Redis when it’s full: the setting that decides about errors</h2>
+  <p class="lede">A car park with the sign “full” can turn cars away, or tow one away that has been standing there for ages. You have to decide which, before Saturday.</p>
+  <div class="scene" data-scene="redis"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Always set <b>maxmemory</b> and a policy.</li><li>Cache: allkeys-lfu (or lru). Queue, sessions: noeviction.</li><li>Sampled: 5 random keys are enough.</li><li>Separate instances for cache and permanent data.</li><li>Watch evicted_keys and used_memory.</li></ul></div>
+  <details class="code"><summary>Python: every rule of a real Redis</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the same question to a real Redis: 20,000 things, memory for about 1,000 of them, and every rule it offers.</span>
+import random, subprocess, time, redis
+from concurrent.futures import ThreadPoolExecutor
+random.seed(3); w = [1 / (i + 1) ** .9 for i in range(20_000)]; seq = random.choices(range(20_000), w, k=60_000); value = b"x" * 1_000
+scan = []; [scan.extend(seq[i:i + 10_000] + [10**6 + i + j for j in range(3_000)]) for i in range(0, 60_000, 10_000)]        <span class="c"># a report reads 3,000 things once</span>
+def start(port): subprocess.Popen(["redis-server", "--port", str(port), "--save", "", "--daemonize", "yes"], stdout=subprocess.DEVNULL); time.sleep(.5); return redis.Redis(port=port)
+def run(job):
+    port, policy, samples, s, per_second = job; r = start(port); r.config_set("maxmemory-policy", policy); r.config_set("maxmemory-samples", samples); r.config_set("maxmemory", r.info("memory")["used_memory"] + 1_330_000)
+    rnd, hits, errors, t0 = random.Random(1), 0, 0, time.time()
+    for i in range(0, len(s), 50):                                <span class="c"># not faster than per_second: Redis measures "last used" only in whole seconds</span>
+        ks = s[i:i + 50]; got = r.mget(ks); hits += sum(v is not None for v in got); p = r.pipeline(transaction=False)
+        [p.set(k, value, ex=rnd.randint(60, 600)) for k, v in zip(ks, got) if v is None]; errors += sum(isinstance(x, Exception) for x in p.execute(raise_on_error=False)); time.sleep(max(0, t0 + i / per_second - time.time()))
+    n = r.dbsize(); r.shutdown(nosave=True); return 100 * hits / len(s), errors, n
+rules = [("noeviction", 5), ("allkeys-random", 5), ("allkeys-lru", 5), ("allkeys-lru", 10), ("allkeys-lfu", 5), ("volatile-ttl", 5)]
+with ThreadPoolExecutor(12) as pool: out = list(pool.map(run, [(6500 + i, p, n, s, 500) for i, (p, n, s) in enumerate([(p, n, s) for p, n in rules for s in (seq, scan)])]))
+print(f"{'policy':26}{'hit rate':&gt;9}{'with report':&gt;13}{'errors':&gt;9}{'keys inside':&gt;13}")
+for i, (p, n) in enumerate(rules): a, b = out[2 * i], out[2 * i + 1]; print(f"{p + ', ' + str(n) + ' samples' if 'l' in p[-3:] and n else p:26}{a[0]:8.1f}%{b[0]:12.1f}%{a[1]:9,}{a[2]:13,}")
+r = start(6520); p = r.pipeline(); [p.set(f"t{i}", 1, px=1000) for i in range(200_000)]; p.execute(); time.sleep(1.02); a = r.dbsize(); time.sleep(.3)
+print(f"\n200,000 keys expire at the same moment: after 0.02 s {a:,} are still in memory, after 0.3 s {r.dbsize():,}. But an expired one is never delivered: {r.get('t199999')}"); r.shutdown(nosave=True)
+
+<span class="c"># Output:</span>
+<span class="c"># policy                     hit rate  with report   errors  keys inside</span>
+<span class="c"># noeviction                    48.4%        35.5%   29,764        1,100</span>
+<span class="c"># allkeys-random                43.7%        31.7%        0        1,100</span>
+<span class="c"># allkeys-lru, 5 samples        47.9%        35.6%        0        1,100</span>
+<span class="c"># allkeys-lru, 10 samples       48.0%        35.7%        0        1,100</span>
+<span class="c"># allkeys-lfu, 5 samples        53.4%        40.1%        0        1,100</span>
+<span class="c"># volatile-ttl, 5 samples       44.1%        30.8%        0        1,100</span>
+<span class="c"># </span>
+<span class="c"># 200,000 keys expire at the same moment: after 0.02 s 50,316 are still in memory, after 0.3 s 28. But an expired one is never delivered: None</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="race">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Wrong values: the order decides, and one race remains</h2>
+  <p class="lede">You read the price list, and before you’ve written it on the board, the boss changes the price and wipes the board clean. Then you write down the old price, and there it stays.</p>
+  <div class="scene" data-scene="race"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Never delete before writing: 37% wrong.</li><li>Database → delete: tiny gap, usually fine.</li><li><b>Version</b> or <b>lease</b>: 0 wrong.</li><li>A TTL limits every mistake in time.</li><li>Whatever has to be right doesn’t come from the cache.</li></ul></div>
+  <details class="code"><summary>Python: six ways to write, with real threads, Redis and Postgres</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how often does the cache end up with a wrong value? Real Redis and Postgres, 6 readers and 4 writers at the same time, with small delays as in any network.</span>
+import random, threading, time, psycopg, redis
+KEYS, ROUNDS = 20, 60
+r = redis.Redis(port=6399, decode_responses=True); main = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True)
+SET_IF_NEWER = r.register_script("local old = redis.call('HGET', KEYS[1], 'ver'); if not old or tonumber(ARGV[2]) &gt; tonumber(old) then redis.call('HSET', KEYS[1], 'v', ARGV[1], 'ver', ARGV[2]); redis.call('PEXPIRE', KEYS[1], 60000) end")
+SET_WITH_LEASE = r.register_script("if redis.call('GET', KEYS[2]) == ARGV[2] then redis.call('SET', KEYS[1], ARGV[1], 'EX', 60); redis.call('DEL', KEYS[2]) end")
+pause = lambda: time.sleep(random.expovariate(1 / .001))                                   <span class="c"># 1 ms on average, sometimes much more</span>
+def db_get(c, k): return c.execute("SELECT v, ver FROM price WHERE id = %s", (k,)).fetchone()
+def db_set(c, k, v): return c.execute("UPDATE price SET v = %s, ver = ver + 1 WHERE id = %s RETURNING ver", (v, k)).fetchone()[0]
+def read_plain(c, k):
+    if r.get(f"c:{k}") is None: v, _ = db_get(c, k); pause(); r.set(f"c:{k}", v, ex=60)     <span class="c"># between reading and storing somebody else can write</span>
+def read_version(c, k):
+    if not r.exists(f"c:{k}"): v, ver = db_get(c, k); pause(); SET_IF_NEWER([f"c:{k}"], [v, ver])
+def read_lease(c, k):
+    if r.get(f"c:{k}") is None:
+        me = str(random.random())
+        if r.set(f"lease:{k}", me, nx=True, px=2000): v, _ = db_get(c, k); pause(); SET_WITH_LEASE([f"c:{k}", f"lease:{k}"], [v, me])   <span class="c"># only stored if nobody has deleted the lease</span>
+def w_cache_first(c, k, v): r.set(f"c:{k}", v, ex=60); pause(); db_set(c, k, v)
+def w_delete_first(c, k, v): r.delete(f"c:{k}"); pause(); db_set(c, k, v)
+def w_both(c, k, v): db_set(c, k, v); pause(); r.set(f"c:{k}", v, ex=60)
+def w_delete_after(c, k, v): db_set(c, k, v); pause(); r.delete(f"c:{k}")
+def w_version(c, k, v): ver = db_set(c, k, v); pause(); SET_IF_NEWER([f"c:{k}"], [v, ver])
+def w_lease(c, k, v): db_set(c, k, v); pause(); r.delete(f"c:{k}", f"lease:{k}")
+def run(read, write):
+    r.flushall(); main.execute("DROP TABLE IF EXISTS price"); main.execute("CREATE TABLE price (id int PRIMARY KEY, v int, ver int DEFAULT 0)"); main.execute("INSERT INTO price SELECT i, 0 FROM generate_series(0, %s) i", (KEYS,))
+    stop, writes, wrong = [False], [0], [0, 0]
+    def work(f, w):
+        with psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True) as c:
+            while not stop[0]:
+                k = random.randrange(KEYS)
+                if w: f(c, k, random.randrange(10**6)); writes[0] += 1; time.sleep(.002)
+                else: f(c, k)
+    for _ in range(ROUNDS):                                                                <span class="c"># stop every 0.2 s and compare cache and database</span>
+        stop[0] = False; ts = [threading.Thread(target=work, args=(read, 0)) for _ in range(6)] + [threading.Thread(target=work, args=(write, 1)) for _ in range(4)]
+        [t.start() for t in ts]; time.sleep(.2); stop[0] = True; [t.join() for t in ts]
+        truth = dict(main.execute("SELECT id, v FROM price").fetchall())
+        for k in range(KEYS):
+            v = r.hget(f"c:{k}", "v") if read is read_version else r.get(f"c:{k}")
+            if v is not None: wrong[1] += 1; wrong[0] += int(v) != truth[k]
+        r.flushall()
+    return f"{writes[0]:6,}  {wrong[0]:6} of {wrong[1]:5,}  = {100 * wrong[0] / wrong[1]:5.2f}%"
+print("way of writing                      writes  wrong values left in the cache")
+for name, rd, wr in (("cache, then database", read_plain, w_cache_first), ("delete, then database", read_plain, w_delete_first), ("database, then cache", read_plain, w_both), ("database, then delete", read_plain, w_delete_after), ("database, then cache if newer", read_version, w_version), ("database, then delete with lease", read_lease, w_lease)):
+    print(f"{name:34}", run(rd, wr))
+
+<span class="c"># Output:</span>
+<span class="c"># way of writing                      writes  wrong values left in the cache</span>
+<span class="c"># cache, then database                8,761      25 of 1,200  =  2.08%</span>
+<span class="c"># delete, then database               9,492     410 of 1,095  = 37.44%</span>
+<span class="c"># database, then cache                8,581      22 of 1,200  =  1.83%</span>
+<span class="c"># database, then delete               8,997      30 of   992  =  3.02%</span>
+<span class="c"># database, then cache if newer       8,824       0 of 1,200  =  0.00%</span>
+<span class="c"># database, then delete with lease    8,402       0 of   943  =  0.00%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="what">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Which keys are affected, and who does the deleting?</h2>
+  <p class="lede">You move house. The post office knows it, but what about the bank, the doctor, the library? The hard part isn’t the change, but the list of everyone who has to know.</p>
+  <div class="scene" data-scene="what"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>List every key that contains the row, or let lists only contain IDs.</li><li>A <b>version in the key</b> deletes groups in O(1). Never KEYS.</li><li>Delete <b>after</b> the commit, mind replica lag.</li><li>CDC: deletes for all writers, about 1 s later.</li><li>Compare samples: is the cache still right?</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “how do you keep the cache and the database consistent?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. How exact?</b><span>Seconds old: allowed?</span></div><div><b>2. Order</b><span>Database, commit, delete</span></div><div><b>3. Close the race</b><span>Version or lease</span></div><div><b>4. Safety net</b><span>TTL and CDC</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I ask how exact it has to be, because a cache is always a copy. For most data a few seconds are fine. Then: write to the database, wait for the commit, and delete the key. I don’t delete first, because then a reader loads the old value in between; in a deliberately hard test 37 percent of the cached values were wrong like that. Even with the right order a small gap remains, when a slow reader stores an old value after the deletion. If that matters, I store a version with every value and only accept newer ones, or I use leases; with both I measured zero wrong values. A TTL on every key limits all remaining mistakes. The hard part is knowing which keys are affected, so I keep lists as IDs only, or put a version number into the key of a group and raise it. With many services writing, I’d drive the deletion from the database’s change log. And what has to be exactly right, such as the price at checkout, is read from the database.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not delete first and then write?</li><li>What can go wrong even with the right order?</li><li>How do you delete all pages of a list?</li><li>LRU or LFU, and why?</li><li>What does Redis do when the memory is full?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Two Redis, two rules</th><td>Cache (allkeys-lfu, may lose everything) and data (noeviction, AOF, replicas) in separate instances. Mixed together, a full cache throws out sessions or blocks the job queue. That’s one of the most common Redis incidents.</td></tr><tr><th>Evictions are a signal</th><td>evicted_keys rising + falling hit rate = too small, or one team stores rubbish. Watch: hit rate per key prefix, average TTL, largest keys (<code>redis-cli --bigkeys</code>, <code>--memkeys</code>). An eviction rate of 0 can also mean: too much money.</td></tr><tr><th>Agree on the age</th><td>Write it into the contract: “the product list may be 60 s old, stock 5 s, permissions 0”. Then nobody argues after an incident about whether it’s a bug. And the TTL comes from the contract, not from a feeling.</td></tr><tr><th>Permissions</th><td>Taking away access must take effect at once. Short TTL (30–60 s) plus an explicit deletion, and check again in the database for critical actions. “He still saw the document for 10 minutes” is a security incident.</td></tr><tr><th>Look for wrong values</th><td>A job compares 1,000 random cached values per minute with the database and measures how many differ and for how long. Without this number you only hear of it from customers. Facebook reports getting to ten nines that way (Polaris).</td></tr><tr><th>Several regions</th><td>A deletion has to reach every region, but replication of the database may arrive later. Then region 2 loads the old value again. Solution: delete there only when the change has arrived (from the local change log), or a marker “read from the main region”.</td></tr><tr><th>Large keys</th><td>DEL on a list with 5 million entries blocks Redis for hundreds of milliseconds. UNLINK does it in the background. And lazyfree-lazy-eviction yes, so that throwing out doesn’t block either.</td></tr><tr><th>Buy hit rate or memory?</th><td>A table from your own log: size × rule → hit rate, database load, euros. Often: doubling the memory +4 points, LFU instead of LRU +5 points for free, compressing values +3 points for some CPU.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large does the cache have to be?</h2>
+  <p class="lede">Number of things, size, how much fits, how uneven → expected hit rate.</p>
+  <div class="calc">
+   <div>
+    <label for="eN">Different things (million)<input id="eN" type="number" inputmode="decimal" min="0.001" step="any" value="1"></label>
+    <label for="eB">Size of one entry (bytes)<input id="eB" type="number" inputmode="decimal" min="1" step="any" value="2000"></label>
+    <label for="eP">Share that fits in (%)<input id="eP" type="number" inputmode="decimal" min="0.01" step="any" value="5"></label>
+    <label for="eS">Unevenness (0 = equal, 1 = strong)<input id="eS" type="number" inputmode="decimal" min="0" step="any" value="0.9"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="0.02,1000,5,0.9">Our test</button><button class="chip" type="button" data-p="1,2000,10,1">Shop</button><button class="chip" type="button" data-p="50,500,2,0.7">Long tail</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>FIFO 43 · LRU 48 · LFU 56%</b><span>Stable favourites</span></div><div><b>35.4%</b><span>LRU after a report</span></div><div><b>32.9%</b><span>LFU after a change</span></div><div><b>W-TinyLFU</b><span>Good in all three</span></div><div><b>29,764 errors</b><span>Redis with noeviction</span></div><div><b>5 samples</b><span>Redis’ LRU</span></div><div><b>47.9 → 53.4%</b><span>allkeys-lru → lfu</span></div><div><b>37.4% wrong</b><span>Delete, then database</span></div><div><b>3.0% wrong</b><span>Database, then delete</span></div><div><b>0 wrong</b><span>Version or lease</span></div><div><b>v12 → v13</b><span>Delete a group at once</span></div><div><b>After the commit</b><span>And mind the replica</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 80 in System Design, Volume 2. Next: topic 81, cache failures: stampede, avalanche, penetration, and how to survive them.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A full cache and a new entry","objects":[{"id":"b1","type":"box","x":46,"y":87.2,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"A","pb":1},{"id":"b2","type":"box","x":84,"y":87.2,"w":1.1,"d":1.1,"h":0.9,"t":"red","name":"B","pb":1},{"id":"b3","type":"box","x":122,"y":87.2,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"C","pb":1},{"id":"b4","type":"box","x":160,"y":87.2,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"D","pb":1},{"id":"b5","type":"box","x":198,"y":87.2,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"E","pb":1},{"id":"n","type":"box","x":260,"y":55.2,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"G","pb":1}],"steps":[{"o":{},"f":[{"p":["n","b5"],"t":"amber","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Write to the database, then delete from the cache","objects":[{"id":"a","type":"server","x":56,"y":91.3,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"app"},{"id":"d","type":"cyl","x":160,"y":97.3,"r":0.95,"h":1.2,"t":"teal","name":"1. write"},{"id":"c","type":"server","x":250,"y":87.3,"w":1.1,"d":1.1,"h":0.9,"t":"red","name":"2. delete"}],"steps":[{"o":{},"f":[{"p":["a","d"],"t":"amber","r":3}]}]},"evict":{"vb":[420,177],"label":"Eviction rules on the same cache","mean":{"lime":"Stays","red":"Has to go","amber":"New","teal":"Popular"},"objects":[{"id":"b1","type":"box","x":32,"y":131.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"A","pb":1},{"id":"b2","type":"box","x":68,"y":131.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"B","pb":1},{"id":"b3","type":"box","x":104,"y":131.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"C","pb":1},{"id":"b4","type":"box","x":140,"y":131.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"D","pb":1},{"id":"b5","type":"box","x":176,"y":131.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"E","pb":1},{"id":"g","type":"box","x":176,"y":57.8,"w":1,"d":1,"h":0.9,"t":"amber","name":"G"},{"id":"k","type":"card","x":222,"y":19.8,"w":190,"name":"in this order they came","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":316,"y":153.8,"name":""}],"steps":[{"title":"FIFO: the oldest goes","m":[["Rule","first in, first out"],["A","is used all the time"],["Still","!A goes"],["Hit rate","43.2%"]],"o":{"b1":{"t":"red"},"k":{"rows":["A  oldest, used 90 ×","B  used 2 ×","…","E  newest"],"hl":{"0":"red"}},"m":{"p":"=age is a bad reason","pt":"red"}},"f":[{"p":["g","b5"],"t":"amber","r":2}],"what":"The simplest rule: a queue. The first one in is the first out, no matter how <b>popular<\/b>. So the most-used entry is thrown out again and again, and fetched again immediately.","say":"FIFO ignores usage, so it keeps evicting popular entries.","ask":["Is FIFO therefore useless?","No. With a small correction (used entries get a second chance: CLOCK, SIEVE, S3-FIFO) it’s about as good as LRU and faster, because a hit doesn’t have to move anything."]},{"title":"LRU: the longest unused goes","m":[["A was just used","moves to the back"],["Longest unused","B"],["Hit rate","47.6%"],["Built with","hash map + list"]],"o":{"b1":{"t":"teal"},"b2":{"t":"red"},"k":{"nm":"LRU: last used","rows":["A  1 s ago   → back","B  9 min ago → goes","D  20 s ago"],"hl":{"0":"lime","1":"red"}},"m":{"p":"=the past as a guide","pt":"teal"}},"f":[{"p":["g","b5"],"t":"amber","r":2}],"what":"Every use moves an entry to the back of the queue, and the front one goes. The idea: whoever was needed recently will be needed again soon. In O(1) with a <b>hash map<\/b> plus a doubly linked list.","say":"LRU: hash map for lookup, doubly linked list for order, both O(1).","ask":["Why a doubly linked list?","To take a node out of the middle, you need its predecessor. With both pointers that’s 4 assignments, without searching. An interview classic, with code in Volume 4."]},{"title":"LFU: the least used goes","m":[["Counts","how often used"],["C with 1 use","goes"],["Hit rate","55.9%"],["Costs","a counter per key"]],"o":{"b1":{"t":"teal"},"b2":{"t":"lime"},"b3":{"t":"red"},"k":{"nm":"LFU: how often","rows":["A  90 ×","B   2 ×","C   1 ×      → goes"],"hl":{"0":null,"1":null,"2":"red"}},"m":{"p":"=popular stays","pt":"teal"}},"f":[{"p":["g","b5"],"t":"amber","r":2}],"what":"LFU counts. If a few things are permanently popular, this is clearly better: <b>55.9<\/b> instead of 47.6%. One-off visitors no longer push out the favourites.","say":"LFU keeps frequently used entries and beats LRU on stable skewed traffic.","ask":["8 points sound like little?","Think in misses: from 52.4 to 44.1%, that’s 16% less load on the database, without a single byte more memory."]},{"title":"The ruler: the best possible","m":[["Belady’s rule","needed again last"],["Condition","know the future"],["Hit rate","67.0%"],["Use","compare against it"]],"o":{"b1":{"t":"teal"},"b3":{"t":"lime"},"b4":{"t":"red"},"k":{"t":"gray","nm":"best possible","rows":["LRU    47.6","LFU    55.9","best   67.0  (oracle)"],"hl":{"2":"lime"}},"m":{"p":"=only in a simulation","pt":"gray"}},"f":[],"what":"If you knew the future, you’d throw out what is needed again <b>last<\/b>. Nobody can do that, but you can calculate it afterwards from a log. So you know how much there’s still to gain, here at most 11 points.","say":"Belady’s optimal policy is the offline upper bound to compare against.","ask":["And how do you raise the hit rate most?","Usually with more memory or smaller values, not with a better rule. First simulate with your own access log: cache size × rule."]}]},"scan":{"vb":[420,187],"label":"Scan resistance and ageing","mean":{"lime":"Regular","amber":"One-off visitor","gray":"Yesterday’s star","purple":"Doorman"},"objects":[{"id":"s1","type":"server","x":86,"y":82.9,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s2","type":"server","x":66.1,"y":94.4,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s3","type":"server","x":46.3,"y":105.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s4","type":"server","x":26.4,"y":117.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s5","type":"server","x":105.9,"y":94.4,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s6","type":"server","x":86,"y":105.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s7","type":"server","x":66.1,"y":117.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s8","type":"server","x":46.3,"y":128.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s9","type":"server","x":125.7,"y":105.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s10","type":"server","x":105.9,"y":117.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s11","type":"server","x":86,"y":128.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s12","type":"server","x":66.1,"y":140.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s13","type":"server","x":145.6,"y":117.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s14","type":"server","x":125.7,"y":128.8,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s15","type":"server","x":105.9,"y":140.3,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"s16","type":"server","x":86,"y":151.7,"w":1,"d":1,"h":0.5,"name":"","t":"lime"},{"id":"n","type":"box","x":180,"y":55.3,"w":0.9,"d":0.9,"h":0.8,"t":"amber","name":"new"},{"id":"k","type":"card","x":222,"y":29.3,"w":190,"name":"LRU","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":316,"y":165.3,"name":""}],"steps":[{"title":"A report reads everything once","m":[["Things read","3,000, only once"],["LRU throws out","!all favourites"],["LRU hit rate","!47.6 → 35.4%"],["LFU","43.0%"]],"o":{"s1":{"t":"amber"},"s2":{"t":"amber"},"s3":{"t":"amber"},"s4":{"t":"amber"},"s5":{"t":"amber"},"s6":{"t":"amber"},"s7":{"t":"amber"},"s8":{"t":"amber"},"s9":{"t":"amber"},"s10":{"t":"amber"},"s11":{"t":"amber"},"s12":{"t":"amber"},"k":{"t":"red","nm":"LRU and a report","rows":["normal          47.6%","with a report   35.4%","LFU             43.0%"],"hl":{"1":"red"}},"m":{"p":"=cache pollution","pt":"red"}},"f":[{"p":["n","s6"],"t":"amber","r":7}],"what":"A nightly report, a backup or a search engine reads many things <b>one time<\/b>. LRU considers them all to be “recently used” and throws out the favourites for them. Afterwards everybody misses.","say":"LRU is not scan-resistant: one sequential scan flushes the hot set.","ask":["How do databases protect themselves?","Postgres reads large tables in a small ring of 256 kB. InnoDB puts new pages in the middle of the LRU list, not at the top (topic 65)."]},{"title":"Tomorrow others are popular","m":[["LFU counters","are still high"],["Yesterday’s stars","!block the room"],["LFU hit rate","!55.9 → 32.9%"],["LRU","47.4%"]],"o":{"s1":{"t":"gray"},"s2":{"t":"gray"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"gray"},"s6":{"t":"gray"},"s7":{"t":"gray"},"s8":{"t":"gray"},"s9":{"t":"gray"},"s10":{"t":"gray"},"s11":{"t":"gray"},"s12":{"t":"gray"},"k":{"t":"red","nm":"popularity changes","rows":["LRU            47.4%","LFU            32.9%","counters never forget"],"hl":{"1":"red","2":null}},"m":{"p":"=stuck in yesterday","pt":"red"}},"f":[{"p":["n","s6"],"t":"amber","r":2,"x":1}],"what":"Yesterday’s headline has a count of 90,000. Today’s starts at 1 and is thrown out again immediately. Pure LFU is <b>stuck<\/b>: worse than LRU, even worse than FIFO.","say":"Plain LFU never forgets, so old favourites block new ones.","ask":["How do you repair that?","Ageing: halve all counters now and then (TinyLFU), or let them fall with time (Redis: lfu-decay-time, one per minute)."]},{"title":"W-TinyLFU: a doorman","m":[["Newcomers","small window (1%)"],["To get in","beat the weakest"],["Counters","halved regularly"],["Result","good in all three"]],"o":{"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"lime"},"s5":{"t":"lime"},"s6":{"t":"lime"},"s7":{"t":"lime"},"s8":{"t":"lime"},"s9":{"t":"lime"},"s10":{"t":"lime"},"s11":{"t":"lime"},"s12":{"t":"lime"},"s16":{"t":"amber"},"k":{"t":"lime","nm":"admission","rows":["newcomer: used 3 ×","weakest:  used 5 ×","→ newcomer stays out"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=who gets IN decides","pt":"teal"}},"f":[{"p":["n","s16"],"t":"amber","r":4}],"what":"New idea: don’t only ask who has to go, but <b>who’s allowed in<\/b>. A newcomer goes through a small window and only gets a place if it’s used more often than the one who’d have to go for it.","say":"W-TinyLFU adds admission control: a newcomer must beat the victim’s frequency.","ask":["How does it count billions of keys?","With a Count-Min sketch: 4 bits per counter, several hashes, sometimes slightly too high but never too low. Some 8 bytes per cached entry are enough."]},{"title":"The three compared","m":[["Favourites","57.0%"],["+ report","43.0%"],["Change","53.5%"],["Found in","Caffeine, Ristretto"]],"o":{"s16":{"t":"lime"},"k":{"t":"gray","nm":"        LRU  LFU  Tiny","rows":["stable  47.6 55.9 57.0","report  35.4 43.0 43.0","change  47.4 32.9 53.5"],"hl":{"2":"lime"}},"m":{"p":"=never bad anywhere","pt":"teal"}},"f":[],"what":"LRU is weak with reports, LFU with changes. W-TinyLFU is <b>first or level<\/b> in all three. In Java take Caffeine, in Go Ristretto, in Redis allkeys-lfu, and don’t build it yourself.","say":"Use a library with frequency plus recency; don’t hand-roll eviction.","ask":["When is LRU still right?","When recent things really count: sessions, chats, timelines. And when simplicity matters more than a few points."]}]},"redis":{"vb":[420,168],"label":"Redis maxmemory policies","mean":{"coral":"Redis","red":"Error","lime":"Good","amber":"Expired"},"objects":[{"id":"a","type":"server","x":42,"y":97,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"app"},{"id":"r","type":"server","x":134,"y":97,"w":1.5,"d":1.5,"h":1.5,"t":"coral","name":"Redis"},{"id":"k","type":"card","x":206,"y":11,"w":206,"name":"maxmemory reached","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":147,"name":""}],"steps":[{"title":"Default: noeviction","m":[["Memory full","!writes fail"],["Errors in the test","!29,764"],["Reading","still works"],["Right for","queues, sessions"]],"o":{"r":{"t":"red"},"k":{"t":"red","nm":"noeviction (default)","rows":["SET … →","OOM command not allowed","when used memory > …"],"hl":{"1":"red"}},"m":{"p":"=for data, not for a cache","pt":"red"}},"f":[{"p":["a","r"],"t":"red","r":4,"x":1}],"what":"By default Redis throws out <b>nothing<\/b>. When the memory is full, every write ends with an error. That’s right if Redis is a database or a queue, and wrong if it’s a cache.","say":"Redis defaults to noeviction: when full, writes fail. Set a policy for caches.","ask":["And if there’s no maxmemory at all?","Then Redis grows until Linux kills it (OOM killer). In a container that’s the limit of the pod. So always set maxmemory, to about 60–75% of the RAM, because of snapshots and fragmentation."]},{"title":"allkeys-lru: only nearly LRU","m":[["Real LRU list","too much memory"],["Instead","look at 5 at random"],["Hit rate","47.9%"],["With 10 samples","48.0%"]],"o":{"r":{"t":"coral"},"k":{"t":"gray","nm":"pick 5, throw out 1","rows":["k17    3 s ago","k904  80 s ago  → goes","k33    9 s ago","…"],"hl":{"1":"red"}},"m":{"p":"=5 samples are enough","pt":"teal"}},"f":[{"p":["a","r"],"t":"amber","r":4}],"what":"Redis doesn’t keep an exact list. It looks at <b>5 random<\/b> keys and throws out the longest unused (plus a small pool of good candidates). 47.9%, just as good as the exact LRU in our simulation (47.6%).","say":"Redis LRU is sampled: 5 random keys, evict the oldest; near-LRU quality.","ask":["A trap when testing?","Redis measures “last used” in whole seconds. In a test at full speed all keys look the same age, and LRU was only as good as chance. Run tests at realistic speed."]},{"title":"allkeys-lfu: often better","m":[["LRU","47.9%"],["LFU","53.4%"],["With a report","35.6 → 40.1%"],["Random","43.7%"]],"o":{"r":{"t":"lime"},"k":{"t":"lime","nm":"hit rate  normal  report","rows":["random     43.7    31.7","LRU        47.9    35.6","LFU        53.4    40.1","ttl        44.1    30.8"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=a line in the config","pt":"teal"}},"f":[{"p":["a","r"],"t":"lime","r":5}],"what":"One changed line: 5.5 points more. Redis stores a counter of 8 bits per key that rises <b>logarithmically<\/b> and falls with time, so that yesterday’s stars disappear.","say":"allkeys-lfu uses an 8-bit log counter with decay; often the better default.","ask":["What are the volatile-… variants for?","They only throw out keys that have a TTL. If you mix cache and permanent data in one Redis. Better: two instances, because if no key has a TTL, you get errors again."]},{"title":"Expired isn’t gone yet","m":[["200,000 expire","at the same moment"],["0.02 s later","50,316 in memory"],["0.3 s later","28"],["Delivered","never"]],"o":{"r":{"t":"amber"},"k":{"t":"amber","nm":"how Redis expires","rows":["1. when somebody asks","2. 10 × per second:","   check 20 random ones","   > 10% expired? again"],"hl":{"0":"lime","1":null,"2":null}},"m":{"p":"=lazy + sampled","pt":"gray"}},"f":[{"p":["a","r"],"t":"ink","r":2}],"what":"There’s no alarm clock for each key. Redis notices it when somebody <b>asks<\/b>, and in the background it regularly checks random samples. Expired values are never delivered, but they can still occupy memory for a while.","say":"Redis expires keys lazily on access plus an active sampling cycle.","ask":["Why is it bad if millions expire at once?","The clean-up takes computing time from the single thread, and everyone misses at the same time. So add randomness to the TTL: 10 min ± 10% (topic 81)."]}]},"race":{"vb":[420,195],"label":"Race between reader and writer","mean":{"blue":"Reader","amber":"Writer","teal":"Database","lime":"Cache right","red":"Cache wrong"},"objects":[{"id":"r","type":"box","x":36,"y":59.5,"w":0.9,"d":0.9,"h":1,"t":"blue","name":"reader"},{"id":"w","type":"box","x":36,"y":155.5,"w":0.9,"d":0.9,"h":1,"t":"amber","name":"writer"},{"id":"c","type":"server","x":132,"y":59.5,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"cache"},{"id":"d","type":"cyl","x":132,"y":155.5,"r":0.95,"h":1.2,"t":"teal","name":"database"},{"id":"k","type":"card","x":206,"y":21.5,"w":206,"name":"delete, then database","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":173.5,"name":""}],"steps":[{"title":"Wrong: delete first","m":[["1. Writer deletes","cache is empty"],["2. Reader loads","!the old value"],["3. Writer writes","too late"],["Wrong","!37.4% of values"]],"o":{"c":{"t":"red"},"k":{"t":"red","nm":"delete, then database","rows":["writer: DEL price","reader: SELECT → 10","reader: SET price 10","writer: UPDATE → 12"],"hl":{"2":"red"}},"m":{"p":"=cache 10, database 12","pt":"red"}},"f":[{"p":["w","c"],"t":"amber","r":2},{"p":["d","r"],"t":"blue","r":2},{"p":["r","c"],"t":"red","r":2}],"what":"Between deleting and writing there’s a gap, and in it a reader brings the <b>old<\/b> value back. It stays until the TTL ends. With 10 threads on 20 hot keys 37% of the values were wrong.","say":"Deleting before the DB write lets a reader reload the old value.","ask":["Is that realistic, 20 keys?","It’s deliberately extreme, to make the race visible. With millions of keys it’s rarer, but the popular ones are exactly the ones it hits."]},{"title":"Better: database, then delete","m":[["Wrong","3.0% (extreme test)"],["The reader read","before the write"],["And stored","after the delete"],["In normal life","very rare"]],"o":{"c":{"t":"amber"},"k":{"t":"amber","nm":"database, then delete","rows":["reader: SELECT → 10","writer: UPDATE → 12","writer: DEL price","reader: SET price 10 ←!"],"hl":{"2":null,"3":"red"}},"m":{"p":"=a small gap remains","pt":"amber"}},"f":[{"p":["w","d"],"t":"amber","r":2},{"p":["w","c"],"t":"amber","r":1},{"p":["r","c"],"t":"red","r":1}],"what":"The usual order. For an error the reader would have to read <b>before<\/b> the write and store only <b>after<\/b> the deletion. That needs a long pause just there. Rare, but with enough traffic it happens every day.","say":"DB then delete leaves only a tiny window: read before the write, set after the delete.","ask":["Does a second delete help (“delayed double delete”)?","Yes, deleting again after a second catches most. But it’s a guess about the time. Version and lease solve it properly."]},{"title":"Version: only newer ones","m":[["Row has","a version number"],["Cache stores","value + version"],["Lua in Redis","only if newer"],["Wrong","0 of 1,200"]],"o":{"c":{"t":"lime"},"k":{"t":"lime","nm":"set if newer (Lua)","rows":["writer: (12, version 8)","reader: (10, version 7)","   7 < 8  → rejected"],"hl":{"2":"lime","3":null}},"m":{"p":"=0 wrong","pt":"teal"}},"f":[{"p":["w","c"],"t":"lime","r":2},{"p":["r","c"],"t":"red","r":2,"x":1}],"what":"Every change raises a <b>version<\/b> in the database. The cache only accepts a value if its version is higher than the stored one. Then the order in which the messages arrive no longer matters.","say":"Compare versions atomically in the cache, so late old writes are rejected.","ask":["What if the key was deleted in between?","Then the cache no longer knows a version, and an old one could get in. So don’t delete but overwrite with the new version, or leave a tombstone for some seconds."]},{"title":"Lease: permission to store","m":[["On a miss","get a ticket"],["Deleting","tears up tickets"],["Store","only with a ticket"],["Wrong","0 of 943"]],"o":{"c":{"t":"lime"},"k":{"t":"lime","nm":"lease (Facebook, 2013)","rows":["reader: miss → ticket 77","writer: DEL price + ticket","reader: SET with 77","   ticket gone → rejected"],"hl":{"2":null,"3":"lime"}},"m":{"p":"=and only one loads","pt":"teal"}},"f":[{"p":["w","c"],"t":"amber","r":2},{"p":["r","c"],"t":"red","r":2,"x":1}],"what":"Whoever misses gets a <b>ticket<\/b>. Whoever deletes also tears up the ticket. Then the late reader can no longer store. A nice extra: only one gets a ticket, so only one loads (against stampedes, topic 81).","say":"Memcache leases: a delete invalidates outstanding fill tokens.","ask":["Do I need that for my shop?","Usually not: database, then delete, with a TTL of 5 minutes. Name the remaining risk. For prices at checkout read the database."]}]},"what":{"vb":[420,177],"label":"Finding every key that depends on a row","mean":{"teal":"Database row","lime":"Right","red":"Old","purple":"Change log"},"objects":[{"id":"d","type":"cyl","x":40,"y":105.2,"r":0.95,"h":1.2,"t":"teal","name":"product 42"},{"id":"c1","type":"box","x":138,"y":29.2,"w":0.9,"d":0.9,"h":0.5,"t":"lime","name":""},{"id":"c2","type":"box","x":138,"y":71.2,"w":0.9,"d":0.9,"h":0.5,"t":"lime","name":""},{"id":"c3","type":"box","x":138,"y":113.2,"w":0.9,"d":0.9,"h":0.5,"t":"lime","name":""},{"id":"c4","type":"box","x":138,"y":155.2,"w":0.9,"d":0.9,"h":0.5,"t":"lime","name":""},{"id":"k","type":"card","x":176,"y":13.2,"w":236,"name":"where is product 42 in it?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":300,"y":155.2,"name":""}],"steps":[{"title":"One row, many keys","m":[["Changed","the price of 42"],["Obvious","product:42"],["Forgotten","!list, search, home"],["Result","!2 prices on 1 site"]],"o":{"c1":{"t":"lime"},"c2":{"t":"red"},"c3":{"t":"red"},"c4":{"t":"red"},"k":{"t":"red","rows":["product:42       deleted","category:7       OLD","search:shoes:1   OLD","home:de          OLD"],"hl":{"0":"lime","1":"red","2":"red","3":"red"}},"m":{"p":"=three forgotten","pt":"red"}},"f":[{"p":["d","c1"],"t":"amber","r":2}],"what":"The product is also in lists, searches and on the home page. Nobody knows all these keys. That’s why invalidation is considered <b>hard<\/b>: not the deletion, but knowing what depends on what.","say":"The hard part is the dependency graph: which cached results contain this row?","ask":["How do you make it smaller?","Lists only contain IDs, and the details come from product:42 with MGET. Then a price change touches exactly one key."]},{"title":"Namespace with a version","m":[["Key","list:7:v12:page3"],["Change","INCR version → 13"],["Old keys","nobody asks any more"],["Disappear","through TTL"]],"o":{"c1":{"t":"lime"},"c2":{"t":"lime"},"c3":{"t":"lime"},"c4":{"t":"lime"},"k":{"t":"lime","nm":"generation number","rows":["v = GET ver:cat:7     → 12","GET list:7:v12:page3","change: INCR ver:cat:7","→ all pages at once"],"hl":{"1":null,"2":"lime","3":null}},"m":{"p":"=1 INCR deletes 500 pages","pt":"teal"}},"f":[{"p":["d","c2"],"t":"amber","r":2}],"what":"You can’t delete “all keys that start with list:7” quickly (KEYS blocks Redis). So put a <b>version number<\/b> in the key and raise it: all old pages become unreachable in one step.","say":"Bump a generation number in the key to invalidate a whole group in O(1).","ask":["What does that cost?","One additional read for the version, and the old entries occupy memory until the TTL ends. Get both with a pipeline or in Lua."]},{"title":"After the commit, not before","m":[["DEL in transaction","!others see old data"],["Replica lag","!reader loads old"],["So","after the commit"],["And","again after 1–2 s"]],"o":{"c1":{"t":"amber"},"k":{"t":"amber","nm":"two classic mistakes","rows":["BEGIN; UPDATE; DEL; COMMIT","       ↑ too early","reader ← replica (300 ms late)"],"hl":{"0":"red","1":null,"2":"red"}},"m":{"p":"=visible only after commit","pt":"amber"}},"f":[{"p":["d","c1"],"t":"amber","r":2}],"what":"If you delete <b>inside<\/b> the transaction, others still see the old row and put it back. The same with a replica that lags behind by 300 ms. So delete after the commit, and if you read from replicas, once more later.","say":"Invalidate after commit; with read replicas, mind the lag or read the primary on a miss.","ask":["And if the process crashes between commit and delete?","Then the key stays old until the TTL. If that’s not acceptable: outbox or change log, next step."]},{"title":"From the change log","m":[["Source","the database log"],["Reader","Debezium → Kafka"],["Deletes","whatever changed"],["Forgotten?","not possible"]],"o":{"c1":{"t":"lime"},"k":{"t":"purple","nm":"CDC invalidation","rows":["WAL → Debezium → Kafka","→ product 42 changed","→ delete all its keys","delay: about 1 s"],"hl":{"0":null,"2":"lime"}},"m":{"p":"=also for manual SQL","pt":"teal"}},"f":[{"p":["d","c1"],"t":"purple","r":3},{"p":["d","c2"],"t":"purple","r":3},{"p":["d","c3"],"t":"purple","r":3},{"p":["d","c4"],"t":"purple","r":3}],"what":"A small service reads the <b>change log<\/b> of the database and deletes the keys. That also works for scripts, migrations and changes by hand, which every app would forget. Facebook does it like that (mcsqueal), more in topic 94.","say":"Drive invalidation from the DB’s change log, so no writer can forget it.","ask":["What’s the disadvantage?","About a second of delay and one more pipeline to run. For your own user, delete directly in addition, so that he sees his change at once."]}]}};
+const QA=[{"g":"Eviction","q":"LRU, LFU, FIFO: what’s the difference?","a":"FIFO throws out the oldest, LRU the longest unused, LFU the least used."},{"g":"Eviction","q":"How do you build an LRU cache in O(1)?","a":"Hash map from key to node, plus a doubly linked list. A hit moves the node to the front, and when it’s full, the last one goes."},{"g":"Eviction","q":"When does LRU fail?","a":"When something reads many things once, such as a report. They push out all favourites. In the test 47.6 → 35.4%."},{"g":"Eviction","q":"When does LFU fail?","a":"When popularity changes. Old counters stay high and block the new. In the test 55.9 → 32.9%. Ageing repairs that."},{"g":"Eviction","q":"What does W-TinyLFU do differently?","a":"It checks at the entrance: a newcomer only gets a place if it’s used more often than the one who’d have to go."},{"g":"Redis","q":"What happens when Redis is full?","a":"That depends on maxmemory-policy. Default noeviction: writes fail with an OOM error. For caches choose allkeys-lfu or allkeys-lru."},{"g":"Redis","q":"Is Redis’ LRU exact?","a":"No. It takes 5 random keys and throws out the longest unused. In the test practically as good as exact LRU."},{"g":"Redis","q":"How does Redis delete expired keys?","a":"When somebody asks for them, and ten times per second through random samples. They’re never delivered."},{"g":"Redis","q":"volatile-lru or allkeys-lru?","a":"volatile only throws out keys with a TTL. For a pure cache allkeys, otherwise you get errors if TTLs are missing."},{"g":"Invalidation","q":"In which order do you change things?","a":"Database, commit, then delete the key. Not the other way round."},{"g":"Invalidation","q":"Which race remains?","a":"A reader reads the old value before the write and stores it only after the deletion. Rare, closed by a version or a lease."},{"g":"Invalidation","q":"What is a lease?","a":"A ticket that a reader gets on a miss. Deleting makes the ticket invalid, so a late old value is rejected."},{"g":"Invalidation","q":"How do you delete a whole group of keys?","a":"Version number in the key and raise it. Never KEYS in production, because it blocks Redis."},{"g":"Invalidation","q":"Why delete after the commit?","a":"Before it, others still read the old row and would put it back into the cache."},{"g":"Invalidation","q":"What does CDC bring here?","a":"The change log of the database triggers the deletion. So no writer can forget it, not even a manual SQL command."},{"g":"Invalidation","q":"Can a cache ever be strongly consistent?","a":"Not without giving up its benefits: you’d have to check or lock at every read. Read critical things from the database."},{"g":"Leading","q":"Customers report that prices are “sometimes wrong”. How do you proceed?","a":"First measure: a job compares random cached prices with the database and logs key, age and source. Usually it’s one of four: deletion before the commit, a forgotten list, a replica that’s behind, or an import script that doesn’t delete anything. Quick measure: TTL for prices to 60 s, and at checkout always the price from the database, with a hint if it has changed. Lasting: lists only with IDs, deletion through CDC, and the number of wrong values as a permanent metric with a target."},{"g":"Leading","q":"Redis reports “OOM command not allowed” and the shop can’t accept orders. What now, and what afterwards?","a":"Now: look at which prefix has grown (memkeys), raise maxmemory briefly if there’s RAM, or delete the largest cache prefix with UNLINK. No FLUSHALL, sessions would be gone. Afterwards the cause: cache and sessions in one Redis with noeviction, plus keys without a TTL. Measures: two instances, allkeys-lfu for the cache, a rule in the shared library that no key exists without a TTL, alarm at 80% memory. And why did checkout depend on it at all? A full cache must only make it slower, never stop it."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["eN","eB","eP","eS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,b,p,s,f)=>{const N=n*1e6,H=(m,s)=>Math.abs(s-1)<.001?Math.log(m)+.577:(Math.pow(m,1-s)-1)/(1-s)+.5*(1+Math.pow(m,-s)),hit=q=>{const c=Math.max(1,Math.min(N,N*q/100));return Math.min(100,100*H(c,s)/H(N,s))},h=hit(p),gb=N*p/100*(b+90)/1e9,h2=hit(Math.min(100,p*2));return [Math.round(h*10)/10+'%','upper estimate for the hit rate with a good rule (the most popular stay in)','Memory: <b>'+f(gb*1000)+' MB</b> including about 90 bytes per key for Redis.','Double the memory → '+Math.round(h2*10)/10+'%, that’s '+f((100-h)>0?100*(h2-h)/(100-h):0)+'% fewer misses.','With LRU expect some 8–12 points less.',s<.5?'<b>Nearly even use: a cache brings little here.</b>':'Uneven use: a small share brings most of the hits.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
