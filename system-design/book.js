@@ -1024,6 +1024,7 @@
   "48": "pages/48-talking-about-trade-offs.html",
   "49": "pages/49-processes-vs-threads-in-depth.html",
   "50": "pages/50-creating-and-running-threads.html",
-  "51": "pages/51-mutex-semaphore-and-monitors.html"
+  "51": "pages/51-mutex-semaphore-and-monitors.html",
+  "52": "pages/52-deadlocks.html"
  }
 };
