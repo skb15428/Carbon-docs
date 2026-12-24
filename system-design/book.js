@@ -1053,6 +1053,7 @@
   "77": "pages/77-search-internals.html",
   "78": "pages/78-object-storage-cdn-depth.html",
   "79": "pages/79-caching-patterns.html",
-  "80": "pages/80-eviction-and-invalidation.html"
+  "80": "pages/80-eviction-and-invalidation.html",
+  "81": "pages/81-cache-failures.html"
  }
 };
