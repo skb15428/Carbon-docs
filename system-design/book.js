@@ -1011,6 +1011,7 @@
   "35": "pages/35-search-basics.html",
   "36": "pages/36-monolith-vs-microservices.html",
   "37": "pages/37-message-queues.html",
-  "38": "pages/38-pub-sub-and-event-streams.html"
+  "38": "pages/38-pub-sub-and-event-streams.html",
+  "39": "pages/39-batch-vs-stream-processing.html"
  }
 };
