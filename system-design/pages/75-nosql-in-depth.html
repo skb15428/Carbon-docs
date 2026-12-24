@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoSQL in depth</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-75">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 75</p>
+  <h1>NoSQL in depth</h1>
+  <p class="sub">Cassandra, DynamoDB, MongoDB, Neo4j, time-series databases: each one is brilliant at one thing. This page shows what that is, with real measurements: a profile with its newest orders in one read of 7 µs, 10 million sensor values in 19 instead of 838 MB, and a surprise, because plain SQL was faster than the graph database.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One key, everything together</h3><p>Whoever knows the question can store the answer.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Columns instead of rows</h3><p>44 times smaller for sensor values.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with stand-ins that work the same way: RocksDB as a sorted key-value store for the key design of DynamoDB and Cassandra, Kùzu as the graph database, DuckDB as the column store. Neo4j, Cassandra and MongoDB themselves weren’t available here.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#kv">1 DynamoDB, Cassandra</a><a href="#doc">2 MongoDB</a><a href="#graph">3 Graph</a><a href="#time">4 Time series, columns</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Kind</th><th>Example</th><th>Brilliant at</th><th>Bad at</th></tr></thead><tbody><tr><th>Key-value / wide-column</th><td>DynamoDB, Cassandra</td><td>known questions, huge write load</td><td>questions you didn’t plan</td></tr><tr><th>Document</th><td>MongoDB</td><td>nested things read as a whole</td><td>many-to-many, joins</td></tr><tr><th>Graph</th><td>Neo4j</td><td>patterns, shortest paths</td><td>everything else, distributing</td></tr><tr><th>Time series</th><td>TimescaleDB, InfluxDB, Prometheus</td><td>values over time, compression</td><td>changing single values</td></tr><tr><th>Column store</th><td>ClickHouse, BigQuery, DuckDB</td><td>sums over billions of rows</td><td>single rows, transactions</td></tr><tr><th>Relational</th><td>Postgres, MySQL</td><td><b>everything a bit, with guarantees</b></td><td>extreme write load on one table</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>With NoSQL you start from the queries, not from the data. The table is the answer to a question.</li><li>Partition key: where is it? Sort key: in which order? Good keys mean one read per screen.</li><li>A partition mustn’t get too large (100 MB in Cassandra) or too hot (3,000 reads/s in DynamoDB).</li><li>Documents: embed what’s read together, refer to what grows without limit.</li><li>Postgres with an index is often good enough. Name the number from which it no longer is.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Which database? Four questions</h3>
+  <div class="frame"><div><b>1. Which queries?</b><span>All known → key-value. Unknown → SQL</span></div><div><b>2. How many writes?</b><span>> 50,000/s → LSM, distributed</span></div><div><b>3. Which shape?</b><span>Nested, graph, time, rows?</span></div><div><b>4. Which guarantees?</b><span>Transactions over several things?</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We take NoSQL because it scales better.” Without knowing the queries that’s an expensive mistake: in the test an unplanned question (“who bought product 7?”) needed a scan of all 2.1 million rows. In SQL it would be an index, in DynamoDB a new table and a migration.</p>
+ </div>
+</section>
+
+<section class="band topic" id="kv">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Wide-column: the partition key decides everything</h2>
+  <p class="lede">A filing cabinet. The partition key is the drawer, the sort key the order inside. If you know both, you need one movement.</p>
+  <div class="scene" data-scene="kv"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First list the <b>queries</b>, then the keys.</li><li><b>PK</b> = node, <b>SK</b> = order. One read per screen.</li><li>Second view (GSI) = second key, updated later.</li><li>Partition: not over 100 MB, not over 1,000 writes/s → <b>bucket</b> by time.</li><li>Unplanned questions: scan. Use CDC into another system for them.</li></ul></div>
+  <details class="code"><summary>Python: one table, keys as in DynamoDB</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: key design as in DynamoDB and Cassandra, on a sorted key-value store: a user, his newest orders and one order with its items, each with a single read.</span>
+import random, shutil, time
+from rocksdict import Options, Rdict
+shutil.rmtree("/tmp/t75", ignore_errors=True); o = Options(raw_mode=True); o.create_if_missing(True); db = Rdict("/tmp/t75", o); random.seed(1); reads = 0
+def key(pk, sk): return f"{pk}|{sk}".encode()                                    <span class="c"># partition key | sort key: all rows of a partition lie side by side, sorted</span>
+def put(pk, sk, v): db[key(pk, sk)] = v.encode()
+def get(pk, sk): global reads; reads += 1; v = db.get(key(pk, sk)); return v and v.decode()
+def query(pk, begins, limit=100, newest_first=False):                            <span class="c"># one jump, then read on in order</span>
+    global reads; reads += 1; it, lo, out = db.iter(), key(pk, begins), []
+    it.seek_for_prev(lo + b"\xff") if newest_first else it.seek(lo)
+    while it.valid() and it.key().startswith(lo) and len(out) &lt; limit: out.append((it.key().decode().split("|")[1], it.value().decode())); it.prev() if newest_first else it.next()
+    return out
+
+for u in range(20_000):
+    put(f"USER#{u}", "PROFILE", f"name {u}")
+    for n in range(20):
+        day, oid = f"2026-{1 + n % 12:02}-{1 + random.randrange(28):02}", f"{u}-{n}"
+        put(f"USER#{u}", f"ORDER#{day}#{oid}", "paid" if n % 5 else "open"); put(f"ORDER#{oid}", "HEAD", f"user {u}")
+        for i in range(3): put(f"ORDER#{oid}", f"ITEM#{i}", f"product {random.randrange(999)}")
+        if not n % 5: put("OPEN#" + day, oid, f"USER#{u}")                       <span class="c"># a second view of the same data = global secondary index</span>
+print("2.1 million rows in one table")
+def show(name, f):
+    global reads; reads, t = 0, time.perf_counter()
+    for _ in range(500): r = f()
+    print(f"{name:44} {reads // 500} read{'s' if reads &gt; 500 else ' '}  {1e6 * (time.perf_counter() - t) / 500:6.0f} us   e.g. {str(r)[:72]}")
+show("profile", lambda: get("USER#4711", "PROFILE")); show("his 3 newest orders", lambda: query("USER#4711", "ORDER#", 3, True)); show("his orders in March", lambda: query("USER#4711", "ORDER#2026-03"))
+show("one order with everything in it", lambda: query("ORDER#4711-3", "")); show("open orders of a day (second view)", lambda: query("OPEN#2026-06-05", "", 3))
+t = time.perf_counter(); it = db.iter(); it.seek_to_first(); n = hits = 0
+while it.valid(): n += 1; hits += it.value() == b"product 7"; it.next()
+print(f"who bought product 7? nobody planned for that: a scan over {n:,} rows, {time.perf_counter() - t:.1f} s")
+
+<span class="c"># Output:</span>
+<span class="c"># 2.1 million rows in one table</span>
+<span class="c"># profile                                      1 read        2 us   e.g. name 4711</span>
+<span class="c"># his 3 newest orders                          1 read        5 us   e.g. [('ORDER#2026-12-15#4711-11', 'paid'), ('ORDER#2026-11-01#4711-10', 'ope</span>
+<span class="c"># his orders in March                          1 read        4 us   e.g. [('ORDER#2026-03-07#4711-2', 'paid'), ('ORDER#2026-03-27#4711-14', 'paid</span>
+<span class="c"># one order with everything in it              1 read        4 us   e.g. [('HEAD', 'user 4711'), ('ITEM#0', 'product 813'), ('ITEM#1', 'product 7</span>
+<span class="c"># open orders of a day (second view)           1 read        4 us   e.g. [('10052-5', 'USER#10052'), ('10077-5', 'USER#10077'), ('10105-5', 'USER</span>
+<span class="c"># who bought product 7? nobody planned for that: a scan over 2,100,000 rows, 0.6 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="doc">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Documents: embed or refer?</h2>
+  <p class="lede">A folder per customer. What you always need together goes into it. But not the 10,000 letters he’s written over the years.</p>
+  <div class="scene" data-scene="doc"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Embed</b>: read together, few, belongs to it.</li><li><b>Refer</b>: shared, or grows without limit.</li><li>Freeze by copying: price at purchase.</li><li>Never an unlimited list in a document (16 MB, everything rewritten).</li><li>Version field + validator. Or JSONB.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="graph">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Graph databases: what they’re really good for</h2>
+  <p class="lede">“Who knows somebody who knows somebody at Google?” As a sentence simple, as SQL a nightmare.</p>
+  <div class="scene" data-scene="graph"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Each hop × 20: after 4 hops nearly everybody.</li><li>Fixed ≤ 4 hops: <b>SQL + index</b> was faster.</li><li>Strength: <b>patterns</b>, variable length, shortest path.</li><li>Hard to shard, usually as a copy next to the main system.</li></ul></div>
+  <details class="code"><summary>Python: friends of friends in SQL and in a graph database</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: friends of friends: SQL joins against a graph database, 100,000 people with 20 friends each.</span>
+import random, shutil, time, psycopg, kuzu, pandas as pd
+random.seed(4); N = 100_000; edges = list({(a, b) for a in range(N) for b in random.sample(range(N), 10) if a != b}); edges += [(b, a) for a, b in edges]
+pg = psycopg.connect("host=/tmp port=5499 user=postgres dbname=t75", autocommit=True); pg.execute("DROP TABLE IF EXISTS knows; CREATE TABLE knows (a int, b int)")
+with pg.cursor() as c, c.copy("COPY knows FROM STDIN") as cp: [cp.write_row(e) for e in edges]
+pg.execute("CREATE INDEX ON knows (a, b)"); pg.execute("VACUUM ANALYZE knows"); pg.execute("SET max_parallel_workers_per_gather = 0; SET work_mem = '256MB'")
+shutil.rmtree("/tmp/graph", ignore_errors=True); import os; os.path.exists("/tmp/graph") and os.remove("/tmp/graph"); g = kuzu.Connection(kuzu.Database("/tmp/graph"), num_threads=1)
+g.execute("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))"); g.execute("CREATE REL TABLE K(FROM P TO P)"); df = pd.DataFrame({"id": range(N)}); g.execute("COPY P FROM df"); ef = pd.DataFrame(edges, columns=["a", "b"]); g.execute("COPY K FROM ef")
+print(f"{N:,} people, {len(edges):,} relations\nhops   people reached   SQL joins      graph database")
+people = random.sample(range(N), 5)
+for hops in (1, 2, 3, 4):
+    sql = f"SELECT count(DISTINCT k{hops}.b) FROM knows k1 " + " ".join(f"JOIN knows k{i} ON k{i}.a = k{i - 1}.b" for i in range(2, hops + 1)) + " WHERE k1.a = %s"
+    cy = "MATCH (a:P {id: $p})" + "".join(f"-[:K]-&gt;(n{i}:P)" for i in range(1, hops + 1)) + f" RETURN count(DISTINCT n{hops}.id)"
+    ts, tg, n = [], [], 0
+    for p in people:
+        t = time.perf_counter(); n = pg.execute(sql, (p,)).fetchone()[0]; ts.append(time.perf_counter() - t); t = time.perf_counter(); m = g.execute(cy, {"p": p}).get_next()[0]; tg.append(time.perf_counter() - t); assert n == m
+    print(f"{hops:4} {n:14,} {1000 * sorted(ts)[2]:12.1f} ms {1000 * sorted(tg)[2]:14.1f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># 100,000 people, 1,999,970 relations</span>
+<span class="c"># hops   people reached   SQL joins      graph database</span>
+<span class="c">#    1             22          0.4 ms            3.1 ms</span>
+<span class="c">#    2            411          0.5 ms            9.5 ms</span>
+<span class="c">#    3          7,670          2.7 ms           22.3 ms</span>
+<span class="c">#    4         78,113         37.7 ms           57.2 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="time">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Time series and column stores: 44 times smaller</h2>
+  <p class="lede">A temperature diary. Do you write “sensor 42, 1 December, 10:00:10, 21.3” each time? Or only the date at the top and below: 21.3, same, same, +0.1?</p>
+  <div class="scene" data-scene="time"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>10 million values</th><th>Postgres (rows)</th><th>DuckDB (columns)</th></tr></thead><tbody><tr><th>Size</th><td>838 MB</td><td><b>19 MB</b></td></tr><tr><th>Average per hour</th><td>1,252 ms</td><td><b>95 ms</b></td></tr><tr><th>Maximum</th><td>383 ms</td><td><b>0.5 ms</b></td></tr><tr><th>1 sensor, last 100</th><td><b>0.1 ms</b></td><td>1.6 ms</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Columns: <b>1.9 instead of 84 bytes</b> per value.</li><li>Average per hour 13× faster, maximum 760×.</li><li>Single rows and changes: rows win.</li><li>Time series: chunks, retention, downsampling.</li><li><b>Cardinality</b>: never an ID as a label.</li></ul></div>
+  <details class="code"><summary>Python: 10 million sensor values as rows and as columns</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 10 million sensor values as rows (Postgres) and as columns (DuckDB): size, speed of an evaluation, and why time series compress so well.</span>
+import os, struct, time, duckdb, psycopg
+os.path.exists("/tmp/ts.duckdb") and os.remove("/tmp/ts.duckdb"); d = duckdb.connect("/tmp/ts.duckdb"); d.execute("SET threads = 1")
+d.execute("""CREATE TABLE m AS SELECT (i % 1000)::INT AS sensor, TIMESTAMP '2026-12-01' + INTERVAL (i // 1000 * 10) SECOND AS ts, round(20 + 5 * sin(i // 1000 / 1375.0) + (i % 1000) / 100.0 + random() * 0.2, 1) AS value
+             FROM range(10000000) t(i) ORDER BY sensor, ts"""); d.execute("CHECKPOINT"); d.execute("COPY m TO '/tmp/m.csv' (HEADER false)")
+pg = psycopg.connect("host=/tmp port=5499 user=postgres dbname=t75", autocommit=True); pg.execute("DROP TABLE IF EXISTS m; CREATE TABLE m (sensor int, ts timestamp, value float8)")
+with open("/tmp/m.csv") as f, pg.cursor() as c, c.copy("COPY m FROM STDIN (FORMAT csv)") as cp:
+    while b := f.read(1 &lt;&lt; 20): cp.write(b)
+pg.execute("CREATE INDEX ON m (sensor, ts)"); pg.execute("VACUUM ANALYZE m"); pg.execute("SET max_parallel_workers_per_gather = 0"); pg.execute("SET work_mem = '256MB'")
+size_pg = pg.execute("SELECT pg_total_relation_size('m')").fetchone()[0]; size_d = os.path.getsize("/tmp/ts.duckdb")
+print(f"size of 10 million values:   rows + index {size_pg / 1e6:5.0f} MB = {size_pg / 1e7:4.1f} bytes each     columns {size_d / 1e6:4.0f} MB = {size_d / 1e7:3.1f} bytes each")
+def best(f): return min((lambda t: (f(), time.perf_counter() - t)[1])(time.perf_counter()) for _ in range(3)) * 1000
+for name, q in (("average per hour, all sensors", "SELECT date_trunc('hour', ts) h, avg(value) FROM m GROUP BY 1 ORDER BY 1"), ("highest value of all", "SELECT max(value) FROM m"),
+                ("1 sensor, last 100 values", "SELECT * FROM m WHERE sensor = 42 ORDER BY ts DESC LIMIT 100")):
+    print(f"{name:30} rows {best(lambda: pg.execute(q).fetchall()):8.1f} ms     columns {best(lambda: d.execute(q).fetchall()):8.1f} ms")
+
+rows = d.execute("SELECT epoch(ts)::BIGINT, value FROM m WHERE sensor = 42 ORDER BY ts LIMIT 5000").fetchall()             <span class="c"># the trick of Facebook's Gorilla (2015)</span>
+bits_t = bits_v = 0; last_t, last_d, last_v = rows[0][0], 10, struct.unpack("&gt;Q", struct.pack("&gt;d", rows[0][1]))[0]
+for t, v in rows[1:]:
+    delta = t - last_t; bits_t += 1 if delta == last_d else 36; last_t, last_d = t, delta                                <span class="c"># always 10 s apart? 1 bit is enough</span>
+    x = struct.unpack("&gt;Q", struct.pack("&gt;d", v))[0]; diff = x ^ last_v; last_v = x                                      <span class="c"># XOR with the value before: many zeros</span>
+    bits_v += 1 if diff == 0 else 2 + 11 + (64 - (64 - diff.bit_length()) - ((diff &amp; -diff).bit_length() - 1))
+n = len(rows) - 1; print(f"Gorilla on one sensor: time {bits_t / n:.1f} bits instead of 64, value {bits_v / n:.1f} bits instead of 64")
+
+<span class="c"># Output:</span>
+<span class="c"># size of 10 million values:   rows + index   838 MB = 83.8 bytes each     columns   19 MB = 1.9 bytes each</span>
+<span class="c"># average per hour, all sensors  rows   1252.3 ms     columns     94.8 ms</span>
+<span class="c"># highest value of all           rows    383.4 ms     columns      0.5 ms</span>
+<span class="c"># 1 sensor, last 100 values      rows      0.1 ms     columns      1.6 ms</span>
+<span class="c"># Gorilla on one sensor: time 1.0 bits instead of 64, value 35.4 bits instead of 64</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “which database would you choose for this chat application, and why?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Queries</b><span>Newest 50 of a chat, chats of a user</span></div><div><b>2. Load</b><span>Writing dominates, grows for ever</span></div><div><b>3. Choice</b><span>Wide-column: chat + month, time</span></div><div><b>4. Next to it</b><span>Postgres for users, search separately</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I start with the queries. The main one is: the newest 50 messages of a chat, then the list of a user’s chats. Both are known, there’s a lot of writing, and the data grow without end. That’s ideal for a wide-column database such as Cassandra or DynamoDB: the partition key is the chat plus the month, so that no partition gets too large, and the sort key is a time-ordered message ID. Opening a chat is then exactly one read. The list of chats is a second table by user. For users, groups and payments I’d stay with Postgres, because there I want transactions and questions I don’t know yet. Searching messages goes into a search engine by CDC. If there were only a few thousand messages a second, I’d keep everything in Postgres, partitioned by month, since each additional system costs operation. I’d name that limit openly instead of taking Cassandra by reflex.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s the difference between partition key and sort key?</li><li>When do you embed in MongoDB, and when do you refer?</li><li>Why is a column store so much smaller?</li><li>What does cardinality mean in time-series databases?</li><li>When do you really need a graph database?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Count the new questions</th><td>If product managers want a new filter every month, a NoSQL design costs a migration each time. Uncertain product → SQL. Stable, huge, known → NoSQL. That’s the honest criterion.</td></tr><tr><th>Costs by request</th><td>DynamoDB on demand: per million writes and reads, an index doubles the writes. 10,000 writes/s around the clock costs several thousand dollars a month. Do the sum before the architecture review.</td></tr><tr><th>Consistency is adjustable</th><td>Cassandra ONE/QUORUM, DynamoDB eventually/strongly consistent (double price), MongoDB write concern majority. Know the default of your driver: with MongoDB formerly w:1 lost data in a failover.</td></tr><tr><th>Lightweight transactions</th><td>Cassandra’s IF NOT EXISTS uses Paxos: 4 round trips, 10 times slower. A design that needs it everywhere is in the wrong database.</td></tr><tr><th>Backfill as a skill</th><td>New access pattern: dual write, fill old data in the background with a limit, compare, switch. The team needs a tool for this, because it’ll happen again and again.</td></tr><tr><th>Operation counts</th><td>Each system: backup, upgrades, monitoring, on-call knowledge, costs. Rule: not more than one new database a year, and only with two people who know it.</td></tr><tr><th>Postgres goes far</th><td>JSONB, partitions, pg_trgm, PostGIS, pgvector, TimescaleDB. For most companies up to some TB and 10,000s of writes/s one system. Use the saved complexity as an argument.</td></tr><tr><th>Vectors too</th><td>For RAG with a few million embeddings pgvector is enough and keeps metadata, permissions and vectors together. A special vector database only from tens of millions or special recall requirements.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Queries first</b><span>Then the keys</span></div><div><b>PK + SK</b><span>Node + order</span></div><div><b>7 µs</b><span>3 newest orders, 1 read</span></div><div><b>CHAT#1#2026-12</b><span>Bucketing by time</span></div><div><b>Embed</b><span>Read together, limited</span></div><div><b>16 MB</b><span>Limit of a document</span></div><div><b>0.5 vs 9.5 ms</b><span>2 hops: SQL vs graph</span></div><div><b>838 → 19 MB</b><span>Rows → columns</span></div><div><b>1,252 → 95 ms</b><span>Average per hour</span></div><div><b>1 bit</b><span>A timestamp with Gorilla</span></div><div><b>Cardinality</b><span>Never an ID as a label</span></div><div><b>Postgres first</b><span>And name the limit</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 75 in System Design, Volume 2. Next: topic 76, geospatial indexing: geohash, quadtree and S2, or how to find the nearest driver.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A partition with sorted rows","objects":[{"id":"p","type":"card","x":50,"y":30.5,"w":200,"name":"USER#42","rows":["PROFILE        Asha","ORDER#12-15    paid","ORDER#12-01    open","ORDER#11-20    paid"],"t":"teal"}],"steps":[{"o":{"p":{"hl":{"1":"lime","2":"lime"}}},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Row store and column store sizes","objects":[{"id":"a","type":"box","x":100,"y":110.8,"w":1.5,"d":1.5,"h":3,"t":"red","name":"838 MB"},{"id":"b","type":"box","x":200,"y":110.8,"w":1.5,"d":1.5,"h":0.12,"t":"lime","name":"19 MB"}],"steps":[{"o":{},"f":[]}]},"kv":{"vb":[420,211],"label":"Single-table design with partition and sort keys","mean":{"teal":"Partition: together on one node","lime":"Read by this query","amber":"Second view of the same data","red":"Too large or too hot","ink":"Query"},"objects":[{"id":"a","type":"server","x":40,"y":59.5,"w":1,"d":1,"h":1,"t":"blue","name":"app"},{"id":"p","type":"card","x":84,"y":29.5,"w":190,"name":"USER#42","rows":["PROFILE       Asha","ORDER#12-15   paid","ORDER#12-01   open","ORDER#11-20   paid"],"t":"teal"},{"id":"q","type":"card","x":84,"y":125.5,"w":190,"name":"ORDER#4711-3","rows":["HEAD     user 42","ITEM#0   product 813","ITEM#1   product 7"],"t":"teal"},{"id":"k","type":"card","x":288,"y":29.5,"w":124,"name":"measured","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":350,"y":159.5,"name":""}],"steps":[{"title":"Start with the questions","m":[["1","profile"],["2","newest orders"],["3","one order"],["Then","the keys"]],"o":{"k":{"nm":"questions","rows":["1 profile","2 newest orders","3 order + items"],"hl":{}},"m":{"p":"=queries first"}},"f":[],"what":"In SQL you ask: which things are there? Here you ask: <b>which screens<\/b> are there, and what do they need? For each question there should be a key that answers it in one read.","say":"In NoSQL I model from access patterns: list the queries, then design keys.","ask":["And if a new question comes later?","A second view of the data (index or table), and filling it for old data. So this fits stable products better than searching for an idea."]},{"title":"Partition key and sort key","m":[["PK = USER#42","which node"],["SK = ORDER#date","sorted"],["Profile","2 µs"],["3 newest orders","1 read, 7 µs"]],"o":{"p":{"hl":{"1":"lime","2":"lime","3":"lime"}},"k":{"nm":"measured","t":"lime","rows":["profile     2 µs","3 newest    7 µs"],"hl":{"1":"lime"}},"m":{"p":"=1 jump, read on","pt":"teal"}},"f":[{"p":["a","p"],"t":"ink","r":2}],"what":"All rows with the same <b>partition key<\/b> lie on one node, sorted by the <b>sort key<\/b>. “The 3 newest orders” means: jump there, read three rows. 7 µs, no matter how many users there are.","say":"The partition key picks the node; the sort key gives an ordered range within it.","ask":["What’s it called in Cassandra?","PRIMARY KEY ((user_id), order_date, order_id): partition key in the inner brackets, then the clustering columns."]},{"title":"Different things in one table","m":[["ORDER#4711-3","header and items"],["1 read","instead of a join"],["Second view","OPEN#date"],["Name","single-table design"]],"o":{"p":{"hl":{"1":null,"2":null,"3":null}},"q":{"hl":{"0":"lime","1":"lime","2":"lime"}},"k":{"rows":["order+items 8 µs","open/day    5 µs"],"hl":{"0":"lime","1":"amber"}},"m":{"p":"=pre-joined","pt":"gray"}},"f":[{"p":["a","q"],"t":"ink","r":2}],"what":"Header and items have the same partition key, so they’re already <b>joined<\/b>. For “all open orders of a day” there’s a second view with a different key (global secondary index), which the database updates afterwards.","say":"Items that are read together share a partition key: the join is precomputed.","ask":["Is the second view current at once?","No, some ms later (eventually consistent). And every write costs double."]},{"title":"Limits of a partition","m":[["Too large","!> 100 MB"],["Too hot","!> 1,000 writes/s"],["Endless chat","!never in one"],["Cure","key + month"]],"o":{"p":{"t":"red","nm":"CHAT#1","rows":["MSG#…  10 million","rows in one","partition",""],"hl":{"0":"red"}},"q":{"t":"lime","nm":"CHAT#1#2026-12","rows":["MSG#…","only this month",""],"hl":{"0":null,"1":null,"2":null}},"k":{"t":"gray","nm":"limits","rows":["100 MB (Cass.)","3,000 reads/s","1,000 writes/s"],"hl":{"0":null,"1":null}},"m":{"p":"=bucketing"}},"f":[],"what":"One partition lies on <b>one<\/b> node. If it grows for ever (a chat, a sensor) or everyone wants the same one, the scaling is over. So put the time into the key: <code>CHAT#1#2026-12<\/code>. That’s called bucketing.","say":"Bound partitions by adding a time bucket to the key.","ask":["How do you read across two months?","Newest month first, and if that’s not enough, the previous one: usually one query, rarely two."]}]},"doc":{"vb":[420,148],"label":"Embedded versus referenced documents","mean":{"lime":"Embedded: read together","amber":"Reference: own document","red":"Grows without limit","gray":"Index"},"objects":[{"id":"d","type":"card","x":14,"y":11,"w":200,"name":"order (1 document)","rows":["_id: 4711","customer: {name, city}","items: [ {…}, {…} ]","status: \"paid\""],"t":"gray"},{"id":"r","type":"card","x":230,"y":11,"w":176,"name":"products","rows":["_id: 813","name, price","stock"],"t":"gray"},{"id":"m","type":"tag","x":110,"y":127,"name":""},{"id":"n","type":"tag","x":318,"y":127,"name":""}],"steps":[{"title":"Embed: read as a whole","m":[["Order + items","1 document"],["Read","1 access"],["Change","atomic"],["Fits if","few, belongs to it"]],"o":{"d":{"t":"lime","hl":{"2":"lime"}},"m":{"p":"=embedded","pt":"teal"}},"f":[],"what":"The items belong to the order, are read with it, and there are few of them. So into the <b>same document<\/b>. One read, one write, and changes to a document are always atomic, even without a transaction.","say":"Embed data that’s read together, bounded in size, and owned by the parent.","ask":["That’s like single-table design, isn’t it?","The same idea: join in advance. Just as a tree instead of as sorted rows."]},{"title":"Refer: shared or growing","m":[["Product","used in 1,000 orders"],["Price changes","1 place"],["Copied on purpose","price at purchase"],["Reading","2nd query or $lookup"]],"o":{"d":{"hl":{"1":"amber","2":null}},"r":{"t":"amber"},"n":{"p":"=own document"}},"f":[{"p":["d","r"],"t":"ink","r":1}],"what":"A product appears in thousands of orders and has a life of its own: its own document, and only the <code>_id<\/code> in the order. But the <b>price at the time of purchase<\/b> is copied, since it mustn’t change afterwards.","say":"Reference shared entities; copy values that must be frozen, like the price paid.","ask":["When do you copy name and city of the customer?","If the order has to show what it was then: yes. If always the current name should appear: reference."]},{"title":"The growing list","m":[["comments: [ … ]","!100,000 entries"],["Limit","!16 MB per document"],["Each change","!rewrites it all"],["Better","own collection"]],"o":{"d":{"t":"red","nm":"post","rows":["_id: 1","title, text","comments: [ 100,000 ]","→ 16 MB limit"],"hl":{"1":null,"2":"red","3":"red"}},"r":{"t":"lime","nm":"comments","rows":["post_id: 1  (index)","text, date","the last 3 copied"],"hl":{"0":"lime"}},"m":{"p":"=unbounded array","pt":"red"},"n":{"p":"=own collection","pt":"teal"}},"f":[],"what":"The classic mistake: a list without an upper limit. The document gets larger and larger, and each change reads and writes all of it. So a collection of its own with an index, and copy at most the <b>last three<\/b> for the preview.","say":"Never embed unbounded arrays: use a child collection, embed only a small subset.","ask":["What’s this pattern called?","Subset pattern. Related: bucket pattern (100 measurements per document) and outlier pattern (celebrities separately)."]},{"title":"What MongoDB brings along","m":[["Schema","optional"],["Transactions","possible"],["Sharding","built in"],["Or","JSONB in Postgres"]],"o":{"d":{"t":"gray","nm":"schema","rows":["still exists!","only: in the code","→ version field","→ validator"],"hl":{"2":null,"3":null}},"r":{"t":"gray","nm":"Postgres JSONB","rows":["GIN index","+ joins","+ SQL"],"hl":{"0":null}},"m":{"p":"=schema in the code","pt":"gray"},"n":{"p":"=often enough","pt":"gray"}},"f":[],"what":"“Schemaless” means: the schema is in the <b>code<\/b>, in all versions you’ve ever had. So write a version number into the document and use a validator. And check whether JSONB in Postgres is enough.","say":"Schema-on-read moves the schema into the code; version your documents.","ask":["When MongoDB rather than Postgres?","If documents are truly nested and different, sharding is foreseeable, and the team wants to develop close to the object. For reports and many relations, Postgres."]}]},"graph":{"vb":[420,177],"label":"Traversing friends of friends in a graph","mean":{"blue":"Start","lime":"1 hop","amber":"2 hops","gray":"Further away","ink":"Knows","purple":"Shortest path"},"objects":[{"id":"a","type":"box","x":60,"y":97,"w":1,"d":1,"h":0.6,"t":"blue","name":"Asha"},{"id":"b1","type":"box","x":130,"y":51,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":""},{"id":"b2","type":"box","x":130,"y":141,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":""},{"id":"c1","type":"box","x":200,"y":31,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c2","type":"box","x":200,"y":91,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c3","type":"box","x":200,"y":157,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"z","type":"box","x":256,"y":101,"w":1,"d":1,"h":0.6,"t":"gray","name":"Zoya"},{"id":"k","type":"card","x":290,"y":11,"w":122,"name":"4 hops","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":345,"y":141,"name":""}],"steps":[{"title":"Hop by hop","m":[["1 hop","22 people"],["2","411"],["3","7,670"],["4","78,113 of 100,000"]],"o":{"k":{"nm":"people reached","rows":["1 hop       22","2 hops     411","3 hops   7,670","4 hops  78,113"],"hl":{"3":"amber"}},"m":{"p":"=grows × 20"}},"f":[{"p":["a","b1","c1"],"t":"ink","r":1},{"p":["a","b2","c3"],"t":"ink","r":1},{"p":["b1","c2","z"],"t":"ink","r":1}],"what":"Each hop multiplies by the number of friends. After 4 hops you’ve reached 78% of everybody. So the amount of data grows explosively, <b>whatever<\/b> the database.","say":"Fan-out multiplies per hop; after 3 to 4 hops you touch most of the graph.","ask":["What does this mean for a product?","Limit to 2–3 hops, precompute suggestions, and treat celebrities separately."]},{"title":"The surprise: SQL wins","m":[["2 hops","0.5 vs 9.5 ms"],["3 hops","2.7 vs 22.3 ms"],["4 hops","37.7 vs 57.2 ms"],["SQL","3 joins + 1 index"]],"o":{"k":{"nm":"SQL / graph, ms","t":"gray","rows":["2:  0.5 /  9.5","3:  2.7 / 22.3","4: 37.7 / 57.2"],"hl":{"0":"lime","1":"lime","2":"lime","3":null}},"m":{"p":"=SQL is faster"}},"f":[{"p":["a","b1","c2","z"],"t":"ink","r":2}],"what":"Often read: “graph databases are 1,000 times faster”. In this test, 2 million relations in memory, Postgres with an index on <code>(a, b)<\/code> was even <b>faster<\/b>. For a fixed number of hops you don’t need a graph database.","say":"With an index and data in memory, fixed-depth traversals in SQL are competitive.","ask":["Is that a fair comparison?","For this one: another graph database, more data than memory, or branching patterns may look different. That’s why you measure your own query."]},{"title":"Where the graph wins: patterns","m":[["Shortest path","1 line"],["Variable length","-[:KNOWS*1..6]->"],["Fraud","circle A → B → C → A"],["In SQL","!recursive, long"]],"o":{"b1":{"t":"purple"},"c2":{"t":"purple"},"z":{"t":"purple"},"k":{"nm":"Cypher","t":"lime","rows":["shortestPath(","(a)-[:K*..6]","-(z))"],"hl":{"0":null,"1":null,"2":null}},"m":{"p":"=the language","pt":"teal"}},"f":[{"p":["a","b1","c2","z"],"t":"teal","r":2}],"what":"The strength lies in the <b>language<\/b>: paths of unknown length, shortest path, circles in payments, “similar like X”. In Cypher one line, in SQL a recursive query that nobody wants to maintain.","say":"Graph databases shine at variable-length paths and pattern matching, mostly through the query language.","ask":["Typical uses?","Detecting fraud, recommendations, access rights with nested groups, knowledge graphs (GraphRAG), networks and supply chains."]},{"title":"The price","m":[["Distributing","!hard"],["Main system?","!rarely"],["Usual","copy via CDC"],["Alternative","precompute"]],"o":{"b1":{"t":"lime"},"c2":{"t":"amber"},"z":{"t":"gray"},"k":{"nm":"before you do","t":"gray","rows":["≤ 3 hops? SQL","paths? graph","huge? precompute"],"hl":{}},"m":{"p":"=as an addition","pt":"gray"}},"f":[],"what":"Graphs can hardly be <b>divided<\/b>: wherever you cut, edges cross the border. So usually as an additional system next to the main database. LinkedIn and Facebook (TAO) built their own, with an in-memory graph on many servers.","say":"Graphs are hard to shard; use them as a secondary store fed by CDC.","ask":["What does Facebook’s TAO do?","A cache with objects and associations in front of MySQL. Only 1-hop queries, but billions a second."]}]},"time":{"vb":[420,186],"label":"Row storage compared with compressed columns","mean":{"red":"Row store","lime":"Column store","gray":"Block of one time range","ink":"Reads"},"objects":[{"id":"a","type":"box","x":60,"y":137,"w":1.5,"d":1.5,"h":3.2,"t":"red","name":"rows","pb":1},{"id":"b","type":"box","x":150,"y":137,"w":1.5,"d":1.5,"h":0.1,"t":"lime","name":"columns","pb":1},{"id":"k","type":"card","x":206,"y":11,"w":204,"name":"10 million values","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":137,"name":""}],"steps":[{"title":"Why so small?","m":[["Rows + index","838 MB"],["Columns","19 MB"],["Factor","44"],["Because","similar neighbours"]],"o":{"k":{"rows":["rows:     838 MB  84 B","columns:   19 MB 1.9 B"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=44 × smaller","pt":"teal"}},"f":[],"what":"In a column store all temperatures lie together, then all times. Neighbouring values are <b>similar<\/b>, so they compress extremely well. A row in Postgres needs 24 bytes just for its header.","say":"Columnar layout puts similar values together, which compresses superbly.","ask":["How does Gorilla work?","Time: if the distance is the same as before, 1 bit is enough. Value: XOR with the previous one, only store the differing bits. In the test 1.0 bit for the time and 35.4 for the value instead of 64 each."]},{"title":"Evaluations","m":[["Average per hour","95, not 1,252 ms"],["Maximum","0.5, not 383 ms"],["Reads","needed columns only"],["Skips","blocks by min/max"]],"o":{"k":{"t":"lime","rows":["avg/hour  1,252 →  95 ms","max         383 → 0.5 ms"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=13 to 760 × faster","pt":"teal"}},"f":[],"what":"Only the columns needed are read, in blocks and with SIMD. And for each block min and max are stored: for <code>max(value)<\/code> looking at those is enough: 0.5 ms.","say":"Column stores read only needed columns, vectorized, and skip blocks via min/max.","ask":["What does that mean for dashboards?","Billions of rows in a second instead of a night. ClickHouse, BigQuery, Snowflake, Druid are built like this."]},{"title":"Single rows: the other way round","m":[["Last 100 of one","0.1 vs 1.6 ms"],["Changing 1 value","!whole block"],["Insert singly","!slow, so in batches"],["So","not for orders"]],"o":{"k":{"t":"red","rows":["1 sensor    0.1 / 1.6 ms","UPDATE 1 row: rewrite","insert: in batches"],"hl":{"0":null,"1":"red"}},"m":{"p":"=not for orders","pt":"red"}},"f":[],"what":"For <b>single<\/b> rows the row store is better: everything of a row is in one place. A column store has to look in each column, and an UPDATE rewrites a whole block.","say":"Row stores win for point reads and updates; columns win for scans.","ask":["So two systems?","Typical: Postgres for operation (OLTP), CDC into the column store for evaluations (OLAP)."]},{"title":"What time-series databases add","m":[["Chunks","a table per day"],["Delete old","DROP: ms"],["Downsampling","1 min → 1 h → 1 day"],["Cardinality","!the enemy"]],"o":{"k":{"t":"gray","nm":"time series","rows":["chunks per day","7 d raw, 1 y per hour","labels × labels = !!"],"hl":{"0":null,"1":null,"2":"red"}},"m":{"p":"=time as first-class","pt":"gray"}},"f":[],"what":"Division by time, deleting whole days, <b>downsampling<\/b> (exact for 7 days, then hourly averages). Their enemy is <b>cardinality<\/b>: each combination of labels is a series of its own. A user ID as a label in Prometheus creates millions.","say":"Time-series DBs add time chunks, retention and rollups; high label cardinality kills them.","ask":["TimescaleDB or InfluxDB?","TimescaleDB is an extension of Postgres: SQL, joins and transactions remain. Prometheus for metrics of your systems. Separate products only from a very large volume."]}]}};
+const QA=[{"g":"Wide-column","q":"How do you design tables in DynamoDB or Cassandra?","a":"From the queries: list them, find a partition key and a sort key for each, so that each screen needs one read. Data may be stored several times."},{"g":"Wide-column","q":"What do partition key and sort key do?","a":"Partition key: decides the node, all rows with it are together. Sort key: their order, allows ranges and “the newest”."},{"g":"Wide-column","q":"What is bucketing?","a":"Adding a time or number to the partition key, so that a partition doesn’t grow without limit: chat + month."},{"g":"Wide-column","q":"What is a global secondary index?","a":"A second view of the table with a different key. Updated asynchronously, costs additional writes and storage."},{"g":"Wide-column","q":"What happens with a question you didn’t plan?","a":"A scan over everything, or a new view and backfilling. In the test 0.6 s for 2.1 million rows instead of 7 µs."},{"g":"Document","q":"When do you embed?","a":"If the data are read together, are limited in number and belong to one parent."},{"g":"Document","q":"When do you refer?","a":"If they’re shared, change on their own, or grow without limit."},{"g":"Document","q":"What’s the most common mistake in MongoDB?","a":"Lists without a limit in a document. It gets slower and slower and ends at 16 MB."},{"g":"Document","q":"Does “schemaless” mean there’s no schema?","a":"It’s in the code, for all versions of the data at the same time. So version field and validation."},{"g":"Graph","q":"When is a graph database worthwhile?","a":"For patterns, paths of variable length, shortest path: fraud, permissions, recommendations. For fixed 1–3 hops SQL is enough."},{"g":"Graph","q":"Why are graphs hard to distribute?","a":"Edges cross any border, so traversing jumps from server to server over the network."},{"g":"Time series","q":"Why do time series compress so well?","a":"Even distances and similar neighbouring values. Delta-of-delta for the time (1 bit), XOR for the values. 1.9 instead of 84 bytes in the test."},{"g":"Time series","q":"What is downsampling?","a":"Storing older data more coarsely: exact for 7 days, hourly averages for a year. Saves storage and speeds up long time ranges."},{"g":"Time series","q":"What is high cardinality?","a":"Too many different label combinations. Each one is a series with its own memory requirement. User IDs as labels can bring down Prometheus."},{"g":"Column","q":"When do you take a column store?","a":"For sums and filters over very many rows: reports, dashboards. Not for single rows with transactions."},{"g":"Column","q":"OLTP and OLAP?","a":"OLTP: many small transactions, rows. OLAP: few large evaluations, columns. Usually two systems connected by CDC."},{"g":"Leading","q":"A team wants MongoDB, Neo4j, InfluxDB and Elasticsearch in the new product. How do you react?","a":"For each one ask: which query, how much load, what’s the number at which Postgres fails? Suggest starting with Postgres (JSONB, recursive queries, partitions, full text), with clean interfaces and a written limit for each area. Probably one separate one remains, often search. Name the costs: 4 × operation, backup, on-call, consistency between them. A proof of concept with real data settles arguments faster than opinions."},{"g":"Leading","q":"You’ve inherited a DynamoDB design where every report needs a full scan. What now?","a":"Don’t rebuild the operational design, it may be good for its queries. Send the changes with DynamoDB Streams into S3/Iceberg or a warehouse, and let reports run there. For a few frequent online questions a GSI with a planned key. Export old data once (point-in-time export, no load on the table). Then a rule: no scan in production code, checked in review and visible in the cost report."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+}
+</script>
+</body>
+</html>
