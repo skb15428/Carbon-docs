@@ -998,6 +998,7 @@
   "22": "pages/22-caching-basics.html",
   "23": "pages/23-cdns.html",
   "24": "pages/24-rate-limiting.html",
-  "25": "pages/25-databases-101.html"
+  "25": "pages/25-databases-101.html",
+  "26": "pages/26-normalization-and-denormalization.html"
  }
 };

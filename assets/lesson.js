@@ -65,7 +65,7 @@ function gridSVG(id,W,H){
  for(let c=0;c<=Math.ceil((H+W*t)/g)+1;c++){const y0=c*g,a=Math.max(0,(y0-H)/t),b=Math.min(W,y0/t);if(b-a>.5)d+='M'+r1(a)+','+r1(y0-a*t)+'L'+r1(b)+','+r1(y0-b*t)}
  return '<defs><radialGradient id="gf-'+id+'" cx="50%" cy="50%" r="70%"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient><mask id="gm-'+id+'" maskUnits="userSpaceOnUse" x="0" y="0" width="'+W+'" height="'+H+'"><rect width="'+W+'" height="'+H+'" fill="url(#gf-'+id+')"/></mask></defs><path d="'+d+'" stroke="#ffffff" stroke-opacity=".11" stroke-width=".8" fill="none" mask="url(#gm-'+id+')"/>'}
 function frameSVG(o){return '<rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+o.h+'" rx="12" fill="#ffffff" fill-opacity=".025" stroke="#ffffff" stroke-opacity=".24" stroke-width="1"/>'+(o.name?'<text x="'+(o.x+10)+'" y="'+(o.y+o.h-9)+'" font-size="11.5" font-weight="700" fill="#a7a196" font-family="'+MONO+'">'+esc(o.name)+'</text>':'')}
-function cardSVG(o,st){
+function cardSVG(o,st){if(st.w)o=Object.assign({},o,{w:st.w});
  const rows=st.rows||o.rows||[],h=cardH(o,st),tn=toneOf(o,st),c=PAL[tn],gh=st.g&&!st.dead,hl=st.hl||{},T='font-family="'+MONO+'" xml:space="preserve" style="white-space:pre"';
  let s='<g opacity="'+(gh?.45:1)+'"><rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+h+'" rx="7" fill="#1d1c1a" stroke="'+c[3]+'" stroke-width="1.1"'+(gh?' stroke-dasharray="3 3"':'')+'/><path d="M'+o.x+','+(o.y+19)+' V'+(o.y+7)+' a7,7 0 0 1 7,-7 H'+(o.x+o.w-7)+' a7,7 0 0 1 7,7 V'+(o.y+19)+' Z" fill="'+c[1]+'"/><text x="'+(o.x+8)+'" y="'+(o.y+13.5)+'" font-size="11" font-weight="700" fill="#f1ede6" '+T+'>'+esc(st.nm??o.name??'')+'</text>';
  rows.forEach((r,i)=>{const y=o.y+24+i*15,k=hl[i];if(k)s+='<rect x="'+(o.x+3)+'" y="'+(y-1)+'" width="'+(o.w-6)+'" height="15" rx="3" fill="'+PAL[k][1]+'" stroke="'+PAL[k][3]+'" stroke-width=".8"/>';s+='<text x="'+(o.x+8)+'" y="'+(y+10.5)+'" font-size="10.5" fill="'+(k?'#ffffff':'#d6d0c5')+'" '+T+'>'+esc(r)+'</text>'});
@@ -103,7 +103,7 @@ function resolve(sc,fl,k){
    if(!ok.length)return null;
    const rr=sc.rr[k];rr[j]=((rr[j]??-1)+1)%ok.length;id=ok[rr[j]]}
   const b=sc.byId[id],st=o[id];if(!b||!st||!st.on)return null;
-  pts.push(anchor(b,st));if(b.type==='card')cards.push([pts.length-1,b,cardH(b,st)]);if(st.dead){dead=true;break}}
+  pts.push(anchor(b,st));if(b.type==='card')cards.push([pts.length-1,st.w?Object.assign({},b,{w:st.w}):b,cardH(b,st)]);if(st.dead){dead=true;break}}
  const raw=pts.slice();for(const [k,b,h] of cards){const n=raw[k-1]||raw[k+1];if(n&&cards.some(c=>c[0]===(raw[k-1]?k-1:k+1))&&(n[0]<b.x||n[0]>b.x+b.w)&&(n[1]<b.y||n[1]>b.y+h))pts[k]=[b.x+b.w/2,n[1]<b.y?b.y:b.y+h];else if(n)pts[k]=[Math.max(b.x,Math.min(b.x+b.w,n[0])),Math.max(b.y+10,Math.min(b.y+h-8,n[1]))]}
  return {pts,dead}}
 function staticFlows(sc){
