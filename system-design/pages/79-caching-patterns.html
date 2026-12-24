@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caching patterns</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-79">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.3 Caching in depth / Topic 79</p>
+  <h1>Caching patterns</h1>
+  <p class="sub">Who fills the cache, and who writes to the database? Five patterns answer that differently. We ran the same 20,000 requests through each one on real Redis and Postgres: one saves the database almost all writes and loses 448 values when the cache dies, another shows old values 8,877 times.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Reading: who loads?</h3><p>Your program (cache-aside) or the cache itself (read-through).</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Writing: when does the database know?</h3><p>Before the answer, or later in one big batch.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topic 22 explains what a cache is and shows cache-aside. Here you see all patterns side by side, each with its price. How to keep cache and database consistent is topic 80, what happens in a rush is topic 81.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#read">1 Read patterns</a><a href="#write">2 Write patterns</a><a href="#back">3 Write-back</a><a href="#two">4 Two levels</a><a href="#pick">5 Choosing</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Pattern</th><th>Read</th><th>Write</th><th>Hit rate</th><th>Old values read</th><th>Lost when the cache dies</th></tr></thead><tbody><tr><th>Cache-aside (delete)</th><td>0.12 ms</td><td>0.29 ms</td><td>65.9%</td><td>0</td><td>0</td></tr><tr><th>Write-through</th><td>0.10 ms</td><td>0.34 ms</td><td>81.6%</td><td>0</td><td>0</td></tr><tr><th>Write-around (TTL only)</th><td>0.11 ms</td><td>0.19 ms</td><td>79.2%</td><td><b>8,877</b></td><td>0</td></tr><tr><th>Write-back</th><td>0.09 ms</td><td><b>0.09 ms</b></td><td>81.6%</td><td>0</td><td><b>448 of 1,520 keys</b></td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Cache-aside is the standard: read, load on a miss, delete after writing.</li><li>Read-through: the same, but the cache loads itself. One place for the code, one load for many who wait.</li><li>Write-through: both before the answer. More hits, slower writes.</li><li>Write-back: fast and gentle on the database, but what isn’t flushed yet can be lost.</li><li>A second cache in the process is 2,000 times faster than Redis, but every server then has its own copy.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Choosing in four questions</h3>
+  <div class="frame"><div><b>1. 1. Read how often?</b><span>without many reads, no cache</span></div><div><b>2. 2. How old may it be?</b><span>that decides TTL and deletion</span></div><div><b>3. 3. May it be lost?</b><span>if not: database first</span></div><div><b>4. 4. Read after writing?</b><span>then write-through</span></div></div>
+  <p class="trap"><b>Common trap:</b> proposing <b>write-back</b> because it’s fastest, without saying what happens if the cache dies. In our test 448 of 1,520 changed values were gone, although users had already seen “saved”. For orders and payments that’s out of the question, for view counters it’s perfect.</p>
+ </div>
+</section>
+
+<section class="band topic" id="read">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Cache-aside, read-through, refresh ahead: who goes to fetch it?</h2>
+  <p class="lede">The fridge is empty. Cache-aside: you go to the shop yourself. Read-through: a housekeeper does it. Refresh ahead: she goes before the milk runs out.</p>
+  <div class="scene" data-scene="read"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Cache-aside: the app loads. Robust, the standard.</li><li>Read-through: the cache loads. One place, one load.</li><li><b>Single flight</b>: 9 loads instead of 180.</li><li><b>Refresh ahead</b>: hot keys never expire for the user.</li><li>Cache down: does the way to the database remain?</li></ul></div>
+  <details class="code"><summary>Python: read-through, refresh ahead, and a second cache in the process</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: (1) refresh ahead of time: nobody waits for the expired key. (2) A second cache in the process: how much faster, and how it hears about changes.</span>
+import random, statistics as st, threading, time, redis
+from concurrent.futures import ThreadPoolExecutor
+r = redis.Redis(port=6399, decode_responses=True); r.flushall(); TTL, LOAD = .5, .06          <span class="c"># half a second valid, the database needs 60 ms</span>
+loads = [0]
+def database(k): loads[0] += 1; time.sleep(LOAD); return f"value of {k}"
+class ReadThrough:                                                <span class="c"># the program only calls get(); the cache itself knows how to load</span>
+    def __init__(s, load, ahead=0): s.load, s.ahead, s.data, s.busy, s.pool, s.lock = load, ahead, {}, {}, ThreadPoolExecutor(4), threading.Lock()
+    def fetch(s, k): v = s.load(k); s.data[k] = (v, time.time() + TTL); s.busy.pop(k, None); return v
+    def get(s, k):
+        v, until = s.data.get(k, (None, 0)); left = until - time.time()
+        if left &gt; s.ahead: return v
+        with s.lock: f = s.busy.get(k) or s.busy.setdefault(k, s.pool.submit(s.fetch, k))       <span class="c"># only one loads, the others share its result</span>
+        return v if left &gt; 0 else f.result()                      <span class="c"># still valid: deliver the old one, load in the background</span>
+def drive(c):
+    loads[0], waits = 0, []; end = time.time() + 5
+    def reader():
+        while time.time() &lt; end: t = time.perf_counter(); c.get("price:42"); waits.append(time.perf_counter() - t); time.sleep(.005)
+    ts = [threading.Thread(target=reader) for _ in range(20)]; [t.start() for t in ts]; [t.join() for t in ts]
+    w = sorted(waits); return f"{len(w):,} reads, {loads[0]:3} loads, {sum(x &gt; .02 for x in w):4} reads waited, slowest {w[-1] * 1e3:5.1f} ms"
+print("read-through:        ", drive(ReadThrough(database))); print("+ refresh ahead:     ", drive(ReadThrough(database, ahead=.2)))
+
+local, stats = {}, {"local": 0, "redis": 0}; [r.set(f"p:{i}", f"product {i}") for i in range(2_000)]
+def two_level(k):
+    v = local.get(k)
+    if v is not None: stats["local"] += 1; return v
+    stats["redis"] += 1; v = r.get(k); local[k] = v
+    if len(local) &gt; 200: local.pop(next(iter(local)))             <span class="c"># only the 200 newest fit here</span>
+    return v
+sub = r.pubsub(ignore_subscribe_messages=True); sub.subscribe("changed"); heard = []
+threading.Thread(target=lambda: [(local.pop(m["data"], None), heard.append(time.perf_counter())) for m in sub.listen()], daemon=True).start(); time.sleep(.2)
+random.seed(1); ks = [f"p:{k}" for k in random.choices(range(2_000), [1 / (i + 1) for i in range(2_000)], k=20_000)]
+t = time.perf_counter(); [r.get(k) for k in ks]; a = time.perf_counter() - t; t = time.perf_counter(); [two_level(k) for k in ks]; b = time.perf_counter() - t
+t = time.perf_counter(); [local.get("p:0") for _ in range(200_000)]; c = (time.perf_counter() - t) / 200_000
+print(f"\n20,000 reads, only Redis: {a / 20_000 * 1e6:5.0f} µs each; with a local cache of 200 entries: {b / 20_000 * 1e6:4.0f} µs ({100 * stats['local'] / 20_000:.0f}% local); a local hit itself: {c * 1e6:.2f} µs")
+gaps = []
+for i in range(200): local["p:7"] = "old"; t = time.perf_counter(); r.set("p:7", f"new {i}"); r.publish("changed", "p:7"); time.sleep(.005); gaps.append((heard[-1] - t) * 1e3)
+print(f"change -&gt; removed from the local cache of the other server: {st.median(gaps):.2f} ms (median), {max(gaps):.2f} ms at worst")
+
+<span class="c"># Output:</span>
+<span class="c"># read-through:         17,327 reads,   9 loads,  180 reads waited, slowest  61.1 ms</span>
+<span class="c"># + refresh ahead:      19,280 reads,  14 loads,   20 reads waited, slowest  60.8 ms</span>
+<span class="c"># </span>
+<span class="c"># 20,000 reads, only Redis:    65 µs each; with a local cache of 200 entries:   29 µs (56% local); a local hit itself: 0.03 µs</span>
+<span class="c"># change -&gt; removed from the local cache of the other server: 0.37 ms (median), 0.85 ms at worst</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="write">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Write-through, write-around, delete: three ways to handle a change</h2>
+  <p class="lede">The price tag changes. Write-through: change the till and the shelf at once. Delete: tear off the tag, the next one asks at the till. Write-around: change only the till, and hope nobody looks at the shelf.</p>
+  <div class="scene" data-scene="write"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Standard: database first, then <b>delete</b>.</li><li>Write-through: hit rate 65.9 → 81.6%, but swapped order possible.</li><li>Write-around: only if hardly anyone reads afterwards.</li><li>Database <b>before</b> cache, always.</li><li>TTL everywhere, as a safety net.</li></ul></div>
+  <details class="code"><summary>Python: four patterns, 20,000 requests, then the cache dies</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the same 20,000 requests (80% reads, 20% writes) with four caching patterns on real Redis and Postgres; then the cache is killed.</span>
+import random, subprocess, threading, time, psycopg, redis
+PORT, KEYS, N = 6398, 5_000, 20_000
+def start(): subprocess.Popen(["redis-server", "--port", str(PORT), "--save", "", "--appendonly", "no", "--daemonize", "yes"], stdout=subprocess.DEVNULL); time.sleep(.5)
+start(); r = redis.Redis(port=PORT, decode_responses=True); db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); lock = threading.Lock()
+n = {"read": 0, "write": 0, "rows": 0}
+def db_read(k): n["read"] += 1; return db.execute("SELECT v FROM item WHERE id = %s", (k,)).fetchone()[0]
+def db_write(k, v): n["write"] += 1; db.execute("UPDATE item SET v = %s WHERE id = %s", (v, k))
+
+def read(k):                                                     <span class="c"># reading is the same everywhere: cache, otherwise database and remember</span>
+    v = r.get(k)
+    if v is None: v = db_read(k); r.set(k, v, ex=300); return int(v), False
+    return int(v), True
+def aside(k, v): db_write(k, v); r.delete(k)                      <span class="c"># database first, then delete</span>
+def through(k, v): db_write(k, v); r.set(k, v, ex=300)            <span class="c"># database and cache, both before the answer</span>
+def around(k, v): db_write(k, v)                                  <span class="c"># only the database; the cache finds out when the TTL ends</span>
+def back(k, v): p = r.pipeline(); p.set(k, v); p.sadd("dirty", k); p.execute()   <span class="c"># only the cache; the database later</span>
+def flush():
+    ks = r.spop("dirty", 100_000)
+    if ks: vs = r.mget(ks); n["write"] += 1; n["rows"] += len(ks); db.cursor().execute("UPDATE item SET v = x.v FROM unnest(%s::int[], %s::int[]) AS x(id, v) WHERE item.id = x.id", ([int(k) for k in ks], [int(v) for v in vs]))
+
+random.seed(5); w = [1 / (i + 1) ** .9 for i in range(KEYS)]; keys = random.choices(range(KEYS), w, k=N); is_write = [random.random() &lt; .2 for _ in range(N)]
+print("pattern          read     write    hit rate  db reads  db writes  old values read  lost when the cache dies")
+for name, write in (("cache-aside", aside), ("write-through", through), ("write-around", around), ("write-back", back)):
+    db.execute("DROP TABLE IF EXISTS item"); db.execute("CREATE TABLE item (id int PRIMARY KEY, v int)"); db.execute("INSERT INTO item SELECT i, 0 FROM generate_series(0, %s) i", (KEYS,))
+    r.flushall(); n.update(read=0, write=0, rows=0); truth, tr, tw, hits, old, last = {}, [], [], 0, 0, time.time()
+    for i, (k, wr) in enumerate(zip(keys, is_write)):
+        t = time.perf_counter()
+        if wr: write(k, i); tw.append(time.perf_counter() - t); truth[k] = i
+        else: v, hit = read(k); tr.append(time.perf_counter() - t); hits += hit; old += v != truth.get(k, 0)
+        if write is back and time.time() - last &gt; .5: flush(); last = time.time()             <span class="c"># every half second</span>
+    counted = dict(n); subprocess.run(["redis-cli", "-p", str(PORT), "shutdown", "nosave"])          <span class="c"># the cache dies</span>
+    have = dict(db.execute("SELECT id, v FROM item").fetchall()); lost = sum(have[k] != v for k, v in truth.items()); start()
+    print(f"{name:14} {sum(tr) / len(tr) * 1e3:5.2f} ms  {sum(tw) / len(tw) * 1e3:5.2f} ms  {100 * hits / len(tr):6.1f}%  {counted['read']:8,}  {counted['write']:9,}  {old:15,}  {lost:6,} of {len(truth):,} keys" + (f"   ({counted['rows']:,} rows in {counted['write']} batches)" if write is back else ""))
+subprocess.run(["redis-cli", "-p", str(PORT), "shutdown", "nosave"])
+
+<span class="c"># Output:</span>
+<span class="c"># pattern          read     write    hit rate  db reads  db writes  old values read  lost when the cache dies</span>
+<span class="c"># cache-aside     0.12 ms   0.29 ms    65.9%     5,500      3,867                0       0 of 1,520 keys</span>
+<span class="c"># write-through   0.10 ms   0.34 ms    81.6%     2,975      3,867                0       0 of 1,520 keys</span>
+<span class="c"># write-around    0.11 ms   0.19 ms    79.2%     3,362      3,867            8,877       0 of 1,520 keys</span>
+<span class="c"># write-back      0.09 ms   0.09 ms    81.6%     2,975          3                0     448 of 1,520 keys   (1,738 rows in 3 batches)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="back">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Write-back: collect first, write later</h2>
+  <p class="lede">The waiter writes orders on his pad and takes them to the kitchen every few minutes. Quick for the guests. But if he loses the pad, the orders are gone.</p>
+  <div class="scene" data-scene="back"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Fast: the answer comes from the cache.</li><li>Gentle: 3,867 writes → 3 batches.</li><li>Price: what isn’t flushed is <b>lost</b> silently.</li><li>Only for data where a second may be missing.</li><li>Otherwise a durable log (Kafka) in between.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="two">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Two levels: a small cache in the process, a big one in Redis</h2>
+  <p class="lede">The salt is on the table, the store is in the cellar. Walking down for every pinch would be silly. But if somebody changes the salt in the cellar, the one on the table is still the old one.</p>
+  <div class="scene" data-scene="two"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Local: 0.03 µs, Redis: 65 µs, network more.</li><li>200 entries catch 56%.</li><li>A copy <b>per server</b>: values flip.</li><li>Message to all + short TTL.</li><li>First try MGET or a pipeline.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="pick">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Four kinds of data, four patterns</h2>
+  <p class="lede">Nobody has only one kind of shoe. For the rain, for sport, for the office: the question is always what you’re going to do in them.</p>
+  <div class="scene" data-scene="pick"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>80%: <b>cache-aside</b> with deletion.</li><li>Read immediately after writing: write-through.</li><li>Written a lot, hardly read: past the cache.</li><li>Counters: write-back.</li><li>A system usually has several patterns next to each other.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “which caching strategy would you use here?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. How is it used?</b><span>Read : write, read after write</span></div><div><b>2. How old may it be?</b><span>TTL, delete</span></div><div><b>3. What if it’s lost?</b><span>Decides about write-back</span></div><div><b>4. Say the price</b><span>Hit rate, load, risk</span></div></div>
+  <div class="say"><b>Say it in the interview</b>By default cache-aside: the app reads from the cache, loads from the database on a miss, and after a change it writes to the database first and then deletes the key. That’s simple, and if the cache is down, everything still works, only slower. I delete instead of overwriting, because with two simultaneous writers the cache could otherwise end up with the older value. If users read their own change immediately, such as a shopping basket, I’d take write-through; in a test with 20 percent writes that raised my hit rate from 66 to 82 percent. For counters like views I’d use write-back: count in Redis, and every second write a batch into the database. In the test 3,867 writes became three commands. But I’d say openly that everything since the last batch is lost if the cache dies, so never for orders or money. For a handful of very hot keys I’d add a small cache in the process, with a short TTL and a message when something changes. And every key gets a TTL, even if we delete it explicitly, as a safety net.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why delete and not update the cache?</li><li>What happens to each pattern when the cache is down?</li><li>When would you use write-back?</li><li>How do the local caches of 50 servers hear about a change?</li><li>What does refresh ahead bring?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Can you live without the cache?</th><td>Do the sum: 100,000 reads/s with a 95% hit rate means 5,000/s at the database. Without the cache 100,000/s. So for each cache decide: a nice extra (the database can take it) or load-bearing (then run it like a database: replicas, load test with a cold cache, load shedding).</td></tr><tr><th>One caching library</th><td>If 30 teams write cache-aside themselves, there are 30 variants of forgotten TTLs and stampedes. One shared component: key naming, TTL with randomness, single flight, metrics, a kill switch. That’s worth more than any pattern.</td></tr><tr><th>Version in the key</th><td><code>product:v7:42</code>. When the format changes, new servers read new keys and old ones old keys. Otherwise the rolling deployment crashes because old code reads new JSON, or the other way round. Rolling back works too.</td></tr><tr><th>Cache what costs something</th><td>First measure: which queries take most time × frequency (pg_stat_statements). Caching a query that takes 0.3 ms with a primary key only moves the work and adds a second truth.</td></tr><tr><th>Write-back needs an owner</th><td>Who watches the flusher? Alarm on the size of the dirty list and the age of the oldest entry. When switching off a server: flush first, then stop. And a test that kills the cache and counts the loss.</td></tr><tr><th>Negative answers too</th><td>“Doesn’t exist” should be cached as well, but briefly (30 s). And delete it when the object is created, otherwise a new user is told “not found” right after registration.</td></tr><tr><th>Per-user data</th><td>Hit rate low, memory high: 10 million users × 20 kB = 200 GB. Often a good index is cheaper. And if you do: the user ID must be in the key, or somebody sees somebody else’s data.</td></tr><tr><th>What does it bring?</th><td>For each cache: hit rate, latency saved, database load avoided, cost per month. A cache with a 40% hit rate and 2 ms saving is complexity without a benefit: switch it off.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does the cache take off your database?</h2>
+  <p class="lede">Requests, share of writes, hit rate → load for each pattern.</p>
+  <div class="calc">
+   <div>
+    <label for="pR">Requests per second<input id="pR" type="number" inputmode="decimal" min="1" step="any" value="20000"></label>
+    <label for="pW">Share of writes (%)<input id="pW" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="pH">Hit rate (%)<input id="pH" type="number" inputmode="decimal" min="0" step="any" value="90"></label>
+    <label for="pB">Write-back: seconds between batches<input id="pB" type="number" inputmode="decimal" min="0.1" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="20000,5,95,1">Shop</button><button class="chip" type="button" data-p="100000,80,99,1">Likes</button><button class="chip" type="button" data-p="5000,20,85,1">Profile</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Cache-aside</b><span>Standard: load, delete</span></div><div><b>Read-through</b><span>The cache loads itself</span></div><div><b>Refresh ahead</b><span>Reload before it expires</span></div><div><b>9 instead of 180</b><span>Loads with single flight</span></div><div><b>65.9 → 81.6%</b><span>Delete vs write-through</span></div><div><b>8,877 old</b><span>Write-around, only TTL</span></div><div><b>3,867 → 3</b><span>Write-back in batches</span></div><div><b>448 lost</b><span>Cache died before flushing</span></div><div><b>0.03 vs 65 µs</b><span>In the process vs Redis</span></div><div><b>56%</b><span>Caught by 200 local entries</span></div><div><b>Message + TTL</b><span>Keep local copies right</span></div><div><b>Database first</b><span>Always before the cache</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 79 in System Design, Volume 2. Next: topic 80, eviction and invalidation: who has to leave when it’s full, and how old values really disappear.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Read path: application, cache, database","objects":[{"id":"a","type":"server","x":46,"y":92.3,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"app"},{"id":"c","type":"server","x":150,"y":92.3,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"cache"},{"id":"d","type":"cyl","x":250,"y":96.3,"r":0.95,"h":1.2,"t":"teal","name":"database"}],"steps":[{"o":{},"f":[{"p":["a","c"],"t":"lime","r":7},{"p":["c","d"],"t":"ink","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Write-back with batches","objects":[{"id":"a","type":"server","x":46,"y":92.3,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"app"},{"id":"c","type":"server","x":150,"y":92.3,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"cache"},{"id":"d","type":"cyl","x":250,"y":96.3,"r":0.95,"h":1.2,"t":"teal","name":"database"}],"steps":[{"o":{},"f":[{"p":["a","c"],"t":"amber","r":8},{"p":["c","d"],"t":"amber","r":1}]}]},"read":{"vb":[420,179],"label":"Read patterns side by side","mean":{"blue":"App","lime":"Cache, hit","teal":"Database","ink":"Miss","amber":"In the background"},"objects":[{"id":"a","type":"server","x":46,"y":107.5,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"app"},{"id":"c","type":"server","x":122,"y":59.5,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"cache"},{"id":"d","type":"cyl","x":150,"y":145.5,"r":0.95,"h":1.2,"t":"teal","name":"database"},{"id":"k","type":"card","x":212,"y":19.5,"w":200,"name":"cache-aside","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":157.5,"name":""}],"steps":[{"title":"Cache-aside: the app does it all","m":[["1. Ask the cache","miss"],["2. Ask the database","the app does it"],["3. Put in the cache","the app does it"],["Cache down","app still works"]],"o":{"k":{"rows":["v = cache.get(k)","if v is None:","    v = db.read(k)","    cache.set(k, v, ttl)"],"hl":{}},"m":{"p":"=the app knows both"}},"f":[{"p":["a","c"],"t":"ink","r":2},{"p":["a","d"],"t":"ink","r":2},{"p":["d","a"],"t":"teal","r":2}],"what":"The app talks to cache <b>and<\/b> database. Simple, works with every cache, and if the cache is down, it still gets its data from the database, only slower. The price: this code is needed everywhere the data is read.","say":"Cache-aside: the application owns the miss path, so a cache outage is survivable.","ask":["And who deletes when something changes?","Also the app: write to the database, then delete the key (next subtopic)."]},{"title":"Read-through: the cache loads","m":[["App","only get(k)"],["Cache","knows load(k)"],["Code","in one place"],["Examples","Caffeine, DAX"]],"o":{"a":{},"k":{"t":"lime","nm":"read-through","rows":["v = cache.get(k)","","cache, once configured:","    load = db.read"],"hl":{"0":"lime"}},"m":{"p":"=the app knows one","pt":"teal"}},"f":[{"p":["a","c"],"t":"lime","r":4},{"p":["c","d"],"t":"ink","r":1},{"p":["d","c"],"t":"teal","r":1}],"what":"You tell the cache once <b>how<\/b> to load. After that the app only calls <code>get<\/code>. Typical as a library in the process (Caffeine in Java) or as a service in front of a database (DAX in front of DynamoDB).","say":"Read-through: the cache owns the loader; one miss path for all callers.","ask":["What’s the disadvantage?","If the cache is a service of its own and is down, the path to the data is cut off. And the cache has to know the data model."]},{"title":"Many miss, one loads","m":[["20 readers","same key"],["Loads","9 in 5 seconds"],["Waited","180 reads"],["Slowest","61 ms"]],"o":{"k":{"t":"amber","nm":"TTL 0.5 s, loading 60 ms","rows":["17,327 reads","9 loads, not 180","180 reads waited"],"hl":{"0":null,"1":"lime","2":"amber"}},"m":{"p":"=single flight","pt":"teal"}},"f":[{"p":["a","c"],"t":"ink","r":8},{"p":["c","d"],"t":"ink","r":1}],"what":"If the key expires, all 20 readers miss at the same time. The cache lets only <b>one<\/b> load, the others wait for its result: 9 loads instead of 180. But at each expiry 20 readers still wait 60 ms.","say":"Loading caches coalesce concurrent misses into one load (single flight).","ask":["Does that also work across many servers?","Not by itself: each server loads once. With 50 servers that’s 50 loads. A lock in Redis helps then (topic 81)."]},{"title":"Refresh ahead: nobody waits","m":[["At 60% of the TTL","load in background"],["Until then","deliver the old one"],["Waited","20 instead of 180"],["Loads","14 instead of 9"]],"o":{"k":{"t":"lime","nm":"+ refresh ahead","rows":["19,280 reads","14 loads","20 reads waited (start)"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=load before it expires","pt":"teal"}},"f":[{"p":["a","c"],"t":"lime","r":8},{"p":["c","d"],"t":"amber","r":1}],"what":"Shortly <b>before<\/b> the end the next reader triggers a reload in the background, and everyone gets the old value until then. Only the very first 20 waited. The price: a few more loads, and keys nobody wants any more shouldn’t be refreshed.","say":"Refresh-ahead reloads hot keys in the background, so nobody pays the miss.","ask":["Which keys does that suit?","Few, hot, expensive ones: home page, exchange rates, configuration. For millions of rarely read keys you’d load for nothing."]}]},"write":{"vb":[420,179],"label":"Write patterns side by side","mean":{"blue":"App","lime":"Cache correct","teal":"Database","red":"Old value","amber":"Write"},"objects":[{"id":"a","type":"server","x":46,"y":107.5,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"app"},{"id":"c","type":"server","x":122,"y":59.5,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"cache"},{"id":"d","type":"cyl","x":150,"y":145.5,"r":0.95,"h":1.2,"t":"teal","name":"database"},{"id":"k","type":"card","x":212,"y":19.5,"w":200,"name":"cache-aside","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":157.5,"name":""}],"steps":[{"title":"Delete: the next one loads","m":[["Write","0.29 ms"],["Hit rate","65.9%"],["Database reads","5,500"],["Old values","0"]],"o":{"c":{"t":"gray"},"k":{"rows":["db.write(k, v)","cache.delete(k)","→ next read: miss"],"hl":{"1":"amber"}},"m":{"p":"=first database, then delete"}},"f":[{"p":["a","d"],"t":"amber","r":2},{"p":["a","c"],"t":"amber","r":1}],"what":"Database first, then <b>delete<\/b> the key. The next reader loads the new value. Simple and safe, but every write produces a miss: with 20% writes the hit rate is only 65.9%.","say":"Write to the database, then invalidate; the next read repopulates.","ask":["Why delete and not overwrite?","Deleting is repeatable and can’t leave behind an old value from a slower writer. And you don’t calculate anything that perhaps nobody reads."]},{"title":"Write-through: both at once","m":[["Write","0.34 ms"],["Hit rate","81.6%"],["Database reads","2,975"],["Old values","0"]],"o":{"c":{"t":"lime"},"k":{"t":"lime","nm":"write-through","rows":["db.write(k, v)","cache.set(k, v)","→ next read: hit"],"hl":{"1":"lime"}},"m":{"p":"=read after write: warm","pt":"teal"}},"f":[{"p":["a","c"],"t":"amber","r":2},{"p":["c","d"],"t":"amber","r":2}],"what":"The new value goes into the database <b>and<\/b> into the cache before the user gets the answer. The next read is a hit: 46% fewer database reads than with deletion. In return the cache also fills up with things that nobody reads.","say":"Write-through keeps the cache warm: higher hit ratio, slower writes.","ask":["When is it worth it?","When something is read immediately after writing: profile, shopping basket, session. And with values that are expensive to compute."]},{"title":"Write-around: past the cache","m":[["Write","0.19 ms"],["Old values","!8,877 of 16,133"],["Good for","rarely read data"],["Examples","logs, imports"]],"o":{"c":{"t":"red"},"k":{"t":"red","nm":"write-around","rows":["db.write(k, v)","(cache: knows nothing)","→ old until the TTL ends"],"hl":{"1":"red"}},"m":{"p":"=8,877 old values","pt":"red"}},"f":[{"p":["a","d"],"t":"amber","r":3}],"what":"Only the database is written. If the key <b>is<\/b> in the cache, it stays old until the TTL ends: more than half of all reads were outdated. It only fits data that’s hardly ever read after writing, or where age doesn’t matter.","say":"Write-around avoids polluting the cache, but cached copies go stale.","ask":["Isn’t cache-aside write-around, too?","Almost: cache-aside also writes past the cache, but deletes the key afterwards. In an interview say which one you mean, because the terms are used differently."]},{"title":"The trap with write-through","m":[["Database","10, then 12"],["Cache","12, then 10"],["Result","!10 until TTL ends"],["Protection","version or delete"]],"o":{"c":{"t":"red"},"k":{"t":"red","nm":"two writers at once","rows":["A: db = 10","B: db = 12","B: cache = 12","A: cache = 10   ← late"],"hl":{"1":null,"3":"red"}},"m":{"p":"=order swapped","pt":"red"}},"f":[{"p":["a","c"],"t":"red","r":2},{"p":["a","d"],"t":"amber","r":2}],"what":"Two servers write the same key. In the database B comes last, in the cache A does, because its message was slow. Now the cache has the wrong value for a long time. That’s why most teams <b>delete<\/b>, or compare versions.","say":"Concurrent writers can update cache and DB in different orders; prefer delete or versioned sets.","ask":["How do you do a versioned set in Redis?","A small Lua script: only write if the new version is higher than the stored one. More on that in topics 80 and 82."]}]},"back":{"vb":[420,179],"label":"Write-back with batched flush","mean":{"blue":"App","amber":"Not yet in the database","teal":"Database","red":"Lost","lime":"Safe"},"objects":[{"id":"a","type":"server","x":46,"y":107.5,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"app"},{"id":"c","type":"server","x":122,"y":59.5,"w":1.2,"d":1.2,"h":0.9,"t":"amber","name":"cache"},{"id":"d","type":"cyl","x":150,"y":145.5,"r":0.95,"h":1.2,"t":"teal","name":"database"},{"id":"k","type":"card","x":212,"y":19.5,"w":200,"name":"write-back","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":157.5,"name":""}],"steps":[{"title":"Only the cache answers","m":[["Write","0.09 ms"],["Instead of","0.29 ms"],["Key goes on","the “dirty” list"],["Database","knows nothing yet"]],"o":{"k":{"t":"amber","rows":["cache.set(k, v)","dirty.add(k)","→ “saved” to the user"],"hl":{"1":"amber"}},"m":{"p":"=3 × faster","pt":"amber"}},"f":[{"p":["a","c"],"t":"amber","r":6}],"what":"The write ends as soon as the <b>cache<\/b> has it. The key is put on a list of changed keys. The user sees “saved”, although the database knows nothing about it yet.","say":"Write-back acknowledges from the cache and persists asynchronously.","ask":["Who else works like this?","Your operating system with files (page cache), every SSD with its buffer, and databases themselves: they change the page in memory and write it later. But they have a log (topic 65)."]},{"title":"Flush in batches","m":[["Writes","3,867"],["Rows written","1,738"],["Commands","3"],["Each key","only its last value"]],"o":{"k":{"t":"lime","nm":"every 0.5 s","rows":["3,867 writes","→ 1,738 rows","→ 3 batches"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=1,289 × fewer commands","pt":"teal"}},"f":[{"p":["a","c"],"t":"amber","r":6},{"p":["c","d"],"t":"lime","r":2}],"what":"Every half second all changed keys go to the database <b>in one command<\/b>. If a key was changed 50 times, only the last value is written. From 3,867 commands 3 are left, and that’s the real reason for write-back.","say":"Flushing coalesces repeated writes and batches them: huge write reduction.","ask":["What if flushing fails halfway?","Only take keys off the list once the database has confirmed. Writing the same final value twice does no harm."]},{"title":"The cache dies","m":[["Changed keys","1,520"],["Lost","!448"],["The user saw","“saved”"],["Window","time between flushes"]],"o":{"c":{"dead":1,"t":"red"},"k":{"t":"red","nm":"kill the cache","rows":["1,520 changed keys","  448 lost","(since the last flush)"],"hl":{"1":"red","2":null}},"m":{"p":"=acknowledged, but gone","pt":"red"}},"f":[{"p":["a","c"],"t":"red","r":4,"x":1}],"what":"We switched off Redis in the middle. Everything since the last flush was <b>gone<\/b>: 448 of 1,520 changed values. Nobody gets an error, the old value is simply back.","say":"Un-flushed writes die with the cache, and nobody sees an error.","ask":["Doesn’t a Redis replica help?","Partly. Replication is asynchronous, so the last milliseconds may be missing. With AOF and everysec you lose about 1 second, with always it gets slower (topic 82)."]},{"title":"Where it fits","m":[["Good","likes, views"],["Bad","!money, orders"],["Safer","a durable log"],["Always","name the loss"]],"o":{"c":{"dead":0,"t":"amber"},"k":{"t":"gray","nm":"may 1 second get lost?","rows":["view counter        yes","last read position  yes","payment             NO"],"hl":{"0":"lime","1":null,"2":"red"}},"m":{"p":"=ask the business","pt":"amber"}},"f":[{"p":["a","c"],"t":"amber","r":6},{"p":["c","d"],"t":"lime","r":2}],"what":"A counter that’s off by 20 likes for a moment: no problem. A missing payment: a disaster. If you need both, speed and safety, first write to a <b>log<\/b> such as Kafka, which keeps it safely, and process from there.","say":"Use it for loss-tolerant, write-heavy counters; use a durable log for the rest.","ask":["How do you count 1 million likes per second?","INCR in Redis, divided over several keys per post, and every second one UPDATE … + delta per post. The database sees 1 write per post and second."]}]},"two":{"vb":[420,188],"label":"Local cache in front of Redis","mean":{"blue":"App server","lime":"Local cache","coral":"Redis","purple":"Message","red":"Old value"},"objects":[{"id":"a1","type":"server","x":46,"y":62.9,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"server 1"},{"id":"a2","type":"server","x":46,"y":152.9,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"server 2"},{"id":"l1","type":"box","x":88,"y":72.9,"w":0.7,"d":0.7,"h":0.5,"t":"lime","name":""},{"id":"l2","type":"box","x":88,"y":162.9,"w":0.7,"d":0.7,"h":0.5,"t":"lime","name":""},{"id":"r","type":"server","x":164,"y":112.9,"w":1.3,"d":1.3,"h":1,"t":"coral","name":"Redis"},{"id":"k","type":"card","x":212,"y":14.9,"w":200,"name":"time per read","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":166.9,"name":""}],"steps":[{"title":"Redis is fast, memory faster","m":[["Redis","65 µs"],["In the process","0.03 µs"],["Difference","2,000 ×"],["Reason","no network"]],"o":{"l1":false,"l2":false,"k":{"rows":["Redis, same machine  65 µs","in the process     0.03 µs"],"hl":{"1":"lime"}},"m":{"p":"=no way through the network"}},"f":[{"p":["a1","r"],"t":"ink","r":4},{"p":["a2","r"],"t":"ink","r":4}],"what":"Even on the same machine a trip to Redis costs 65 microseconds, in a real network 200 to 500. A look into your own memory costs <b>0.03<\/b>. If a request reads 50 keys, you notice that.","say":"An in-process hit is nanoseconds; Redis is a network round trip.","ask":["What helps against many small Redis reads?","Fetch them together: MGET or a pipeline. Often that already saves 90% of the time, without a second cache."]},{"title":"Only the hottest in the process","m":[["Entries","200 of 2,000"],["Hits locally","56%"],["Average","29 instead of 65 µs"],["Redis","56% less load"]],"o":{"l1":{"t":"lime"},"l2":{"t":"lime"},"k":{"t":"lime","nm":"200 entries locally","rows":["local hit   56%","average     29 µs","Redis load  −56%"],"hl":{"0":"lime","1":null}},"m":{"p":"=L1 + L2","pt":"teal"}},"f":[{"p":["a1","r"],"t":"ink","r":2},{"p":["a2","r"],"t":"ink","r":2}],"what":"Even a small local cache of 200 entries catches 56% of the reads, because few keys are <b>very<\/b> popular. It also protects Redis from one hot key: each server asks for it only once.","say":"A tiny L1 absorbs hot keys and shields Redis from hot-key load.","ask":["How large should it be?","Small: some thousand entries or 50 MB with a fixed limit. In Java too large a cache makes the garbage collection longer, and every process has its own copy."]},{"title":"One server changes, the other?","m":[["Server 1","new value"],["Server 2","!still the old one"],["Same user","!sees both"],["Load balancer","decides by chance"]],"o":{"l2":{"t":"red"},"k":{"t":"red","nm":"price of product 7","rows":["Redis      new","server 1   new","server 2   OLD"],"hl":{"0":null,"2":"red"}},"m":{"p":"=as many truths as servers","pt":"red"}},"f":[{"p":["a1","r"],"t":"lime","r":3}],"what":"Now there’s a copy <b>per server<\/b>. Server 1 changes the price, server 2 doesn’t notice. A user who presses reload jumps back and forth between old and new.","say":"Local caches multiply copies: users see values flip between servers.","ask":["Is that always a problem?","No. For a feature list or a country list, 30 seconds of difference is unimportant. For permissions and prices it isn’t."]},{"title":"A message to everyone","m":[["Redis pub/sub","“changed p:7”"],["Arrives","0.37 ms later"],["At worst","0.85 ms"],["Message lost?","TTL of 30 s"]],"o":{"l1":{"t":"lime"},"l2":{"t":"lime"},"k":{"t":"purple","nm":"invalidation message","rows":["SET p:7 …; PUBLISH p:7","all servers: delete p:7","+ local TTL 5–30 s"],"hl":{"2":"lime"}},"m":{"p":"=message + short TTL","pt":"teal"}},"f":[{"p":["r","a1"],"t":"purple","r":3},{"p":["r","a2"],"t":"purple","r":3}],"what":"Whoever changes something sends a message, and all servers delete their local copy: here within 0.4 ms. But Redis pub/sub <b>loses<\/b> messages when a connection breaks. So additionally a short TTL, and after reconnecting empty everything.","say":"Broadcast invalidations, but keep a short L1 TTL because pub/sub can drop messages.","ask":["Isn’t there something ready-made?","Yes, Redis 6+ client-side caching: the server remembers who read which key and sends the invalidation itself (CLIENT TRACKING). Supported by several client libraries."]}]},"pick":{"vb":[420,179],"label":"Choosing a pattern by the data","mean":{"lime":"Cache","teal":"Database","amber":"Later","blue":"App"},"objects":[{"id":"a","type":"server","x":46,"y":107.5,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"app"},{"id":"c","type":"server","x":122,"y":59.5,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"cache"},{"id":"d","type":"cyl","x":150,"y":145.5,"r":0.95,"h":1.2,"t":"teal","name":"database"},{"id":"k","type":"card","x":212,"y":19.5,"w":200,"name":"product page","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":157.5,"name":""}],"steps":[{"title":"Product page: cache-aside","m":[["Read : write","10,000 : 1"],["May be old","a few minutes"],["Pattern","cache-aside, delete"],["TTL","10 min ± 10%"]],"o":{"k":{"rows":["read      10,000 ×","changed   1 ×","→ cache-aside + delete"],"hl":{"2":"lime"}},"m":{"p":"=the standard case","pt":"teal"}},"f":[{"p":["a","c"],"t":"lime","r":7},{"p":["a","d"],"t":"ink","r":1}],"what":"Read very often, changed rarely, a little age does no harm. <b>Cache-aside<\/b> with deletion after writing and a TTL with some randomness. 80% of all cases look like that.","say":"Read-heavy, rarely changed, staleness tolerable: cache-aside.","ask":["What do you put in the cache, rows or the finished page?","As finished as possible: the complete JSON saves queries and computing. But then it depends on several rows, and deletion becomes harder."]},{"title":"Session, basket: write-through","m":[["After every click","read again"],["Old values","noticed at once"],["Pattern","write-through"],["Source","database or Redis"]],"o":{"k":{"nm":"shopping basket","rows":["write, read at once","own change must show","→ write-through"],"hl":{"2":"lime"}},"m":{"p":"=read your own writes","pt":"gray"}},"f":[{"p":["a","c"],"t":"amber","r":3},{"p":["c","d"],"t":"amber","r":3},{"p":["c","a"],"t":"lime","r":3}],"what":"The user adds something and sees the basket immediately afterwards. A miss here would hit <b>each<\/b> click. So write into both. And with Redis as the only place (sessions) switch on persistence.","say":"Written then immediately read: write-through keeps it warm and correct.","ask":["Can Redis be the main database for the basket?","Yes, if a lost second is acceptable: AOF on, replicas, a TTL of 30 days. Many shops do that. Orders go into the database."]},{"title":"Logs and imports: write-around","m":[["Written","millions"],["Read","hardly ever"],["In the cache","wasted space"],["Pattern","write-around"]],"o":{"c":{"t":"gray"},"k":{"nm":"import of 5 million rows","rows":["written  5,000,000","read         ~100","→ past the cache"],"hl":{"2":"lime"}},"m":{"p":"=don’t fill it with rubbish"}},"f":[{"p":["a","d"],"t":"amber","r":8}],"what":"A nightly import with write-through would throw out everything popular from the cache, and in the morning everybody would miss. So write <b>past<\/b> the cache, and only delete the keys that are really in it.","say":"Bulk writes should bypass the cache so they don’t evict hot data.","ask":["What’s that effect called?","Cache pollution. Scans through whole tables do the same. Good eviction rules such as LFU or W-TinyLFU protect against it (topic 80)."]},{"title":"Counters: write-back","m":[["Likes","100,000 per second"],["Database","manages 5,000"],["A lost second","does no harm"],["Pattern","write-back"]],"o":{"c":{"t":"amber"},"k":{"t":"amber","nm":"likes","rows":["INCR likes:42","every second: 1 UPDATE","→ write-back"],"hl":{"2":"lime"}},"m":{"p":"=collect, then write","pt":"amber"}},"f":[{"p":["a","c"],"t":"amber","r":8},{"p":["c","d"],"t":"amber","r":1}],"what":"The database couldn’t manage that many writes, and they’d all want the same row (lock, topic 30). Redis counts in memory, and every second <b>one<\/b> total goes to the database.","say":"Hot counters: count in Redis, flush deltas to the database.","ask":["Set or add when flushing?","Add the delta: UPDATE … SET n = n + 312. And read and reset the counter in one step (GETDEL or GETSET), otherwise likes between the two steps get lost."]}]}};
+const QA=[{"g":"Reading","q":"How does cache-aside work?","a":"The app asks the cache. On a miss it reads the database and puts the result in the cache. After a change it deletes the key."},{"g":"Reading","q":"What’s the difference with read-through?","a":"The cache loads itself through a function that you gave it. The app only knows the cache."},{"g":"Reading","q":"What is refresh ahead?","a":"Hot keys are reloaded in the background shortly before they expire. Users get the old value until then and never wait."},{"g":"Reading","q":"What does single flight mean?","a":"If several ask for the same missing key at once, only one loads and all get its result."},{"g":"Writing","q":"What is write-through?","a":"Database and cache are updated before the user gets an answer. The cache stays warm, writing takes a little longer."},{"g":"Writing","q":"What is write-around?","a":"Only the database is written. Good for data that’s hardly read. Copies in the cache stay old until the TTL ends."},{"g":"Writing","q":"What is write-back (write-behind)?","a":"Only the cache is written and answers at once. The database gets the changes later in batches."},{"g":"Writing","q":"Why write to the database first and then delete from the cache?","a":"The other way round, a reader could load the old value from the database between the two steps and put it back in the cache."},{"g":"Writing","q":"Why delete instead of overwriting?","a":"Deletion is repeatable and can’t leave an older value behind if two writers overtake each other."},{"g":"Writing","q":"What do you lose with write-back?","a":"Everything since the last flush, if the cache dies. In the test 448 of 1,520 changed keys."},{"g":"Levels","q":"Why a second cache in the process?","a":"No network: 0.03 instead of 65 µs. And hot keys no longer burden Redis."},{"g":"Levels","q":"What’s the problem with it?","a":"Each server has its own copy. After a change they show different values until all are deleted."},{"g":"Levels","q":"How do you reduce that?","a":"Message to all servers when something changes, plus a short TTL in case a message gets lost."},{"g":"Choosing","q":"Which pattern for a view counter?","a":"Write-back: INCR in Redis, a total to the database every second."},{"g":"Choosing","q":"Which one for an import of millions of rows?","a":"Write-around, so that the popular keys aren’t pushed out. Delete keys that are in the cache."},{"g":"Choosing","q":"When don’t you need a cache?","a":"If the query is already fast, is hardly repeated, or must always be exactly right. First the index, then the cache."},{"g":"Leading","q":"A team wants to put Redis in front of every table “for performance”. What do you say?","a":"I ask for the numbers: which queries cost how much, what’s the P95, how often is the same thing read? Usually 3 queries make up 80% of the load, and one index solves two of them. For the rest: one cache with a clear owner, a TTL, metrics and an answer to “what happens if it’s down?”. Each additional cache is a second truth that has to be maintained. So the rule: a cache needs a reason with a number, and after four weeks a look at whether the number was right."},{"g":"Leading","q":"After a Redis outage 20 minutes of view counts were missing, and the marketing department is furious. What now?","a":"First explain honestly what happened: the numbers were only in Redis and the flusher had been stuck for 20 minutes without an alarm. So write-back wasn’t the mistake, but the missing monitoring. Recover: rebuild counts from access logs or Kafka. Then fix it: alarm on the age of the oldest unwritten change (> 10 s), AOF on, flush every second. And agree on a number with marketing: we may lose at most 5 seconds. If that isn’t enough, events first go into Kafka, and counting is done from there."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["pR","pW","pH","pB"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,w,h,b,f)=>{w=Math.min(100,w);h=Math.min(100,h);const wr=r*w/100,rd=r-wr,ms=rd*(100-h)/100,a=ms+wr;return [f(a)+' per s','at the database with cache-aside or write-through','Without a cache: '+f(r)+' per second. Reads that miss: '+f(ms)+', writes: <b>'+f(wr)+'</b>.','Write-back: '+f(ms)+' reads + '+f(1/b)+' batch'+(1/b===1?'':'es')+' per second. At risk if the cache dies: up to <b>'+f(wr*b)+' writes</b>.','Cache down: the database gets '+f(r)+' per second, '+f(r/Math.max(a,1e-9))+' × as much as usual.',wr>5000?'<b>Writes are the problem here, a read cache doesn’t help. Batch them, or shard.</b>':'Reads dominate: cache-aside is enough.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
