@@ -989,6 +989,7 @@
   "13": "pages/13-grpc-and-graphql.html",
   "14": "pages/14-real-time-updates.html",
   "15": "pages/15-api-gateway-and-bff.html",
+  "16": "pages/16-idempotency-and-safe-retries.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
