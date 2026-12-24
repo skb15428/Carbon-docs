@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concurrency, parallelism, sync and async</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-3">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.1 How a computer runs your code / Topic 03</p>
+  <h1>Concurrency, parallelism, sync and async</h1>
+  <p class="sub">Most backend work is waiting: for a database, another service or an LLM. Concurrency overlaps those waits, parallelism adds more cores for real computing, and async lets one thread look after thousands of waiting jobs. This page covers all of it, how an event loop works, and the one mistake that freezes a whole server.</p>
+  <div class="chips"><span class="c1">8 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Concurrency: taking turns</h3><p>Two jobs in progress, one core. Great for overlapping waits.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Parallelism: at the same instant</h3><p>Two jobs on two cores. The only way to speed up pure computing.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Test results were measured on a 2-core Linux machine with Python 3.13 (with the GIL); CPU timings are the best of 9 tries. Other numbers in the scenes are illustrative.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#concurrency">1 Concurrency vs parallelism</a><a href="#bound">2 CPU vs I/O-bound</a><a href="#sync-async">3 Sync vs async</a><a href="#event-loop">4 Event loop</a><a href="#blocking">5 Blocking the loop</a><a href="#fan-out">6 Fan-out with a limit</a><a href="#choosing">7 Choosing</a><a href="#kit">8 Interview kit</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll">
+    <table class="stack">
+     <thead><tr><th></th><th>Threads</th><th>Async (event loop)</th><th>Processes</th></tr></thead>
+     <tbody>
+      <tr><th>Who switches</th><td>The OS, at almost any moment</td><td>The task itself, only at await</td><td>The OS</td></tr>
+      <tr><th>Parallel in Python?</th><td>No, the GIL (yes in C code that releases it)</td><td>No, one thread</td><td>Yes, one GIL each</td></tr>
+      <tr><th>Cost of one waiting</th><td>≈ 20 KB</td><td>≈ 1.3 KB</td><td>≈ 14 MB</td></tr>
+      <tr><th>4 waits of 0.5 s</th><td>0.50 s</td><td>0.50 s</td><td>0.51 s</td></tr>
+      <tr><th>4 CPU jobs (1.25 s in a row)</th><td>1.24 s</td><td>1.19 s</td><td>0.68 s</td></tr>
+      <tr><th>Best for</th><td>Blocking libraries, tens of jobs</td><td>Thousands of waits, streaming</td><td>CPU-heavy Python</td></tr>
+      <tr><th>Watch out for</th><td>Races on shared data</td><td>One blocking call freezes all</td><td>Memory, copying data across</td></tr>
+     </tbody>
+    </table>
+   </div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline">
+     <li>Concurrency: many jobs in progress. Parallelism: many jobs running at the same instant.</li>
+     <li>Waiting (I/O-bound) needs concurrency. Computing (CPU-bound) needs more cores.</li>
+     <li>Sync blocks the thread while it waits. Async pauses the task and gives the thread back.</li>
+     <li>An event loop is one thread running ready tasks until each one awaits. Never block it.</li>
+     <li>In production: one process per core, an event loop in each, a limit and a timeout on every outside call.</li>
+    </ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any concurrency question</h3>
+  <div class="frame">
+   <div><b>1. Cause</b><span>Is the time spent computing or waiting? Say how you would check.</span></div>
+   <div><b>2. Fix</b><span>Waiting: async or threads. Computing: processes or native code.</span></div>
+   <div><b>3. Trade-off</b><span>Memory, races, async all the way down, load on what is downstream.</span></div>
+   <div><b>4. Number</b><span>1 + wait ÷ compute per core; 1000 ÷ CPU ms requests a second.</span></div>
+  </div>
+  <p class="trap"><b>Common trap:</b> saying “async makes it faster” or “async runs in parallel.” Async runs on one thread. It helps only when jobs wait, it doesn’t shorten any single wait, and it does nothing for heavy computing.</p>
+ </div>
+</section>
+
+<section class="band topic" id="concurrency">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 8</p>
+  <h2>Concurrency vs parallelism</h2>
+  <p class="lede">One cook juggling two dishes, against two cooks. What each one really speeds up, and why adding cores has a ceiling.</p>
+  <div class="scene" data-scene="conc"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>Concurrency</b>: several jobs in progress, taking turns. It works on one core.</li>
+   <li><b>Parallelism</b>: several jobs running at the same instant. It needs several cores.</li>
+   <li>For pure computing on one core, taking turns gives fairness, not speed: 2 × 100 ms is still 200 ms.</li>
+   <li>For waiting, taking turns is a big win: two jobs of 10 ms CPU + 90 ms wait take <b>110 ms</b> instead of 200.</li>
+   <li><b>Amdahl’s law</b>: speed-up = 1 ÷ (s + (1 − s) ÷ N). With 20% serial work, 8 cores give 3.3× and no number of cores gives more than 5×.</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="bound">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 8</p>
+  <h2>CPU-bound vs I/O-bound work</h2>
+  <p class="lede">Is the cook busy chopping, or standing by the oven? The answer decides every fix that follows.</p>
+  <div class="scene" data-scene="bound"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>CPU-bound</b>: limited by computing (image resizing, compression, parsing). Needs more cores or faster code.</li>
+   <li><b>I/O-bound</b>: limited by waiting (database, API, disk). Needs overlapping waits: threads or async.</li>
+   <li>Extra threads don’t help a full core, and extra cores don’t help a waiting service.</li>
+   <li>Requests in progress to fill one core = <b>1 + wait ÷ compute</b> (48 ÷ 2 → 25).</li>
+   <li>To tell them apart, compare <b>CPU time</b> with <b>clock time</b>: close together is CPU-bound, far apart is I/O-bound.</li>
+   <li>Low CPU and slow responses nearly always means waiting, so don’t buy a bigger machine.</li>
+  </ul></div>
+  <details class="code"><summary>Python: is this job CPU-bound or I/O-bound?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: tells you whether a job is CPU-bound or I/O-bound by comparing the time that passed with the time the CPU worked.</span>
+import time
+
+def compute():                       <span class="c"># pure Python maths</span>
+    return sum(i * i for i in range(10_000_000))
+
+def call_api():                      <span class="c"># pretend network call: 1 s of waiting</span>
+    time.sleep(1)
+
+for job in (compute, call_api):
+    wall, cpu = time.perf_counter(), time.process_time()
+    job()
+    wall, cpu = time.perf_counter() - wall, time.process_time() - cpu
+    kind = "CPU-bound" if cpu / wall &gt; 0.5 else "I/O-bound"
+    print(f"{job.__name__:&lt;9} took {wall:.2f} s, CPU worked {cpu:.2f} s ({cpu / wall:.0%}): {kind}")
+
+<span class="c"># Output:</span>
+<span class="c"># compute   took 0.43 s, CPU worked 0.43 s (99%): CPU-bound</span>
+<span class="c"># call_api  took 1.00 s, CPU worked 0.00 s (0%): I/O-bound</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sync-async">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 8</p>
+  <h2>Sync vs async: the waiter</h2>
+  <p class="lede">One waiter stands at the kitchen until your food is ready. Another leaves a ticket and serves the next table. Same kitchen, very different restaurant.</p>
+  <div class="scene" data-scene="sync"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li><b>Sync</b>: the caller waits, and its thread is <b>blocked</b>. Simple to read and debug.</li>
+   <li><b>Async</b>: the caller starts the work, gets a <b>future</b> (the ticket) and carries on.</li>
+   <li>Three tables, 1 minute to order and 10 to cook: sync <b>33 min</b>, three waiters <b>11 min</b>, one async waiter <b>13 min</b>.</li>
+   <li><code>await</code> pauses this task and gives the thread back. It does not block the thread.</li>
+   <li>Awaiting calls in a line is still one after another: <b>3.00 s</b> against <b>1.00 s</b> with <code>asyncio.gather</code>.</li>
+   <li>Async raises how many requests one thread can carry. It doesn’t make one wait shorter.</li>
+  </ul></div>
+  <details class="code"><summary>Python: awaiting in a line (3 s) vs together (1 s)</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows that async code is only concurrent if you start the tasks together; awaiting one after another is as slow as sync code.</span>
+import asyncio, time
+
+async def call_api(name, seconds):
+    await asyncio.sleep(seconds)          <span class="c"># pretend network wait</span>
+    return name
+
+async def one_after_other():
+    return [await call_api("user", 1), await call_api("orders", 1), await call_api("offers", 1)]
+
+async def together():
+    return await asyncio.gather(call_api("user", 1), call_api("orders", 1), call_api("offers", 1))
+
+for fn in (one_after_other, together):
+    start = time.perf_counter()
+    result = asyncio.run(fn())
+    print(f"{fn.__name__:&lt;16}{time.perf_counter() - start:.2f} s  {result}")
+
+<span class="c"># Output:</span>
+<span class="c"># one_after_other 3.00 s  ['user', 'orders', 'offers']</span>
+<span class="c"># together        1.00 s  ['user', 'orders', 'offers']</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="event-loop">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 8</p>
+  <h2>The event loop</h2>
+  <p class="lede">The machinery behind the bell: one thread, a list of ready tasks, and the operating system watching everything that waits.</p>
+  <div class="scene" data-scene="loop"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>The loop: take a <b>ready</b> task → run it until it <b>awaits</b> → let the OS watch its connection → run the next one.</li>
+   <li>Nothing ready? The thread sleeps in <b>epoll</b> (kqueue on macOS), using no CPU, until some connection has data.</li>
+   <li>Switching is <b>cooperative</b>: only at an await. OS threads are <b>preemptive</b>.</li>
+   <li>A finished wait makes a task ready, not running. It still waits for its turn on the thread.</li>
+   <li>10,000 waiting tasks: <b>13 MB</b>. 10,000 waiting threads: <b>196 MB</b>. One task switch: about <b>1 µs</b>.</li>
+   <li>Races still happen when shared data is read before an await and written after it.</li>
+  </ul></div>
+  <details class="code"><summary>Python: a working event loop in about 20 lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a working event loop in about 20 lines, to show there is no magic: one thread, a ready queue and a list of sleepers.</span>
+import heapq, time
+from collections import deque
+
+def run(*tasks):
+    ready, sleeping, start = deque(tasks), [], time.perf_counter()
+    while ready or sleeping:
+        if not ready:                                       <span class="c"># nobody can run: sleep until the next timer</span>
+            time.sleep(max(0, sleeping[0][0] - time.perf_counter()))
+        while sleeping and sleeping[0][0] &lt;= time.perf_counter():
+            ready.append(heapq.heappop(sleeping)[2])        <span class="c"># its wait is over: ready again</span>
+        if ready:
+            task = ready.popleft()
+            try:
+                wait = next(task)                           <span class="c"># run the task until its next yield</span>
+                heapq.heappush(sleeping, (time.perf_counter() + wait, id(task), task))
+            except StopIteration:
+                pass                                        <span class="c"># the task finished</span>
+    print(f"all done in {time.perf_counter() - start:.1f} s")
+
+def order(name, seconds):
+    print(f"{name}: sent to the kitchen")
+    yield seconds                                           <span class="c"># like 'await': pause me, run someone else</span>
+    print(f"{name}: served")
+
+run(order("A", 1.0), order("B", 0.5), order("C", 0.8))
+
+<span class="c"># Output:</span>
+<span class="c"># A: sent to the kitchen</span>
+<span class="c"># B: sent to the kitchen</span>
+<span class="c"># C: sent to the kitchen</span>
+<span class="c"># B: served</span>
+<span class="c"># C: served</span>
+<span class="c"># A: served</span>
+<span class="c"># all done in 1.0 s        &lt;- the longest wait, not 1.0 + 0.5 + 0.8 = 2.3 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="blocking">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 8</p>
+  <h2>Blocking the event loop</h2>
+  <p class="lede">The classic async outage: one innocent-looking line stops every user at once. Why it happens, three fixes, and how to catch it.</p>
+  <div class="scene" data-scene="block"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>A slow call with no <code>await</code> inside <code>async def</code> (<code>requests</code>, <code>time.sleep</code>, psycopg2, heavy maths) freezes <b>every</b> request on that loop.</li>
+   <li>Fix I/O with an async library (httpx, aiohttp, asyncpg): worst gap fell from <b>1,011 ms to 12 ms</b>.</li>
+   <li>No async library? <code>await asyncio.to_thread(fn)</code>, or a plain <code>def</code> endpoint in FastAPI (a pool of 40 threads by default).</li>
+   <li>Heavy computing: a process pool or a job queue. Threads still compete for the GIL.</li>
+   <li>Catch it with <b>loop lag</b>, asyncio debug mode (logs steps over 100 ms) and <code>py-spy dump</code>.</li>
+  </ul></div>
+  <details class="code"><summary>Python: how long one blocking call freezes everyone, and the fix</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: measures how long one bad call freezes every other task on the event loop, and shows the fix.</span>
+import asyncio, time
+
+async def heartbeat(gaps):                    <span class="c"># stands in for all the other users</span>
+    last = time.perf_counter()
+    while True:
+        await asyncio.sleep(0.01)             <span class="c"># wants to run every 10 ms</span>
+        now = time.perf_counter()
+        gaps.append((now - last) * 1000)
+        last = now
+
+async def blocking():  time.sleep(1)                           <span class="c"># freezes the thread</span>
+async def awaiting():  await asyncio.sleep(1)                  <span class="c"># gives the thread back</span>
+async def offloaded(): await asyncio.to_thread(time.sleep, 1)  <span class="c"># blocks a helper thread instead</span>
+
+async def measure(call):
+    gaps = []
+    beat = asyncio.create_task(heartbeat(gaps))
+    await asyncio.sleep(0.05)
+    await call()
+    await asyncio.sleep(0.05)
+    beat.cancel()
+    print(f"{call.__name__:&lt;10} worst gap {max(gaps):6.0f} ms")
+
+for call in (blocking, awaiting, offloaded):
+    asyncio.run(measure(call))
+
+<span class="c"># Output:</span>
+<span class="c"># blocking   worst gap   1011 ms   &lt;- everyone frozen for a second</span>
+<span class="c"># awaiting   worst gap     12 ms</span>
+<span class="c"># offloaded  worst gap     12 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fan-out">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 8</p>
+  <h2>Async in practice: fan-out with a limit</h2>
+  <p class="lede">Calling an LLM API for many documents: fast, without being rejected, and without one stuck call ruining the batch.</p>
+  <div class="scene" data-scene="fanout"></div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>20 calls of 0.2 s: one by one <b>4.0 s</b>; all at once, 15 of 20 rejected; 5 at a time, <b>0.8 s</b> and none rejected.</li>
+   <li>A <b>semaphore</b> caps the calls in flight. Pick the cap with Little’s law: rate × time per call.</li>
+   <li>Put a <b>timeout</b> on every network call. One hung call otherwise holds up the whole <code>gather</code>.</li>
+   <li>Retry only 429, 5xx and timeouts, with <b>exponential backoff and jitter</b>, and stop after a few tries.</li>
+   <li><code>gather(return_exceptions=True)</code> keeps the successes; a <code>TaskGroup</code> cancels the rest when one fails.</li>
+   <li>For huge batches: a <b>bounded queue</b> with a fixed number of workers, which gives you <b>backpressure</b>.</li>
+  </ul></div>
+  <details class="code"><summary>Python: 20 API calls with a semaphore and a timeout</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: calls a pretend LLM API that allows 5 calls at once; without a limit most calls are rejected, with a semaphore all succeed.</span>
+import asyncio, time
+
+active = 0
+
+async def llm_api(i):
+    global active
+    if active &gt;= 5:
+        raise RuntimeError("429 Too Many Requests")
+    active += 1
+    try:
+        await asyncio.sleep(0.2)              <span class="c"># the model is thinking</span>
+        return f"summary {i}"
+    finally:
+        active -= 1
+
+async def run(limit):
+    gate = asyncio.Semaphore(limit)           <span class="c"># at most `limit` tasks get past this point</span>
+
+    async def one(i):
+        async with gate:
+            async with asyncio.timeout(5):    <span class="c"># never wait forever on someone else's server</span>
+                return await llm_api(i)
+
+    start = time.perf_counter()
+    results = await asyncio.gather(*(one(i) for i in range(20)), return_exceptions=True)
+    ok = sum(isinstance(r, str) for r in results)
+    print(f"limit {limit:&gt;2}: {ok:&gt;2} ok, {20 - ok:&gt;2} rejected, {time.perf_counter() - start:.1f} s")
+
+for limit in (20, 5, 1):
+    asyncio.run(run(limit))
+
+<span class="c"># Output:</span>
+<span class="c"># limit 20:  5 ok, 15 rejected, 0.2 s</span>
+<span class="c"># limit  5: 20 ok,  0 rejected, 0.8 s</span>
+<span class="c"># limit  1: 20 ok,  0 rejected, 4.0 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="choosing">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 8</p>
+  <h2>Choosing: threads, async or processes</h2>
+  <p class="lede">The same jobs given to all three, measured. Then how real servers combine them.</p>
+  <div class="scene" data-scene="choose"></div>
+  <div class="scroll" style="margin-top:18px">
+   <table class="stack">
+    <thead><tr><th>The job</th><th>Use</th><th>Because</th></tr></thead>
+    <tbody>
+     <tr><th>Chat or LLM streaming, thousands of open connections</th><td>Async</td><td>A waiting task costs about 1.3 KB; one thread holds them all</td></tr>
+     <tr><th>Download 50 files with requests</th><td>Thread pool</td><td>The library only blocks; tens of threads are cheap and need no rewrite</td></tr>
+     <tr><th>Resize 10,000 images in pure Python</th><td>Process pool, one per core</td><td>Computing needs cores, and the GIL holds threads back</td></tr>
+     <tr><th>NumPy or PyTorch maths</th><td>Threads can work</td><td>That C code releases the GIL while it computes</td></tr>
+     <tr><th>A 2-second report inside a web API</th><td>Job queue + workers</td><td>Keeps heavy work away from the event loop and scales on its own</td></tr>
+     <tr><th>A small script or low traffic</th><td>Plain sync code</td><td>The simplest thing that works</td></tr>
+    </tbody>
+   </table>
+  </div>
+  <div class="remember"><h3>Remember</h3><ul>
+   <li>First question: is it <b>waiting or computing</b>? Second: how many at once? Third: do async libraries exist for it?</li>
+   <li>Few waits: threads and async tie (0.50 s each). Thousands of waits: async wins on memory.</li>
+   <li>Computing in Python: only processes helped (<b>0.68 s</b> against about 1.2 s on 2 cores).</li>
+   <li>Production: <code>uvicorn --workers 4</code> on 4 cores is 4 processes, each with an event loop and a small thread pool.</li>
+   <li>Async spreads: only an async function can await, so its callers must be async too.</li>
+  </ul></div>
+  <details class="code"><summary>Python: waiting vs computing, in four styles (the full benchmark)</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: runs the same two jobs (one that waits, one that computes) in four styles, to show which style speeds up which job.</span>
+import asyncio, time
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+
+def wait_job(_=None):              <span class="c"># I/O-bound: 0.5 s waiting for a pretend API</span>
+    time.sleep(0.5)
+
+def cpu_job(_=None):               <span class="c"># CPU-bound: a pure Python loop</span>
+    total = 0
+    for i in range(12_000_000):
+        total += i
+
+async def wait_job_async():
+    await asyncio.sleep(0.5)       <span class="c"># waits, but hands the thread back meanwhile</span>
+
+async def cpu_job_async():
+    cpu_job()                      <span class="c"># never awaits, so nothing else can run</span>
+
+def one_by_one(job):
+    for _ in range(4): job()
+
+def pool(kind, job):
+    with kind(4) as p: list(p.map(job, range(4)))
+
+async def gather(job):
+    await asyncio.gather(*(job() for _ in range(4)))
+
+def timed(label, fn, *args, tries=9):   <span class="c"># best of 9: other programs on the machine only add time</span>
+    best = float("inf")
+    for _ in range(tries):
+        start = time.perf_counter()
+        fn(*args)
+        best = min(best, time.perf_counter() - start)
+    print(f"{label:&lt;12}{best:5.2f} s")
+
+if __name__ == "__main__":
+    for name, job, ajob in [("4 waits", wait_job, wait_job_async), ("4 CPU jobs", cpu_job, cpu_job_async)]:
+        print(name)
+        timed("one by one", one_by_one, job)
+        timed("threads", pool, ThreadPoolExecutor, job)
+        timed("asyncio", lambda: asyncio.run(gather(ajob)))
+        timed("processes", pool, ProcessPoolExecutor, job)
+
+<span class="c"># Output (Python 3.13 with the GIL, 2 cores, best of 9 tries each):</span>
+<span class="c"># 4 waits</span>
+<span class="c"># one by one   2.00 s</span>
+<span class="c"># threads      0.50 s</span>
+<span class="c"># asyncio      0.50 s</span>
+<span class="c"># processes    0.51 s</span>
+<span class="c"># 4 CPU jobs</span>
+<span class="c"># one by one   1.25 s</span>
+<span class="c"># threads      1.24 s   &lt;- no gain: the GIL lets one thread compute at a time</span>
+<span class="c"># asyncio      1.19 s   &lt;- no gain: one thread</span>
+<span class="c"># processes    0.68 s   &lt;- close to 2x on 2 cores</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 8 of 8</p>
+  <h2>Interview kit: “concurrency vs parallelism, and where does async fit?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame">
+   <div><b>1. Define</b><span>Concurrent: many jobs in progress. Parallel: many running at the same instant, on several cores.</span></div>
+   <div><b>2. Match to the work</b><span>Waiting needs concurrency. Computing needs parallelism.</span></div>
+   <div><b>3. Place async</b><span>Concurrency on one thread: tasks give the thread back at each await. Never block it.</span></div>
+   <div><b>4. Number</b><span>10,000 waits: 13 MB as tasks, 196 MB as threads. 2 ms CPU per request → 500/s per core.</span></div>
+  </div>
+  <div class="say"><b>Say it in the interview</b>Concurrency means many jobs are in progress at once; parallelism means they run at the same instant on several cores. I first ask whether the work is waiting or computing. Backend requests mostly wait, so I overlap the waits: async when there are thousands of connections, a thread pool when the libraries only block. Heavy computing needs cores, and in Python that means processes because of the GIL. Async itself runs on a single-threaded event loop, so I never block it, and I put a limit and a timeout on every outside call. In production I would run one process per core, each with its own event loop.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul>
+   <li>Does async make a single request faster? (Only if it starts several independent calls together.)</li>
+   <li>All endpoints freeze for a second while CPU is low. What happened? (A blocking call on the event loop.)</li>
+   <li>How can one thread hold 10,000 connections?</li>
+   <li>Summarise 1,000 documents with an LLM API. How do you write it? (Semaphore, timeout, retries.)</li>
+   <li>You have 4 cores and 2 ms of CPU per request. How many requests a second? (About 2,000 flat out, 1,400 at 70% busy.)</li>
+  </ul></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Which tool, and how many? Work it out</h2>
+  <p class="lede">Put in how long one request computes and how long it waits. Change the numbers or pick a preset.</p>
+  <div class="calc">
+   <div>
+    <label for="kC">CPU time per request (ms)<input id="kC" type="number" inputmode="decimal" min="0.1" step="any" value="2"></label>
+    <label for="kW">Waiting time per request (ms)<input id="kW" type="number" inputmode="decimal" min="0" step="any" value="48"></label>
+    <label for="kR">Requests per second to serve<input id="kR" type="number" inputmode="decimal" min="1" step="any" value="1000"></label>
+    <div class="presets" role="group" aria-label="Presets">
+     <button class="chip" type="button" data-p="2,48,1000">Web API: 2 + 48 ms</button>
+     <button class="chip" type="button" data-p="5,20000,50">LLM chat: 5 ms + 20 s</button>
+     <button class="chip" type="button" data-p="100,0,20">Image resize: 100 + 0 ms</button>
+     <button class="chip" type="button" data-p="2,18,30">Small tool: 2 + 18 ms</button>
+    </div>
+   </div>
+   <div class="result" aria-live="polite">
+    <div class="big" id="kOut" style="font-size:clamp(26px,3.6vw,40px);line-height:1.2">Async</div><div class="unit" id="kUnit"></div>
+    <p id="kKind"></p><p id="kFly"></p><p id="kCores"></p><p id="kWhy"></p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles">
+   <div><b>1 + W ÷ C</b><span>Requests in progress to fill one core (48 ÷ 2 → 25)</span></div>
+   <div><b>1000 ÷ C</b><span>Most requests a second per core (2 ms → 500)</span></div>
+   <div><b>rate × time</b><span>Little’s law: requests in flight (25/s × 0.2 s = 5)</span></div>
+   <div><b>≈ 1.3 KB</b><span>RAM per waiting async task</span></div>
+   <div><b>≈ 20 KB</b><span>RAM per waiting thread</span></div>
+   <div><b>13 vs 196 MB</b><span>10,000 waits as tasks vs as threads</span></div>
+   <div><b>≈ 1 µs</b><span>One switch between async tasks in Python</span></div>
+   <div><b>3 s → 1 s</b><span>Three 1-second calls: await in a line vs gather</span></div>
+   <div><b>1,011 → 12 ms</b><span>Worst stall: blocking call vs await</span></div>
+   <div><b>40</b><span>Default threads for plain def endpoints in FastAPI</span></div>
+   <div><b>100 ms</b><span>asyncio debug mode logs steps longer than this</span></div>
+   <div><b>0.68 vs 1.2 s</b><span>4 CPU jobs on 2 cores: processes vs threads or async</span></div>
+   <div><b>5×</b><span>Amdahl’s ceiling when 20% of the work is serial</span></div>
+   <div><b>1 per core</b><span>Worker processes, each with its own event loop</span></div>
+  </div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap">
+  <p>Topic 3 in System Design, Volume 1. Next: topic 4, client and server. Topic 55 goes deeper into async I/O (epoll, kqueue, non-blocking sockets), and topic 56 into Python’s GIL and how web frameworks handle concurrency.</p>
+ </div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const {col,grid,fleetState,r1}=ISO;
+const SCENES={
+heroA:{bare:1,vb:[300,160],label:'One CPU core switching between two jobs',objects:[{id:'a',type:'box',x:70,y:72,w:.8,d:.8,h:.9,t:'cream',name:'Job A'},{id:'b',type:'box',x:70,y:136,w:.8,d:.8,h:.9,t:'cream',name:'Job B'},{id:'c',type:'box',x:215,y:112,w:1.5,d:1.5,h:.45,t:'blue',name:'1 core',pb:1}],steps:[{o:{c:{p:'takes turns'}},f:[{p:[['a','b'],'c'],t:'cream',r:3}]}]},
+heroB:{bare:1,vb:[300,160],label:'Two CPU cores, each running its own job at the same instant',objects:[{id:'a',type:'box',x:70,y:72,w:.8,d:.8,h:.9,t:'cream',name:'Job A'},{id:'b',type:'box',x:70,y:136,w:.8,d:.8,h:.9,t:'cream',name:'Job B'},{id:'c',type:'box',x:220,y:72,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 1'},{id:'d',type:'box',x:220,y:138,w:1.3,d:1.3,h:.45,t:'blue',name:'Core 2'}],steps:[{o:{},f:[{p:['a','c'],t:'cream',r:3},{p:['b','d'],t:'cream',r:3}]}]},
+conc:{vb:[420,194],label:'Two jobs, one or two CPU cores, and a database that jobs sometimes wait for',
+mean:{blue:'CPU core: runs one job at a time',cream:'Job (a piece of work)',teal:'Database we wait for',gray:'Waiting or not used (dashed)'},
+objects:[
+ {id:'db',type:'cyl',x:48,y:121,r:.85,h:1.1,t:'teal',name:'Database',pb:1},
+ {id:'A',type:'box',x:176,y:68,w:.9,d:.9,h:.95,t:'cream',name:'Job A'},
+ {id:'B',type:'box',x:176,y:154,w:.9,d:.9,h:.95,t:'cream',name:'Job B'},
+ {id:'C',type:'box',x:84,y:68,w:.9,d:.9,h:.95,t:'cream',name:'Job C',off:1},
+ {id:'D',type:'box',x:84,y:154,w:.9,d:.9,h:.95,t:'cream',name:'Job D',off:1},
+ {id:'c1',type:'box',x:340,y:68,w:1.5,d:1.5,h:.45,t:'blue',name:'Core 1'},
+ {id:'c2',type:'box',x:340,y:154,w:1.5,d:1.5,h:.45,t:'blue',name:'Core 2'},
+ {id:'kt',type:'tag',x:335,y:34,name:'8 cores',off:1},
+ ...grid('k',330,110,2,4,1.35,{type:'box',h:.35,w:.95,d:.95,off:1})],
+steps:[
+{title:'One at a time',m:[['In progress','1 job'],['Running right now','1 job'],['A done at','100 ms'],['B done at','!200 ms']],o:{db:{g:1,p:'not used'},A:{p:'running'},B:{g:1,p:'not started'},c1:{p:'A'},c2:{g:1,p:'not there'}},f:[{p:['A','c1','A'],t:'cream',r:5}],
+ what:'One cook, two dishes, and each dish needs 100 ms of chopping. The cook finishes dish A completely and only then starts dish B. This is <b>sequential</b> work: B just sits there for 100 ms, and B’s customer waits <b>200 ms</b> in total.',
+ say:'Sequential means one job finishes before the next one starts.',
+ ask:['Is sequential always bad?','No. It is the simplest to write and debug, and for pure computing on one core it is also the fastest, because nothing is lost to switching.']},
+{title:'Concurrency: take turns',m:[['In progress','2 jobs'],['Running right now','1 job'],['A done at','195 ms'],['B done at','200 ms']],o:{A:{p:'5 ms turn'},B:{g:0,p:'5 ms turn'},c1:{p:'A, B, A, B'}},f:[{p:['A','c1'],t:'cream',r:3},{p:['B','c1'],t:'cream',r:3}],
+ what:'Now the cook chops A for 5 ms, then B for 5 ms, then A again. Both jobs are <b>in progress</b> together, but at any instant only one is really running. That is <b>concurrency</b>. The total is still <b>200 ms</b>: taking turns doesn’t create more cook. Both simply make progress, so neither is stuck behind the other.',
+ say:'Concurrency means several jobs are in progress at once, even if only one runs at any instant.',
+ ask:['If it is not faster, why take turns?','Fairness and responsiveness. A short job no longer sits behind a long one, which is why your music keeps playing while a big file compresses. And when jobs wait, taking turns is much faster, as the next steps show.']},
+{title:'Real jobs mostly wait',m:[['In progress','1 job'],['Running right now','!0 jobs'],['Core busy','!10%'],['Both done at','!200 ms']],o:{db:{g:0,p:'90 ms'},A:{g:1,p:'waiting'},B:{g:1,p:'not started'},c1:{p:'idle'}},f:[{p:['A','db','A'],t:'teal',r:2}],
+ what:'Change the jobs to look like a web request: 10 ms of computing, then <b>90 ms waiting</b> for a database. Done one at a time, the core sits idle while A waits, and B hasn’t even started. Two jobs take 100 + 100 = <b>200 ms</b>, and the core was busy for only 20 ms of it.',
+ say:'Most backend work is waiting, so doing it one at a time wastes the CPU.',
+ ask:['What do requests wait for?','Anything outside the CPU: database queries, calls to other services or an LLM API, disk reads. All of it is called I/O, input and output.']},
+{title:'Concurrency fills the wait',m:[['In progress','2 jobs'],['Running right now','1 job'],['Core busy','18%'],['Both done at','110 ms']],o:{B:{g:0,p:'running'},c1:{p:'B'}},f:[{p:['A','db','A'],t:'teal',r:2},{p:['B','c1','B'],t:'cream',r:5}],
+ what:'While A waits for the database, the core starts B straight away. A finishes at 100 ms and B at <b>110 ms</b>, so both are done in 110 ms instead of 200. Same single core, no extra hardware: the two waits simply <b>overlap</b>. This is the main reason servers are concurrent.',
+ say:'Concurrency speeds up waiting, because the waits overlap while one core keeps working.',
+ ask:['How much faster can this get with more jobs?','Until the core is full. Each job needs 10 ms of CPU, so one core can finish at most 1000 ÷ 10 = 100 jobs a second, however well the waits overlap.']},
+{title:'Parallelism: a second core',m:[['In progress','2 jobs'],['Running right now','2 jobs'],['A done at','100 ms'],['B done at','100 ms']],o:{db:{g:1,p:'not used'},A:{g:0,p:'running'},B:{p:'running'},c1:{p:'A'},c2:{g:0,p:'B'}},f:[{p:['A','c1','A'],t:'cream',r:5},{p:['B','c2','B'],t:'cream',r:5}],
+ what:'Back to pure chopping, 100 ms each, but now with a <b>second cook</b>. A and B run at the very same instant on two cores, and both finish at <b>100 ms</b>. That is <b>parallelism</b>. It needs real hardware: more cores, a GPU, or more machines.',
+ say:'Parallelism means several jobs run at the same instant, which needs more than one core.',
+ ask:['Can you have parallelism without concurrency?','Yes. One operation spread over many units, such as a GPU or SIMD instruction adding thousands of numbers at once, is parallel, but it is still a single task.']},
+{title:'Usually you get both',m:[['In progress','4 jobs'],['Running right now','2 jobs'],['One core needs','400 ms'],['Two cores need','200 ms']],o:{db:false,A:{p:''},B:{p:''},C:{},D:{},c1:{p:'A, C'},c2:{p:'B, D'}},f:[{p:[['A','C'],'c1'],t:'cream',r:5},{p:[['B','D'],'c2'],t:'cream',r:5}],
+ what:'Four jobs on two cores. Each core takes turns between two jobs (<b>concurrent</b>), and the two cores work at the same time (<b>parallel</b>). 4 × 100 ms of chopping split over 2 cores takes <b>200 ms</b>. A real server does this with thousands of requests on 8 or 64 cores.',
+ say:'Concurrency is how you structure work; parallelism is how the hardware runs it, and real servers use both.',
+ ask:['Can you give a one-line difference?','Concurrency is dealing with many things at once; parallelism is doing many things at once. One cook juggling two dishes, against two cooks.']},
+{title:'The part you can’t split',m:[['Whole job','100 ms'],['Can’t be split','20 ms'],['With 8 cores','30 ms · 3.3×'],['Best possible','!20 ms · 5×']],o:{A:{p:'setup, 20 ms'},B:false,C:false,D:false,c1:false,c2:false,kt:{p:'=1 busy, 7 idle',pt:'blue'},...fleetState(grid('k',0,0,2,4,1),1,7)},f:[{p:['A','k1','A'],t:'cream',r:5}],
+ what:'Eight cooks can’t all read one recipe card. If 20 ms of a 100 ms job must run alone, only the other 80 ms can be shared: 20 + 80 ÷ 8 = <b>30 ms</b>, which is 3.3× faster, not 8×. Even with endless cores it never beats 20 ms, so <b>5× is the ceiling</b>. This is <b>Amdahl’s law</b>.',
+ say:'By Amdahl’s law, the serial part caps the speed-up: with 20% serial work, no number of cores gives more than 5×.',
+ ask:['What is the formula?','Speed-up = 1 ÷ (s + (1 − s) ÷ N), where s is the share that can’t be split and N is the number of cores. With s = 0.2 and N = 8 it is 1 ÷ (0.2 + 0.1) = 3.3.']}
+]},
+bound:{vb:[420,194],label:'Threads between an outside API and two CPU cores, for a job that computes and a job that waits',
+mean:{blue:'CPU core',lime:'Thread doing one job',teal:'Outside service: database or API',gray:'Waiting or not used (dashed)'},
+objects:[
+ {id:'api',type:'cyl',x:50,y:121,r:.85,h:1.1,t:'teal',name:'LLM API',pb:1},
+ {id:'T1',type:'box',x:185,y:68,w:.9,d:.9,h:1.05,t:'lime',name:'T1'},
+ {id:'T2',type:'box',x:185,y:154,w:.9,d:.9,h:1.05,t:'lime',name:'T2'},
+ {id:'wt',type:'tag',x:182,y:32,name:'25 threads',off:1},
+ ...grid('w',185,116,5,5,.95,{type:'box',t:'lime',w:.55,d:.55,h:.65,off:1}),
+ {id:'c1',type:'box',x:345,y:68,w:1.5,d:1.5,h:.45,t:'blue',name:'Core 1'},
+ {id:'c2',type:'box',x:345,y:154,w:1.5,d:1.5,h:.45,t:'blue',name:'Core 2'}],
+steps:[
+{title:'A CPU-bound job',m:[['Computing','100 ms'],['Waiting','0 ms'],['Core 1 busy','100%'],['Limited by','the CPU']],o:{api:{g:1,p:'not used'},T1:{p:'resizes image'},T2:{g:1,p:'not started'},c1:{p:'100% busy'},c2:{g:1,p:'not there'}},f:[{p:['T1','c1','T1'],t:'lime',r:8}],
+ what:'T1 resizes an image: 100 ms of non-stop maths. The core is <b>100% busy</b> and nothing is waiting. The only thing holding the job back is the speed of the CPU, so it is called <b>CPU-bound</b>. Other examples: compression, encryption, parsing huge files, running a model on the CPU.',
+ say:'A CPU-bound job spends its time computing, so its speed depends on the CPU.',
+ ask:['Is running an LLM CPU-bound?','On the machine that runs the model it is compute-bound, usually on the GPU. But for your app that calls an LLM API over the network it is I/O-bound: your code just waits for tokens.']},
+{title:'More threads don’t help it',m:[['Jobs','2'],['Core 1 busy','100%'],['Both done at','!200 ms'],['Speed-up','!none']],o:{T1:{p:'its turn'},T2:{g:0,p:'its turn'},c1:{p:'still full'}},f:[{p:['T1','c1'],t:'lime',r:4},{p:['T2','c1'],t:'lime',r:4}],
+ what:'Add a second thread with a second image. The core was already full, so the two threads only <b>take turns</b>: 2 × 100 = <b>200 ms</b>, the same as one after the other. A second cook at the same single chopping board doesn’t chop any faster.',
+ say:'Extra threads on a full core add switching, not speed.',
+ ask:['Can too many threads make it slower?','Yes. Every switch costs a few microseconds and leaves cold CPU caches behind, so hundreds of busy threads on a few cores waste a real share of the time.']},
+{title:'It needs more cores',m:[['Jobs','2'],['Cores busy','2 × 100%'],['Both done at','100 ms'],['Speed-up','2×']],o:{T1:{p:'resizes'},T2:{p:'resizes'},c1:{p:'100% busy'},c2:{g:0,p:'100% busy'}},f:[{p:['T1','c1','T1'],t:'lime',r:8},{p:['T2','c2','T2'],t:'lime',r:8}],
+ what:'A second core halves it: both images are done in <b>100 ms</b>. CPU-bound work needs <b>parallelism</b>: more cores, a faster algorithm, or a GPU. In standard Python the GIL stops threads from computing in parallel, so you use <b>processes</b> or a native library such as NumPy.',
+ say:'CPU-bound work needs parallelism: more cores, and in Python that means processes or native code.',
+ ask:['How many workers for CPU-bound work?','About one per core. More than that only adds switching; fewer leaves cores idle.']},
+{title:'An I/O-bound job',m:[['Computing','2 ms'],['Waiting','48 ms'],['Core 1 busy','!4%'],['Limited by','the wait']],o:{api:{g:0,p:'48 ms'},T1:{g:1,p:'waiting'},T2:{g:1,p:'not started'},c1:{p:'4% busy'},c2:{g:1,p:'not there'}},f:[{p:['T1','api','T1'],t:'teal',r:2}],
+ what:'Now T1 serves a web request: <b>2 ms</b> of computing and <b>48 ms</b> waiting for an API. The core is busy only 2 ÷ 50 = <b>4%</b> of the time. The job is held back by the wait, so it is <b>I/O-bound</b>. One at a time, that is only 1000 ÷ 50 = 20 requests a second.',
+ say:'An I/O-bound job spends its time waiting for something outside the CPU, such as a network or a disk.',
+ ask:['Would a CPU twice as fast help?','Hardly. The 2 ms becomes 1 ms, so the request takes 49 ms instead of 50. The other 48 ms is not CPU time.']},
+{title:'More cores don’t help it',m:[['Core 1 busy','4%'],['Core 2 busy','!0%'],['One request','!still 50 ms'],['Speed-up','!none']],o:{c2:{g:0,p:'idle'}},f:[{p:['T1','api','T1'],t:'teal',r:2}],
+ what:'Buy a second core and nothing changes. The first one was already idle 96% of the time, so now you own <b>two idle cores</b>. The request still takes 50 ms. This is the most common wrong fix in interviews: adding CPU to a service that is waiting.',
+ say:'Adding CPU to an I/O-bound service buys more idle CPU.',
+ ask:['CPU is at 5% but requests are slow. Where do you look?','At what the requests wait for: slow queries, a slow downstream API, a full connection pool, locks. Low CPU with high latency almost always means waiting.']},
+{title:'Overlap the waits instead',m:[['In progress','25 requests'],['Core 1 busy','≈ 100%'],['Requests/s','500'],['Speed-up','25×']],o:{T1:false,T2:false,wt:{p:'=24 wait, 1 runs',pt:'lime'},...fleetState(grid('w',0,0,5,5,1),1,24,'lime'),c1:{p:'100% busy'},c2:{g:1,p:'not needed'}},f:[{p:['w1','c1','w1'],t:'lime',r:8},{p:['w21','api','w21'],t:'teal',r:4},{p:['w6','api','w6'],t:'teal',r:4}],
+ what:'Keep <b>25 requests</b> in progress at once. While 24 wait, one computes, and 25 × 2 ms = 50 ms of work fills the core. Throughput goes from 20 to <b>500 requests a second</b> on the same core. I/O-bound work needs <b>concurrency</b>: threads or async code.',
+ say:'I/O-bound work needs concurrency: overlap the waits until the CPU is the limit.',
+ ask:['Where does 25 come from?','1 + wait ÷ compute = 1 + 48 ÷ 2 = 25 requests per core. Below that the core has idle gaps; above that requests start to queue for it.']},
+{title:'How to tell which one you have',m:[['Clock time','1.00 s'],['CPU time','!0.00 s'],['CPU ÷ clock','0%'],['So it is','I/O-bound']],o:{...fleetState(grid('w',0,0,5,5,1),0,0),wt:false,T1:{g:1,p:'time it'},T2:{g:1,p:'not started'},c1:{p:'CPU time 0 s'},c2:{g:1,p:'not needed'}},f:[{p:['T1','api','T1'],t:'teal',r:2}],
+ what:'Compare two clocks: the time that <b>passed</b> and the time the <b>CPU worked</b>. A test API call took 1.00 s with 0.00 s of CPU, so it is I/O-bound. A maths loop took 0.43 s with 0.43 s of CPU (99%), so it is CPU-bound. In a shell, <code>time python app.py</code> shows both: real against user + sys.',
+ say:'Compare CPU time with wall-clock time: close together means CPU-bound, far apart means I/O-bound.',
+ ask:['What about a job that does both?','Split it. A RAG request calls a vector database and an LLM (I/O-bound) and may rerank on the CPU (CPU-bound): use async for the calls and send the CPU part to a process pool or its own service.']}
+]},
+sync:{vb:[420,236],label:'A restaurant with three tables, waiters and a kitchen: a waiter is a thread, a table is a task, the kitchen is the slow service',
+mean:{lime:'Waiter (a thread)',teal:'Kitchen (the slow service)',red:'Wasted: waits done in a line',gray:'Table, or a waiter stuck waiting (dashed)'},
+objects:[
+ {id:'tA',type:'crowd',x:46,y:74,size:1.5,n:2,name:'Table A'},
+ {id:'tB',type:'crowd',x:46,y:146,size:1.5,n:2,name:'Table B'},
+ {id:'tC',type:'crowd',x:46,y:218,size:1.5,n:2,name:'Table C'},
+ {id:'WA',type:'box',x:205,y:80,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter',off:1},
+ {id:'WB',type:'box',x:205,y:152,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter',off:1},
+ {id:'WC',type:'box',x:205,y:222,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter',off:1},
+ {id:'K1',type:'box',x:250,y:80,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter 1',off:1},
+ {id:'K2',type:'box',x:250,y:152,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter 2',off:1},
+ {id:'K3',type:'box',x:250,y:222,w:.8,d:.8,h:1.1,t:'lime',name:'Waiter 3',off:1},
+ {id:'k',type:'box',x:370,y:162,w:1.8,d:1.8,h:1.6,t:'teal',name:'Kitchen',pb:1}],
+steps:[
+{title:'Three tables, one waiter',m:[['Waiters','1'],['Orders taken','0 of 3'],['Take an order','1 min'],['Cook a dish','10 min']],o:{WB:{p:'ready'},k:{p:'empty'}},f:[],
+ what:'A small restaurant. Taking an order needs <b>1 minute</b> of the waiter; cooking needs <b>10 minutes</b> of the kitchen, which can cook several dishes at once. The waiter is a <b>thread</b>, each table is a <b>task</b>, and the kitchen is a slow service such as a database. The question is what the waiter does while food cooks.',
+ say:'Sync or async is about what the caller does while it waits.',
+ ask:['What do sync and async mean?','Synchronous: you wait for the result before doing anything else. Asynchronous: you start the work, carry on, and get told when it is done.']},
+{title:'Sync: stand and wait',m:[['Waiters','1 (stuck)'],['Orders taken','1 of 3'],['Waiter busy','!1 of 11 min'],['Tables ignored','!2']],o:{WB:false,K1:{g:1,p:'stuck'},k:{p:'A'},tB:{p:'waiting'},tC:{p:'waiting'}},f:[{p:['K1','k'],t:'lime',r:2}],
+ what:'The <b>synchronous</b> waiter takes A’s order, walks to the kitchen and stands there for 10 minutes until the dish is ready. The waiter is <b>blocked</b>: doing nothing, but not free either. Tables B and C haven’t even been asked. In code this is <code>requests.get(url)</code>: the next line can’t run until the reply is back.',
+ say:'A synchronous call blocks the thread until the result comes back.',
+ ask:['Does a blocked thread use the CPU?','No, it uses almost no CPU. What it wastes is itself: its memory, and the fact that it can’t serve anyone else.']},
+{title:'Sync adds up: 33 minutes',m:[['Waiters','1'],['Table C is done at','!33 min'],['Waiter busy','!3 of 33 min'],['Kitchen use','1 dish at a time']],o:{tA:{p:'served'},tB:{p:'served'},k:{p:'C'}},
+ what:'One table after another: 3 × (1 + 10) = <b>33 minutes</b>. The waiter really worked for 3 of them (9%), and the kitchen could have cooked all three dishes together but only ever had one. Nobody was slow; the <b>waiting was done in a line</b>.',
+ say:'Synchronous waits add up: three 10-minute waits in a row cost 30 minutes.',
+ ask:['When is synchronous code the right choice?','Scripts, simple tools, low traffic, or steps that depend on each other. It is easier to read and debug, so use it until waiting becomes the problem.']},
+{title:'Fix 1: more waiters (threads)',m:[['Waiters','3'],['Everyone done at','11 min'],['Waiters stuck','!3 of 3'],['100 tables need','!100 waiters']],o:{tA:{p:'waiting'},tB:{p:'waiting'},tC:{p:'waiting'},K1:{g:1,p:'stuck'},K2:{g:1,p:'stuck'},K3:{g:1,p:'stuck'},k:{p:'3'}},f:[{p:['K1','k'],t:'lime',r:2},{p:['K2','k'],t:'lime',r:2},{p:['K3','k'],t:'lime',r:2}],
+ what:'Hire one waiter per table. All three orders cook together and everyone is done in <b>11 minutes</b>. This is <b>one thread per request</b>, the classic server model. Every waiter still stands and waits, though, so 100 tables need 100 waiters. It works well up to hundreds or a few thousand.',
+ say:'Threads fix it by having more waiters: simple code, but every waiting request holds a whole thread.',
+ ask:['What does a waiting thread cost?','About 20 KB of real memory in a test, plus 8 MB of reserved address space on Linux and some work for the scheduler. 10,000 waiting threads used 196 MB.']},
+{title:'Fix 2: leave a ticket (async)',m:[['Waiters','1'],['Orders taken','3 of 3'],['Waiter free at','3 min'],['Waiters stuck','0']],o:{K1:false,K2:false,K3:false,WC:{p:'takes C'},tA:{p:'has ticket'},tB:{p:'has ticket'},tC:{p:'orders'},k:{p:'A, B'}},f:[{p:['WC','k'],t:'lime',r:3}],
+ what:'The <b>asynchronous</b> waiter hands A’s order to the kitchen, gets a <b>ticket</b>, and goes straight to B, then C. After <b>3 minutes</b> all three dishes are cooking and the waiter is free. The ticket is a promise that a result will come later: a <b>Future</b> in Python, a Promise in JavaScript.',
+ say:'An asynchronous call starts the work and returns at once, so the same thread can do something else.',
+ ask:['What is a future?','An object that stands for a result that isn’t ready yet. You can check it, wait for it with await, or attach code to run when it completes.']},
+{title:'The bell rings',m:[['Waiters','1'],['Everyone done at','13 min'],['Sync took','33 min'],['Speed-up','2.5×']],o:{WC:false,WA:{p:'serves A'},tA:{p:'served'},tB:{p:'has ticket'},tC:{p:'has ticket'},k:{p:'A is ready',pt:'teal'}},f:[{p:['k','WA','tA'],t:'teal',r:3}],
+ what:'At 11 minutes the kitchen <b>rings the bell</b> for A, then B at 12 and C at 13. The waiter picks up each dish when it is ready. Everyone is done in <b>13 minutes</b> with one waiter, against 33. The kitchen is no faster: the waits now overlap.',
+ say:'Async finishes in about the time of the longest wait, not the sum of all the waits.',
+ ask:['Did async make a single request faster?','No. Table A still took 11 minutes. Async improves how many requests one thread can carry, not how fast each one is.']},
+{title:'The same thing in Python',m:[['Table','a task'],['Waiter','one thread'],['Ticket','a future'],['Bell','the event loop']],o:{tA:{p:'=task A'},tB:{p:'=task B'},tC:{p:'=task C'},WA:false,WB:{p:'=the thread'},k:{p:'=database',pt:''}},f:[{p:['WB','k'],t:'lime',r:3},{p:['k','WB'],t:'teal',r:3}],
+ what:'<code>async def</code> marks a function that can pause. <code>await</code> says “I am waiting for this; run someone else until it is ready.” <code>asyncio.create_task()</code> puts another table on the floor. The part that listens for the bell and picks who runs next is the <b>event loop</b>, the next subtopic.',
+ say:'await pauses this one task and hands the thread back; it does not block the thread.',
+ ask:['What happens if you call an async function without await?','You get a coroutine object and nothing runs. Python warns “coroutine was never awaited”. You must await it or wrap it in create_task().']},
+{title:'Trap: await in a line',m:[['await, one by one','!3.00 s'],['gather, together','1.00 s'],['Tables','3'],['Kitchen use','!1 dish at a time']],o:{WB:false,WA:{p:'waits for A'},tA:{p:'=task A'},tB:{p:'=not started'},tC:{p:'=not started'},k:{p:'=database · A only',pt:'red'}},f:[{p:['WA','k'],t:'lime',r:2}],
+ what:'Writing <code>await a()</code>, then <code>await b()</code>, then <code>await c()</code> brings the line back: B isn’t started until A is done. Three 1-second calls took <b>3.00 s</b> in a test. Started together with <code>asyncio.gather(a(), b(), c())</code> they took <b>1.00 s</b>. Async code is only concurrent if you start the tasks together.',
+ say:'Sequential awaits are still sequential; use gather or a TaskGroup when the calls don’t depend on each other.',
+ ask:['So why ever await one by one?','When the second call needs the first one’s result, such as fetch the user, then that user’s orders. The thread is still free for other requests during each wait.']}
+]},
+loop:{vb:[420,236],label:'An event loop: ready tasks on the left, the one thread at the top, waiting tasks on the right, and the OS watcher at the bottom sending finished waits back to ready',
+mean:{lime:'The one thread (runs the loop)',cream:'Task: one job in progress',teal:'Database or API we wait for',purple:'Directs traffic: the OS watcher',gray:'Waiting (dashed)'},
+objects:[
+ {id:'z1',type:'tag',x:44,y:22,name:'ready'},
+ {id:'z3',type:'tag',x:290,y:22,name:'waiting'},
+ {id:'Ar',type:'box',x:44,y:84,w:.8,d:.8,h:.8,t:'cream',name:'A'},
+ {id:'Br',type:'box',x:44,y:150,w:.8,d:.8,h:.8,t:'cream',name:'B'},
+ {id:'Cr',type:'box',x:44,y:216,w:.8,d:.8,h:.8,t:'cream',name:'C'},
+ {id:'th',type:'box',x:165,y:98,w:2.3,d:2.3,h:.2,t:'lime',name:'Thread',pb:1},
+ {id:'Ax',type:'box',x:165,y:99,w:.8,d:.8,h:.8,t:'cream',name:'A',off:1},
+ {id:'Bx',type:'box',x:165,y:99,w:.8,d:.8,h:.8,t:'cream',name:'B',off:1},
+ {id:'Cx',type:'box',x:165,y:99,w:.8,d:.8,h:.8,t:'cream',name:'C',off:1},
+ {id:'Aw',type:'box',x:290,y:84,w:.8,d:.8,h:.8,t:'cream',name:'A',off:1},
+ {id:'Bw',type:'box',x:290,y:150,w:.8,d:.8,h:.8,t:'cream',name:'B',off:1},
+ {id:'Cw',type:'box',x:290,y:216,w:.8,d:.8,h:.8,t:'cream',name:'C',off:1},
+ {id:'ep',type:'lb',x:165,y:206,w:1.7,d:1.7,h:.4,t:'purple',name:'OS watcher'},
+ {id:'api',type:'cyl',x:384,y:160,r:.9,h:1.2,t:'teal',name:'API'},
+ ...grid('g',292,140,7,7,.64,{type:'box',t:'cream',w:.4,d:.4,h:.4,off:1})],
+steps:[
+{title:'One thread, a list of ready tasks',m:[['Clock','0 ms'],['On the thread','nobody'],['Ready','A, B, C'],['Waiting','none']],o:{th:{p:'free'},api:{g:1},ep:{g:1}},f:[],
+ what:'<code>asyncio.run(main())</code> starts an <b>event loop</b>. It is just a loop running on <b>one thread</b>, with a list of tasks that are ready to run. Three requests have arrived, so tasks A, B and C are ready. Each needs 2 ms of CPU, then a call to an API. Only one task can stand on the thread at a time.',
+ say:'An event loop is one thread that keeps picking the next ready task and running it.',
+ ask:['Is asyncio multithreaded?','No. By default everything runs on one thread. That is concurrency without parallelism.']},
+{title:'Run A until it says await',m:[['Clock','0 → 2 ms'],['On the thread','A'],['Ready','B, C'],['Waiting','none']],o:{Ar:false,Ax:{p:'runs'},th:{p:'busy'}},f:[],
+ what:'The loop takes A from the front and runs it. Nothing can interrupt A: it keeps the thread until it reaches an <code>await</code> on something that isn’t ready. This is <b>cooperative</b> multitasking: tasks give the thread up themselves. With OS threads it is <b>preemptive</b>: the OS takes the core away when it likes.',
+ say:'Async tasks are cooperative: a task runs until it awaits, and nobody can interrupt it.',
+ ask:['What is good about cooperative switching?','Switches happen only at await, so code between two awaits can’t be interrupted by another task. The price: one task that never awaits freezes all the others.']},
+{title:'A awaits, B gets the thread',m:[['Clock','2 → 4 ms'],['On the thread','B'],['Ready','C'],['Waiting','A']],o:{Ax:false,Aw:{g:1,p:'paused'},Br:false,Bx:{p:'runs'},api:{g:0},ep:{g:0,p:'=OS · watches A'}},f:[{p:['Aw','api'],t:'teal',r:2}],
+ what:'A sends its API request and hits <code>await</code>. Python saves where A stopped and its local variables, the loop asks the OS to <b>watch A’s network connection</b>, and B takes the thread at once. Switching tasks cost about <b>1 µs</b> in a test, and no thread is sitting blocked.',
+ say:'At an await the task is paused with its state saved, and the loop runs the next ready task.',
+ ask:['Where is a paused task’s state kept?','In the coroutine object on the heap: its local variables and the line it stopped at. That is about 1 KB instead of a whole thread stack.']},
+{title:'Everyone waits: the thread sleeps',m:[['Clock','6 → 34 ms'],['On the thread','nobody'],['Ready','none'],['Waiting','A, B, C']],o:{Bx:false,Bw:{g:1,p:'paused'},Cr:false,Cw:{g:1,p:'paused'},th:{p:'asleep'},ep:{p:'=OS · watches 3'}},f:[{p:['Aw','api'],t:'teal',r:1.5},{p:['Bw','api'],t:'teal',r:1.5},{p:['Cw','api'],t:'teal',r:1.5}],
+ what:'By 6 ms all three have sent their request and are waiting. The ready list is empty, so the loop asks the OS one question: “wake me when <b>any</b> of these has news.” On Linux that call is <b>epoll</b> (kqueue on macOS). The thread sleeps and uses no CPU: it is not checking in a busy loop.',
+ say:'When nothing is ready, the loop sleeps in epoll until the OS reports that some connection has data.',
+ ask:['Why is epoll better than checking each connection?','Checking 10,000 sockets one by one costs time even when nothing happened. epoll returns only the ones that are ready, so the cost follows the activity, not the number of connections.']},
+{title:'B’s reply arrives first',m:[['Clock','34 ms'],['On the thread','nobody'],['Ready','B'],['Waiting','A, C']],o:{Bw:false,Br:{p:'ready'},th:{p:'waking up'},ep:{p:'=OS · B has data'}},f:[{p:['api','ep','Br'],t:'teal',r:3}],
+ what:'The API answers B first, after 30 ms. The OS tells the loop “B’s connection has data”, and the loop moves B back to the <b>ready</b> list. This is the bell from the restaurant. The order in which tasks finish depends on whose reply comes first, not on who asked first.',
+ say:'When I/O completes, the OS notifies the loop, which marks that task ready again.',
+ ask:['Does B run the moment its reply arrives?','Only if the thread is free. If another task is running, B waits in the ready list until that task awaits or finishes.']},
+{title:'B carries on where it stopped',m:[['Clock','34 ms →'],['On the thread','B'],['Ready','none'],['Waiting','A, C']],o:{Br:false,Bx:{p:'resumes'},th:{p:'busy'},ep:{p:'=OS · watches 2'}},f:[{p:['Aw','api'],t:'teal',r:1.5},{p:['Cw','api'],t:'teal',r:1.5}],
+ what:'The loop puts B back on the thread, and B continues on the line after its <code>await</code>, with all its local variables intact. It builds the response and finishes. C’s reply comes at 46 ms and A’s at 52 ms. All three are done in about <b>52 ms</b>; one after another it would be 52 + 32 + 42 = <b>126 ms</b>.',
+ say:'A resumed task continues right after its await, so async code reads like normal top-to-bottom code.',
+ ask:['Do async tasks have race conditions?','Yes, but only across an await. If you read shared data, await something, then write it back, another task may have changed it meanwhile. Use asyncio.Lock, or avoid awaiting in the middle.']},
+{title:'Same loop, 10,000 tasks',m:[['Tasks waiting','10,000'],['Threads','1'],['RAM, as tasks','13 MB'],['RAM, as threads','!196 MB']],o:{Bx:false,Aw:false,Cw:false,...fleetState(grid('g',0,0,7,7,1),0,49),z3:{p:'10,000'},Ax:{p:'runs'},th:{p:'busy'},ep:{p:'=OS · watches 10,000'}},f:[{p:['api','ep','th'],t:'teal',r:4}],
+ what:'Nothing changes with 10,000 waiting connections: still one thread and one OS call. In a test, 10,000 waiting tasks used <b>13 MB</b> (1.3 KB each), and 10,000 waiting threads used <b>196 MB</b> (20 KB each); real connections add network buffers on top of both. This design is how Nginx, Node.js, Redis and FastAPI hold huge numbers of connections.',
+ say:'A waiting task costs about a kilobyte, so one event loop can hold tens of thousands of open connections.',
+ ask:['So why not always use an event loop?','It is still one thread: the CPU work of all tasks adds up on one core, and one blocking call freezes everyone. It also needs async libraries all the way down.']}
+]},
+block:{vb:[420,226],label:'Users sending requests to an event loop that calls an API, with a helper thread and a separate process beside it',
+mean:{lime:'Thread (the event loop, or a helper)',cream:'Task: one request in progress',teal:'API we wait for',pink:'Separate process, own Python',red:'Frozen',gray:'Users, or not used (dashed)'},
+objects:[
+ {id:'u',type:'crowd',x:46,y:112,size:2,n:9,name:'Users'},
+ {id:'q',type:'queue',x:74,y:188,dx:13,dy:0,t:'cream'},
+ {id:'qt',type:'tag',x:125,y:212,name:'queue: 0'},
+ {id:'L',type:'box',x:182,y:120,w:1.6,d:1.6,h:1.5,t:'lime',name:'Event loop'},
+ {id:'api',type:'cyl',x:368,y:84,r:.9,h:1.1,t:'teal',name:'API'},
+ {id:'H',type:'box',x:255,y:184,w:.9,d:.9,h:1.1,t:'lime',name:'Helper',pb:1},
+ {id:'P',type:'box',x:368,y:190,w:1.3,d:1.3,h:1.1,t:'pink',name:'Process'}],
+steps:[
+{title:'Healthy: everyone awaits',m:[['Requests/s','200'],['Core busy','40%'],['Loop lag','≈ 1 ms'],['Queue','0']],o:{L:{p:'200/s'},q:{n:0},H:{g:1},P:{g:1}},f:[{p:['u','L','api','L'],t:'cream',r:8}],
+ what:'A FastAPI server gets 200 requests a second. Each uses 2 ms of CPU and waits 48 ms for an API with <code>await</code>. One event loop handles them all, at 200 × 2 ms = <b>40%</b> of one core. <b>Loop lag</b>, the time a ready task waits for its turn, is about a millisecond.',
+ say:'An event loop stays fast as long as every task gives the thread back quickly.',
+ ask:['What is loop lag?','The delay between a task becoming ready and actually running. It is the best single health number for an async service, because it shows blocking directly.']},
+{title:'One blocking call freezes it',m:[['Requests/s','!0'],['Core busy','≈ 0%'],['Loop lag','!1,000 ms'],['Queue','!filling up']],o:{L:{t:'red',p:'frozen 1 s'},api:{p:'1 s reply'},q:{n:4},qt:{p:'=queue: growing',pt:'red'}},f:[{p:['u','L'],t:'cream',r:8,x:1},{p:['L','api'],t:'red',r:1}],
+ what:'Someone adds <code>requests.get(url)</code> inside an <code>async def</code> endpoint. It is a <b>blocking</b> call: it never awaits, so it keeps the only thread for the whole <b>1 second</b> the API takes. Nobody else runs, not even requests that need no API. In a test, a task that should run every 10 ms was stuck for <b>1,011 ms</b>.',
+ say:'A blocking call inside async code freezes every request on that event loop, not only its own.',
+ ask:['Which calls block?','requests, time.sleep, most classic database drivers such as psycopg2, big file reads, and any long computation. The sign is a slow call with no await in front of it.']},
+{title:'The damage outlives the freeze',m:[['Requests/s','500 (flat out)'],['Queue','!200 → 0'],['Back to normal','0.7 s later'],['Health check','!may time out']],o:{L:{t:'lime',p:'catching up'},api:{p:''},q:{n:9},qt:{p:'=queue: 200'}},f:[{p:['u','L','api','L'],t:'cream',r:13}],
+ what:'In that second <b>200 requests</b> piled up. The loop can do at most 1000 ÷ 2 = 500 a second and 200 new ones keep coming, so clearing the queue takes 200 ÷ (500 − 200) ≈ <b>0.7 s</b> more. If health checks also time out, the load balancer removes the server and its traffic lands on the others.',
+ say:'A one-second block leaves a queue behind, and failed health checks can turn it into an outage.',
+ ask:['How would this look on your dashboards?','p99 latency jumps on every endpoint at the same moment, even trivial ones, while CPU stays low. A slow dependency would only hurt the endpoints that use it.']},
+{title:'Fix 1: use an async library',m:[['Worst gap, blocking','!1,011 ms'],['Worst gap, await','12 ms'],['Extra threads','0'],['Use for','I/O calls']],o:{L:{p:'200/s'},q:{n:0},qt:{p:'',pt:''}},f:[{p:['u','L','api','L'],t:'cream',r:8}],
+ what:'Swap the library for one that awaits: <code>await client.get(url)</code> with <b>httpx</b> or aiohttp, <b>asyncpg</b> for Postgres, <code>asyncio.sleep</code> for <code>time.sleep</code>. The call still takes 1 second, but the loop is free during it. In the same test the worst gap fell from 1,011 ms to <b>12 ms</b>.',
+ say:'The first fix is an async library, so the wait becomes an await.',
+ ask:['Does the slow request itself get faster?','No, it still takes 1 second. The fix is for everyone else: they no longer wait behind it.']},
+{title:'Fix 2: move it to a helper thread',m:[['Worst gap','12 ms'],['Threads','1 + helpers'],['FastAPI pool','40 threads'],['Use for','old sync libraries']],o:{H:{g:0,p:'blocked, fine'}},f:[{p:['u','L','api','L'],t:'cream',r:6},{p:['L','H','api'],t:'lime',r:2}],
+ what:'No async version of the library? Use <code>await asyncio.to_thread(fn)</code>. A <b>helper thread</b> gets blocked instead, and the loop awaits it. Worst gap: 12 ms again. FastAPI does this for you when you write a plain <code>def</code> endpoint, with a pool of <b>40 threads</b> by default, so 40 slow calls at once fill it.',
+ say:'If a library can only block, push the call to a thread pool so the event loop stays free.',
+ ask:['In FastAPI, def or async def?','async def if everything slow inside is awaited. Plain def if it uses blocking libraries, because FastAPI then runs it in a thread pool. The bad mix is async def with a blocking call inside.']},
+{title:'Fix 3: heavy maths goes to a process',m:[['Direct','!785 ms freeze'],['to_thread','!lags 15 ms, not 10'],['Process pool','no lag'],['Use for','CPU work']],o:{H:{g:1,p:''},P:{g:0,p:'computes'}},f:[{p:['u','L','api','L'],t:'cream',r:6},{p:['L','P','L'],t:'pink',r:2}],
+ what:'Heavy pure-Python maths freezes the loop just like a blocking call. A thread only half helps: it fights the loop for the <b>GIL</b>, and a 10 ms heartbeat slipped to about 15 ms. In a <b>process pool</b> the work has its own GIL and its own core, and the heartbeat stayed at 10 ms. For long jobs use a queue with separate workers.',
+ say:'CPU-heavy work belongs in another process or a job queue, not on the event loop.',
+ ask:['What does the process pool cost?','Memory for each process, start-up time, and copying the inputs and results between processes. It pays off when the work is much bigger than that copying, say tens of milliseconds or more.']},
+{title:'How to catch it',m:[['asyncio debug','logs > 100 ms'],['Watch','loop lag'],['Alert at','e.g. 100 ms'],['In review','slow call, no await']],o:{P:{g:1,p:''},L:{p:'lag 1 ms'}},f:[{p:['u','L','api','L'],t:'cream',r:8}],
+ what:'Run with <code>PYTHONASYNCIODEBUG=1</code> in testing: asyncio logs every step that holds the thread for more than <b>100 ms</b>. In production, measure <b>loop lag</b>: a small task sleeps 100 ms and records how late it wakes. A profiler such as <code>py-spy dump</code> shows the exact line a frozen process is on.',
+ say:'I would confirm it with loop lag and asyncio’s debug mode, then find the line with a profiler.',
+ ask:['What is the quickest check on a live server that looks frozen?','py-spy dump --pid <pid>. It prints the current stack without restarting anything. If the main thread is inside requests, time.sleep or your own loop, that is the culprit.'.replace('<pid>','&lt;pid&gt;')]}
+]},
+fanout:{vb:[420,182],label:'An event loop sending 20 tasks through a limit gate to an LLM API',
+mean:{lime:'Your script (one event loop)',cream:'Task: one API call',purple:'Directs traffic: the limit (semaphore)',teal:'LLM API',red:'Rejected or stuck',gray:'Waiting for a turn, or not used (dashed)'},
+objects:[
+ {id:'L',type:'box',x:46,y:124,w:1.3,d:1.3,h:1.3,t:'lime',name:'Script'},
+ {id:'tt',type:'tag',x:158,y:28,name:'20 tasks'},
+ ...grid('t',156,112,4,5,1.05,{type:'box',t:'cream',w:.62,d:.62,h:.62}),
+ {id:'g',type:'lb',x:284,y:122,w:1.4,d:1.4,h:.5,t:'purple',name:'Limit'},
+ {id:'api',type:'cyl',x:372,y:124,r:1.1,h:1.5,t:'teal',name:'LLM API',pb:1}],
+steps:[
+{title:'One by one: 4 seconds',m:[['Calls at once','1'],['Succeeded','20 of 20'],['Rejected','0'],['Total time','!4.0 s']],o:{tt:{p:'=1 running, 19 to go'},...fleetState(grid('t',0,0,4,5,1),1,19,'cream'),g:{g:1,p:'none'},api:{p:'max 5'}},f:[{p:['L','t1','api','t1'],t:'cream',r:2}],
+ what:'A script must summarise 20 documents with an LLM API. Each call takes 0.2 s, and the provider allows <b>5 calls at once</b>. Awaiting them one after another works but takes 20 × 0.2 = <b>4.0 s</b>, and the script waits nearly all of it. With 10,000 documents that would be 33 minutes.',
+ say:'Calling an API in a plain loop is safe, but the total time is the sum of all the waits.',
+ ask:['Is this CPU-bound or I/O-bound?','I/O-bound for the script: it only waits for the provider. So the answer is concurrency, not more cores.']},
+{title:'All at once: rejected',m:[['Calls at once','!20'],['Succeeded','!5 of 20'],['Rejected (429)','!15'],['Total time','0.2 s']],o:{tt:{p:'=20 running'},...fleetState(grid('t',0,0,4,5,1),20,0,'cream')},f:[{p:['@t','api'],t:'cream',r:13,x:.75}],
+ what:'<code>asyncio.gather()</code> on all 20 fires them together. The provider takes 5 and answers <b>429 Too Many Requests</b> to the other 15. Unlimited concurrency just moves the problem: to a rate limit, a database’s connection limit, or your own memory.',
+ say:'Unbounded concurrency overloads whatever is downstream, so a fan-out always needs a limit.',
+ ask:['What does HTTP 429 mean?','You sent too many requests in a given time. The reply often includes a Retry-After header saying how long to wait before trying again.']},
+{title:'A semaphore: 5 at a time',m:[['Calls at once','5'],['Succeeded','20 of 20'],['Rejected','0'],['Total time','0.8 s']],o:{tt:{p:'=5 running, 15 queued'},...fleetState(grid('t',0,0,4,5,1),5,15,'cream'),g:{g:0,p:'5 slots'}},f:[{p:['@t','g','api'],t:'cream',r:7}],
+ what:'A <b>semaphore</b> is a counter with 5 slots, like a nightclub door. A task takes a slot, makes its call and gives the slot back; the others wait at <code>async with sem:</code>. That is 4 rounds of 5 × 0.2 s = <b>0.8 s</b>, 5× faster than one by one, with nothing rejected.',
+ say:'A semaphore caps how many calls are in flight, so I go as fast as the provider allows and no faster.',
+ ask:['How do you pick the limit?','From Little’s law: calls in flight = calls per second × seconds per call. If the provider allows 25 a second and a call takes 0.2 s, that is 5 in flight. Stay a little under it.']},
+{title:'One call never returns',m:[['Calls at once','5'],['Succeeded','19 of 20'],['Stuck','!1, forever'],['Total time','!never ends']],o:{tt:{p:'=19 done, 1 stuck'},...fleetState(grid('t',0,0,4,5,1),0,20,'cream',{t20:{g:0,t:'red'}}),g:{p:'1 lost'}},f:[{p:['t20','g','api'],t:'red',r:1.5}],
+ what:'One connection hangs. <code>gather</code> waits for <b>all</b> its tasks, so 19 finished summaries are held up by one that never ends, and its slot is lost too. The fix is a <b>timeout</b> on every network call: <code>async with asyncio.timeout(5):</code>. The stuck call is cancelled after 5 s and its slot is freed.',
+ say:'Every network call needs a timeout, because one hung call can hold up the whole batch.',
+ ask:['How do you choose the timeout?','From measured latency: a bit above p99. For LLM calls set separate limits for connecting (a few seconds) and for the whole answer (maybe 60 seconds), or a limit on the gap between streamed tokens.']},
+{title:'Retry, but politely',m:[['1st retry after','≈ 1 s'],['2nd retry after','≈ 2 s'],['3rd retry after','≈ 4 s'],['Then','record a failure']],o:{tt:{p:'=19 done, 1 retry'},...fleetState(grid('t',0,0,4,5,1),0,20,'cream',{t20:{g:0,t:'cream'}}),g:{p:'5 slots'}},f:[{p:['t20','g','api','t20'],t:'cream',r:1.5}],
+ what:'Retry timeouts, 429 and 5xx errors with <b>exponential backoff</b>: wait 1 s, 2 s, 4 s, plus a random bit called <b>jitter</b> so all clients don’t return at the same moment. Stop after a few tries. Use <code>gather(..., return_exceptions=True)</code> so one failure doesn’t throw away the other 19 results.',
+ say:'Retry only temporary errors, with backoff and jitter, and keep the results that did succeed.',
+ ask:['gather or TaskGroup?','With gather and return_exceptions=True you get every result and every error, which suits independent calls. A TaskGroup (Python 3.11+) cancels the rest when one fails, which suits calls that are only useful together.']},
+{title:'100,000 documents: use a queue',m:[['Documents','100,000'],['Tasks alive','5, not 100,000'],['Queue holds','at most 100'],['Speed','25 a second']],o:{tt:{p:'=5 workers'},...fleetState(grid('t',0,0,4,5,1),5,0,'cream'),L:{p:'feeds'},g:{p:'5 slots'}},f:[{p:['L','@t','g','api'],t:'cream',r:6}],
+ what:'Don’t create 100,000 tasks up front: they all hold memory while they queue. Start <b>5 workers</b> that read from an <code>asyncio.Queue(maxsize=100)</code>. When the queue is full the reader has to pause: that is <b>backpressure</b>. Speed is 5 ÷ 0.2 = 25 a second, so the job takes about <b>67 minutes</b>.',
+ say:'For big batches I use a bounded queue with a fixed number of workers, so memory stays flat and backpressure is built in.',
+ ask:['How would you survive a crash after 50,000 documents?','Save each result as it finishes and mark that document done, so a restart skips it. At larger scale, move to a real message queue with separate workers.']}
+]},
+choose:{vb:[420,212],label:'Three panels side by side: threads, one event loop, and processes, each above two CPU cores',
+mean:{blue:'CPU core',lime:'Thread',cream:'Task on an event loop',pink:'Process with its own GIL',red:'Poor result',gray:'Waiting, idle or a poor fit (dashed)'},
+objects:[
+ {id:'f1',type:'frame',x:5,y:6,w:133,h:200},{id:'f2',type:'frame',x:143,y:6,w:134,h:200},{id:'f3',type:'frame',x:282,y:6,w:133,h:200},
+ {id:'n1',type:'tag',x:71,y:24,name:'Threads'},{id:'n2',type:'tag',x:210,y:24,name:'Async'},{id:'n3',type:'tag',x:348,y:24,name:'Processes'},
+ ...grid('a',71,96,2,2,1.5,{type:'box',t:'lime',w:.75,d:.75,h:.95}),
+ {id:'L',type:'box',x:176,y:102,w:.95,d:.95,h:1.2,t:'lime'},
+ ...grid('b',234,98,2,2,1.1,{type:'box',t:'cream',w:.6,d:.6,h:.55}),
+ {id:'p1',type:'box',x:317,y:102,w:1.3,d:1.3,h:1.1,t:'pink'},{id:'p2',type:'box',x:379,y:102,w:1.3,d:1.3,h:1.1,t:'pink'},
+ {id:'k1',type:'box',x:42,y:156,w:1.2,d:1.2,h:.35,t:'blue'},{id:'k2',type:'box',x:100,y:156,w:1.2,d:1.2,h:.35,t:'blue'},
+ {id:'k3',type:'box',x:181,y:156,w:1.2,d:1.2,h:.35,t:'blue'},{id:'k4',type:'box',x:239,y:156,w:1.2,d:1.2,h:.35,t:'blue'},
+ {id:'k5',type:'box',x:319,y:156,w:1.2,d:1.2,h:.35,t:'blue'},{id:'k6',type:'box',x:377,y:156,w:1.2,d:1.2,h:.35,t:'blue'},
+ {id:'r1',type:'tag',x:71,y:190,name:''},{id:'r2',type:'tag',x:210,y:190,name:''},{id:'r3',type:'tag',x:348,y:190,name:''}],
+steps:[
+{title:'Three tools, two cores each',m:[['Threads','4 in 1 process'],['Async','4 tasks, 1 thread'],['Processes','own GIL each'],['Cores','2']],o:{n1:{pt:'lime'},n2:{pt:'cream'},n3:{pt:'pink'},r1:{p:'=OS switches'},r2:{p:'=await switches'},r3:{p:'=truly parallel'}},f:[],
+ what:'Python gives you three ways to do many things. <b>Threads</b>: the OS switches between them, and they share memory. <b>Async</b>: one thread runs an event loop, and tasks switch at <code>await</code>. <b>Processes</b>: separate Pythons, each with its own GIL, so they compute in parallel. Let’s give all three the same two jobs.',
+ say:'Threads and async give concurrency; in standard Python only processes give parallel computing.',
+ ask:['Threads and async both run one thing at a time in Python. What differs?','Who switches and what it costs. The OS can switch threads at almost any moment, and each needs a stack. The loop switches tasks only at await, and each costs about 1 KB.']},
+{title:'Test 1: four waits of 0.5 s',m:[['One by one','!2.00 s'],['Threads','0.50 s'],['Async','0.50 s'],['Processes','0.51 s']],o:{r1:{p:'=0.50 s',pt:'lime'},r2:{p:'=0.50 s',pt:'lime'},r3:{p:'=0.51 s',pt:'lime'},...fleetState(grid('a',0,0,2,2,1),0,4),...fleetState(grid('b',0,0,2,2,1),0,4),p1:{g:1},p2:{g:1},k1:{g:1},k2:{g:1},k3:{g:1},k4:{g:1},k5:{g:1},k6:{g:1}},
+ what:'Four jobs that each <b>wait</b> 0.5 s. All three tools overlap the waits and finish in about <b>0.5 s</b> instead of 2.0. The cores (blue) do nothing, so any tool works. Processes are the heaviest way to do it: about 14 MB each just to sit and wait.',
+ say:'For a handful of waits, threads and async are equally fast; the difference shows at scale.',
+ ask:['So why learn async if threads are just as fast?','For 4 waits it makes no difference. For thousands of connections, streaming responses, or easy timeouts and cancellation, async is lighter and easier to control.']},
+{title:'Test 2: four heavy sums',m:[['One by one','1.25 s'],['Threads','!1.24 s'],['Async','!1.19 s'],['Processes','0.68 s']],o:{r1:{p:'=1.24 s',pt:'red'},r2:{p:'=1.19 s',pt:'red'},r3:{p:'=0.68 s',pt:'lime'},...fleetState(grid('a',0,0,2,2,1),1,3,'lime'),...fleetState(grid('b',0,0,2,2,1),1,3,'cream'),p1:{g:0},p2:{g:0},k1:{g:0},k3:{g:0},k5:{g:0},k6:{g:0}},f:[{p:['a1','k1'],t:'lime',r:4},{p:['L','k3'],t:'cream',r:4},{p:['p1','k5'],t:'pink',r:4},{p:['p2','k6'],t:'pink',r:4}],
+ what:'Four jobs of pure Python maths. Threads take turns on the <b>GIL</b> and async has only one thread, so both take as long as doing the jobs one by one: about <b>1.2 s</b>, with a core sitting idle. Two cores running <b>processes</b> finish in <b>0.68 s</b>, close to half.',
+ say:'For CPU-bound Python, threads and async give no speed-up; processes scale with the cores.',
+ ask:['Why 0.68 s and not exactly half?','Starting the processes and sending work to them takes time, and the test machine shares its cores with others. Real speed-ups are always a little under the core count.']},
+{title:'Test 3: 10,000 open waits',m:[['Async','13 MB'],['Threads','!196 MB'],['Processes','!≈ 140 GB'],['Winner','async']],o:{r1:{p:'=196 MB',pt:'amber'},r2:{p:'=13 MB',pt:'lime'},r3:{p:'=≈ 140 GB',pt:'red'},...fleetState(grid('a',0,0,2,2,1),0,4),...fleetState(grid('b',0,0,2,2,1),4,0,'cream'),p1:{g:1},p2:{g:1},k1:{g:1},k5:{g:1},k6:{g:1}},f:[{p:['@b','L'],t:'cream',r:6}],
+ what:'A chat app holds 10,000 connections open while tokens stream in. As tasks they used <b>13 MB</b>; as threads, <b>196 MB</b> plus heavy scheduling once they wake up. As processes it would be about 14 MB × 10,000 = <b>140 GB</b>. Many long waits are what async was made for.',
+ say:'Thousands of long-lived connections, such as LLM token streams, are the case for async.',
+ ask:['Are threads always wrong for many connections?','Not in every language. Java 21’s virtual threads and Go’s goroutines are very light threads managed by the runtime, so you write simple blocking code and still get async-like scale.']},
+{title:'When plain threads win',m:[['Library','blocking only'],['Jobs at once','tens'],['Code changes','almost none'],['Winner','threads']],o:{r1:{p:'=simplest',pt:'lime'},r2:{p:'=needs a rewrite',pt:'amber'},r3:{p:'=too heavy',pt:'amber'},...fleetState(grid('a',0,0,2,2,1),4,0,'lime'),...fleetState(grid('b',0,0,2,2,1),0,4),k1:{g:0}},f:[{p:['@a','k1'],t:'lime',r:4}],
+ what:'You have a normal synchronous script and want to download 50 files with <code>requests</code>, or your database driver has no async version. <code>ThreadPoolExecutor(20).map(download, urls)</code> is one line and needs no rewrite. Async would spread <code>async</code> and <code>await</code> through every function that touches it.',
+ say:'With blocking libraries and tens of jobs, a thread pool is the simplest thing that works.',
+ ask:['Why does async spread through the code?','Only an async function can use await, so its caller must be async too, all the way up to the event loop. People call it function colouring. It is why adding async late to a big sync codebase is expensive.']},
+{title:'Real servers combine them',m:[['Processes','1 per core'],['In each','1 event loop'],['Blocking calls','small thread pool'],['4 cores give','≈ 4 × 500/s']],o:{r1:{p:'=for old libs',pt:'lime'},r2:{p:'=for waiting',pt:'lime'},r3:{p:'=for all cores',pt:'lime'},...fleetState(grid('a',0,0,2,2,1),4,0,'lime'),...fleetState(grid('b',0,0,2,2,1),4,0,'cream'),p1:{g:0},p2:{g:0},k3:{g:0},k5:{g:0},k6:{g:0}},f:[{p:['@a','k1'],t:'lime',r:3},{p:['@b','L','k3'],t:'cream',r:4},{p:['p1','k5'],t:'pink',r:3},{p:['p2','k6'],t:'pink',r:3}],
+ what:'<code>uvicorn app:app --workers 4</code> starts <b>4 processes</b>, one per core, each with its own <b>event loop</b>, plus a small <b>thread pool</b> for blocking calls. Processes use all the cores, async holds the waiting requests, and threads cover old libraries. At 2 ms of CPU per request that is about 4 × 500 = <b>2,000 requests a second</b>.',
+ say:'In production: one process per core, an event loop in each, and a small thread pool for blocking calls.',
+ ask:['Where does heavy CPU work go in this setup?','Out of the web workers. Put it on a queue handled by separate worker processes, or on a GPU model server, so a heavy job can’t slow down normal requests.']}
+]}
+};
+
+const QA=[
+{g:'Concurrency vs parallelism',q:'What is the difference between concurrency and parallelism?',a:'Concurrency means several jobs are in progress at once, even if only one runs at any instant: one cook juggling two dishes. Parallelism means several jobs run at the same instant, which needs several cores: two cooks. Concurrency overlaps waiting; parallelism speeds up computing. Real servers use both.'},
+{g:'Concurrency vs parallelism',q:'Can a single-core machine be concurrent? Can it be parallel?',a:'Concurrent, yes: the OS or an event loop switches between jobs, so they all make progress. Parallel, no: one core runs one instruction stream at a time, so parallel CPU work needs a second core, a GPU or another machine.'},
+{g:'Concurrency vs parallelism',q:'Two jobs each need 10 ms of CPU and 90 ms of waiting. How long do they take on one core, one after the other and concurrently?',a:'One after the other: 2 × 100 = 200 ms. Concurrently: the second job computes while the first waits, so the first ends at 100 ms and the second at 110 ms. The waits overlap; only the 10 ms of CPU adds up.'},
+{g:'Concurrency vs parallelism',q:'You move a job from 1 core to 8 and it only gets 3.3 times faster. Why?',a:'Amdahl’s law: the part that can’t be split limits the speed-up. If 20% is serial, the speed-up on 8 cores is 1 ÷ (0.2 + 0.8 ÷ 8) = 3.3, and it can never pass 1 ÷ 0.2 = 5. Fix the serial part first (shared locks, one big read, merging results) before buying more cores.'},
+{g:'CPU-bound vs I/O-bound',q:'What do CPU-bound and I/O-bound mean, and why does it matter?',a:'CPU-bound: the job spends its time computing, so the CPU limits it (image resizing, compression, parsing). I/O-bound: it spends its time waiting for something outside, such as a database or an API. It decides the fix: CPU-bound work needs more cores (parallelism), I/O-bound work needs overlapping waits (concurrency).'},
+{g:'CPU-bound vs I/O-bound',q:'How do you find out which one a slow job is?',a:'Compare CPU time with clock time. In a shell, time python app.py shows real against user + sys; in code, time.process_time() against time.perf_counter(). Close together means CPU-bound; clock time far larger means it is waiting. On a server, low CPU with high latency points to waiting.'},
+{g:'CPU-bound vs I/O-bound',q:'A service has 5% CPU use and slow responses. A teammate suggests bigger machines. What do you say?',a:'Cause: at 5% CPU the service is waiting, not computing, so a faster CPU only adds idle time. Fix: find the wait with tracing (slow queries, a slow API, a full connection pool, locks), then speed it up or overlap more requests with async or threads. Trade-off: more requests in flight also load the database harder, so cap them. Number: 2 ms of CPU and 48 ms of waiting means about 25 requests in flight per core.'},
+{g:'Sync vs async',q:'Explain synchronous and asynchronous calls.',a:'A synchronous call blocks: the caller waits for the result before the next line runs. An asynchronous call starts the work and returns at once; the caller carries on and is told when the result is ready. The restaurant version: a waiter who stands at the kitchen until your food is done, against one who leaves the order, serves other tables and comes back when the bell rings.'},
+{g:'Sync vs async',q:'Does async make a single request faster?',a:'Not by itself. A 1-second call still takes 1 second. Async lets one thread carry many waiting requests, so throughput rises. A single request does get faster if it makes several independent calls and you start them together: three 1-second calls take 1 second with gather instead of 3.'},
+{g:'Sync vs async',q:'A colleague changed three API calls to await a(), await b(), await c(), and the endpoint is no faster. Why?',a:'Each await waits for that call to finish before the next one starts, so they still run one after another: 3.00 s in a test. If they don’t depend on each other, start them together with asyncio.gather or a TaskGroup: 1.00 s. The sequential version still frees the thread for other requests, so it helps the server but not this request.'},
+{g:'Sync vs async',q:'What is the difference between blocking and awaiting?',a:'A blocking call holds the thread until it is done, so nothing else can run on it. Awaiting pauses only the current task and gives the thread back to the event loop, which runs other tasks until the result is ready.'},
+{g:'The event loop',q:'What is an event loop, and how does it work?',a:'One thread in a loop: take a ready task, run it until it awaits, ask the OS to watch the connection it is waiting on, then run the next ready task. When nothing is ready it sleeps in epoll (kqueue on macOS). When a reply arrives, the OS wakes it and that task becomes ready again.'},
+{g:'The event loop',q:'How can one thread handle 10,000 connections?',a:'Because almost all of them are waiting at any moment. A waiting task is a small object of about 1 KB, and the OS watches all the sockets with one epoll call. In a test, 10,000 waiting tasks used 13 MB and 10,000 waiting threads used 196 MB. The limit is CPU: if each request needs 2 ms, one loop still does at most 500 a second.'},
+{g:'The event loop',q:'What is the difference between how the OS switches threads and how an event loop switches tasks?',a:'Threads are preemptive: the OS can take the core away at almost any point. Async tasks are cooperative: they keep the thread until they await. So async code is easier to reason about between awaits, but one task that never awaits freezes all the others.'},
+{g:'The event loop',q:'Async code runs on one thread. Can it still have race conditions?',a:'Yes, across an await. If a task reads shared data, awaits something and then writes it back, another task can change it in between: two tasks can both see one seat left. Keep the check and the update together with no await between them, use asyncio.Lock, or make the update atomic in the database.'},
+{g:'Blocking the event loop',q:'Every endpoint of a FastAPI service freezes for a second at random, while CPU stays low. What happened and how do you fix it?',a:'Cause: something blocks the event loop, most likely a synchronous call such as requests.get inside an async def endpoint. Fix: use an async client (httpx), or run the blocking call in a thread with asyncio.to_thread or a plain def endpoint. Trade-off: the thread pool is limited, 40 by default in FastAPI. Number: in a test, the worst stall fell from 1,011 ms to 12 ms. Confirm with loop-lag metrics or py-spy.'},
+{g:'Blocking the event loop',q:'In FastAPI, when do you write def and when async def?',a:'async def when every slow step inside is awaited. Plain def when it uses blocking libraries: FastAPI then runs it in a thread pool (40 threads by default). The dangerous mix is async def with a blocking call inside, because that runs on the event loop and stops every request.'},
+{g:'Blocking the event loop',q:'An async endpoint must run 2 seconds of heavy Python maths. What are your options?',a:'Not on the loop: it would freeze everyone for 2 seconds. A thread keeps the loop alive but fights it for the GIL. A process pool gives the work its own core and its own GIL. Best for anything long: put the job on a queue, return a job id straight away, and let separate workers compute it, so web traffic and heavy work scale separately.'},
+{g:'Fan-out with a limit',q:'You must call an LLM API for 1,000 documents. How do you write it?',a:'It is I/O-bound, so async: one task per document, but with a semaphore to respect the provider’s limit, a timeout on every call, retries with backoff and jitter for 429 and 5xx, and gather with return_exceptions=True so one failure doesn’t lose the rest. At 5 calls in flight and 0.2 s each, that is 25 a second, so 1,000 documents take 40 s instead of 200 s.'},
+{g:'Fan-out with a limit',q:'How do you choose the concurrency limit?',a:'Little’s law: calls in flight = rate × time per call. If the provider allows 25 calls a second and each takes 0.2 s, use 5. Start a little below, watch 429s and latency, and raise it only while throughput still improves. If latency climbs and throughput doesn’t, you are past the limit.'},
+{g:'Fan-out with a limit',q:'What is backpressure?',a:'Making a fast producer slow down when the consumer can’t keep up. A bounded queue does it: when it is full, put() waits. Without it, unfinished work piles up in memory until the process dies.'},
+{g:'Choosing the right tool',q:'Threads, async or processes: how do you choose?',a:'Ask what the job spends its time on. Computing in Python: processes, about one per core. Waiting, with thousands of connections or streams: async. Waiting, with tens of jobs or libraries that only block: a thread pool. Real servers combine them: one process per core, an event loop in each, and a small thread pool.'},
+{g:'Choosing the right tool',q:'How would you run a FastAPI service on a 4-core machine, and how much traffic can it take?',a:'Four worker processes, one per core, each with its own event loop. If a request needs 2 ms of CPU, one core tops out at 500 a second, so four give about 2,000. Plan for around 70% busy, so about 1,400 a second. At 50 ms per request that is only about 70 requests in flight.'},
+{g:'Choosing the right tool',q:'Why can one event loop serve a Node.js or Redis server so well?',a:'Because each request needs very little CPU and the rest is network waiting, so one thread is enough to keep thousands of connections moving with no locks and no thread switches. The weakness is the same in both: one slow command or a long computation blocks everyone behind it.'},
+{g:'Choosing the right tool',q:'How do Java and Go handle this without async and await?',a:'With very light threads managed by the runtime: goroutines in Go, virtual threads in Java 21. You write simple blocking code; when it waits, the runtime parks that light thread and reuses the OS thread for another. They also run in parallel on all cores, because there is no GIL.'}
+];
+
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString('en-IN',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:2});
+function calc(){
+ const c=Math.max(.1,+$('kC').value||.1),w=Math.max(0,+$('kW').value||0),r=Math.max(1,+$('kR').value||1);
+ const share=c/(c+w),fly=r*(c+w)/1000,cores=Math.max(1,Math.ceil(r*c/1000/.7-1e-9)),cpu=share>.5;
+ const tool=cpu?'Processes':fly>200?'Async':'Threads or async';
+ $('kOut').textContent=tool;
+ $('kUnit').textContent=cpu?'one per core: this job computes':'overlap the waits: this job mostly waits';
+ $('kKind').textContent='The CPU works '+(share*100<1?'under 1':Math.round(share*100))+'% of each request, so it is '+(cpu?'CPU-bound':'I/O-bound')+'. One at a time, one worker finishes '+fmt(1000/(c+w))+' a second.';
+ $('kFly').textContent='In progress at once: '+fmt(r)+'/s × '+fmt((c+w)/1000)+' s = '+fmt(fly)+'.';
+ $('kCores').textContent='CPU needed: '+fmt(r)+' × '+fmt(c)+' ms = '+fmt(r*c/1000)+' cores’ worth, so plan '+fmt(cores)+(cores===1?' core':' cores')+' at 70% busy'+(cores>1?', with one Python process on each.':'.');
+ $('kWhy').textContent=cpu?'Threads and async would not speed this up in standard Python.':fly>200?'As threads that is about '+fmt(fly*20/1024)+' MB; as async tasks about '+fmt(fly*1.3/1024)+' MB, before network buffers.':'With so few in progress, either works. Pick threads if your libraries only block.'}
+['kC','kW','kR'].forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{const [a,w,r]=b.dataset.p.split(',');$('kC').value=a;$('kW').value=w;$('kR').value=r;calc()}));
+calc();
+
+}
+</script>
+</body>
+</html>
