@@ -1057,6 +1057,7 @@
   "81": "pages/81-cache-failures.html",
   "82": "pages/82-redis-in-depth.html",
   "83": "pages/83-cap-pacelc-consistency.html",
-  "84": "pages/84-time-and-ordering.html"
+  "84": "pages/84-time-and-ordering.html",
+  "85": "pages/85-consensus.html"
  }
 };

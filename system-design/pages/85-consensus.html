@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consensus</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-85">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.4 Distributed systems theory / Topic 85</p>
+  <h1>Consensus</h1>
+  <p class="sub">Two clients want the same lock, and both write it to a majority of the storage nodes. In 42.8% of our 20,000 attempts both believed they had it. With consensus it never happened. This page shows Raft step by step: election, log, and why nothing that was confirmed ever disappears.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Agree on one leader</h3><p>Whoever gets the majority of votes leads. Each node has only one vote per term.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>One log for all</h3><p>What a majority has written counts, even if the leader dies.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">A small but complete Raft runs here: elections, log and 10% lost messages. In 5 simulated minutes with constant crashes it confirmed 2,933 writes and lost none. A second program compares plain majorities with Paxos.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#why">1 Why majorities aren’t enough</a><a href="#elect">2 Election</a><a href="#log">3 The log</a><a href="#safe">4 Difficult cases</a><a href="#use">5 In practice</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Time limit before an election</th><th>Half of all changes</th><th>99%</th><th>Candidates per change</th></tr></thead><tbody><tr><th>always 200 ms</th><td>never a leader</td><td>never</td><td>without end</td></tr><tr><th>200 to 210 ms</th><td>385 ms</td><td>2,628 ms</td><td>6.6</td></tr><tr><th>150 to 300 ms</th><td><b>163 ms</b></td><td>559 ms</td><td>1.2</td></tr><tr><th>1,000 to 2,000 ms (like etcd)</th><td>1,156 ms</td><td>1,820 ms</td><td>1.0</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Consensus: several machines agree on one value, and it never changes again, even if some fail.</li><li>A majority alone isn’t enough: without terms and voting rules both win.</li><li>Raft: one leader per term, elected by the majority, with random time limits against ties.</li><li>A write counts when the majority has it in its log. Only then does the client get the OK.</li><li>3 nodes survive 1 failure, 5 survive 2. An even number brings nothing.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Raft in four sentences</h3>
+  <div class="frame"><div><b>1. 1. Elect</b><span>a term, a vote, a majority</span></div><div><b>2. 2. Append</b><span>leader → all logs</span></div><div><b>3. 3. Confirm</b><span>majority has it</span></div><div><b>4. 4. Protect</b><span>only complete logs may lead</span></div></div>
+  <p class="trap"><b>Common trap:</b> building <b>your own</b> election with Redis or a table with “leader = server 3”. The difficult cases (long pause, half-cut network, old leader comes back) don’t show up in a test. Use etcd, ZooKeeper, Consul or a database that has Raft inside, and be able to explain how it works.</p>
+ </div>
+</section>
+
+<section class="band topic" id="why">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Why “write to a majority” isn’t enough</h2>
+  <p class="lede">Three friends keep the key list. Ana asks two of them: “Is the key free?” “Yes.” At the same time Ben asks two and hears “Yes” as well. Both write themselves in, and both drive off.</p>
+  <div class="scene" data-scene="why"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Asking a majority reserves <b>nothing</b>.</li><li>Plain majorities: both win in 42.8%.</li><li>Consensus: a promise before the value.</li><li>Safety always, progress with a majority.</li><li>Ready-made: etcd, ZooKeeper, Consul.</li></ul></div>
+  <details class="code"><summary>Python: a lock with plain majorities and with Paxos</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: why "write to a majority" isn't enough. Two clients want the same lock on 3 storage nodes: once with plain majorities, once with Paxos. Messages arrive in random order, some are lost.</span>
+import random
+from collections import Counter
+def steps(gens, r):                                               <span class="c"># lets both clients take turns in random order, message by message</span>
+    alive = list(gens)
+    while alive:
+        g = r.choice(alive)
+        try: next(g)
+        except StopIteration: alive.remove(g)
+def quorum(me, nodes, won, r):
+    read = []
+    for n in r.sample(range(3), 3):
+        yield
+        if r.random() &gt; .05: read.append(nodes[n])
+    if len(read) &lt; 2 or any(read): return                         <span class="c"># somebody already has it</span>
+    acks = 0
+    for n in r.sample(range(3), 3):
+        yield
+        if r.random() &gt; .05: nodes[n] = me; acks += 1             <span class="c"># majority of 3 = 2 confirmations</span>
+    if acks &gt;= 2: won.append(me)
+def paxos(me, nodes, won, r):
+    k = 0
+    while k &lt; 40:
+        k += 1; ballot, promises = (k, me), []                    <span class="c"># phase 1: "may I propose with number k?"</span>
+        for n in r.sample(range(3), 3):
+            yield
+            if r.random() &gt; .05 and ballot &gt; nodes[n]["promised"]: nodes[n]["promised"] = ballot; promises.append(nodes[n]["accepted"])
+        if len(promises) &lt; 2: continue
+        old = max((a for a in promises if a), default=None); value = old[1] if old else me     <span class="c"># if something has perhaps already been chosen: propose exactly that</span>
+        acks = 0                                                  <span class="c"># phase 2: "accept this!"</span>
+        for n in r.sample(range(3), 3):
+            yield
+            if r.random() &gt; .05 and ballot &gt;= nodes[n]["promised"]: nodes[n]["promised"], nodes[n]["accepted"] = ballot, (ballot, value); acks += 1
+        if acks &gt;= 2: won.append((me, value)); return
+res = Counter()
+for i in range(20_000):
+    r = random.Random(i); nodes, won = [None] * 3, []; steps([quorum("A", nodes, won, r), quorum("B", nodes, won, r)], r); res["both think they have the lock" if len(won) == 2 else "exactly one" if won else "nobody"] += 1
+print("plain majorities, 20,000 attempts:", ", ".join(f"{k}: {100 * v / 20_000:.1f}%" for k, v in res.most_common()))
+res = Counter()
+for i in range(20_000):
+    r = random.Random(i); nodes, won = [{"promised": (0, ""), "accepted": None} for _ in range(3)], []; steps([paxos("A", nodes, won, r), paxos("B", nodes, won, r)], r); vals = {v for _, v in won}
+    res["they disagree" if len(vals) &gt; 1 else "both know the same winner" if len(won) == 2 else "one result known" if won else "nobody"] += 1
+print("Paxos, 20,000 attempts:           ", ", ".join(f"{k}: {100 * v / 20_000:.1f}%" for k, v in res.most_common()), "| they disagree:", res["they disagree"])
+print("\nnodes   majority   may fail"); [print(f"{n:4}{n // 2 + 1:9}{(n - 1) // 2:11}") for n in (1, 2, 3, 4, 5, 6, 7)]
+
+<span class="c"># Output:</span>
+<span class="c"># plain majorities, 20,000 attempts: exactly one: 57.0%, both think they have the lock: 42.8%, nobody: 0.2%</span>
+<span class="c"># Paxos, 20,000 attempts:            both know the same winner: 100.0% | they disagree: 0</span>
+<span class="c"># </span>
+<span class="c"># nodes   majority   may fail</span>
+<span class="c">#    1        1          0</span>
+<span class="c">#    2        2          0</span>
+<span class="c">#    3        2          1</span>
+<span class="c">#    4        3          1</span>
+<span class="c">#    5        3          2</span>
+<span class="c">#    6        4          2</span>
+<span class="c">#    7        4          3</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="elect">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Raft, part 1: who leads?</h2>
+  <p class="lede">In a meeting without a chairman everyone waits a moment. Whoever is the first to lose patience says: “Shall I?” If the majority nods, it’s settled. If two speak at once, both wait for a different length of time.</p>
+  <div class="scene" data-scene="elect"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Term = number of the period, only rises.</li><li><b>One vote</b> per term, on disk.</li><li>Majorities overlap → never 2 leaders in one term.</li><li><b>Random</b> time limits against ties.</li><li>etcd: about 1–2 s until there’s a new leader.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="log">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Raft, part 2: one log, confirmed by the majority</h2>
+  <p class="lede">A ship’s logbook in five copies. The captain dictates, each officer writes it down. An entry counts as soon as three have it. If the captain falls overboard, one of those three takes over.</p>
+  <div class="scene" data-scene="log"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Leader → log → majority → <b>then</b> OK.</li><li>1 round trip + fsync.</li><li>Same place + same term ⇒ everything before is the same.</li><li>Only unconfirmed ones get overwritten.</li><li>Snapshots shorten the log.</li></ul></div>
+  <details class="code"><summary>Python: a small, complete Raft</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small but complete Raft (election + log) on a simulated network. We crash leaders, lose messages and check that nothing confirmed ever disappears.</span>
+import heapq, random
+class Raft:
+    """Time in ms. Every node: term, vote, log = [(term, command)], commit = number of confirmed entries."""
+    def __init__(s, n=5, timeout=(150, 300), delay=(1, 10), loss=0.0, seed=1):
+        s.r, s.n, s.to, s.delay, s.loss, s.now, s.q, s.i = random.Random(seed), n, timeout, delay, loss, 0.0, [], 0
+        s.term, s.vote, s.log, s.commit, s.role, s.votes, s.up, s.beat = [0] * n, [None] * n, [[] for _ in range(n)], [0] * n, ["follower"] * n, [set() for _ in range(n)], [True] * n, [0] * n
+        s.next, s.match, s.elections, s.confirmed = [[0] * n for _ in range(n)], [[0] * n for _ in range(n)], 0, {}
+        for x in range(n): s.arm(x)
+    def at(s, ms, f, *a): s.i += 1; heapq.heappush(s.q, (s.now + ms, s.i, f, a))
+    def send(s, a, b, f, *m):
+        if s.r.random() &gt;= s.loss: s.at(s.r.uniform(*s.delay), lambda: s.up[b] and f(b, *m))
+    def arm(s, x): s.beat[x] += 1; s.at(s.r.uniform(*s.to), s.timeout, x, s.beat[x])                       <span class="c"># a random time limit for each: that's the trick against ties</span>
+    def step_down(s, x, t): s.term[x], s.vote[x], s.role[x] = t, None, "follower"
+    def timeout(s, x, b):
+        if not s.up[x] or b != s.beat[x] or s.role[x] == "leader": return
+        s.elections += 1; s.term[x] += 1; s.role[x], s.vote[x], s.votes[x] = "candidate", x, {x}; s.arm(x)   <span class="c"># heard nothing: I'm a candidate in a new term</span>
+        last = (s.log[x][-1][0] if s.log[x] else 0, len(s.log[x])); [s.send(x, y, s.ask, x, s.term[x], last) for y in range(s.n) if y != x]
+    def ask(s, me, who, t, last):
+        if t &gt; s.term[me]: s.step_down(me, t)
+        mine = (s.log[me][-1][0] if s.log[me] else 0, len(s.log[me]))
+        if t == s.term[me] and s.vote[me] in (None, who) and last &gt;= mine: s.vote[me] = who; s.arm(me); s.send(me, who, s.voted, me, t)   <span class="c"># one vote per term, and only for someone whose log is at least as complete</span>
+    def voted(s, me, who, t):
+        if s.role[me] == "candidate" and t == s.term[me]:
+            s.votes[me].add(who)
+            if len(s.votes[me]) &gt; s.n // 2: s.role[me] = "leader"; s.next[me] = [len(s.log[me])] * s.n; s.match[me] = [0] * s.n; s.heartbeat(me, t)
+    def heartbeat(s, me, t):
+        if s.up[me] and s.role[me] == "leader" and s.term[me] == t: [s.replicate(me, y) for y in range(s.n) if y != me]; s.at(50, s.heartbeat, me, t)
+    def replicate(s, me, y): k = s.next[me][y]; s.send(me, y, s.append, me, s.term[me], k, s.log[me][k - 1][0] if k else 0, s.log[me][k:], s.commit[me])
+    def append(s, me, who, t, k, prev, new, commit):
+        if t &lt; s.term[me]: return
+        if t &gt; s.term[me]: s.step_down(me, t)
+        s.role[me] = "follower"; s.arm(me)
+        if k &gt; len(s.log[me]) or (k and s.log[me][k - 1][0] != prev): return s.send(me, who, s.answer, me, t, False, 0)      <span class="c"># doesn't fit: the leader goes one back</span>
+        for j, e in enumerate(new):
+            if k + j &lt; len(s.log[me]) and s.log[me][k + j][0] != e[0]: del s.log[me][k + j:]                                    <span class="c"># contradicts the leader: throw away</span>
+            if k + j &gt;= len(s.log[me]): s.log[me].append(e)
+        s.commit[me] = max(s.commit[me], min(commit, k + len(new))); s.send(me, who, s.answer, me, t, True, k + len(new))
+    def answer(s, me, who, t, ok, upto):
+        if s.role[me] != "leader" or t != s.term[me]: return
+        if not ok: s.next[me][who] = max(0, s.next[me][who] - 1); return s.replicate(me, who)
+        s.match[me][who] = max(s.match[me][who], upto); s.next[me][who] = max(s.next[me][who], upto); s.match[me][me] = len(s.log[me])
+        c = sorted(s.match[me], reverse=True)[s.n // 2]                                                                        <span class="c"># the majority has this much</span>
+        if c &gt; s.commit[me] and s.log[me][c - 1][0] == t: [s.confirmed.setdefault(i, s.log[me][i]) for i in range(s.commit[me], c)]; s.commit[me] = c            <span class="c"># only entries of the own term are counted directly</span>
+    def leader(s): l = [x for x in range(s.n) if s.up[x] and s.role[x] == "leader"]; return max(l, key=lambda x: s.term[x]) if l else None
+    def write(s, cmd):
+        l = s.leader()
+        if l is not None: s.log[l].append((s.term[l], cmd)); [s.replicate(l, y) for y in range(s.n) if y != l]
+        return l
+    def run(s, until):
+        while s.q and s.q[0][0] &lt;= until: s.now, _, f, a = heapq.heappop(s.q); f(*a)
+        s.now = until
+
+def failover(timeout, runs=300):
+    gone, rounds = [], []
+    for seed in range(runs):
+        s = Raft(timeout=timeout, seed=seed); s.run(2_000); l = s.leader()
+        if l is None: gone.append(1e9); rounds.append(s.elections); continue                       <span class="c"># not even a first leader</span>
+        e, t0 = s.elections, s.now; s.up[l] = False; t = t0
+        while s.leader() is None and t &lt; t0 + 20_000: t += 1; s.run(t)
+        gone.append(t - t0); rounds.append(s.elections - e)
+    gone.sort()
+    return f"never a leader, after 2 s already {sum(rounds) / runs:.0f} candidates" if gone[0] == 1e9 else f"half within {gone[runs // 2]:6,.0f} ms, 99% within {gone[int(runs * .99)]:6,.0f} ms, candidates per change: {sum(rounds) / runs:.1f}"
+print("leader dies, 5 nodes, 300 times each. Time limit before a node becomes a candidate:")
+for name, t in (("always 200 ms", (200, 200)), ("200 to 210 ms", (200, 210)), ("150 to 300 ms", (150, 300)), ("1,000 to 2,000 ms (etcd-like)", (1000, 2000))): print(f"  {name:32}{failover(t)}")
+s, lost, sent = Raft(loss=.1, seed=5), 0, 0; crash = random.Random(9)
+for step in range(3_000):                                                                          <span class="c"># 5 minutes with 10% lost messages and constant crashes, never more than 2 at once</span>
+    s.run(s.now + 100); s.write(f"w{step}"); x = crash.randrange(5)
+    if step % 7 == 0:
+        if s.up[x] and sum(s.up) &gt; 3: s.up[x] = False
+        elif not s.up[x]: s.up[x] = True; s.role[x] = "follower"; s.arm(x)                                     <span class="c"># comes back with its log, which is on disk</span>
+s.up = [True] * 5; [s.role.__setitem__(x, "follower") for x in range(5)]; [s.arm(x) for x in range(5)]; s.loss = 0; s.run(s.now + 5_000); s.write("end"); s.run(s.now + 1_000); final = s.log[s.leader()]
+print(f"\n5 minutes of chaos: {s.elections} elections, term {max(s.term)}, {len(s.confirmed):,} writes confirmed, of those missing at the end: {sum(final[i:i + 1] != [e] for i, e in s.confirmed.items())}; logs of all 5 equal: {all(l == final for l in s.log)}")
+
+<span class="c"># Output:</span>
+<span class="c"># leader dies, 5 nodes, 300 times each. Time limit before a node becomes a candidate:</span>
+<span class="c">#   always 200 ms                   never a leader, after 2 s already 50 candidates</span>
+<span class="c">#   200 to 210 ms                   half within    385 ms, 99% within  2,628 ms, candidates per change: 6.6</span>
+<span class="c">#   150 to 300 ms                   half within    163 ms, 99% within    559 ms, candidates per change: 1.2</span>
+<span class="c">#   1,000 to 2,000 ms (etcd-like)   half within  1,156 ms, 99% within  1,820 ms, candidates per change: 1.0</span>
+<span class="c"># </span>
+<span class="c"># 5 minutes of chaos: 59 elections, term 48, 2,933 writes confirmed, of those missing at the end: 0; logs of all 5 equal: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="safe">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>The difficult cases: old leaders, splits and reading</h2>
+  <p class="lede">The old boss was on a mountain without reception. He comes back and gives orders. Everybody only says: “We’re in year 5 now, you’re from year 4.”</p>
+  <div class="scene" data-scene="safe"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Minority: can confirm nothing.</li><li>Higher term → step down at once.</li><li>Votes only for <b>complete</b> logs.</li><li>Reads also need a check.</li><li>Pre-vote prevents disturbance after returning.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="use">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>In practice: how many nodes, how far apart, and what not to do</h2>
+  <p class="lede">A committee of three decides quickly. With seven it takes longer but survives three illnesses. With a hundred nobody ever decides anything.</p>
+  <div class="scene" data-scene="use"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>3 nodes: 1 failure. 5: 2.</li><li><b>Three</b> zones or regions, not two.</li><li>One group = one bottleneck → many groups.</li><li>Small data, fast disks.</li><li>If it’s down: carry on with the last state.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “explain Raft to me, and why a simple majority vote isn’t enough.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. The problem</b><span>Two can both win</span></div><div><b>2. Election</b><span>Term, 1 vote, majority</span></div><div><b>3. Log</b><span>Majority → confirmed</span></div><div><b>4. Safety</b><span>Only complete logs lead</span></div></div>
+  <div class="say"><b>Say it in the interview</b>If two clients just write to a majority, both can get their confirmations, because a node simply overwrites its first answer. I tried it with a lock: in 43 percent of the runs both thought they had it. Consensus adds a memory: nodes promise something for a numbered round. Raft makes that understandable. Time is divided into terms. If a follower hears no heartbeat, it raises the term and asks for votes. Every node votes once per term, and the majority makes the leader, so there’s never more than one per term. The time limits are random, so that two rarely start together. All writes go to the leader. It appends them to its log, sends them to the others, and as soon as a majority has them on disk they’re confirmed and the client gets its answer. If the leader dies, only a node with an equally complete log can win, because the others refuse their vote. So nothing confirmed gets lost. An old leader that comes back sees the higher term and steps down. In practice I don’t write that myself: I use etcd, or a database with Raft inside, with three or five nodes in three zones. And I keep in mind that every write costs a round trip and an fsync.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why random time limits?</li><li>What happens to entries that were never confirmed?</li><li>Why 5 nodes and not 4 or 6?</li><li>How does a leader read safely?</li><li>Raft or Paxos?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Don’t ask it for every request</th><td>Consensus for changes (who leads, which version), then distribute the result and cache it. Services that ask etcd or ZooKeeper per request bring it down, and then everything stops.</td></tr><tr><th>Failover budget</th><td>etcd: 1 s time limit + election + clients notice = 2 to 5 s without writes. Clients need retries that last at least that long. Write the number into the SLO and measure it with a monthly “kill the leader” test.</td></tr><tr><th>Maintenance</th><td>One node at a time, wait until it has caught up, then the next. With 3 nodes there’s no reserve during maintenance: a second failure stops everything. That’s the real reason for 5.</td></tr><tr><th>Changing the members</th><td>First add, then remove, one at a time (or joint consensus). Adding a node with an empty log immediately raises the majority: so first as a learner, vote only when it’s up to date.</td></tr><tr><th>Lost majority</th><td>If 2 of 3 are finally dead, the cluster stands still, on purpose. The emergency command (<code>--force-new-cluster</code>) starts with one remaining node and may lose confirmed data. Practise restoring from a snapshot beforehand.</td></tr><tr><th>Byzantine?</th><td>Raft assumes that nodes fail or are slow but don’t lie. Against malicious ones you need BFT (3f + 1 nodes), as in blockchains. Within one company nearly always unnecessary; say so when asked.</td></tr><tr><th>Raft or Paxos</th><td>They can do the same and cost the same. Raft requires a strong leader and logs without gaps, that makes it easier to understand and build. Multi-Paxos allows gaps. EPaxos has no leader, better across continents, but far more complicated.</td></tr><tr><th>Fsync is the bottleneck</th><td>Confirmed means: on the disk of the majority. Batching many writes into one fsync brings the throughput. Whoever switches fsync off to be faster has given up the guarantee; check that in every managed offer.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How fast and how safe is your cluster?</h2>
+  <p class="lede">Nodes, distance, disk → latency, throughput, failures.</p>
+  <div class="calc">
+   <div>
+    <label for="qN">Nodes with a vote<input id="qN" type="number" inputmode="decimal" min="1" step="any" value="3"></label>
+    <label for="qR">Round trip to the nearest majority (ms)<input id="qR" type="number" inputmode="decimal" min="0.05" step="any" value="1.5"></label>
+    <label for="qF">fsync (ms)<input id="qF" type="number" inputmode="decimal" min="0.01" step="any" value="1"></label>
+    <label for="qA">Availability of a node (%)<input id="qA" type="number" inputmode="decimal" min="50" step="any" value="99.5"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="3,1.5,1,99.5">etcd in 3 zones</button><button class="chip" type="button" data-p="5,1.5,1,99.5">5 nodes, 3 zones</button><button class="chip" type="button" data-p="3,90,1,99.5">3 continents</button><button class="chip" type="button" data-p="3,1.5,60,99.5">Shared, slow disk</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>42.8%</b><span>Both win with plain majorities</span></div><div><b>0 of 20,000</b><span>Contradictions with Paxos</span></div><div><b>Term</b><span>Number of the leadership</span></div><div><b>1 vote</b><span>Per node and term, on disk</span></div><div><b>163 ms</b><span>Half of all changes, 150–300 ms</span></div><div><b>Never</b><span>With equal time limits</span></div><div><b>3 of 5</b><span>Confirmed</span></div><div><b>2,933 / 0</b><span>Confirmed / lost in the chaos</span></div><div><b>Higher term</b><span>Old leader steps down</span></div><div><b>3 → 1, 5 → 2</b><span>Nodes → failures</span></div><div><b>3 zones</b><span>Two aren’t enough</span></div><div><b>1 round trip + fsync</b><span>Price of a write</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 85 in System Design, Volume 2. Next: topic 86, membership and failure detection: heartbeats, gossip, and is it dead or only slow?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Leader election with votes","objects":[{"id":"l","type":"server","x":150,"y":60,"w":1,"d":1,"h":1,"t":"lime","name":"leader"},{"id":"a","type":"server","x":46,"y":112,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"b","type":"server","x":112,"y":128,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"c","type":"server","x":188,"y":128,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"d","type":"server","x":254,"y":112,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""}],"steps":[{"o":{},"f":[{"p":["a","l"],"t":"lime","r":2},{"p":["b","l"],"t":"lime","r":2},{"p":["c","l"],"t":"lime","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Replicated logs","objects":[{"id":"b00","type":"box","x":60,"y":40.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b01","type":"box","x":90,"y":40.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b02","type":"box","x":120,"y":40.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b03","type":"box","x":150,"y":40.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b04","type":"box","x":180,"y":40.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b10","type":"box","x":60,"y":78.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b11","type":"box","x":90,"y":78.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b12","type":"box","x":120,"y":78.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b13","type":"box","x":150,"y":78.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b14","type":"box","x":180,"y":78.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b20","type":"box","x":60,"y":116.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b21","type":"box","x":90,"y":116.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b22","type":"box","x":120,"y":116.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b23","type":"box","x":150,"y":116.3,"w":0.8,"d":0.8,"h":0.5,"t":"teal","name":""},{"id":"b24","type":"box","x":180,"y":116.3,"w":0.8,"d":0.8,"h":0.5,"t":"gray","name":""},{"id":"t","type":"tag","x":238,"y":116.3,"name":"2 of 3: counts"}],"steps":[{"o":{},"f":[]}]},"why":{"vb":[420,198],"label":"Two clients taking a lock through a plain quorum","mean":{"amber":"Client A","blue":"Client B","teal":"Storage node","red":"Contradiction","lime":"Agreement"},"objects":[{"id":"a","type":"box","x":36,"y":80.1,"w":0.9,"d":0.9,"h":1,"t":"amber","name":"A"},{"id":"b","type":"box","x":36,"y":166.1,"w":0.9,"d":0.9,"h":1,"t":"blue","name":"B"},{"id":"n1","type":"server","x":142,"y":56.1,"w":1,"d":1,"h":0.8,"t":"teal","name":"free"},{"id":"n2","type":"server","x":142,"y":116.1,"w":1,"d":1,"h":0.8,"t":"teal","name":"free"},{"id":"n3","type":"server","x":142,"y":176.1,"w":1,"d":1,"h":0.8,"t":"teal","name":"free"},{"id":"k","type":"card","x":212,"y":38.1,"w":200,"name":"who gets the lock?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":176.1,"name":""}],"steps":[{"title":"Both ask, both hear “free”","m":[["A asks","2 of 3: free"],["B asks","2 of 3: free"],["Each has","a majority"],["And yet","!both may"]],"o":{"k":{"t":"amber","rows":["A: read 1, 2 → free","B: read 2, 3 → free"],"hl":{}},"m":{"p":"=reading reserves nothing","pt":"amber"}},"f":[{"p":["a","n1"],"t":"amber","r":2},{"p":["a","n2"],"t":"amber","r":2},{"p":["b","n2"],"t":"blue","r":2},{"p":["b","n3"],"t":"blue","r":2}],"what":"Both ask a majority, and the majorities even overlap in node 2. But <b>asking<\/b> doesn’t reserve anything. Between asking and writing there’s a gap, as with any read-then-write.","say":"Overlapping read quorums do not make check-then-write atomic.","ask":["Does R + W > N not help?","It only ensures that a later read sees a completed write. It doesn’t prevent two from writing at the same time."]},{"title":"Both write, both get their OK","m":[["A writes to","1 and 2"],["B writes to","2 and 3"],["Both think","!“mine”"],["Frequency","!42.8%"]],"o":{"n1":{"p":"=A","t":"amber"},"n2":{"p":"=A? B?","t":"red"},"n3":{"p":"=B","t":"blue"},"k":{"t":"red","nm":"plain majorities","rows":["exactly one    57.0%","both           42.8%","nobody          0.2%"],"hl":{"1":"red"}},"m":{"p":"=2 winners","pt":"red"}},"f":[{"p":["a","n1"],"t":"amber","r":2},{"p":["a","n2"],"t":"amber","r":2},{"p":["b","n2"],"t":"blue","r":2},{"p":["b","n3"],"t":"blue","r":2}],"what":"Each gets two confirmations. Node 2 has simply <b>overwritten<\/b> the first value with the second. In 42.8% of 20,000 attempts both believed they had the lock.","say":"Without ordering rules a node can confirm two different values.","ask":["What does the node lack?","A memory of what it has promised. It would have to say: “I’ve already promised someone else.” That’s exactly the idea of Paxos and Raft."]},{"title":"What consensus promises","m":[["Agreement","never two results"],["Validity","only proposed values"],["Final","never changes again"],["Progress","if a majority lives"]],"o":{"n1":{"p":"=A","t":"lime"},"n2":{"p":"=A","t":"lime"},"n3":{"p":"=A","t":"lime"},"k":{"t":"lime","nm":"Paxos, 20,000 attempts","rows":["1. promise me number k","2. accept value v","both know the same winner","they disagree:        0"],"hl":{"1":null,"3":"lime"}},"m":{"p":"=0 contradictions","pt":"teal"}},"f":[{"p":["a","n1"],"t":"lime","r":2},{"p":["a","n2"],"t":"lime","r":2},{"p":["n2","b"],"t":"lime","r":2}],"what":"Now with Paxos: first get a <b>promise<\/b> for a number, then propose. Whoever learns that something may already have been chosen must propose exactly that. In 20,000 attempts, with lost messages, not one contradiction.","say":"Consensus: agreement, validity, and termination while a majority is alive.","ask":["Is it always possible?","In theory no (FLP, 1985): with unlimited delays no algorithm can guarantee an end. In practice you use time limits: safety always, progress nearly always."]},{"title":"What it’s used for","m":[["Locks, leaders","only one"],["Configuration","same for all"],["Database log","order of writes"],["Not for","images, logs, clicks"]],"o":{"k":{"t":"gray","nm":"consensus inside","rows":["etcd (Kubernetes)  Raft","ZooKeeper          ZAB","Spanner            Paxos","CockroachDB, Kafka Raft"],"hl":{"2":null,"3":null}},"m":{"p":"=small, important things","pt":"gray"}},"f":[],"what":"You rarely program it but use it every day: Kubernetes keeps its state in etcd, CockroachDB has one Raft group per data range, Kafka has replaced ZooKeeper with its own Raft. It’s expensive, so only for things that <b>must<\/b> agree.","say":"Use consensus for metadata and ordering, not for bulk data.","ask":["All the same: agree on one value, agree on a leader, agree on a log?","Yes, they’re equivalent. A log is a series of agreements: value for place 1, for place 2, and so on."]}]},"elect":{"vb":[420,209],"label":"Raft leader election","mean":{"lime":"Leader","amber":"Candidate","blue":"Follower","red":"Dead","purple":"Vote"},"objects":[{"id":"n1","type":"server","x":104,"y":57.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"1"},{"id":"n2","type":"server","x":36,"y":111.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"2"},{"id":"n3","type":"server","x":62,"y":183.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"3"},{"id":"n4","type":"server","x":146,"y":183.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"4"},{"id":"n5","type":"server","x":172,"y":111.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"5"},{"id":"k","type":"card","x":212,"y":35.8,"w":200,"name":"term 1","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":187.8,"name":""}],"steps":[{"title":"Heartbeat: “I’m still here”","m":[["Leader","node 1, term 1"],["Every","50 ms"],["Followers","only listen"],["Each has","its own time limit"]],"o":{"k":{"rows":["1 → all: heartbeat","each one: 150–300 ms","   hear something → restart"],"hl":{"0":"lime"}},"m":{"p":"=quiet as long as it beats","pt":"teal"}},"f":[{"p":["n1","n2"],"t":"lime","r":2},{"p":["n1","n3"],"t":"lime","r":2},{"p":["n1","n4"],"t":"lime","r":2},{"p":["n1","n5"],"t":"lime","r":2}],"what":"The leader tells everybody “I’m here” every 50 ms. Each follower has an alarm clock with a <b>random<\/b> time between 150 and 300 ms and resets it with every heartbeat.","say":"Heartbeats suppress elections; followers hold randomized timeouts.","ask":["What’s a term?","A period of office with a number that only ever goes up. Whoever sees a higher number immediately becomes a follower. It’s a Lamport clock for leadership (topic 84)."]},{"title":"The leader dies, one wakes up","m":[["Node 1","dead"],["First alarm","node 4, after 163 ms"],["New term","2"],["Votes for","itself, asks all"]],"o":{"n1":{"t":"red","dead":1},"n4":{"t":"amber"},"k":{"t":"amber","nm":"term 2","rows":["4: “I’m a candidate”","   term 2, my log: 7","→ asks 2, 3 and 5"],"hl":{"0":"amber","2":null}},"m":{"p":"=who wakes up first","pt":"amber"}},"f":[{"p":["n4","n2"],"t":"amber","r":2},{"p":["n4","n3"],"t":"amber","r":2},{"p":["n4","n5"],"t":"amber","r":2}],"what":"The heartbeat is missing. Whoever’s alarm rings <b>first<\/b> becomes a candidate: raises the term, votes for itself and asks for the other votes.","say":"On timeout: increment the term, vote for yourself, request votes.","ask":["Does it know that the leader is dead?","No, it only hears nothing. Perhaps the leader is just slow. That does no harm: the higher term replaces it, and the old one steps back as soon as it hears of it."]},{"title":"One vote per term","m":[["Each node","votes once per term"],["Yes only if","log as complete"],["Votes","3 of 5"],["So","leader"]],"o":{"n4":{"t":"lime"},"k":{"t":"lime","nm":"votes in term 2","rows":["4: own vote","2: yes   3: yes","= 3 of 5 → leader"],"hl":{"0":null,"2":"lime"}},"m":{"p":"=majority","pt":"teal"}},"f":[{"p":["n2","n4"],"t":"purple","r":2},{"p":["n3","n4"],"t":"purple","r":2}],"what":"Every node gives <b>one<\/b> vote per term and writes that on its disk. Since two majorities always share a node, there can’t be two leaders in the same term. Half of all changes took 163 ms.","say":"One persisted vote per term plus majorities means at most one leader per term.","ask":["Why must the vote be on the disk?","If a node forgets it in a restart, it could vote twice in the same term, and then there’d be two leaders."]},{"title":"A tie: why random?","m":[["All 200 ms","!never a leader"],["200–210 ms","6.6 candidates"],["150–300 ms","1.2 candidates"],["In a tie","next term"]],"o":{"n2":{"t":"amber"},"n4":{"t":"amber"},"k":{"t":"red","nm":"two wake up together","rows":["2: votes 2, 3","4: votes 4, 5","2 : 2 → nobody","→ wait, term 3"],"hl":{"2":"red"}},"m":{"p":"=split vote","pt":"red"}},"f":[{"p":["n3","n2"],"t":"purple","r":2},{"p":["n5","n4"],"t":"purple","r":2}],"what":"If two wake up at the same time, they share the votes, and nobody has a majority. With <b>equal<\/b> time limits for all this repeated for ever in the test. Random times solve it: usually one is clearly ahead.","say":"Randomized timeouts make split votes rare; equal timeouts livelock.","ask":["How large should the time limit be?","Clearly longer than a round trip plus disk, otherwise there are elections without need. etcd: 100 ms heartbeat, 1,000 ms limit. Across continents more."]}]},"log":{"vb":[420,201],"label":"Raft log replication","mean":{"lime":"Confirmed","amber":"Not yet confirmed","gray":"Empty","red":"Thrown away"},"objects":[{"id":"t0","type":"tag","x":20,"y":25.9,"name":"L"},{"id":"b00","type":"box","x":56,"y":27.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b01","type":"box","x":86,"y":27.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b02","type":"box","x":116,"y":27.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b03","type":"box","x":146,"y":27.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":"","off":1},{"id":"t1","type":"tag","x":20,"y":63.9,"name":"2"},{"id":"b10","type":"box","x":56,"y":65.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b11","type":"box","x":86,"y":65.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b12","type":"box","x":116,"y":65.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b13","type":"box","x":146,"y":65.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":"","off":1},{"id":"t2","type":"tag","x":20,"y":101.9,"name":"3"},{"id":"b20","type":"box","x":56,"y":103.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b21","type":"box","x":86,"y":103.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b22","type":"box","x":116,"y":103.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b23","type":"box","x":146,"y":103.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":"","off":1},{"id":"t3","type":"tag","x":20,"y":139.9,"name":"4"},{"id":"b30","type":"box","x":56,"y":141.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b31","type":"box","x":86,"y":141.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b32","type":"box","x":116,"y":141.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b33","type":"box","x":146,"y":141.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":"","off":1},{"id":"t4","type":"tag","x":20,"y":177.9,"name":"5"},{"id":"b40","type":"box","x":56,"y":179.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b41","type":"box","x":86,"y":179.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b42","type":"box","x":116,"y":179.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":""},{"id":"b43","type":"box","x":146,"y":179.9,"w":0.85,"d":0.85,"h":0.45,"t":"lime","name":"","off":1},{"id":"k","type":"card","x":196,"y":13.9,"w":216,"name":"x = 5","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":304,"y":175.9,"name":""}],"steps":[{"title":"The leader writes first","m":[["Client","“x = 5”"],["Leader","appends to its log"],["State","not confirmed"],["Client","waits"]],"o":{"b03":{"t":"amber"},"k":{"t":"amber","rows":["L: log place 4, term 2","   on disk (fsync)","confirmed? not yet"],"hl":{"2":"amber"}},"m":{"p":"=1 of 5","pt":"amber"}},"f":[],"what":"All writes go to the leader. It appends the command to its <b>log<\/b> and to the disk, but doesn’t carry it out yet. The client still waits for its answer.","say":"All writes go through the leader, which appends to its own log first.","ask":["Why a log and not the value directly?","Because all nodes run through the same commands in the same order. Same start + same order = same result (replicated state machine)."]},{"title":"Majority has it: confirmed","m":[["Sent to","all in parallel"],["Waits for","the 2 fastest"],["Now","3 of 5 have it"],["Client","gets the OK"]],"o":{"b03":{"t":"lime"},"b13":{"t":"lime"},"b23":{"t":"lime"},"k":{"t":"lime","nm":"commit","rows":["L + 2 + 3 = 3 of 5","→ carry out, answer OK","4 and 5: catch up later"],"hl":{"0":"lime","2":null}},"m":{"p":"=1 round trip","pt":"teal"}},"f":[],"what":"As soon as <b>three of five<\/b> have it on disk, it’s confirmed for ever. The leader doesn’t wait for the slow ones. So a slow node doesn’t slow anything down, and one round trip is enough.","say":"An entry commits once a majority has it; stragglers do not add latency.","ask":["How long does a write take?","One round trip to the second-fastest follower plus fsync on the disk. In one region with 3 zones about 2 to 5 ms, between continents 100 ms or more."]},{"title":"Someone has gaps","m":[["Leader sends","place 4 + the term"],["Node 5 says","doesn’t fit"],["Leader","goes back one place"],["Until","they agree"]],"o":{"b42":false,"b43":false,"b33":{"t":"lime"},"k":{"t":"gray","nm":"consistency check","rows":["L: “before 4 there’s term 2”","5: “I haven’t got a 3!”","L: “then 3 and 4”"],"hl":{"0":null,"1":"amber"}},"m":{"p":"=same index + term → same","pt":"gray"}},"f":[],"what":"With each entry the leader also sends what must be <b>directly before<\/b> it. If that doesn’t match, it goes back one step until both agree, and fills in from there. So the logs are always the same up to a certain place.","say":"The previous index and term check guarantees matching log prefixes.","ask":["What if somebody was away for a week?","Then the old log is long since shortened. He gets a snapshot of the current state, plus everything after it."]},{"title":"Unconfirmed ones may disappear","m":[["Old leader","had x = 9 alone"],["New leader","has x = 5 there"],["Old entry","!thrown away"],["The client","never got an OK"]],"o":{"b42":{"t":"lime"},"b43":{"t":"red"},"b03":{"t":"lime"},"k":{"t":"red","nm":"back after the failure","rows":["5: place 4 = “x = 9”","   term 1, never confirmed","L: place 4 = “x = 5”","→ overwrite"],"hl":{"1":"red","2":null,"3":null}},"m":{"p":"=confirmed ones never","pt":"amber"}},"f":[],"what":"Node 5 was once leader and had an entry that <b>nobody else<\/b> got. Now it contradicts the new log and is overwritten. That’s allowed, because nobody ever got an OK for it. In the chaos test: 2,933 confirmed, 0 missing.","say":"Uncommitted entries can be discarded; committed entries never are.","ask":["What does the client do without an answer?","It doesn’t know whether it was carried out. So it repeats with the same request ID, and the cluster recognizes duplicates (topic 16)."]}]},"safe":{"vb":[420,215],"label":"Partition with an old leader","mean":{"lime":"Valid leader","red":"Old leader","blue":"Follower","purple":"Newer term"},"objects":[{"id":"n1","type":"server","x":36,"y":81.8,"w":1,"d":1,"h":0.9,"t":"red","name":"old"},{"id":"n2","type":"server","x":36,"y":165.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"2"},{"id":"n3","type":"server","x":124,"y":57.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"3"},{"id":"n4","type":"server","x":176,"y":123.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"4"},{"id":"n5","type":"server","x":124,"y":189.8,"w":1,"d":1,"h":0.9,"t":"blue","name":"5"},{"id":"k","type":"card","x":216,"y":41.8,"w":196,"name":"split 2 | 3","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":193.8,"name":""}],"steps":[{"title":"Split: two leaders, one counts","m":[["Left","old leader + 1"],["Right","3 nodes, new leader"],["Left can","!confirm nothing"],["Right","works normally"]],"o":{"k":{"t":"amber","rows":["left:  2 of 5 → stuck","right: 3 of 5 → goes on","2 leaders, 2 terms"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=only the majority writes","pt":"amber"}},"f":[{"p":["n1","n2"],"t":"red","r":2},{"p":["n4","n3"],"t":"lime","r":3},{"p":["n4","n5"],"t":"lime","r":3}],"what":"For a moment there are two leaders. But the old one only reaches one other node and can’t get a majority: its writes stay <b>unconfirmed<\/b>. The right side elects a new one and carries on. That’s “CP” (topic 83).","say":"In a partition the old leader cannot commit; only the majority side progresses.","ask":["And the clients on the left?","They get an error or time out. A good client then asks the other nodes for the leader."]},{"title":"The old one comes back","m":[["Hears","term 5"],["Has","term 4"],["So","becomes a follower"],["Its entries","are replaced"]],"o":{"n1":{"t":"blue"},"k":{"t":"lime","nm":"higher term wins","rows":["4 → 1: heartbeat, term 5","1: “5 > 4, I step down”","→ takes over the log"],"hl":{"0":null,"1":"lime"}},"m":{"p":"=no argument","pt":"teal"}},"f":[{"p":["n4","n1"],"t":"purple","r":2},{"p":["n4","n2"],"t":"purple","r":2}],"what":"The connection is back. The first message with <b>term 5<\/b> is enough: the old one steps down at once and takes over the new log. Nobody has to intervene.","say":"A higher term makes any stale leader step down.","ask":["What if a node was alone and kept raising its term?","It would come back with term 90 and disturb the leader for nothing. So there’s pre-vote: first ask whether you’d have a chance at all."]},{"title":"Who may not be elected","m":[["Node 2","lacks confirmed ones"],["Asks for votes","others compare"],["Their log","newer → !no"],["Protects","everything confirmed"]],"o":{"n2":{"t":"amber"},"k":{"t":"gray","nm":"“my log: term 4, place 8”","rows":["3: mine is term 5, 12 → no","4: mine is term 5, 12 → no","5: mine is term 5, 11 → no"],"hl":{"1":null}},"m":{"p":"=the majority knows better","pt":"teal"}},"f":[{"p":["n2","n3"],"t":"amber","r":2},{"p":["n2","n5"],"t":"amber","r":2}],"what":"A candidate says how far its log goes. Whoever has a <b>newer<\/b> one refuses the vote. Since every confirmed entry lies with a majority, at least one of the voters has it. So no one without it can ever win.","say":"Election restriction: only candidates with an up-to-date log can win.","ask":["Is that the whole proof?","Nearly. There’s one more subtle point: a leader may count entries from earlier terms as confirmed only indirectly, together with one from its own term."]},{"title":"Reading also needs care","m":[["Leader thinks","“I still am one”"],["Perhaps","!long replaced"],["Safe","ask the majority"],["Or","lease, good clocks"]],"o":{"n1":{"t":"red"},"k":{"t":"amber","nm":"three ways to read","rows":["ReadIndex  1 heartbeat","lease      quick, clocks!","follower   perhaps old"],"hl":{"0":"lime","1":null,"2":null}},"m":{"p":"=linearizable reads","pt":"amber"}},"f":[{"p":["n1","n2"],"t":"amber","r":2}],"what":"A replaced leader that knows nothing of it would give out <b>old values<\/b>. So before reading it asks the majority briefly whether it’s still in charge (ReadIndex). Quicker with a lease, but then you have to rely on the clocks.","say":"Linearizable reads need a leadership check (ReadIndex) or a time-based lease.","ask":["What does etcd do?","By default linearizable with ReadIndex. With --consistency=s it reads locally: faster, perhaps old."]}]},"use":{"vb":[420,170],"label":"Cluster size and placement","mean":{"lime":"Lives","red":"Failed","amber":"No majority","teal":"Data"},"objects":[{"id":"n1","type":"server","x":30,"y":91,"w":1,"d":1,"h":1,"t":"lime","name":""},{"id":"n2","type":"server","x":70,"y":91,"w":1,"d":1,"h":1,"t":"lime","name":""},{"id":"n3","type":"server","x":110,"y":91,"w":1,"d":1,"h":1,"t":"lime","name":""},{"id":"n4","type":"server","x":150,"y":91,"w":1,"d":1,"h":1,"t":"lime","name":""},{"id":"n5","type":"server","x":190,"y":91,"w":1,"d":1,"h":1,"t":"lime","name":""},{"id":"k","type":"card","x":224,"y":11,"w":188,"name":"nodes → may fail","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":318,"y":149,"name":""}],"steps":[{"title":"3 or 5, never 4","m":[["3 nodes","1 may fail"],["4 nodes","also only 1"],["5 nodes","2 may fail"],["More","slower, little gain"]],"o":{"n4":false,"n5":false,"n2":{"t":"red","dead":1},"k":{"rows":["3 → 1   majority 2","4 → 1   majority 3","5 → 2   majority 3","7 → 3   majority 4"],"hl":{"0":"lime","2":"lime"}},"m":{"p":"=odd numbers","pt":"teal"}},"f":[{"p":["n1","n3"],"t":"lime","r":2}],"what":"With four nodes the majority is three, so still only one may fail, but there’s one more that can break. So odd: <b>3<\/b> for most, <b>5<\/b> if one may fail while another is being maintained.","say":"Use 3 or 5 nodes; an even count adds cost but no fault tolerance.","ask":["Why not 9?","Each write goes to all and waits for the majority: more traffic, more waiting for slow ones. If you need more reading, add nodes without a vote (learners)."]},{"title":"Spread over zones","m":[["3 zones","1 node each"],["A zone fails","2 of 3 live"],["Only 2 zones","!2 + 1: risky"],["2 regions","need a third"]],"o":{"n1":{"t":"lime","p":"zone a"},"n2":{"t":"lime","dead":0,"p":""},"n3":{"p":"zone c"},"k":{"t":"gray","nm":"placement","rows":["a | b | c     good","a a | b       a dies → stop","EU | US | ??  third needed"],"hl":{"0":"lime","1":"red","2":null}},"m":{"p":"=three places","pt":"teal"}},"f":[{"p":["n1","n2"],"t":"lime","r":2},{"p":["n3","n2"],"t":"lime","r":2}],"what":"A majority must survive the loss of a <b>whole<\/b> zone. That needs three places. With two data centres the one with more nodes is always the weak point. A small third node (witness) is enough to decide.","say":"You need three failure domains; two sites cannot tolerate losing either one.","ask":["And across continents?","Then every write costs a trip across the sea. Spanner and CockroachDB place the voters of a table near its users, e.g. 3 in Europe, copies elsewhere only for reading."]},{"title":"Divide it into many groups","m":[["One group","one bottleneck"],["Data divided","into ranges"],["Each range","its own Raft group"],["Thousands","per cluster"]],"o":{"n1":{"t":"teal","p":"range 1"},"n2":{"t":"amber","p":""},"n3":{"t":"purple","p":"range 3"},"n4":{"t":"teal"},"n5":{"t":"amber"},"k":{"t":"teal","nm":"multi-Raft","rows":["A–F: leader node 1","G–M: leader node 2","N–Z: leader node 3"],"hl":{"0":null,"1":null}},"m":{"p":"=scales with the ranges","pt":"teal"}},"f":[],"what":"One Raft group manages some ten thousand writes per second, because everything goes through one leader. Databases therefore divide the data into ranges of about 100 to 500 MB, each with <b>its own<\/b> group and its own leader.","say":"Multi-Raft: shard the data, one consensus group per range.","ask":["And a transaction over several ranges?","Two-phase commit across the groups, and each participant is itself a Raft group, so it doesn’t get stuck (topic 88)."]},{"title":"What doesn’t belong in it","m":[["etcd","a few GB at most"],["Not for","!images, sessions"],["Slow disk","!constant elections"],["If it’s down","no new leaders"]],"o":{"n1":{"t":"lime","p":""},"n2":{"t":"lime"},"n3":{"t":"lime","p":""},"n4":false,"n5":false,"k":{"t":"red","nm":"typical incidents","rows":["disk: fsync 200 ms","→ heartbeat too late","→ new election, again …"],"hl":{"0":"red"}},"m":{"p":"=fast disks, small data","pt":"red"}},"f":[{"p":["n2","n1"],"t":"lime","r":2},{"p":["n2","n3"],"t":"lime","r":2}],"what":"etcd and ZooKeeper are made for small, important data. If you misuse them as a database, or if they share a slow disk with others, the leader misses its heartbeat and there are <b>elections in a loop<\/b>. In Kubernetes then nothing works any more.","say":"Keep consensus stores small and on fast dedicated disks.","ask":["What should your services do if etcd is down?","Carry on with the last known configuration. Consensus is needed for changes, not for every request. Whoever asks etcd for every user request has built a new single point of failure."]}]}};
+const QA=[{"g":"Basics","q":"What is consensus?","a":"Several machines agree on one value. There are never two results, it never changes again, and it works as long as a majority is alive."},{"g":"Basics","q":"Why isn’t writing to a majority enough?","a":"Two can write at the same time, and a node confirms both one after another. In the test both won in 42.8%."},{"g":"Basics","q":"Why do majorities work?","a":"Two majorities of the same group always have at least one node in common. It knows what was decided before."},{"g":"Basics","q":"What does FLP say?","a":"With unlimited delays and one possible failure, no algorithm can guarantee that it finishes. So practice uses time limits."},{"g":"Election","q":"How is a leader elected in Raft?","a":"A follower hears no heartbeat, raises the term, votes for itself and asks the others. A majority makes it the leader."},{"g":"Election","q":"Why are the time limits random?","a":"So that rarely two start at once. With the same limit for all, no leader was ever found in the test."},{"g":"Election","q":"Can there be two leaders?","a":"Not in the same term. An old one from an earlier term can exist for a while, but can’t confirm anything."},{"g":"Election","q":"Why does a node store its vote on disk?","a":"Otherwise it could vote again in the same term after a restart."},{"g":"Log","q":"When is an entry confirmed?","a":"When a majority has it in its log, and it’s from the leader’s current term."},{"g":"Log","q":"What happens to unconfirmed entries of a dead leader?","a":"They may be kept or overwritten. The client got no OK and has to repeat."},{"g":"Log","q":"How does Raft prevent an incomplete node from leading?","a":"Voters refuse if their own log is newer. So the winner has all confirmed entries."},{"g":"Log","q":"How does a node catch up?","a":"The leader goes back until both logs match and sends the rest. If it’s too far behind, it gets a snapshot."},{"g":"Practice","q":"How many nodes?","a":"3 survive 1 failure, 5 survive 2. Even numbers bring nothing. In three separate zones."},{"g":"Practice","q":"How does a leader read without giving out old values?","a":"It checks briefly with the majority that it’s still in charge (ReadIndex), or uses a time-limited lease."},{"g":"Practice","q":"Raft or Paxos?","a":"The same guarantees. Raft has a strong leader and a log without gaps, and is easier to understand and implement."},{"g":"Practice","q":"Where is Raft used?","a":"etcd (Kubernetes), Consul, CockroachDB, TiKV, Kafka (KRaft), MongoDB in a similar form."},{"g":"Leading","q":"The Kubernetes cluster has a leader election in etcd every few minutes. What do you check?","a":"First the disk: etcd_disk_wal_fsync_duration, P99 should be below 10 ms. Most often etcd shares its disk with logs or a database. Then network latency and lost packets between the nodes, CPU throttling of the etcd pod, and size of the database (large secrets, events). Immediate: own fast disk (NVMe), higher priority. Only then raise the time limits, because that hides the cause and makes real failovers slower. Afterwards an alarm on the number of leader changes per hour."},{"g":"Leading","q":"A colleague has written a leader election with a Redis key and a TTL for the nightly billing. It works. Would you accept it?","a":"I ask what happens if two run at the same time. If the job is idempotent (each bill has a unique key in the database), an occasional double is harmless, and then the simple solution is fine, documented as “usually one”. If two runs send two bills, it isn’t: a pause longer than the TTL is enough, or a Redis failover. Then a unique constraint per customer and month in the database, that’s stronger than any election. For a permanent leader I’d use a Kubernetes lease (etcd). The question isn’t “Raft or Redis” but “what does a double cost?”."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["qN","qR","qF","qA"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,r,d,a,f)=>{n=Math.round(n);const q=Math.floor(n/2)+1,fl=n-q,p=Math.min(1,a/100);let up=0,c=1;for(let k=0;k<=n;k++){if(k>=q)up+=c*Math.pow(p,k)*Math.pow(1-p,n-k);c=c*(n-k)/(k+1)}const l=r+d*1.2;return [f(Math.round(l*10)/10)+' ms','per confirmed write, '+fl+' node'+(fl===1?'':'s')+' may fail','One after another: '+f(1000/l)+' writes per second. In batches of 100: about '+f(100000/l)+'.','A majority of '+q+' is reachable for <b>'+(Math.round(up*1e7)/1e5)+'%</b> of the time, about '+f((1-up)*525600)+' minutes without per year (if failures are independent).',n%2===0?'<b>Even number: one node fewer would tolerate just as many failures.</b>':'Suggested time limit for elections: at least '+f(Math.max(150,10*(r+d)))+' ms.',d>20?'The disk is too slow: elections without need are likely.':'The disk is fast enough.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
