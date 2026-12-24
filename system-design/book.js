@@ -991,6 +991,7 @@
   "15": "pages/15-api-gateway-and-bff.html",
   "16": "pages/16-idempotency-and-safe-retries.html",
   "17": "pages/17-back-of-the-envelope-estimation.html",
-  "18": "pages/18-vertical-vs-horizontal-scaling.html"
+  "18": "pages/18-vertical-vs-horizontal-scaling.html",
+  "19": "pages/19-stateless-services-and-sessions.html"
  }
 };
