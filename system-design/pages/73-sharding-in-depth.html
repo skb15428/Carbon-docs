@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sharding in depth</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-73">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 73</p>
+  <h1>Sharding in depth</h1>
+  <p class="sub">One star with 6.9% of all requests is enough to put twice the average load on one shard. This page shows how requests find the right shard, what to do about hot ones, why a query to 100 shards is slow 63% of the time, and how we moved a customer to another shard during operation: 0 writes lost, 0.8 ms of pause.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Which shard?</h3><p>A router knows the way.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The celebrity</h3><p>One key, and one shard is glowing.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Load distribution: simulation with 2 million requests from 1 million users, distributed by Zipf (few very active, many hardly at all). The move ran on two real Postgres databases while a client was writing.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#route">1 Routing</a><a href="#hot">2 Hot shards</a><a href="#cross">3 Across shards</a><a href="#move">4 Resharding</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Distribution on 16 shards</th><th>Hottest shard</th><th>Coldest</th></tr></thead><tbody><tr><th>Range of user IDs</th><td><b>12.9 × the average</b></td><td>0.07 ×</td></tr><tr><th>Hash of the user</th><td>1.95 ×</td><td>0.68 ×</td></tr><tr><th>Hash, the 20 hottest split into 16 parts</th><td>1.22 ×</td><td>0.83 ×</td></tr><tr><th>Hash, the 100 hottest from a cache</th><td><b>1.05 ×</b></td><td>—</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The shard key decides everything: distribution, which queries are fast, and what can be in one transaction.</li><li>Hashing spreads the keys, but not the load of a single key.</li><li>Hot key: cache for reading, split for writing.</li><li>A query to all shards is as slow as the slowest one. With 100 shards that’s nearly always a slow one.</li><li>Plan many small logical shards from the beginning. Moving them is easier than splitting.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Four questions about every sharding plan</h3>
+  <div class="frame"><div><b>1. Key</b><span>Is it in nearly every query?</span></div><div><b>2. Hot</b><span>What if one key gets 10%?</span></div><div><b>3. Across</b><span>Which queries need several shards?</span></div><div><b>4. Growth</b><span>How do I get from 16 to 32?</span></div></div>
+  <p class="trap"><b>Common trap:</b> choosing the shard key by <b>even distribution</b> alone. A random ID distributes perfectly, but then “all orders of customer 42” asks <b>all</b> shards. The key has to match the most frequent query first; hot spots are dealt with afterwards.</p>
+ </div>
+</section>
+
+<section class="band topic" id="route">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Routing: how does a request find its shard?</h2>
+  <p class="lede">A large post office: either each postman knows the plan by heart, or there’s a sorting center, or you ask at any counter and are sent on.</p>
+  <div class="scene" data-scene="route"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Client</b>: no hop, map everywhere. <b>Router</b>: app sees nothing. <b>Directory</b>: movable individually.</li><li>Without the shard key in the query → all shards.</li><li>B2B: directory by customer.</li><li>Cache the map, versioned, with a “MOVED” answer.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="hot">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Hot shards and the celebrity problem</h2>
+  <p class="lede">Checkouts in the supermarket: everybody is distributed fairly. But if one customer comes with 500 trolleys, even the fairest distribution doesn’t help.</p>
+  <div class="scene" data-scene="hot"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Range on rising keys: 13 × the average.</li><li>Hash spreads <b>keys</b>, not the load of one key.</li><li>Writing hot: <b>salt</b> (<code>star#0–15</code>), only for the hot ones.</li><li>Reading hot: <b>cache</b>. 100 users = 36% of requests.</li><li>Measure top keys, alarm at 1%.</li></ul></div>
+  <details class="code"><summary>Python: hot shards and asking all shards</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 16 shards, 1 million users, some of them famous: how uneven does it get, what helps, and what does asking all shards cost?</span>
+import hashlib, random, statistics
+random.seed(2); SHARDS, USERS, REQUESTS = 16, 1_000_000, 2_000_000
+def h(x): return int.from_bytes(hashlib.md5(str(x).encode()).digest()[:8])
+weights = [1 / (i + 1) ** 1.0 for i in range(USERS)]                                    <span class="c"># Zipf: user 0 is the star</span>
+users = random.choices(range(USERS), weights, k=REQUESTS)
+def report(name, shard_of):
+    load = [0] * SHARDS
+    for u in users: load[shard_of(u)] += 1
+    avg = REQUESTS / SHARDS; print(f"{name:52} hottest shard {max(load) / avg:5.2f} x average, coldest {min(load) / avg:4.2f} x")
+where = {u: h(u) % SHARDS for u in set(users)}; star = 100 * users.count(0) / REQUESTS
+print(f"the most famous user alone: {star:.1f}% of all requests; a shard should have {100 / SHARDS:.1f}%")
+report("range: users 1 to 62,500 on shard 1, and so on", lambda u: u * SHARDS // USERS)
+report("hash of the user", lambda u: where[u])
+top = set(range(20)); report("hash, the 20 hottest users split into 16 parts", lambda u: h((u, random.randrange(16))) % SHARDS if u in top else where[u])
+cached = set(range(100)); rest = [u for u in users if u not in cached]; load = [0] * SHARDS
+for u in rest: load[where[u]] += 1
+print(f"{'hash, the 100 hottest users answered from a cache':52} hottest shard {max(load) / (len(rest) / SHARDS):5.2f} x average, {100 * (1 - len(rest) / REQUESTS):.0f}% of the requests never reach a shard")
+
+print("\none query to n shards at the same time (each one: 5 ms, in 1% of cases 200 ms)")
+def ask(n): return max(random.expovariate(1 / 5) + (200 if random.random() &lt; .01 else 0) for _ in range(n))
+for n in (1, 4, 16, 100):
+    t = sorted(ask(n) for _ in range(20_000)); print(f"{n:4} shards: p50 {t[10_000]:5.0f} ms   p95 {t[19_000]:5.0f} ms   slower than 200 ms: {100 * sum(x &gt; 200 for x in t) / 20_000:4.1f}%")
+
+<span class="c"># Output:</span>
+<span class="c"># the most famous user alone: 6.9% of all requests; a shard should have 6.2%</span>
+<span class="c"># range: users 1 to 62,500 on shard 1, and so on       hottest shard 12.92 x average, coldest 0.07 x</span>
+<span class="c"># hash of the user                                     hottest shard  1.95 x average, coldest 0.68 x</span>
+<span class="c"># hash, the 20 hottest users split into 16 parts       hottest shard  1.22 x average, coldest 0.83 x</span>
+<span class="c"># hash, the 100 hottest users answered from a cache    hottest shard  1.05 x average, 36% of the requests never reach a shard</span>
+<span class="c"># </span>
+<span class="c"># one query to n shards at the same time (each one: 5 ms, in 1% of cases 200 ms)</span>
+<span class="c">#    1 shards: p50     4 ms   p95    16 ms   slower than 200 ms:  1.1%</span>
+<span class="c">#    4 shards: p50     9 ms   p95    29 ms   slower than 200 ms:  3.7%</span>
+<span class="c">#   16 shards: p50    17 ms   p95   206 ms   slower than 200 ms: 14.6%</span>
+<span class="c">#  100 shards: p50   202 ms   p95   215 ms   slower than 200 ms: 63.2%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cross">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Queries and transactions across shards</h2>
+  <p class="lede">A form that needs 100 signatures. Each person signs quickly, but one of them is always on holiday.</p>
+  <div class="scene" data-scene="cross"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>Shards asked at once</th><th>p50</th><th>p95</th><th>Slower than 200 ms</th></tr></thead><tbody><tr><th>1</th><td>4 ms</td><td>16 ms</td><td>1.1%</td></tr><tr><th>4</th><td>9 ms</td><td>29 ms</td><td>3.7%</td></tr><tr><th>16</th><td>17 ms</td><td>206 ms</td><td>14.6%</td></tr><tr><th>100</th><td><b>202 ms</b></td><td>215 ms</td><td><b>63.2%</b></td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Goal: <b>95%</b> of queries on one shard.</li><li>Scatter-gather: slow with 1 − 0.99ⁿ. 100 shards → <b>63%</b>.</li><li>Hedged requests, or partial results.</li><li>Same key for everything that belongs together.</li><li>Unique values: an extra table, sharded by this value.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="move">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Resharding: moving house while living there</h2>
+  <p class="lede">You move without closing the shop: first carry over a copy, then the changes since then, and at the end lock the door for a second and swap the sign.</p>
+  <div class="scene" data-scene="move"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Copy → catch up → <b>short pause</b> → switch → compare → clean up.</li><li>0 lost, 0.8 ms of pause for one customer.</li><li>The old shard must refuse after the switch.</li><li>From the start: many <b>logical</b> shards (e.g. 1,024) on few machines.</li><li>Keep the way back open for days.</li></ul></div>
+  <details class="code"><summary>Python: move a customer between two real databases</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: move one customer to another shard while he keeps writing: copy, catch up, pause for a moment, switch. How long is the pause, and is anything lost?</span>
+import threading, time, psycopg
+def shard(n): return psycopg.connect(f"host=/tmp port=5499 user=postgres dbname=shard{n}", autocommit=True)
+with psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True) as root:
+    for n in (1, 2): root.execute(f"DROP DATABASE IF EXISTS shard{n} WITH (FORCE)"); root.execute(f"CREATE DATABASE shard{n}")
+for n in (1, 2):
+    with shard(n) as db: db.execute("CREATE TABLE items (tenant int, id int, value int, PRIMARY KEY (tenant, id)); CREATE TABLE changed (no bigserial PRIMARY KEY, tenant int, id int)")
+src, dst = shard(1), shard(2); T = 42
+src.execute("INSERT INTO items SELECT t, i, 0 FROM generate_series(1, 50) t, generate_series(1, 20000) i")
+
+where, gate, stop, writes, slowest = {T: 1}, threading.Lock(), False, 0, 0.0        <span class="c"># where = routing table; gate stands for "this tenant is locked"</span>
+def customer():                                                                      <span class="c"># goes on writing all the time</span>
+    global writes, slowest; db = {1: shard(1), 2: shard(2)}; n = 0
+    while not stop:
+        t = time.perf_counter(); n += 1; i = n * 7919 % 20000 + 1
+        with gate:                                                                   <span class="c"># which shard? decide and write in one step</span>
+            with db[where[T]].transaction() as tx:
+                db[where[T]].execute("UPDATE items SET value = value + 1 WHERE tenant = %s AND id = %s", (T, i)); db[where[T]].execute("INSERT INTO changed(tenant, id) VALUES (%s, %s)", (T, i))
+        writes += 1; slowest = max(slowest, time.perf_counter() - t)
+w = threading.Thread(target=customer); w.start(); time.sleep(0.3); t0 = time.perf_counter()
+
+def copy_rows(ids=None):
+    rows = src.execute("SELECT tenant, id, value FROM items WHERE tenant = %s" + (" AND id = ANY(%s)" if ids is not None else ""), (T,) if ids is None else (T, ids)).fetchall()
+    with dst.transaction(), dst.cursor() as c: c.executemany("INSERT INTO items VALUES (%s, %s, %s) ON CONFLICT (tenant, id) DO UPDATE SET value = EXCLUDED.value", rows)
+    return len(rows)
+seen = src.execute("SELECT coalesce(max(no), 0) FROM changed").fetchone()[0]         <span class="c"># 1. remember the position, 2. copy everything</span>
+print(f"1. copied {copy_rows():,} rows in {1000 * (time.perf_counter() - t0):.0f} ms, meanwhile {writes:,} writes in total")
+def catch_up():
+    global seen; new = src.execute("SELECT no, id FROM changed WHERE tenant = %s AND no &gt; %s", (T, seen)).fetchall()
+    if new: copy_rows([i for _, i in new]); seen = max(n for n, _ in new)
+    return len(new)
+while (n := catch_up()) &gt; 20: print(f"2. caught up {n} changes")                      <span class="c"># 3. the rest gets smaller each round</span>
+with gate:                                                                           <span class="c"># 4. pause, last changes, switch</span>
+    p = time.perf_counter(); n = catch_up(); where[T] = 2; pause = time.perf_counter() - p
+print(f"3. paused for {1000 * pause:.1f} ms, {n} last changes, routing switched to shard 2"); time.sleep(0.3); stop = True; w.join()
+total = dst.execute("SELECT sum(value) FROM items WHERE tenant = %s", (T,)).fetchone()[0]
+print(f"   writes confirmed: {writes:,}, found on shard 2: {total:,}, lost: {writes - total}, slowest write {1000 * slowest:.0f} ms"); src.execute("DELETE FROM items WHERE tenant = %s", (T,))
+
+<span class="c"># Output:</span>
+<span class="c"># 1. copied 20,000 rows in 269 ms, meanwhile 1,285 writes in total</span>
+<span class="c"># 2. caught up 236 changes</span>
+<span class="c"># 3. paused for 0.8 ms, 6 last changes, routing switched to shard 2</span>
+<span class="c">#    writes confirmed: 2,354, found on shard 2: 2,354, lost: 0, slowest write 10 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “you shard a social network by user ID. What goes wrong when a celebrity joins, and what do you do?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Problem</b><span>One key = one shard, hashing doesn’t help</span></div><div><b>2. Reading</b><span>Cache in front, several copies</span></div><div><b>3. Writing</b><span>Split the key into parts, only for hot ones</span></div><div><b>4. Detect</b><span>Top keys per shard, alarm</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Hashing by user ID spreads the users evenly, but everything of one user stays on one shard. If a celebrity makes up 7% of all requests, that shard has twice the average load, and more shards don’t help at all. For reading I put a cache in front: in my simulation the 100 hottest users made up a third of the requests, and afterwards the load was even. For writing, such as likes and comments, I split the key into 16 parts, write to a random one and collect all parts when reading. I do that only for the hot ones, because reading becomes more expensive. To notice it I count the top keys per shard and raise an alarm at 1%. More generally, I make sure that the most frequent queries contain the shard key, since a query to 100 shards has a slow one among them 63% of the time. And I start with, say, 1,024 logical shards on a few machines, so that I can later move them without splitting anything.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why don’t more shards help against a hot key?</li><li>How do you move a shard without downtime?</li><li>Why is a query to 100 shards so often slow?</li><li>How do you guarantee a unique email address across shards?</li><li>Client-side routing or a proxy?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Do it as late as possible</th><td>First: indexes, caching, replicas, a larger machine (up to 10,000s of writes/s), splitting off tables, partitioning. Sharding makes everything more difficult for ever. In interviews name the number at which you’d need it.</td></tr><tr><th>Logical shards from day 1</th><td>1,024 schemas or a shard_id column cost nothing at the beginning, even with a single machine. They save the most painful project later. Notion used 480, Instagram thousands.</td></tr><tr><th>The key is almost irreversible</th><td>Changing it means moving all data. So list the top 20 queries with frequency and check each key candidate against them. Two weeks of analysis are cheaper than a year of migration.</td></tr><tr><th>Schema changes × N</th><td>Each migration on 64 shards: tooling, order, what if shard 37 fails? The application must cope with old and new schema at the same time.</td></tr><tr><th>Backups and restore</th><td>A consistent backup across all shards at the same moment hardly exists. Define what’s consistent per customer, and practice restoring a single shard.</td></tr><tr><th>Analytics elsewhere</th><td>Reports over all shards don’t belong on them. CDC into a warehouse (topic 94), otherwise the monthly report asks 64 databases with a full scan.</td></tr><tr><th>Noisy neighbours</th><td>With shared tenants per shard limit: requests per customer, statement timeout, connections. Then move the big ones to shards of their own. That’s what the directory is for.</td></tr><tr><th>Buying instead of building</th><td>Citus, Vitess, CockroachDB, Spanner, DynamoDB take over routing and moving. The price: other limits, other costs, other failure modes. Building it yourself only if the team wants to operate it for years.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many shards, and how hot does one get?</h2>
+  <p class="lede">Capacity per shard, and the share of the hottest key.</p>
+  <div class="calc">
+   <div>
+    <label for="hR">Requests per second<input id="hR" type="number" inputmode="decimal" min="1" step="any" value="200000"></label>
+    <label for="hC">One shard can do<input id="hC" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="hK">Hottest key (% of all requests)<input id="hK" type="number" inputmode="decimal" min="0" step="any" value="3"></label>
+    <label for="hF">Shards asked per “all” query<input id="hF" type="number" inputmode="decimal" min="1" step="any" value="16"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200000,10000,3,16">Social network</button><button class="chip" type="button" data-p="5000,5000,25,4">B2B</button><button class="chip" type="button" data-p="200000,10000,0.01,32">Even</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Shard key</b><span>In 95% of the queries</span></div><div><b>12.9 ×</b><span>Range on user IDs</span></div><div><b>1.95 ×</b><span>Hash, with a star</span></div><div><b>1.22 ×</b><span>Hot keys split</span></div><div><b>1.05 ×</b><span>Hot keys cached</span></div><div><b>star#0–15</b><span>Salting for writes</span></div><div><b>1 − 0.99ⁿ</b><span>Slow scatter-gather</span></div><div><b>63%</b><span>Slow with 100 shards</span></div><div><b>Same key</b><span>Same shard: joins possible</span></div><div><b>Copy, catch up, switch</b><span>Resharding</span></div><div><b>0.8 ms</b><span>Pause, 0 writes lost</span></div><div><b>1,024 logical</b><span>On a few machines</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 73 in System Design, Volume 2. Next: topic 74, consistent hashing in depth: virtual nodes, skew, and how few keys really move.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,162],"label":"A router sending requests to shards","objects":[{"id":"r","type":"server","x":70,"y":88.8,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"router"},{"id":"s1","type":"cyl","x":220,"y":44.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"s2","type":"cyl","x":220,"y":90.8,"r":0.95,"h":1.2,"t":"teal","name":""},{"id":"s3","type":"cyl","x":220,"y":136.8,"r":0.95,"h":1.2,"t":"teal","name":""}],"steps":[{"o":{},"f":[{"p":["r","s1"],"t":"ink","r":2},{"p":["r","s2"],"t":"teal","r":3},{"p":["r","s3"],"t":"ink","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"One overloaded shard among normal ones","objects":[{"id":"s1","type":"box","x":46,"y":96.9,"w":0.9,"d":0.9,"h":0.8,"t":"teal","name":""},{"id":"s2","type":"box","x":88,"y":96.9,"w":0.9,"d":0.9,"h":0.9,"t":"teal","name":""},{"id":"s3","type":"box","x":130,"y":96.9,"w":0.9,"d":0.9,"h":2.6,"t":"red","name":""},{"id":"s4","type":"box","x":172,"y":96.9,"w":0.9,"d":0.9,"h":0.7,"t":"teal","name":""},{"id":"s5","type":"box","x":214,"y":96.9,"w":0.9,"d":0.9,"h":1,"t":"teal","name":""},{"id":"s6","type":"box","x":256,"y":96.9,"w":0.9,"d":0.9,"h":0.8,"t":"teal","name":""}],"steps":[{"o":{},"f":[]}]},"route":{"vb":[420,238],"label":"Three routing options for sharded databases","mean":{"blue":"Application","purple":"Router or lookup table","teal":"Shard","ink":"Request","lime":"The right shard"},"objects":[{"id":"a","type":"server","x":46,"y":127.8,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"app"},{"id":"r","type":"server","x":150,"y":127.8,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"router","off":1},{"id":"s1","type":"cyl","x":262,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"shard 1"},{"id":"s2","type":"cyl","x":262,"y":127.8,"r":0.95,"h":1.2,"t":"teal","name":"shard 2"},{"id":"s3","type":"cyl","x":262,"y":189.8,"r":0.95,"h":1.2,"t":"teal","name":"shard 3","pb":1},{"id":"k","type":"card","x":300,"y":81.8,"w":112,"name":"","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":130,"y":197.8,"name":""}],"steps":[{"title":"In the application","m":[["hash(user) % 16","done in the code"],["Hops","0 extra"],["Every service","!needs the map"],["Changing","!deploy everywhere"]],"o":{"s2":{"t":"lime"},"k":{"nm":"client","rows":["+ fast","− map in all","  services"],"hl":{"1":"amber"}},"m":{"p":"=library in the code"}},"f":[{"p":["a","s2"],"t":"teal","r":3}],"what":"The application (or the driver) calculates the shard itself. Fast, but <b>every<\/b> service has to know the same map, or rows end up in the wrong shard. Cassandra’s and Redis Cluster’s drivers do it like this.","say":"Client-side routing avoids a hop but every client needs the shard map.","ask":["How do the drivers keep up to date?","They ask the cluster, and if they’re wrong, the node answers “MOVED to 10.0.0.7”. They remember that."]},{"title":"A router in between","m":[["Application","sees 1 database"],["Router","knows the map"],["Extra","+0.5 ms"],["Examples","Vitess, mongos"]],"o":{"r":{"off":0},"s2":{"t":"lime"},"k":{"nm":"proxy","rows":["+ app unaware","+ 1 place","− 1 more hop"],"hl":{"0":"lime","1":null}},"m":{"p":"=Vitess, Citus, mongos"}},"f":[{"p":["a","r","s2"],"t":"teal","r":3}],"what":"A <b>router<\/b> understands SQL, looks for the key in it and sends the query on. The application believes it’s talking to a single database. That’s how YouTube and Slack work (Vitess).","say":"A routing proxy hides sharding from the application.","ask":["What if the key isn’t in the query?","Then the router asks all shards and merges the results. That works, but it’s expensive. So check in the log how often it happens."]},{"title":"A lookup table (directory)","m":[["Customer 42","→ shard 2"],["Move","change 1 row"],["Large customers","a shard of their own"],["Table","small, cached"]],"o":{"r":{"nm":"directory"},"s2":{"t":"lime"},"k":{"nm":"tenant → shard","rows":["41 → 1","42 → 2","43 → 1","BigCo → 3"],"hl":{"0":null,"1":"lime","3":"amber"}},"m":{"p":"=ideal for B2B"}},"f":[{"p":["a","r","s2"],"t":"teal","r":3}],"what":"Not calculated but <b>looked up<\/b>: customer → shard. Maximum freedom: each one can be moved individually, and a very large one gets a shard to itself. Ideal for business customers (tenants).","say":"A directory maps each tenant to a shard, so any tenant can be moved individually.","ask":["What’s the danger?","If the table is unavailable, nothing works. So a small replicated database, a cache in each service, and keep on using the old value if necessary."]}]},"hot":{"vb":[420,194],"label":"Load per shard before and after splitting hot keys","mean":{"teal":"Normal","red":"Too hot","amber":"Warm","lime":"Balanced","purple":"Cache"},"objects":[{"id":"s1","type":"box","x":34,"y":137,"w":0.75,"d":0.75,"h":1.2,"t":"teal","name":""},{"id":"s2","type":"box","x":64,"y":137,"w":0.75,"d":0.75,"h":0.96,"t":"teal","name":""},{"id":"s3","type":"box","x":94,"y":137,"w":0.75,"d":0.75,"h":1.32,"t":"teal","name":""},{"id":"s4","type":"box","x":124,"y":137,"w":0.75,"d":0.75,"h":0.84,"t":"teal","name":""},{"id":"s5","type":"box","x":154,"y":137,"w":0.75,"d":0.75,"h":2.34,"t":"red","name":""},{"id":"s6","type":"box","x":184,"y":137,"w":0.75,"d":0.75,"h":1.08,"t":"teal","name":""},{"id":"s7","type":"box","x":214,"y":137,"w":0.75,"d":0.75,"h":0.8999999999999999,"t":"teal","name":""},{"id":"s8","type":"box","x":244,"y":137,"w":0.75,"d":0.75,"h":1.2,"t":"teal","name":""},{"id":"k","type":"card","x":280,"y":11,"w":132,"name":"hottest shard","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":140,"y":173,"name":""}],"steps":[{"title":"Range: a catastrophe","m":[["IDs 1–62,500","on shard 1"],["Old users","the most active"],["Hottest shard","!12.9 × average"],["New ones","!all at the end"]],"o":{"s1":{"h":3.6,"t":"red"},"s2":{"h":0.5},"s3":{"h":0.4},"s4":{"h":0.3},"s5":{"h":0.25,"t":"teal"},"s6":{"h":0.2},"s7":{"h":0.2},"s8":{"h":0.2},"k":{"t":"red","rows":["range   12.92 ×"],"hl":{"0":"red"}},"m":{"p":"=by ID range","pt":"red"}},"f":[],"what":"Divided by ID range, the oldest and most active users are all on shard 1: <b>13 times<\/b> the average. With dates as the key all <b>new<\/b> data go to the last shard.","say":"Range sharding on a monotonic key concentrates load on one shard.","ask":["When is range good all the same?","If you need ranges (time series, alphabet) and the load is even. Bigtable, HBase and CockroachDB divide by range but split and move hot areas automatically."]},{"title":"Hash: better, not good","m":[["Users","evenly spread"],["The star","!6.9% of requests"],["Fair share","6.2%"],["Hottest","!1.95 ×"]],"o":{"s1":{"h":1.2,"t":"teal"},"s2":{"h":0.96},"s3":{"h":1.3},"s4":{"h":0.84},"s5":{"h":2.34,"t":"red"},"s6":{"h":1.1},"s7":{"h":0.9},"s8":{"h":1.2},"k":{"t":"amber","rows":["range   12.92 ×","hash     1.95 ×"],"hl":{"0":null,"1":"amber"}},"m":{"p":"=hash(user)","pt":"gray"}},"f":[],"what":"The hash spreads the <b>keys<\/b> perfectly. But one key always stays together. If a single user makes up 6.9% of all requests, his shard is hot, no matter how good the hash is.","say":"Hashing spreads keys, not load: a single hot key still lands on one shard.","ask":["Does twice as many shards help?","No! The star remains on one, and its share relative to the average even doubles."]},{"title":"Split the key for writing","m":[["star#0 … star#15","16 parts"],["Writing","random part"],["Reading","!ask all 16"],["Hottest","1.22 ×"]],"o":{"s5":{"h":1.5,"t":"amber"},"s2":{"h":1.2},"s4":{"h":1.15},"s7":{"h":1.15},"k":{"t":"lime","rows":["range   12.92 ×","hash     1.95 ×","split    1.22 ×"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=star#0 … star#15"}},"f":[],"what":"Append a random number to the hot key: <code>star#7<\/code>. The writes go to 16 places. When reading you have to <b>collect<\/b> all 16 parts, so only for the few hot ones, not for everyone.","say":"Salting a hot key spreads writes at the cost of a scatter read.","ask":["How do you know who’s hot?","Count: top keys per shard (sampling, count-min sketch), alarm if one key has over 1% of the load. Or known beforehand: follower number > 1 million."]},{"title":"Cache for reading","m":[["100 hottest","from the cache"],["Requests saved","36%"],["Hottest","1.05 ×"],["Values","a few seconds old"]],"o":{"s1":{"h":1.1,"t":"lime"},"s2":{"h":1.05,"t":"lime"},"s3":{"h":1.1,"t":"lime"},"s4":{"h":1,"t":"lime"},"s5":{"h":1.1,"t":"lime"},"s6":{"h":1.05,"t":"lime"},"s7":{"h":1,"t":"lime"},"s8":{"h":1.05,"t":"lime"},"k":{"t":"lime","rows":["range   12.92 ×","hash     1.95 ×","split    1.22 ×","cache    1.05 ×"],"hl":{"2":null,"3":"lime"}},"m":{"p":"=100 users cached","pt":"teal"}},"f":[],"what":"For reading the best cure is a <b>cache<\/b> in front: the 100 most famous users (0.01%) make up 36% of the requests. Without them the load is even, and the shards have a third less to do.","say":"Caching the top hundred keys absorbs a third of the load and flattens the rest.","ask":["And if the cache fails?","Then the shard gets everything at once. So several copies of the hot key in the cache, request coalescing and local caches (topic 81)."]}]},"cross":{"vb":[420,167],"label":"Scatter-gather over many shards with one slow answer","mean":{"purple":"Router","teal":"Shard, fast","red":"Slow answer","lime":"Enough on its own","ink":"Question to all"},"objects":[{"id":"r","type":"server","x":50,"y":93,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"router"},{"id":"s1","type":"box","x":150,"y":39,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s2","type":"box","x":184,"y":39,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s3","type":"box","x":218,"y":39,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s4","type":"box","x":252,"y":39,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s5","type":"box","x":150,"y":75,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s6","type":"box","x":184,"y":75,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s7","type":"box","x":218,"y":75,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s8","type":"box","x":252,"y":75,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s9","type":"box","x":150,"y":111,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s10","type":"box","x":184,"y":111,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s11","type":"box","x":218,"y":111,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s12","type":"box","x":252,"y":111,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s13","type":"box","x":150,"y":147,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s14","type":"box","x":184,"y":147,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s15","type":"box","x":218,"y":147,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"s16","type":"box","x":252,"y":147,"w":0.75,"d":0.75,"h":0.6,"t":"teal","name":""},{"id":"k","type":"card","x":290,"y":11,"w":122,"name":"slow (> 200 ms)","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":350,"y":137,"name":""}],"steps":[{"title":"1 shard: the normal case","m":[["WHERE user_id = 42","1 shard"],["p50","4 ms"],["p95","16 ms"],["Slow","1.1%"]],"o":{"s1":{"t":"gray"},"s2":{"t":"gray"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"gray"},"s6":{"t":"lime"},"s7":{"t":"gray"},"s8":{"t":"gray"},"s9":{"t":"gray"},"s10":{"t":"gray"},"s11":{"t":"gray"},"s12":{"t":"gray"},"s13":{"t":"gray"},"s14":{"t":"gray"},"s15":{"t":"gray"},"s16":{"t":"gray"},"k":{"rows":["  1 shard    1.1%"],"hl":{"0":"lime"}},"m":{"p":"=key is known","pt":"teal"}},"f":[{"p":["r","s6"],"t":"teal","r":3}],"what":"If the shard key is in the query, it goes to <b>one<\/b> shard. 95% and more of your queries should look like this. That’s how you recognize a good key.","say":"Good shard keys make almost every query single-shard.","ask":["And if they’re not?","Then change the key, or store the data a second time sorted differently (orders by customer and by restaurant)."]},{"title":"16 shards: the slowest decides","m":[["Each one","1% slow"],["16 at once","!14.6% slow"],["p95","!206 ms"],["Name","scatter-gather"]],"o":{"s1":{"t":"teal"},"s2":{"t":"teal"},"s3":{"t":"teal"},"s4":{"t":"teal"},"s5":{"t":"teal"},"s6":{"t":"teal"},"s7":{"t":"teal"},"s8":{"t":"teal"},"s9":{"t":"teal"},"s10":{"t":"teal"},"s11":{"t":"red"},"s12":{"t":"teal"},"s13":{"t":"teal"},"s14":{"t":"teal"},"s15":{"t":"teal"},"s16":{"t":"teal"},"k":{"t":"amber","rows":["  1 shard    1.1%"," 16 shards  14.6%"],"hl":{"0":null,"1":"amber"}},"m":{"p":"=wait for the slowest","pt":"gray"}},"f":[{"p":["r","s1"],"t":"ink","r":2},{"p":["r","s4"],"t":"ink","r":2},{"p":["r","s11"],"t":"red","r":1},{"p":["r","s13"],"t":"ink","r":2}],"what":"Without the key the router asks <b>all<\/b> and waits for the slowest. If each one is slow in 1% of cases, with 16 it’s already 15% of all queries.","say":"Scatter-gather latency is the maximum over all shards: tail latency amplification.","ask":["How does the formula go?","1 − 0.99ⁿ. With n = 16: 15%, with 100: 63%."]},{"title":"100 shards: nearly always slow","m":[["Slow","!63%"],["p50","!202 ms"],["Cures","hedged requests"],["Or","partial results"]],"o":{"s1":{"t":"teal"},"s2":{"t":"teal"},"s3":{"t":"red"},"s4":{"t":"teal"},"s5":{"t":"teal"},"s6":{"t":"teal"},"s7":{"t":"teal"},"s8":{"t":"red"},"s9":{"t":"teal"},"s10":{"t":"teal"},"s11":{"t":"red"},"s12":{"t":"teal"},"s13":{"t":"teal"},"s14":{"t":"teal"},"s15":{"t":"red"},"s16":{"t":"teal"},"k":{"t":"red","rows":["  1 shard    1.1%"," 16 shards  14.6%","100 shards  63.2%"],"hl":{"1":null,"2":"red"}},"m":{"p":"=1 − 0.99¹⁰⁰","pt":"red"}},"f":[{"p":["r","s3"],"t":"red","r":1},{"p":["r","s8"],"t":"red","r":1},{"p":["r","s15"],"t":"red","r":1}],"what":"With 100 shards the exception is the rule. Help: ask a second replica after 10 ms (<b>hedged request<\/b>), or answer with what’s there after 100 ms, as search engines do.","say":"At 100 shards most queries hit a slow one; hedge or accept partial results.","ask":["What does hedging cost?","About 5% more requests if you only ask a second time after the p95. Google described this in “The Tail at Scale”."]},{"title":"Joins, transactions, unique values","m":[["Join across","!in the app, slow"],["Transaction","!2PC or saga"],["UNIQUE(email)","!own table by email"],["Cure","co-location"]],"o":{"s1":{"t":"gray"},"s2":{"t":"gray"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"lime"},"s6":{"t":"lime"},"s7":{"t":"gray"},"s8":{"t":"gray"},"s9":{"t":"gray"},"s10":{"t":"gray"},"s11":{"t":"gray"},"s12":{"t":"gray"},"s13":{"t":"gray"},"s14":{"t":"gray"},"s15":{"t":"gray"},"s16":{"t":"gray"},"k":{"t":"gray","nm":"co-location","rows":["orders + items","+ payments: all","by customer_id"],"hl":{"2":"lime"}},"m":{"p":"=same key, same shard","pt":"teal"}},"f":[{"p":["r","s5"],"t":"teal","r":2},{"p":["r","s6"],"t":"teal","r":2}],"what":"What’s in different shards has no common transaction. So give everything that belongs together the <b>same key<\/b>: orders, items, payments by <code>customer_id<\/code>. Copy small tables such as countries to every shard.","say":"Co-locate related tables by the same shard key; replicate small reference tables.","ask":["And secondary indexes?","Local: each shard has its own, so queries go to all. Global: distributed by the indexed value, so writes touch two shards and are usually updated asynchronously."]}]},"move":{"vb":[420,216],"label":"Moving a tenant between shards with copy, catch-up and switch","mean":{"teal":"Old shard","lime":"New shard","blue":"Customer, keeps writing","purple":"Routing table","ink":"Copy","red":"Short pause"},"objects":[{"id":"c","type":"server","x":46,"y":81,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"customer"},{"id":"r","type":"tag","x":135,"y":21,"name":""},{"id":"a","type":"cyl","x":180,"y":91,"r":0.95,"h":1.2,"t":"teal","name":"shard 1"},{"id":"b","type":"cyl","x":300,"y":91,"r":0.95,"h":1.2,"t":"teal","name":"shard 2"},{"id":"k","type":"card","x":120,"y":131,"w":280,"name":"progress","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":300,"y":21,"name":""}],"steps":[{"title":"1. Remember the position and copy","m":[["Rows","20,000"],["Duration","269 ms"],["Writes meanwhile","to the old one"],["Changes","are recorded"]],"o":{"r":{"p":"=42 → shard 1"},"a":{"t":"teal"},"b":{"t":"gray"},"k":{"rows":["copied 20,000 rows in 269 ms"],"hl":{"0":"lime"}},"m":{"p":"=copy"}},"f":[{"p":["c","a"],"t":"teal","r":3},{"p":["a","b"],"t":"ink","r":4}],"what":"First remember where in the change log we are. Then copy all rows of the customer. He <b>goes on writing<\/b> to the old shard, and each change is recorded.","say":"Snapshot-copy the tenant while recording changes from a known position.","ask":["How do you do this in practice?","With logical replication (WHERE filter on the tenant), Vitess VReplication, or Debezium. Building it by hand like here only for small cases."]},{"title":"2. Catch up, round after round","m":[["Round 1","236 changes"],["Round 2","6"],["Each time","less"],["Until","only a few are left"]],"o":{"b":{"t":"lime"},"k":{"rows":["copied 20,000 rows in 269 ms","caught up: 236 changes, then 6"],"hl":{"0":null,"1":"lime"}},"m":{"p":"=catch up"}},"f":[{"p":["c","a"],"t":"teal","r":3},{"p":["a","b"],"t":"ink","r":2}],"what":"While copying, new changes arose. Bring these over, during which a few more arise, and so on. Each round is shorter, until almost nothing is left.","say":"Replay changes in rounds; the backlog converges to near zero.","ask":["And if it doesn’t get smaller?","Then the customer writes faster than you copy: throttle, copy in parallel, or wait for the night."]},{"title":"3. Pause, last changes, switch","m":[["Lock","only this customer"],["Last ones","6 changes"],["Pause","0.8 ms"],["Routing","42 → shard 2"]],"o":{"r":{"p":"=42 → shard 2","pt":"teal"},"a":{"t":"gray"},"b":{"t":"lime"},"k":{"rows":["copied 20,000 rows in 269 ms","caught up: 236 changes, then 6","pause 0.8 ms, routing switched"],"hl":{"1":null,"2":"red"}},"m":{"p":"=0.8 ms","pt":"red"}},"f":[{"p":["a","b"],"t":"red","r":1}],"what":"For the last step this <b>one<\/b> customer is stopped briefly. Transfer the last 6 changes, change one row in the routing table, go on. 0.8 ms, he doesn’t notice anything.","say":"Briefly block that tenant, drain the last changes, flip the routing entry.","ask":["What if a service still has the old map?","The old shard must refuse writes for this customer (“moved”), and the service reloads the map. Otherwise writes get lost in the old place."]},{"title":"4. Compare, then clean up","m":[["Confirmed","2,354 writes"],["On shard 2","2,354"],["Lost","0"],["Old copy","delete days later"]],"o":{"a":{"t":"gray","g":1},"k":{"rows":["confirmed 2,354  found 2,354","lost 0   slowest write 10 ms"],"hl":{"0":"lime","1":"lime","2":null}},"m":{"p":"=nothing lost","pt":"teal"}},"f":[{"p":["c","b"],"t":"teal","r":3}],"what":"Compare both: number, sums, samples. All 2,354 writes confirmed during the move are there. Keep the old copy for a few days, in case you have to go back, and only then delete it.","say":"Verify counts and checksums, keep the old copy for rollback, then delete.","ask":["Where do logical shards come in?","With 1,024 logical shards on 16 machines, you never split anything. You move whole logical shards to new machines, with exactly these steps."]}]}};
+const QA=[{"g":"Routing","q":"How does a request find the right shard?","a":"Calculated in the client, through a router (Vitess, mongos), or looked up in a directory."},{"g":"Routing","q":"Advantages of a directory?","a":"Each customer can be moved individually, and large ones get their own shard. Drawback: an additional, critical table."},{"g":"Routing","q":"What happens with a query without the shard key?","a":"The router has to ask all shards and merge the results. Expensive, and slow when one is slow."},{"g":"Hot","q":"What is a hot shard?","a":"One shard gets much more load than the others, usually because of a single key or because new data all go to the same place."},{"g":"Hot","q":"Why doesn’t hashing solve the celebrity problem?","a":"It distributes keys. All requests for one key still land on the same shard."},{"g":"Hot","q":"How do you help a key that’s read a lot?","a":"Cache in front, several copies, local cache, or read replicas of this shard."},{"g":"Hot","q":"And one that’s written a lot?","a":"Split it into n parts with a random suffix, collect them when reading. Or gather writes and store them in batches."},{"g":"Across","q":"Why does scatter-gather get slower with more shards?","a":"You wait for the slowest. With 1% slow answers it’s 1 − 0.99ⁿ: 15% with 16, 63% with 100."},{"g":"Across","q":"What is a hedged request?","a":"If there’s no answer after the usual time, ask a second replica and take the faster answer. Costs a few percent more load."},{"g":"Across","q":"How do you do joins across shards?","a":"Preferably not: same shard key for related tables, copy small tables everywhere. Otherwise two queries and join in the application."},{"g":"Across","q":"Unique email with sharding by user?","a":"A second table email → user, sharded by email, with a unique key. First reserve there, then create the user."},{"g":"Across","q":"Local or global secondary index?","a":"Local: writes stay on one shard, reads ask all. Global: reads go to one, writes also update another, usually asynchronously."},{"g":"Moving","q":"How do you reshard without downtime?","a":"Remember the log position, copy, catch up on changes in rounds, stop writes for this part briefly, last changes, switch the routing, compare, delete later."},{"g":"Moving","q":"What are logical shards?","a":"Many small shards (e.g. 1,024) distributed over few machines. When growing you move whole ones instead of splitting data."},{"g":"Moving","q":"Why must the old shard refuse writes after the switch?","a":"Clients with an old map would otherwise write there, and these changes would be lost."},{"g":"Moving","q":"How do you check a move?","a":"Number of rows, checksums per area, samples, and for a while compare reads from both (shadow reads)."},{"g":"Leading","q":"When do you recommend sharding to a team, and when not?","a":"When writes or data volume of a single large machine are foreseeably exceeded (a year ahead), and archiving, splitting off tables and tuning are used up. Not because of reading (replicas, cache), and not “to be on the safe side”. Before that: list of the queries with key, costs in development time, alternatives like Aurora, Citus, DynamoDB. Recommend preparing logical shards early, and doing the real step late."},{"g":"Leading","q":"One of your 64 shards is at 95% since yesterday. What do you do?","a":"Look: one key or many? Top keys, top queries, compare with neighbours. One customer: limit him, cache, then move him to his own shard with the usual tool. Many: divide its logical shards over two machines. Protect in the meantime: timeouts, switch off unimportant jobs. Afterwards: alarm at 70% and on top-key share, regular rebalancing instead of emergencies, and check whether the plan for limits per customer is needed."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["hR","hC","hK","hF"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,c,k,q,f)=>{const n=Math.max(1,Math.ceil(r/(c*.6))),avg=r/n,hot=r*k/100,h=avg*(1-k/100)+hot;return [f(n)+' shards','at 60% load each','Average '+f(avg)+' /s. The shard with the hottest key: <b>'+f(h)+' /s</b> ('+(h/avg).toFixed(1)+' ×).',h>c?'<b>That shard is overloaded</b>, and more shards don’t help: the key alone has '+f(hot)+' /s.':'It can cope with that.',hot>c*.2?'Split it into '+Math.ceil(hot/(avg*.1))+' parts, or put a cache in front.':'No special treatment necessary.','A query to '+f(q)+' shards is slow in '+f(100*(1-Math.pow(.99,q)))+'% of cases if each one is slow in 1%.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
