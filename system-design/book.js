@@ -1031,6 +1031,7 @@
   "55": "pages/55-async-io-and-event-loops.html",
   "56": "pages/56-python-gil-and-framework-concurrency.html",
   "57": "pages/57-advanced-synchronization-primitives.html",
-  "58": "pages/58-thread-communication-and-producer-consumer.html"
+  "58": "pages/58-thread-communication-and-producer-consumer.html",
+  "59": "pages/59-multithreading-patterns.html"
  }
 };
