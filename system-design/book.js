@@ -1029,6 +1029,7 @@
   "53": "pages/53-lock-free-programming.html",
   "54": "pages/54-thread-pools-and-executors.html",
   "55": "pages/55-async-io-and-event-loops.html",
-  "56": "pages/56-python-gil-and-framework-concurrency.html"
+  "56": "pages/56-python-gil-and-framework-concurrency.html",
+  "57": "pages/57-advanced-synchronization-primitives.html"
  }
 };
