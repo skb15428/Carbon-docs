@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Query optimization</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-70">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 70</p>
+  <h1>Query optimization</h1>
+  <p class="sub">“The newest 20 orders” took 266 ms, and after one index 0.08 ms. “100 orders with the customer’s name” took 131 ms because of 101 queries, and as one query 2.4 ms. This page shows how you find such places: reading EXPLAIN, the three joins, wrong estimates, N+1, and pagination that’s still fast on page 149,000.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>101 small queries</h3><p>Each one is fast. Together they’re slow.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The plan shows it</h3><p>22,080 pages read, 20 rows wanted.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured on Postgres 16 with 3 million orders and 200,000 customers, parallel queries switched off. For N+1 each query costs 1 ms of network, as is usual within a data center.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#plan">1 Reading EXPLAIN</a><a href="#join">2 Joins</a><a href="#est">3 Estimates</a><a href="#app">4 N+1 and pagination</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Problem</th><th>Before</th><th>After</th><th>Cure</th></tr></thead><tbody><tr><th>Newest 20 of 3 million</th><td>266 ms, 22,080 pages</td><td><b>0.08 ms, 4 pages</b></td><td>index in the order of ORDER BY</td></tr><tr><th>100 orders + customer</th><td>131 ms, 101 queries</td><td><b>2.4 ms, 1 query</b></td><td>JOIN or IN</td></tr><tr><th>Page 149,000</th><td>189 ms with OFFSET</td><td><b>0.12 ms</b></td><td>WHERE id < last</td></tr><tr><th>Wrong estimate</th><td>1,827 rows expected, 20,000 found</td><td>20,480 expected</td><td>extended statistics</td></tr><tr><th>Join of 300,000 rows</th><td>437 ms nested loop</td><td><b>262 ms hash join</b></td><td>leave it to the planner</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>First measure which queries cost the most in total: pg_stat_statements.</li><li>Read EXPLAIN (ANALYZE, BUFFERS) from the inside out, and look for the step that reads far too much.</li><li>If estimated and actual rows differ by more than a factor of 10, the plan is a matter of luck.</li><li>N+1: never a query in a loop. Load everything at once with JOIN or IN.</li><li>Pagination over large amounts: “after the last id”, not OFFSET.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">A slow query in five steps</h3>
+  <div class="frame"><div><b>1. 1. Find</b><span>pg_stat_statements: total time</span></div><div><b>2. 2. Look</b><span>EXPLAIN (ANALYZE, BUFFERS)</span></div><div><b>3. 3. Ask</b><span>Where are most pages read for nothing?</span></div><div><b>4. 4. Change + measure</b><span>Index, query, statistics, design</span></div></div>
+  <p class="trap"><b>Common trap:</b> optimizing the slowest query. What counts is <b>duration × frequency</b>. A report of 8 seconds once a night doesn’t matter. A query of 3 ms, called 2 million times an hour, is 100 minutes of database time per hour, and nobody notices it in the log of slow queries.</p>
+ </div>
+</section>
+
+<section class="band topic" id="plan">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Reading EXPLAIN: from the inside out</h2>
+  <p class="lede">A recipe with sub-recipes. You start with what’s innermost, and ask at each step: how much goes in, how much comes out?</p>
+  <div class="scene" data-scene="plan"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><code>EXPLAIN (ANALYZE, BUFFERS)</code>, from the <b>inside out</b>.</li><li>Where do many go in and few come out?</li><li><code>rows × loops</code>, <code>Rows Removed by Filter</code>, <code>Buffers</code>.</li><li>Index in the order of <code>ORDER BY</code> + <code>LIMIT</code> = stops early.</li><li><code>random_page_cost = 1.1</code> on SSDs.</li></ul></div>
+  <details class="code"><summary>SQL: estimates, joins and an index, as real plans</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">-- Purpose: read plans: a wrong estimate chooses the wrong join, extended statistics put it right; and one index turns sorting into reading.</span>
+DROP TABLE IF EXISTS orders2, customers2; SET max_parallel_workers_per_gather = 0; SET jit = off;
+CREATE TABLE customers2 AS SELECT i AS id, CASE WHEN i % 10 = 0 THEN 'Pune' ELSE 'other' END AS city, CASE WHEN i % 10 = 0 THEN 'MH' ELSE 'other' END AS state, 'customer ' || i AS name FROM generate_series(1, 200000) i; ALTER TABLE customers2 ADD PRIMARY KEY (id);
+CREATE TABLE orders2 AS SELECT i AS id, 1 + (i * 7919::bigint) % 200000 AS customer_id, timestamp '2026-01-01' + i * interval '10 seconds' AS created, (i % 900)::int AS amount FROM generate_series(1, 3000000) i; ALTER TABLE orders2 ADD PRIMARY KEY (id); CREATE INDEX ON orders2 (customer_id);
+VACUUM ANALYZE customers2; VACUUM ANALYZE orders2;
+\echo <span class="c">--- 1. two columns that belong together: city = Pune is always state = MH</span>
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON) SELECT count(*) FROM customers2 WHERE city = 'Pune' AND state = 'MH';
+EXPLAIN SELECT * FROM customers2 WHERE city = 'Pune' AND state = 'MH';
+CREATE STATISTICS city_state (dependencies) ON city, state FROM customers2; ANALYZE customers2;
+EXPLAIN SELECT * FROM customers2 WHERE city = 'Pune' AND state = 'MH';
+\echo <span class="c">--- 2. the same join, three algorithms</span>
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT sum(o.amount) FROM customers2 c JOIN orders2 o ON o.customer_id = c.id WHERE c.city = 'Pune';
+SET enable_hashjoin = off; SET enable_mergejoin = off;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT sum(o.amount) FROM customers2 c JOIN orders2 o ON o.customer_id = c.id WHERE c.city = 'Pune';
+RESET enable_hashjoin; RESET enable_mergejoin;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT sum(o.amount) FROM customers2 c JOIN orders2 o ON o.customer_id = c.id WHERE c.id = 4711;
+\echo <span class="c">--- 3. the newest 20 of a customer range, before and after an index in the right order</span>
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT * FROM orders2 ORDER BY created DESC LIMIT 20;
+CREATE INDEX ON orders2 (created);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT * FROM orders2 ORDER BY created DESC LIMIT 20;
+
+<span class="c">-- Output:</span>
+<span class="c">-- --- 1. city = Pune is always state = MH; really 20,000 rows</span>
+<span class="c">-- Seq Scan on customers2  (rows=1827)      before</span>
+<span class="c">-- Seq Scan on customers2  (rows=20480)     with CREATE STATISTICS</span>
+<span class="c">-- </span>
+<span class="c">-- --- 2. all orders of 20,000 customers</span>
+<span class="c">-- Aggregate                                                            261.506 ms</span>
+<span class="c">--   -&gt;  Hash Join (actual rows=300000 loops=1)                  Buffers: 23552</span>
+<span class="c">--         -&gt;  Seq Scan on orders2 o (actual rows=3000000 loops=1)</span>
+<span class="c">--         -&gt;  Hash (actual rows=20000 loops=1)  Memory Usage: 960kB</span>
+<span class="c">-- the same, forced                                                     436.731 ms</span>
+<span class="c">--   -&gt;  Nested Loop (actual rows=300000 loops=1)               Buffers: 361475</span>
+<span class="c">--         -&gt;  Seq Scan on customers2 c (actual rows=20000 loops=1)</span>
+<span class="c">--         -&gt;  Index Scan on orders2 o (actual rows=15 loops=20000)</span>
+<span class="c">-- only customer 4711                                                     0.253 ms</span>
+<span class="c">--   -&gt;  Nested Loop (actual rows=15 loops=1)                       Buffers: 22</span>
+<span class="c">-- </span>
+<span class="c">-- --- 3. the newest 20 orders</span>
+<span class="c">-- Limit                                                                266.302 ms</span>
+<span class="c">--   -&gt;  Sort (actual rows=20)  Sort Method: top-N heapsort</span>
+<span class="c">--         -&gt;  Seq Scan on orders2 (actual rows=3000000)         Buffers: 22080</span>
+<span class="c">-- Limit, with an index on (created)                                      0.084 ms</span>
+<span class="c">--   -&gt;  Index Scan Backward on orders2 (actual rows=20)             Buffers: 4</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="join">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Three joins, and when each one is right</h2>
+  <p class="lede">Two guest lists have to be compared. Look up each name one by one, make a card index first, or sort both and go through them in parallel.</p>
+  <div class="scene" data-scene="join"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>Join</th><th>Good for</th><th>Measured</th></tr></thead><tbody><tr><th>Nested loop</th><td>1 customer, 15 orders</td><td>0.25 ms, 22 pages</td></tr><tr><th>Hash join</th><td>20,000 customers, 300,000 hits</td><td>262 ms, 23,552 pages</td></tr><tr><th>Nested loop for the same</th><td>too much</td><td>437 ms, 361,475 pages</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>Nested loop</b>: few rows + index.</li><li><b>Hash join</b>: many rows, the smaller side fits into memory.</li><li><b>Merge join</b>: both sorted, very large.</li><li>Index on <b>foreign keys</b>: Postgres doesn’t create one.</li><li>Wrong join? Look at the estimate.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="est">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Wrong estimates: when the planner lives in the past</h2>
+  <p class="lede">A cook plans for 18 guests, and 200 come. Each decision was sensible, only the number was wrong.</p>
+  <div class="scene" data-scene="est"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Always compare: <b>rows</b> (estimated) and <b>actual rows</b>.</li><li>More than a factor of 10 apart: look at the statistics.</li><li><code>ANALYZE</code> after every large import.</li><li>Columns that belong together: <code>CREATE STATISTICS</code>.</li><li>Uneven distribution: larger statistics target.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="app">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>The two mistakes in the application: N+1 and OFFSET</h2>
+  <p class="lede">You go shopping 101 times and bring back one egg each time. The road takes the time, not the shop.</p>
+  <div class="scene" data-scene="app"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>Page</th><th>OFFSET</th><th>Keyset</th></tr></thead><tbody><tr><th>1</th><td>0.10 ms</td><td>0.11 ms</td></tr><tr><th>10,000</th><td>9.95 ms</td><td>0.09 ms</td></tr><tr><th>100,000</th><td>121.64 ms</td><td>0.10 ms</td></tr><tr><th>149,000</th><td>188.96 ms</td><td><b>0.12 ms</b></td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>N+1</b>: 101 queries, 131 ms → JOIN 2.4 ms.</li><li>To-one: JOIN. To-many: second query with <code>IN</code>.</li><li>Limit the number of queries in tests.</li><li><b>OFFSET</b> reads and throws away: 189 ms.</li><li><b>Keyset</b>: <code>WHERE (created, id) < (…)</code>, always 0.1 ms.</li></ul></div>
+  <details class="code"><summary>Python: N+1 and pagination measured</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the two most frequent performance mistakes in applications: N+1 queries, and pages with OFFSET.</span>
+import time, psycopg
+db = psycopg.connect("host=/tmp port=5499 user=postgres dbname=t65", autocommit=True); asked = 0
+def q(sql, *a):
+    global asked; asked += 1; time.sleep(0.001)                              <span class="c"># 1 ms of network to the database, as inside one data center</span>
+    return db.execute(sql, a).fetchall()
+
+def n_plus_1():
+    orders = q("SELECT id, customer_id FROM orders2 ORDER BY id DESC LIMIT 100")
+    return [(o, q("SELECT name FROM customers2 WHERE id = %s", c)[0][0]) for o, c in orders]         <span class="c"># looks harmless: order.customer.name</span>
+def two_queries():
+    orders = q("SELECT id, customer_id FROM orders2 ORDER BY id DESC LIMIT 100")
+    names = dict(q("SELECT id, name FROM customers2 WHERE id = ANY(%s)", [c for _, c in orders])); return [(o, names[c]) for o, c in orders]
+def join(): return q("SELECT o.id, c.name FROM orders2 o JOIN customers2 c ON c.id = o.customer_id ORDER BY o.id DESC LIMIT 100")
+
+want = join()
+for f in (n_plus_1, two_queries, join):
+    asked, t = 0, time.perf_counter(); assert f() == want; print(f"{f.__name__:12} {asked:4} queries {1000 * (time.perf_counter() - t):7.1f} ms")
+
+print("\npage       OFFSET      keyset (WHERE id &lt; last)")
+for page in (1, 100, 10_000, 100_000, 149_000):
+    best = lambda f: min((lambda t: (f(), time.perf_counter() - t)[1])(time.perf_counter()) for _ in range(3)) * 1000
+    last = 3_000_001 - (page - 1) * 20
+    a = best(lambda: db.execute("SELECT * FROM orders2 ORDER BY id DESC LIMIT 20 OFFSET %s", ((page - 1) * 20,)).fetchall())
+    b = best(lambda: db.execute("SELECT * FROM orders2 WHERE id &lt; %s ORDER BY id DESC LIMIT 20", (last,)).fetchall()); print(f"{page:7,} {a:9.2f} ms {b:9.2f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># n_plus_1      101 queries   130.6 ms</span>
+<span class="c"># two_queries     2 queries     3.6 ms</span>
+<span class="c"># join            1 queries     2.4 ms</span>
+<span class="c"># </span>
+<span class="c"># page       OFFSET      keyset (WHERE id &lt; last)</span>
+<span class="c">#       1      0.10 ms      0.11 ms</span>
+<span class="c">#     100      0.19 ms      0.10 ms</span>
+<span class="c">#  10,000      9.95 ms      0.09 ms</span>
+<span class="c"># 100,000    121.64 ms      0.10 ms</span>
+<span class="c"># 149,000    188.96 ms      0.12 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “an API endpoint has become slow. How do you find out whether it’s the database, and what do you do?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Where?</b><span>Trace: how many queries, how long?</span></div><div><b>2. Which?</b><span>pg_stat_statements by total time</span></div><div><b>3. Why?</b><span>EXPLAIN (ANALYZE, BUFFERS)</span></div><div><b>4. Then</b><span>Index, query, statistics, cache</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I start with a trace of the request: how many queries does it make, and how long do they take? If there are 101 instead of 2, it’s an N+1 problem, and I load the related data with a JOIN or an IN query. In my test that was 131 against 2.4 milliseconds. If it’s one slow query, I look at EXPLAIN ANALYZE with BUFFERS, from the inside out, and search for the step that reads many rows and lets few through. Usually an index in the right order is missing: first the columns with equals, then the one for sorting, so LIMIT can stop early. If estimated and actual rows are far apart, the statistics are wrong: ANALYZE, or extended statistics for columns that depend on each other. For lists I use keyset pagination, because OFFSET reads everything it skips. Then I measure again, and I watch pg_stat_statements by total time, since frequent small queries often cost more than the one slow one.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>In which order do you read an execution plan?</li><li>When is a sequential scan the right choice?</li><li>When does the planner choose a hash join instead of a nested loop?</li><li>What does it mean if estimated and actual rows differ a lot?</li><li>How does keyset pagination work with a non-unique sort column?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Total time decides</th><td>SELECT … FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20. The top 5 usually make up more than half. Look at them weekly as a team, not only during an incident.</td></tr><tr><th>Plans can tip</th><td>A query is fast for months and suddenly slow, without a deployment: statistics have moved, or a table has crossed a threshold. auto_explain for everything over 500 ms gives you the plan of the incident afterwards.</td></tr><tr><th>Prepared statements</th><td>After 5 executions Postgres may switch to a generic plan that doesn’t know the parameter. Bad with uneven values (one customer has 40%). plan_cache_mode = force_custom_plan for this query.</td></tr><tr><th>Rewrite the question</th><td>EXISTS instead of COUNT(*) > 0, UNION ALL instead of OR over two columns, only needed columns, an estimate instead of an exact COUNT. The best query is the one that asks for less.</td></tr><tr><th>Limits as protection</th><td>statement_timeout per role: web 2 s, reports 5 min on the replica. A runaway query then costs one error and not the whole database.</td></tr><tr><th>Test with production sizes</th><td>With 1,000 rows every plan is fast. A staging database with real volume (anonymized), or HypoPG for hypothetical indexes. And EXPLAIN in CI for critical queries.</td></tr><tr><th>Precompute</th><td>If a query has to read a lot by nature (dashboard, ranking): materialized view, summary table, or a column store. Don’t keep tuning what would be better calculated beforehand.</td></tr><tr><th>When tuning isn’t enough</th><td>Order: query → index → more RAM → cache → read replica → partitions → sharding. Each step is more expensive and harder to undo than the one before. In interviews name this order.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does N+1 cost you?</h2>
+  <p class="lede">Round trips × network, for each request.</p>
+  <div class="calc">
+   <div>
+    <label for="nN">Rows in the list<input id="nN" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <label for="nR">Network per query (ms)<input id="nR" type="number" inputmode="decimal" min="0.01" step="any" value="1"></label>
+    <label for="nQ">Database time per query (ms)<input id="nQ" type="number" inputmode="decimal" min="0.001" step="any" value="0.2"></label>
+    <label for="nS">Requests per second<input id="nS" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100,1,0.2,50">Same zone</button><button class="chip" type="button" data-p="100,2,0.2,50">Other zone</button><button class="chip" type="button" data-p="100,60,0.2,5">Other region</button><button class="chip" type="button" data-p="10,0.5,0.2,200">Small list</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>duration × frequency</b><span>What counts</span></div><div><b>Inside out</b><span>How to read a plan</span></div><div><b>266 → 0.08 ms</b><span>Index in sort order</span></div><div><b>Many in, few out</b><span>That’s the place</span></div><div><b>Nested loop</b><span>Few rows + index</span></div><div><b>Hash join</b><span>Many rows</span></div><div><b>1,827 vs 20,000</b><span>Estimated vs real</span></div><div><b>CREATE STATISTICS</b><span>Dependent columns</span></div><div><b>101 → 1</b><span>Queries, N+1 fixed</span></div><div><b>131 → 2.4 ms</b><span>N+1 vs JOIN</span></div><div><b>189 → 0.12 ms</b><span>OFFSET vs keyset</span></div><div><b>pg_stat_statements</b><span>Where to begin</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 70 in System Design, Volume 2. Next: topic 71, connection pooling: why 500 connections make a database slower and not faster.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Many round trips between app and database","objects":[{"id":"a","type":"server","x":60,"y":90.3,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"app"},{"id":"d","type":"cyl","x":240,"y":98.3,"r":0.95,"h":1.2,"t":"teal","name":"DB"}],"steps":[{"o":{},"f":[{"p":["a","d"],"t":"red","r":6},{"p":["d","a"],"t":"red","r":6}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A plan before and after an index","objects":[{"id":"a","type":"card","x":14,"y":38,"w":130,"name":"before","rows":["Seq Scan","22,080 pages","266 ms"],"t":"red"},{"id":"b","type":"card","x":156,"y":38,"w":130,"name":"after","rows":["Index Scan","4 pages","0.08 ms"],"t":"lime"}],"steps":[{"o":{},"f":[]}]},"plan":{"vb":[420,208],"label":"An execution plan as a tree of operators","mean":{"red":"Reads far too much","lime":"Reads only what’s needed","amber":"Intermediate step","gray":"Not in use","ink":"Rows flow upwards"},"objects":[{"id":"l","type":"box","x":90,"y":50.6,"w":1.4,"d":1.1,"h":0.35,"t":"gray","name":"Limit"},{"id":"s","type":"box","x":90,"y":112.6,"w":1.4,"d":1.1,"h":0.35,"t":"amber","name":"Sort"},{"id":"q","type":"box","x":90,"y":176.6,"w":1.4,"d":1.1,"h":0.35,"t":"red","name":"Seq Scan"},{"id":"c","type":"card","x":180,"y":40.6,"w":230,"name":"EXPLAIN (ANALYZE, BUFFERS)","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":295,"y":186.6,"name":""}],"steps":[{"title":"The planner calculates variants","m":[["For each query","many possible ways"],["Basis","statistics and costs"],["Chosen","the cheapest"],["Not asked","whether it’s right"]],"o":{"c":{"rows":["SQL says WHAT","the planner decides HOW:","  which index? which join?","  in which order?"]},"m":{"p":"=cost based"}},"f":[],"what":"SQL describes the result, not the way there. The <b>planner<\/b> calculates the cost of many ways from statistics (how many rows, how scattered) and takes the cheapest.","say":"The optimizer enumerates plans and picks the lowest estimated cost.","ask":["What does “cost” mean?","An artificial number: 1 = reading a page one after the other, 4 = a random page (random_page_cost). On SSDs 1.1 is right, and the default 4 makes the planner avoid indexes too often."]},{"title":"Inside out","m":[["Innermost","3 million rows"],["Then","Sort"],["Then","Limit: 20 rows"],["Time","!266 ms"]],"o":{"c":{"t":"red","rows":["Limit        rows=20","  Sort       top-N","    Seq Scan rows=3000000","             22,080 pages"],"hl":{"2":"red","3":"red"}},"m":{"p":"=3 million for 20","pt":"red"}},"f":[{"p":["q","s","l"],"t":"red","r":2}],"what":"Read the plan from the <b>innermost<\/b> line outwards. Here 3 million rows are read and sorted, and 20 of them are needed. The step where a huge number comes in and a tiny one goes out is the place.","say":"I look for the node where many rows go in and few come out.","ask":["Which numbers matter most?","actual rows (× loops!), Rows Removed by Filter, Buffers. With loops=20000 you have to multiply rows and time by 20,000."]},{"title":"The index in the right order","m":[["CREATE INDEX","(created)"],["Index Scan Backward","20 rows, done"],["Pages","4 instead of 22,080"],["Time","0.08 ms"]],"o":{"s":{"t":"gray","g":1},"q":{"t":"lime","nm":"Index Scan"},"c":{"t":"lime","rows":["Limit        rows=20","  Index Scan Backward","             rows=20","             4 pages"],"hl":{"1":"lime","2":null,"3":"lime"}},"m":{"p":"=3,000 times faster","pt":"teal"}},"f":[{"p":["q","l"],"t":"teal","r":2}],"what":"The index is already sorted by date. So: start at the end, take 20 entries, stop. No sorting, 4 pages. <b>3,000 times<\/b> faster.","say":"An index matching ORDER BY lets LIMIT stop early.","ask":["And with a WHERE in addition?","First the equality columns, then the sorting column: (customer_id, created DESC). Then “the newest 20 of this customer” is one place in the index."]},{"title":"Typical signs","m":[["Many removed","!index missing"],["External merge","!work_mem too low"],["Heap Fetches high","!VACUUM missing"],["High loops","!wrong join"]],"o":{"s":{"t":"amber","g":0},"q":{"t":"red","nm":"Seq Scan"},"c":{"t":"gray","nm":"warning signs","rows":["Removed by Filter: 180,000","external merge  Disk: 90 MB","Heap Fetches: 40,000","loops=20000"],"hl":{"0":"red","1":"red","3":"red"}},"m":{"p":"=look for these four","pt":"gray"}},"f":[{"p":["q","s","l"],"t":"ink","r":2}],"what":"Four signs explain most slow plans: a filter that throws nearly everything away, sorting on disk, an index-only scan that goes to the table all the same, and a loop with many repetitions.","say":"Four red flags: filtered rows, external sort, heap fetches, high loop counts.","ask":["Is a Seq Scan always bad?","No. For small tables or if more than a few percent of the rows are needed, it’s the best way."]}]},"join":{"vb":[420,152],"label":"Nested loop, hash join and merge join","mean":{"lime":"Best for this case","gray":"Not suitable here","ink":"Per row"},"objects":[{"id":"a","type":"card","x":14,"y":11,"w":124,"name":"nested loop","rows":["for each row:","look up in the","index"],"t":"gray"},{"id":"b","type":"card","x":148,"y":11,"w":124,"name":"hash join","rows":["small one into a","hash table,","big one past it"],"t":"gray"},{"id":"c","type":"card","x":282,"y":11,"w":124,"name":"merge join","rows":["both sorted,","go through them","in parallel"],"t":"gray"},{"id":"m","type":"tag","x":210,"y":131,"name":""}],"steps":[{"title":"Nested loop: for few rows","m":[["1 customer","15 orders"],["Effort","1 + 1 lookup"],["Pages","22"],["Time","0.25 ms"]],"o":{"a":{"t":"lime"},"m":{"p":"=1 customer: 0.25 ms","pt":"teal"}},"f":[],"what":"For <b>each<\/b> row on the left look up the matching ones on the right, by index. For one customer with 15 orders unbeatable. That’s the usual case in an application.","say":"Nested loop with an index is best when the outer side is small.","ask":["What does it need?","An index on the join column. Postgres doesn’t create one by itself for foreign keys! orders.customer_id without an index is one of the most frequent mistakes."]},{"title":"Hash join: for many rows","m":[["20,000 customers","hash table, 1 MB"],["3 million orders","1 pass"],["Time","262 ms"],["As nested loop","!437 ms"]],"o":{"a":{"t":"gray"},"b":{"t":"lime"},"m":{"p":"=20,000 customers: 262 ms","pt":"teal"}},"f":[],"what":"The smaller side goes into a <b>hash table<\/b> in memory, the larger one is read once and compared. For 20,000 customers faster than 20,000 index lookups, which would touch 361,475 pages.","say":"Hash join: build on the smaller side, probe with the larger; good for bulk joins.","ask":["What if the hash table doesn’t fit into memory?","Then it’s split and goes to disk in batches (Batches > 1 in the plan). More work_mem helps, but it counts per sort and hash step and connection."]},{"title":"Merge join: when both are sorted","m":[["Sorted","e.g. by an index"],["Effort","both read once"],["Good for","very large tables"],["Result","sorted right away"]],"o":{"b":{"t":"gray"},"c":{"t":"lime"},"m":{"p":"=both sorted","pt":"gray"}},"f":[],"what":"If both sides are already sorted by the join column, two fingers go down both lists. Little memory needed, and the result is sorted. Also the principle for joining data larger than memory.","say":"Merge join streams two sorted inputs; great for very large sorted data.","ask":["Where do you find these three in big data?","Spark: broadcast hash join (small table to all), shuffle sort-merge join (both large). The same decisions, plus network."]},{"title":"When the planner chooses wrongly","m":[["Expected","15 rows"],["Really","!20,000 rows"],["Chosen","!nested loop"],["Cause","the estimate"]],"o":{"a":{"t":"red"},"c":{"t":"gray"},"m":{"p":"=wrong number → wrong join","pt":"red"}},"f":[],"what":"If the planner expects 15 rows and gets 20,000, it takes the nested loop, and the query runs for minutes instead of milliseconds. So don’t force the join, but put the <b>estimate<\/b> right.","say":"Bad joins are usually bad row estimates, not a bad planner.","ask":["Can you force a plan?","In Postgres only with pg_hint_plan or by switching off a method in the session, as I did for the measurement. As a permanent solution it ages badly."]}]},"est":{"vb":[420,183],"label":"Estimated versus actual rows with correlated columns","mean":{"red":"Estimate far off","lime":"Estimate fits","gray":"Reality"},"objects":[{"id":"e","type":"box","x":80,"y":133,"w":1.6,"d":1.6,"h":0.35,"t":"red","name":"estimated","pb":1},{"id":"r","type":"box","x":180,"y":133,"w":1.6,"d":1.6,"h":3.2,"t":"gray","name":"real","pb":1},{"id":"c","type":"card","x":240,"y":11,"w":170,"name":"Pune AND MH","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":325,"y":133,"name":""}],"steps":[{"title":"Where the estimate comes from","m":[["ANALYZE","looks at 30,000 rows"],["Stored","frequent values"],["City = Pune","10%"],["State = MH","10%"]],"o":{"e":{"h":0.35},"c":{"rows":["city = Pune:   10%","state = MH:    10%"]},"m":{"p":"=pg_stats"}},"f":[],"what":"<code>ANALYZE<\/code> takes a sample and notes for each column: the most frequent values, how many different ones, a distribution. The planner calculates from that how many rows will come.","say":"Row estimates come from sampled per-column statistics.","ask":["When are they outdated?","After large imports or deletes, until autovacuum runs ANALYZE. So call ANALYZE yourself after an import. The typical “slow since last night”."]},{"title":"The planner thinks they’re independent","m":[["Calculates","10% × 10% = 1%"],["Expected","!1,827 rows"],["Really","20,000 rows"],["Off by","!a factor of 11"]],"o":{"c":{"t":"red","rows":["10% × 10% = 1%","expected   1,827","really    20,000"],"hl":{"1":"red"}},"m":{"p":"=11 times too few","pt":"red"}},"f":[],"what":"Pune is <b>always<\/b> in Maharashtra. But the planner doesn’t know that and multiplies: 10% × 10% = 1%. Expected 1,827, came 20,000. The next join is then chosen for 1,827.","say":"Correlated columns break the independence assumption, so estimates are too low.","ask":["Other typical causes?","Functions in the condition, very uneven values (one customer with 40% of all orders), expressions on JSON, parameters in prepared statements."]},{"title":"Extended statistics","m":[["CREATE STATISTICS","(dependencies)"],["ON","city, state"],["Expected","20,480"],["Really","20,000 ✓"]],"o":{"e":{"t":"lime","h":3.28},"c":{"t":"lime","rows":["CREATE STATISTICS","  ON city, state","expected  20,480 ✓"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=fits now","pt":"teal"}},"f":[],"what":"<code>CREATE STATISTICS<\/code> tells Postgres that the columns belong together. After ANALYZE it expects 20,480. The plan is now chosen on the basis of real numbers.","say":"Extended statistics capture cross-column dependencies.","ask":["And with very uneven values?","Raise the target: ALTER COLUMN … SET STATISTICS 1000. Then up to 1,000 frequent values are remembered instead of 100."]}]},"app":{"vb":[420,174],"label":"N plus one queries and offset pagination","mean":{"blue":"Application","teal":"Database","red":"Unnecessary","lime":"Only what’s needed","ink":"Query"},"objects":[{"id":"a","type":"server","x":50,"y":97,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"app"},{"id":"d","type":"cyl","x":212,"y":105,"r":0.95,"h":1.2,"t":"teal","name":"DB"},{"id":"c","type":"card","x":246,"y":19,"w":168,"name":"","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":128,"y":21,"name":""},{"id":"n","type":"tag","x":128,"y":153,"name":""}],"steps":[{"title":"N+1: a query in the loop","m":[["1 query","100 orders"],["Then for each","!1 more query"],["Total","!101 queries"],["Time","!131 ms"]],"o":{"c":{"nm":"for order in orders","t":"red","rows":["order.customer.name","→ SELECT … each time","101 queries, 131 ms"],"hl":{"2":"red"}},"m":{"p":"=101 round trips","pt":"red"}},"f":[{"p":["a","d"],"t":"red","r":8},{"p":["d","a"],"t":"red","r":8}],"what":"<code>order.customer.name<\/code> looks like reading a field. The ORM turns it into a <b>query<\/b>, once per order. Each takes 0.3 ms, but the way there and back costs 1 ms each time.","say":"N+1: one query for the list, then one per row through lazy loading.","ask":["Why does it slip through in tests?","With 3 test rows and the database on the same machine it’s 4 queries of 0.2 ms. In production 100 rows and a network in between."]},{"title":"One query instead","m":[["JOIN","1 query: 2.4 ms"],["Or IN (…)","2 queries: 3.6 ms"],["Factor","54"],["In the ORM","eager loading"]],"o":{"c":{"nm":"load it along","t":"lime","rows":["JOIN:  1 query 2.4 ms","= ANY: 2       3.6 ms"],"hl":{"0":"lime","2":null}},"m":{"p":"=1 round trip","pt":"teal"}},"f":[{"p":["a","d"],"t":"ink","r":1},{"p":["d","a"],"t":"teal","r":1}],"what":"Tell the ORM what you’ll need: <code>select_related<\/code> (Django), <code>joinedload<\/code> (SQLAlchemy), <code>JOIN FETCH<\/code> (JPA). With several lists per row take the version with <code>IN<\/code>, so the JOIN doesn’t multiply the rows.","say":"Eager-load with a JOIN for to-one, and a second IN query for to-many relations.","ask":["How do you prevent it permanently?","Count the queries in tests (“this page needs at most 5”), show the number per request in the log, and in GraphQL use a DataLoader."]},{"title":"OFFSET: counting for nothing","m":[["Page 1","0.10 ms"],["Page 10,000","!9.95 ms"],["Page 149,000","!189 ms"],["Why","!reads for nothing"]],"o":{"c":{"nm":"OFFSET 2,979,980","t":"red","rows":["page 1         0.10 ms","page 10,000    9.95 ms","page 149,000 188.96 ms"],"hl":{"0":null,"2":"red"}},"m":{"p":"=read, throw away","pt":"red"},"n":{"p":"=20 wanted"}},"f":[{"p":["d","a"],"t":"red","r":3}],"what":"<code>OFFSET 2979980<\/code> means: read 3 million entries and <b>throw them away<\/b>, then deliver 20. The further back, the slower. And if somebody inserts something in the meantime, rows appear twice or not at all.","say":"OFFSET scans and discards all skipped rows, so deep pages get linearly slower.","ask":["Who even goes to page 149,000?","People don’t. Crawlers, exports and API clients that fetch everything do."]},{"title":"Keyset: after the last one","m":[["Remember","id of the last row"],["Next page","WHERE id < last"],["Page 149,000","0.12 ms"],["Price","no jump to page 50"]],"o":{"c":{"nm":"WHERE id < 2979981","t":"lime","rows":["page 1         0.11 ms","page 10,000    0.09 ms","page 149,000   0.12 ms"],"hl":{"2":"lime"}},"m":{"p":"=start in the right place","pt":"teal"},"n":{"p":"=always 4 pages"}},"f":[{"p":["a","d"],"t":"ink","r":1},{"p":["d","a"],"t":"teal","r":1}],"what":"Send along where you left off: <code>WHERE id < :last ORDER BY id DESC LIMIT 20<\/code>. The index jumps right there, <b>always the same speed<\/b>. With equal dates sort by <code>(created, id)<\/code>, so it’s unambiguous.","say":"Keyset pagination seeks to the last seen key: constant time per page.","ask":["And if the product wants page numbers?","Offer the first 100 pages with OFFSET and after that only “next”. Or filter and search, because nobody finds anything on page 5,000 (topic 12)."]}]}};
+const QA=[{"g":"EXPLAIN","q":"What’s the difference between EXPLAIN and EXPLAIN ANALYZE?","a":"EXPLAIN shows the plan with estimates. ANALYZE really runs it and shows actual rows and times. Careful with UPDATE and DELETE: they really happen, so use BEGIN … ROLLBACK."},{"g":"EXPLAIN","q":"How do you read a plan?","a":"From the innermost line outwards. For each step: how many rows in and out, how many pages, how often (loops)?"},{"g":"EXPLAIN","q":"What does BUFFERS show?","a":"How many pages came from memory (hit) and from disk (read). A better measure than time, because it doesn’t depend on the cache."},{"g":"EXPLAIN","q":"When is a Seq Scan ok?","a":"For small tables, or if a large part of the rows is needed. Then it’s cheaper than many jumps via an index."},{"g":"Joins","q":"Name the three join algorithms.","a":"Nested loop (few rows, index), hash join (many rows, smaller side in memory), merge join (both sorted)."},{"g":"Joins","q":"Why index foreign keys?","a":"Joins and deletes on the parent table need to find the child rows. Postgres doesn’t create this index by itself."},{"g":"Joins","q":"What does work_mem have to do with it?","a":"Memory for sorting and hash tables per step. If it’s too small, it goes to disk (external merge, Batches > 1). Careful: it applies per step and connection."},{"g":"Estimates","q":"Why does the planner estimate wrongly?","a":"Outdated statistics, dependent columns, uneven distribution, functions in the condition."},{"g":"Estimates","q":"What do extended statistics do?","a":"They store how columns depend on each other, for example city and state. In the test the estimate went from 1,827 to 20,480 with 20,000 real rows."},{"g":"Application","q":"What is the N+1 problem?","a":"One query for a list and then one more for each row. It usually arises unnoticed from lazy loading in an ORM."},{"g":"Application","q":"How do you fix it?","a":"JOIN for single relations, a second query with IN (…) for lists, DataLoader in GraphQL. And a limit on the number of queries in tests."},{"g":"Application","q":"Why is OFFSET slow?","a":"All skipped rows are read and thrown away. Page 149,000 took 189 ms, and with keyset 0.12 ms."},{"g":"Application","q":"What do you do with equal values in keyset pagination?","a":"Add a unique column: ORDER BY created DESC, id DESC and WHERE (created, id) < (:c, :i)."},{"g":"Application","q":"What are the drawbacks of keyset?","a":"No jump to any page, no total number of pages, and the sort order has to match an index."},{"g":"Finding","q":"How do you find the most important queries?","a":"pg_stat_statements sorted by total_exec_time: duration times frequency. Plus auto_explain for outliers."},{"g":"Finding","q":"Index for WHERE customer_id = ? AND status = ? ORDER BY created DESC LIMIT 20?","a":"(customer_id, status, created DESC). First the equality columns, then the sorting one: then the 20 rows are side by side."},{"g":"Leading","q":"CPU of the database has been at 90% since this morning. What do you do in which order?","a":"Protect first: what changed (deployment, migration, new client)? pg_stat_activity: which queries are running, how many of the same kind? Stop or limit the culprit (feature flag, rollback, statement_timeout). Then analyze: pg_stat_statements before and after, plan of the top query, statistics outdated? Often: ANALYZE is missing after an import, a new endpoint without an index, or a cache that was emptied. Afterwards: alarm on total time per query, EXPLAIN in review."},{"g":"Leading","q":"How do you raise query quality across 8 teams without checking everything yourself?","a":"Make it visible: a dashboard with the top 20 queries and their owning team, number of queries per request in every trace. Automatic limits: statement_timeout, a test helper for the maximum number of queries, a linter for migrations. One person per team trained as a contact. An hour a month in which one real plan is read together. And a default in the shared library: keyset pagination, eager loading."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nN","nR","nQ","nS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,r,q,s,f)=>{const a=(n+1)*(r+q),b=2*(r+q)+n*0.003;return [f(a)+' ms','for '+f(n+1)+' queries, one after another','With 2 queries (IN) about <b>'+f(b)+' ms</b>, so '+f(a/b)+' times faster.','The database gets '+f(s*(n+1))+' instead of '+f(s*2)+' queries per second.','Connections busy: '+f(s*a/1000)+' instead of '+f(s*b/1000)+' on average.',a>200?'<b>The user notices this.</b> Load the data together.':a>50?'Noticeable as soon as the list gets longer.':'Still harmless, but it grows with the list.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
