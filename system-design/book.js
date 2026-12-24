@@ -1018,6 +1018,7 @@
   "42": "pages/42-observability.html",
   "43": "pages/43-docker.html",
   "44": "pages/44-kubernetes-basics.html",
-  "45": "pages/45-ci-cd-and-deployments.html"
+  "45": "pages/45-ci-cd-and-deployments.html",
+  "46": "pages/46-security-basics.html"
  }
 };
