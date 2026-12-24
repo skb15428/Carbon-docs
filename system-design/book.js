@@ -1033,6 +1033,7 @@
   "57": "pages/57-advanced-synchronization-primitives.html",
   "58": "pages/58-thread-communication-and-producer-consumer.html",
   "59": "pages/59-multithreading-patterns.html",
-  "60": "pages/60-readers-writers-problem.html"
+  "60": "pages/60-readers-writers-problem.html",
+  "61": "pages/61-green-threads-and-goroutines.html"
  }
 };
