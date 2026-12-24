@@ -1009,6 +1009,7 @@
   "33": "pages/33-consistent-hashing.html",
   "34": "pages/34-object-block-and-file-storage.html",
   "35": "pages/35-search-basics.html",
-  "36": "pages/36-monolith-vs-microservices.html"
+  "36": "pages/36-monolith-vs-microservices.html",
+  "37": "pages/37-message-queues.html"
  }
 };
