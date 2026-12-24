@@ -1005,6 +1005,7 @@
   "29": "pages/29-transactions-and-acid.html",
   "30": "pages/30-locks-and-race-conditions.html",
   "31": "pages/31-replication.html",
-  "32": "pages/32-partitioning-and-sharding.html"
+  "32": "pages/32-partitioning-and-sharding.html",
+  "33": "pages/33-consistent-hashing.html"
  }
 };
