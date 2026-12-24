@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async I/O and event loops</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-55">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.1 Concurrency and OS internals / Topic 55</p>
+  <h1>Async I/O and event loops</h1>
+  <p class="sub">One thread holds 2,000 open connections and answers 2,000 questions in 20 ms. While nothing happens it uses 0.2 ms of CPU per second. This page shows how that works: non-blocking sockets, epoll, the event loop, async and await. And why a single blocking call then freezes everybody.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One thread, thousands of connections</h3><p>The kernel says which ones are ready.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>One blocking call</h3><p>And all stand still.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured on Linux with 2 cores: the server in Python 3.13, the comparison of poll and epoll in C.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#nb">1 Blocking or not</a><a href="#ep">2 epoll and kqueue</a><a href="#loop">3 The event loop</a><a href="#block">4 Blocking the loop</a><a href="#pat">5 Patterns</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th></th><th>One thread per connection</th><th>Event loop</th></tr></thead><tbody><tr><th>While waiting</th><td>the thread sleeps</td><td>the thread does something else</td></tr><tr><th>10,000 connections</th><td>10,000 threads</td><td>1 thread</td></tr><tr><th>Memory per connection</th><td>stack: from 8 KB up to 1 MB</td><td>a few KB</td></tr><tr><th>Code</th><td>simple, line by line</td><td>async/await</td></tr><tr><th>Computing for 500 ms</th><td>only this one waits</td><td>everybody waits</td></tr><tr><th>Examples</th><td>classic Tomcat, Postgres</td><td>Nginx, Redis, Node, asyncio, Netty</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Non-blocking: “nothing there” comes back at once, instead of waiting.</li><li>epoll gives you a list of the ready connections. The effort depends on the ready ones, not on the open ones.</li><li>await means: I’m waiting, somebody else may go on.</li><li>Never block in the loop. No sleep, no slow computing, no synchronous database driver.</li><li>Async makes waiting cheap. It makes nothing faster that computes.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Async: does it fit here?</h3>
+  <div class="frame"><div><b>1. Lots of waiting?</b><span>Many connections, slow partners → yes.</span></div><div><b>2. Lots of computing?</b><span>No. Processes or a pool.</span></div><div><b>3. Everything async?</b><span>DB driver, HTTP client, files too?</span></div><div><b>4. Limits?</b><span>Semaphore, time limits, bounded queues.</span></div></div>
+  <p class="trap"><b>Common trap:</b> “async makes my code faster.” Ten calls with <code>await</code> one after the other take 1,003 ms, just like without async. Only <b>started together</b> they take 100 ms. And one <code>requests.get()</code> or <code>time.sleep()</code> inside an async function stops <b>all</b> users.</p>
+ </div>
+</section>
+
+<section class="band topic" id="nb">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Blocking and non-blocking: who waits?</h2>
+  <p class="lede">Blocking: you stand at the letterbox until the postman comes. Non-blocking: you have a look, “nothing yet”, and go on cooking.</p>
+  <div class="scene" data-scene="nb"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Blocking: the thread sleeps, one thread per connection.</li><li>Non-blocking: at once data or <code>EAGAIN</code>.</li><li>Asking round and round burns CPU. Better: be told.</li><li>2,000 quiet connections: 1 thread, 0.2 ms of CPU per second.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ep">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>select, poll, epoll, kqueue, io_uring</h2>
+  <p class="lede">With poll the teacher asks each of 10,000 pupils: “Are you done?” With epoll those who are done put up their hands.</p>
+  <div class="scene" data-scene="ep"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><code>select</code>/<code>poll</code>: O(all). <code>epoll</code>/<code>kqueue</code>: O(ready).</li><li>10,000 connections: 95 µs versus 0.16 µs.</li><li>Edge-triggered: read until <code>EAGAIN</code>.</li><li>epoll says “ready”, io_uring says “done”.</li><li>Normal files are always “ready” for epoll, so loops use a thread pool for them.</li></ul></div>
+  <details class="code"><summary>C: poll and epoll with one ready connection</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: how long one call needs to find 1 ready connection among many: select/poll must look at all, epoll gets a list.</span>
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;poll.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+#include &lt;sys/epoll.h&gt;
+#include &lt;sys/eventfd.h&gt;
+#include &lt;sys/resource.h&gt;
+static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&amp;t);return t.tv_sec*1e6+t.tv_nsec/1e3;}
+int main(void){
+    struct rlimit r={20000,20000};setrlimit(RLIMIT_NOFILE,&amp;r);
+    puts("connections   poll (looks at all)   epoll (gets a list)");
+    for(int n=10;n&lt;=10000;n*=10){
+        struct pollfd*p=calloc(n,sizeof*p);int ep=epoll_create1(0);
+        for(int i=0;i&lt;n;i++){p[i].fd=eventfd(0,EFD_NONBLOCK);p[i].events=POLLIN;struct epoll_event e={.events=EPOLLIN,.data.fd=p[i].fd};epoll_ctl(ep,EPOLL_CTL_ADD,p[i].fd,&amp;e);}
+        eventfd_write(p[n/2].fd,1);                                   /* exactly one of them is ready */
+        struct epoll_event out[64];int rounds=2000;double t=now();
+        for(int k=0;k&lt;rounds;k++)poll(p,n,0);double a=(now()-t)/rounds;t=now();
+        for(int k=0;k&lt;rounds;k++)epoll_wait(ep,out,64,0);double b=(now()-t)/rounds;
+        printf("%11d %15.2f us %18.2f us\n",n,a,b);
+        for(int i=0;i&lt;n;i++)close(p[i].fd);close(ep);free(p);}
+}
+
+<span class="c">// Output:</span>
+<span class="c">// connections   poll (looks at all)   epoll (gets a list)</span>
+<span class="c">//          10            0.17 us               0.19 us</span>
+<span class="c">//         100            0.67 us               0.16 us</span>
+<span class="c">//        1000            4.65 us               0.15 us</span>
+<span class="c">//       10000           95.26 us               0.16 us</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="loop">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The event loop: one round after another</h2>
+  <p class="lede">A single waiter with 200 tables. He never waits at a table: take the order, pass it on, next one.</p>
+  <div class="scene" data-scene="loop"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One task runs until the next <code>await</code>, then the next one.</li><li>Between two awaits: no interruption. Across an await: races are possible.</li><li>Nothing ready → <code>epoll_wait</code>, 0 CPU.</li><li>One loop per core.</li><li>Most important metric: <b>loop delay</b>.</li></ul></div>
+  <details class="code"><summary>Python: 2,000 connections, 1 thread, epoll</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: an echo server on one thread with epoll, 2,000 connections at once; then one blocking call that freezes everybody.</span>
+import selectors, socket, threading, time, resource
+resource.setrlimit(resource.RLIMIT_NOFILE, (20000, 20000))
+
+def serve(sock, stats):
+    sel = selectors.EpollSelector()                                     <span class="c"># ask the kernel: which of my sockets are ready?</span>
+    sock.setblocking(False); sel.register(sock, selectors.EVENT_READ)
+    while not stats.get("stop"):
+        ready = sel.select(timeout=0.2)                                 <span class="c"># sleeps until something happens; no CPU while waiting</span>
+        stats["rounds"] += 1; stats["max ready"] = max(stats["max ready"], len(ready))
+        for key, _ in ready:
+            if key.fileobj is sock:
+                try:
+                    while True:
+                        c, _ = sock.accept(); c.setblocking(False); sel.register(c, selectors.EVENT_READ); stats["open"] += 1
+                except BlockingIOError: pass                            <span class="c"># nobody left: do not wait, go on</span>
+            else:
+                data = key.fileobj.recv(100)
+                if data == b"slow": time.sleep(0.5)                     <span class="c"># one blocking call inside the loop</span>
+                if data: key.fileobj.send(data)
+                else: sel.unregister(key.fileobj); key.fileobj.close(); stats["open"] -= 1
+
+server = socket.create_server(("127.0.0.1", 0), backlog=4096); port = server.getsockname()[1]
+stats = {"rounds": 0, "max ready": 0, "open": 0}
+threading.Thread(target=serve, args=(server, stats), daemon=True).start()
+
+clients = [socket.create_connection(("127.0.0.1", port)) for _ in range(2000)]
+while stats["open"] &lt; 2000: time.sleep(0.01)
+print(f"{stats['open']} connections open, threads in the server: 1")
+cpu = time.process_time(); time.sleep(1); print(f"all quiet for 1 s: {1000 * (time.process_time() - cpu):.1f} ms of CPU")
+
+t = time.perf_counter()
+for c in clients: c.send(b"ping")
+for c in clients: c.recv(100)
+print(f"2000 questions and answers: {1000 * (time.perf_counter() - t):.0f} ms, up to {stats['max ready']} ready in one round")
+
+def ask(c, text=b"ping"):
+    t = time.perf_counter(); c.send(text); c.recv(100); return 1000 * (time.perf_counter() - t)
+print(f"one question, normal:                       {sorted(ask(clients[1]) for _ in range(200))[100]:6.2f} ms")
+clients[0].send(b"slow"); time.sleep(0.01)                              <span class="c"># client 0 makes the loop block for 0.5 s</span>
+print(f"the same while another one blocks the loop: {ask(clients[1]):6.2f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># 2000 connections open, threads in the server: 1</span>
+<span class="c"># all quiet for 1 s: 0.2 ms of CPU</span>
+<span class="c"># 2000 questions and answers: 20 ms, up to 73 ready in one round</span>
+<span class="c"># one question, normal:                         0.03 ms</span>
+<span class="c"># the same while another one blocks the loop: 490.25 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="block">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>What happens when you block inside async code</h2>
+  <p class="lede">The only waiter sits down at a table for half an hour and has a chat. The other 199 tables wait.</p>
+  <div class="scene" data-scene="block"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One blocking call = <b>everybody</b> waits: 0.03 → 490 ms.</li><li>Suspicious: <code>sleep</code>, sync drivers, big JSON, hashing, files.</li><li><code>to_thread</code> for blocking, process pool for computing.</li><li><code>PYTHONASYNCIODEBUG=1</code> reports slow steps.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="pat">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Async patterns: together, limited, with a time limit</h2>
+  <p class="lede">You put on the washing machine, the dishwasher and the oven. Not one after the other, but at the same time. But not all on one socket.</p>
+  <div class="scene" data-scene="pat"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Independent calls: <code>gather</code> / <code>TaskGroup</code>: 1,003 → 100 ms.</li><li>Always with a <b>semaphore</b> if the list can be long.</li><li>Every wait gets a <b>time limit</b>.</li><li><code>create_task</code>: keep the reference, handle errors.</li><li>Bounded queues between producer and consumer.</li></ul></div>
+  <details class="code"><summary>Python: five patterns, measured</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: async patterns you need every day: one after another, all together, with a limit, with a time limit, and blocking work moved out.</span>
+import asyncio, time
+
+async def call(i, ms=100):                                 <span class="c"># a call to a partner; while it waits, others may run</span>
+    await asyncio.sleep(ms / 1000); return i
+
+async def timed(name, work):
+    t = time.perf_counter(); r = await work; print(f"{name:34} {1000 * (time.perf_counter() - t):5.0f} ms   {r}")
+
+async def one_by_one(): return [await call(i) for i in range(10)]
+async def limited(n):
+    gate = asyncio.Semaphore(n)
+    async def one(i):
+        async with gate: return await call(i)
+    return await asyncio.gather(*(one(i) for i in range(10)))
+async def with_limit():
+    try:
+        async with asyncio.timeout(0.05): return await call(1, 5000)
+    except TimeoutError: return "gave up"
+
+def heavy(): time.sleep(0.3); return "computed"            <span class="c"># stands for blocking or computing code</span>
+async def heartbeat(gaps):                                 <span class="c"># should tick every 10 ms: shows how long the loop was blocked</span>
+    while True:
+        t = time.perf_counter(); await asyncio.sleep(0.01); gaps.append(1000 * (time.perf_counter() - t))
+
+async def main():
+    await timed("10 calls, await one by one", one_by_one())
+    await timed("10 calls, gather", asyncio.gather(*(call(i) for i in range(10))))
+    await timed("10 calls, at most 3 at once", limited(3))
+    await timed("5 s call with a limit of 50 ms", with_limit())
+    gaps = []; beat = asyncio.create_task(heartbeat(gaps)); await asyncio.sleep(0.05)
+    heavy(); await asyncio.sleep(0.02); print(f"heavy() inside the loop:           longest pause for everybody {max(gaps):4.0f} ms"); gaps.clear()
+    await asyncio.to_thread(heavy);     print(f"await asyncio.to_thread(heavy):    longest pause for everybody {max(gaps):4.0f} ms"); beat.cancel()
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 10 calls, await one by one          1003 ms   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]</span>
+<span class="c"># 10 calls, gather                     100 ms   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]</span>
+<span class="c"># 10 calls, at most 3 at once          401 ms   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]</span>
+<span class="c"># 5 s call with a limit of 50 ms        50 ms   gave up</span>
+<span class="c"># heavy() inside the loop:           longest pause for everybody  310 ms</span>
+<span class="c"># await asyncio.to_thread(heavy):    longest pause for everybody   11 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “how can Nginx or Node serve 10,000 connections with one thread?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Connections mostly wait</b><span>So no thread per connection.</span></div><div><b>2. epoll</b><span>The kernel reports the ready ones: O(ready).</span></div><div><b>3. Loop</b><span>Short step, await, next one.</span></div><div><b>4. The catch</b><span>Never block; one loop per core.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Most connections do nothing most of the time, so a thread for each would just sleep. Instead the sockets are non-blocking, and one thread asks the kernel with epoll which ones are ready. That costs 0.16 microseconds, whether 10 or 10,000 are open, while poll has to look at all of them. The event loop takes a ready task and runs it until the next await. Then it takes the next one, and if nothing is ready, it sleeps without using CPU. The catch: it’s cooperative. If one task blocks for half a second, for example with a synchronous driver, everyone waits half a second. So blocking work goes to a thread pool, computing to processes, and I watch the loop delay. One loop uses one core, so I start one per core. And async doesn’t make a request faster by itself: independent calls have to be started together, with a limit and a time limit.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s the difference between poll and epoll?</li><li>What exactly happens at an await?</li><li>What happens if you call time.sleep(1) in an async handler?</li><li>Are there race conditions in single-threaded async code?</li><li>When would you not choose async?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Measure the loop delay</th><td>A task that wants to run every 10 ms and reports how late it is. In Node perf_hooks.monitorEventLoopDelay, in Python by hand in 5 lines. Alarm from 50 ms. CPU doesn’t show it.</td></tr><tr><th>Async is contagious</th><td>One async driver means that everything above must be async too. Moving an existing synchronous service means changing everything, including libraries. Java with virtual threads and Go avoid this: normal code, cheap threads.</td></tr><tr><th>Races across await</th><td>balance = await get(); … await set(balance − 10). Two tasks at the same time lose a booking, although there’s only one thread. asyncio.Lock, or better one atomic step in the database.</td></tr><tr><th>Overload</th><td>An async server accepts everything and dies by memory. So limit connections, tasks at the same time and queues, and refuse early with 503. A thread pool has this limit built in, async doesn’t.</td></tr><tr><th>Slow readers</th><td>If the client doesn’t read, data pile up in your buffer. await writer.drain() or checking the return value of write() in Node is mandatory. Otherwise 1,000 slow phones bring down the server.</td></tr><tr><th>The hidden thread pool</th><td>Files and DNS have no epoll. Node uses 4 libuv threads, asyncio its default executor. If those are full, everything seems to hang although the loop is free. UV_THREADPOOL_SIZE.</td></tr><tr><th>One hot loop</th><td>Connections stay on their loop for ever. With long WebSockets one can be at 100% and another at 10%. Distribute newly from time to time (send GOAWAY, reconnect) or steal work as Go and Tokio do.</td></tr><tr><th>Decide soberly</th><td>For 200 requests per second with a DB, threads are fully sufficient and easier to debug. Async pays off with many simultaneous waits: gateways, chat, crawlers, calling LLMs with answers of 30 s.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Threads or event loop?</h2>
+  <p class="lede">How much memory the waiting costs, and how much the loop can do.</p>
+  <div class="calc">
+   <div>
+    <label for="aC">Open connections<input id="aC" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="aR">Requests per second<input id="aR" type="number" inputmode="decimal" min="0" step="any" value="2000"></label>
+    <label for="aP">Computing per request (ms)<input id="aP" type="number" inputmode="decimal" min="0.001" step="any" value="0.2"></label>
+    <label for="aS">Stack per thread (KB, really used)<input id="aS" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="50000,1000,0.1,100">Chat</button><button class="chip" type="button" data-p="2000,2000,0.5,200">API</button><button class="chip" type="button" data-p="5000,200,1,100">LLM gateway</button><button class="chip" type="button" data-p="200,50,200,200">Pictures</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>2,000</b><span>Connections with 1 thread</span></div><div><b>0.2 ms</b><span>CPU per quiet second</span></div><div><b>95 vs 0.16 µs</b><span>poll vs epoll at 10,000</span></div><div><b>EAGAIN</b><span>“Nothing there yet”</span></div><div><b>await</b><span>I wait, you go on</span></div><div><b>0.03 → 490 ms</b><span>One call blocks the loop</span></div><div><b>to_thread</b><span>Move blocking work out</span></div><div><b>1,003 → 100 ms</b><span>One by one vs gather</span></div><div><b>Semaphore</b><span>Every gather needs a limit</span></div><div><b>1 loop</b><span>= 1 core</span></div><div><b>Loop delay</b><span>The metric to watch</span></div><div><b>kqueue</b><span>epoll on macOS and BSD</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 55 in System Design, Volume 2. Next: topic 56, Python’s GIL, and how FastAPI and Spring Boot handle many requests.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"An event loop serving many connections","objects":[{"id":"u1","type":"box","x":36,"y":36.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"u2","type":"box","x":76,"y":36.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"u3","type":"box","x":36,"y":78.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"u4","type":"box","x":76,"y":78.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"u5","type":"box","x":36,"y":120.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"u6","type":"box","x":76,"y":120.8,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"l","type":"server","x":220,"y":82.8,"w":1.4,"d":1.4,"h":1.6,"t":"lime","name":"1 thread"}],"steps":[{"o":{},"f":[{"p":["u2","l"],"t":"teal","r":2},{"p":["u5","l"],"t":"teal","r":1},{"p":["l","u3"],"t":"ink","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A blocked event loop with waiting clients","objects":[{"id":"u1","type":"box","x":36,"y":36.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"u2","type":"box","x":76,"y":36.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"u3","type":"box","x":36,"y":78.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"u4","type":"box","x":76,"y":78.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"u5","type":"box","x":36,"y":120.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"u6","type":"box","x":76,"y":120.8,"w":0.8,"d":0.8,"h":0.5,"t":"red","name":""},{"id":"l","type":"server","x":220,"y":82.8,"w":1.4,"d":1.4,"h":1.6,"t":"red","name":"sleep(0.5)"}],"steps":[{"o":{},"f":[{"p":["u2","l"],"t":"red","r":1}]}]},"nb":{"vb":[420,200],"label":"Threads per connection compared with one thread asking all","mean":{"red":"Thread asleep","lime":"Thread works","blue":"Connection","ink":"Question","teal":"Data","gray":"Quiet"},"objects":[{"id":"u1","type":"box","x":50,"y":40,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"u2","type":"box","x":50,"y":86,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"u3","type":"box","x":50,"y":132,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"u4","type":"box","x":50,"y":178,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"t1","type":"server","x":190,"y":36,"w":0.9,"d":0.9,"h":0.9,"t":"red","name":""},{"id":"t2","type":"server","x":190,"y":82,"w":0.9,"d":0.9,"h":0.9,"t":"red","name":""},{"id":"t3","type":"server","x":190,"y":128,"w":0.9,"d":0.9,"h":0.9,"t":"red","name":""},{"id":"t4","type":"server","x":190,"y":174,"w":0.9,"d":0.9,"h":0.9,"t":"red","name":""},{"id":"c","type":"card","x":256,"y":46,"w":150,"name":"server","rows":["4 connections","4 threads","all asleep"],"t":"gray"},{"id":"m","type":"tag","x":330,"y":156,"name":""}],"steps":[{"title":"One thread per connection","m":[["recv()","sleeps until data"],["Threads","1 per connection"],["10,000 connections","!10,000 threads"],["Working right now","0"]],"o":{"m":{"p":"=blocking"}},"f":[{"p":["u1","t1"],"t":"teal","r":1}],"what":"The classic way: <code>recv()<\/code> puts the thread to sleep until data arrive. Simple to write, but each quiet connection occupies a whole thread with its stack.","say":"Blocking I/O needs one thread per connection, and most of them just sleep.","ask":["Is that bad?","Up to a few thousand it’s perfectly all right, and easy to read. It becomes expensive with very many or long quiet connections: chat, WebSockets, long polling."]},{"title":"Non-blocking: “nothing there yet”","m":[["setblocking(false)","recv returns at once"],["Nothing there","EAGAIN"],["Thread","goes on"],["Who asks","you, again and again"]],"o":{"t1":{"t":"lime"},"t2":{"g":1},"t3":{"g":1},"t4":{"g":1},"c":{"rows":["1 thread asks","1? 2? 3? 4?","again …"],"t":"amber"},"m":{"p":"=non-blocking"}},"f":[{"p":["t1","u1"],"t":"ink","r":2},{"p":["t1","u2"],"t":"ink","r":2},{"p":["t1","u3"],"t":"ink","r":2},{"p":["t1","u4"],"t":"ink","r":2}],"what":"If the socket is <b>non-blocking<\/b>, <code>recv()<\/code> returns at once: either with data or with “nothing there” (<code>EAGAIN<\/code>). So a single thread can look after all. But if it just asks round and round, it burns CPU for nothing.","say":"Non-blocking sockets return immediately with data or EAGAIN.","ask":["And what about writing?","The same: if the send buffer is full, send returns EAGAIN. The rest has to be remembered and sent as soon as the socket is writable again. That’s backpressure from TCP."]},{"title":"Let yourself be told","m":[["epoll_wait()","sleep until ready"],["Answer","a list: 2 and 4"],["Work","only with those"],["Rest","asleep, 0 CPU"]],"o":{"t1":{"t":"lime"},"c":{"rows":["epoll_wait()","→ [2, 4]","then sleep"],"t":"lime"},"m":{"p":"=the kernel reports","pt":"teal"}},"f":[{"p":["u2","t1"],"t":"teal","r":2},{"p":["u4","t1"],"t":"teal","r":2}],"what":"The solution: the thread asks the kernel <b>once<\/b>: “Wake me as soon as any of these 10,000 has something.” It gets the list of the ready ones, serves them, and goes back to sleep. In the test: 0.2 ms of CPU in one quiet second with 2,000 connections.","say":"With readiness notification, one thread sleeps until any of its sockets is ready.","ask":["Is that asynchronous now?","Strictly speaking, it’s synchronous, non-blocking multiplexing: the kernel says “ready”, reading is up to you. With io_uring or Windows IOCP the kernel says “done”: the data are already there."]}]},"ep":{"vb":[420,172],"label":"Cost of poll and epoll as the number of connections grows","mean":{"red":"poll: look at all","lime":"epoll: ready ones only","gray":"Quiet connection","teal":"Ready connection","purple":"io_uring"},"objects":[{"id":"b1","type":"box","x":36,"y":33,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b2","type":"box","x":68,"y":33,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b3","type":"box","x":100,"y":33,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b4","type":"box","x":132,"y":33,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b5","type":"box","x":36,"y":75,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b6","type":"box","x":68,"y":75,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b7","type":"box","x":100,"y":75,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b8","type":"box","x":132,"y":75,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b9","type":"box","x":36,"y":117,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b10","type":"box","x":68,"y":117,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b11","type":"box","x":100,"y":117,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"b12","type":"box","x":132,"y":117,"w":0.6,"d":0.6,"h":0.6,"t":"gray","name":""},{"id":"c","type":"card","x":180,"y":11,"w":226,"name":"time to find 1 ready one","rows":["connections   poll     epoll","      10    0.17 µs   0.19 µs","     100    0.67 µs   0.16 µs","   1,000    4.65 µs   0.15 µs","  10,000   95.26 µs   0.16 µs"],"t":"gray"},{"id":"t","type":"tag","x":290,"y":151,"name":""}],"steps":[{"title":"select and poll: look at all","m":[["You hand over","the whole list"],["Kernel looks at","!each one"],["10,000","!95 µs"],["Then you look","!once more yourself"]],"o":{"c":{"t":"red","hl":{"4":"red"}},"b7":{"t":"teal"},"b1":{"t":"red"},"b2":{"t":"red"},"b3":{"t":"red"},"b4":{"t":"red"},"b5":{"t":"red"},"b6":{"t":"red"},"b8":{"t":"red"},"b9":{"t":"red"},"b10":{"t":"red"},"b11":{"t":"red"},"b12":{"t":"red"},"t":{"p":"=O(all connections)","pt":"red"}},"f":[],"what":"<code>poll<\/code> gets the complete list with <b>each<\/b> call, and the kernel goes through all of it. With 10,000 connections and only one ready: 95 µs, each time anew. <code>select<\/code> can’t even handle more than 1,024.","say":"select and poll are O(n) in the number of watched sockets, on every call.","ask":["When is that no problem?","With a few dozen connections. In the test poll was even a bit faster with 10."]},{"title":"epoll: a list of the ready ones","m":[["Register","once (epoll_ctl)"],["Kernel remembers","and collects"],["10,000","0.16 µs"],["Difference","600 times"]],"o":{"c":{"t":"lime","hl":{"4":"lime"}},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"b4":{"t":"gray"},"b5":{"t":"gray"},"b6":{"t":"gray"},"b8":{"t":"gray"},"b9":{"t":"gray"},"b10":{"t":"gray"},"b11":{"t":"gray"},"b12":{"t":"gray"},"t":{"p":"=O(ready connections)","pt":"teal"}},"f":[],"what":"With <code>epoll<\/code> you register each socket <b>once<\/b>. When data arrive, the kernel puts it on a ready list. <code>epoll_wait<\/code> only fetches this list: 0.16 µs, whether 10 or 10,000 are open.","say":"epoll’s cost depends on how many are ready, not on how many are open.","ask":["What is kqueue?","The same idea on macOS and BSD, for timers, files and processes too. Libraries such as libuv, libevent and Netty hide the difference."]},{"title":"Level or edge","m":[["Level (default)","while data are there"],["Edge (EPOLLET)","!only for new data"],["With edge","read until EAGAIN"],["Forgotten","!connection hangs"]],"o":{"c":{"hl":{"4":null},"t":"amber","nm":"100 bytes there, 50 read","rows":["level:  reports again","edge:   silent until","        new ones come","","→ read until EAGAIN"]},"t":{"p":"=level or edge","pt":"gray"}},"f":[],"what":"<b>Level-triggered<\/b>: reports as long as there’s something to read. <b>Edge-triggered<\/b>: reports only the change. That saves calls, but you have to read <b>until EAGAIN<\/b>, or the rest stays there and nobody ever tells you again.","say":"Edge-triggered needs draining the socket until EAGAIN, or you lose wake-ups.","ask":["Who uses which?","Nginx uses edge-triggered, Redis and asyncio level-triggered."]},{"title":"io_uring: the kernel does the work","m":[["epoll","“can be read”"],["io_uring","“has been read”"],["System calls","hardly any"],["Good for","files too"]],"o":{"c":{"t":"purple","nm":"io_uring","rows":["ring 1: my orders","ring 2: results","","read, write, accept","without a system call each"]},"t":{"p":"=completed, not ready"}},"f":[],"what":"With <code>io_uring<\/code> (Linux since 2019) you put orders into a ring buffer, and the kernel puts results into a second one. It also works for <b>files<\/b>, for which epoll is no use, and saves many system calls.","say":"epoll reports readiness, io_uring reports completion.","ask":["Why isn’t it used everywhere?","It’s younger, had several security holes, and is blocked in many container environments. Docker’s default profile forbids it, for example."]}]},"loop":{"vb":[420,199],"label":"The phases of an event loop","mean":{"lime":"Runs right now","blue":"Coroutine, waiting","amber":"Ready to go on","teal":"Reports from the kernel","ink":"Next round"},"objects":[{"id":"r","type":"card","x":14,"y":11,"w":120,"name":"ready","rows":["A: go on","B: go on"],"t":"amber"},{"id":"l","type":"server","x":212,"y":77,"w":1.5,"d":1.5,"h":1.3,"t":"lime","name":"loop"},{"id":"w","type":"card","x":290,"y":11,"w":120,"name":"waiting","rows":["C: DB answer","D: timer 5 s","E: socket"],"t":"blue"},{"id":"k","type":"box","x":212,"y":151,"w":1.4,"d":1.4,"h":0.5,"t":"teal","name":"kernel: epoll","pb":1}],"steps":[{"title":"Take the next ready one","m":[["Runs","A, until its await"],["Meanwhile","nobody else"],["Lock needed?","often not"],["Per step","better under 1 ms"]],"o":{"r":{"hl":{"0":"lime"}},"l":{"nm":"A runs"}},"f":[{"p":["r","l"],"t":"teal","r":2}],"what":"The loop has a queue of ready tasks. It takes one and runs it <b>until the next <code>await<\/code><\/b>. During that time nothing else runs: that’s why you often need no locks, and that’s why each step must be short.","say":"The loop runs one task until it awaits; scheduling is cooperative.","ask":["So no races in async code?","Fewer. Between two awaits nobody can interfere. But read, await, write is a race again, exactly as with threads: during the await others change the value."]},{"title":"await: give the turn away","m":[["A says","await db.query()"],["Loop remembers","“wake A later”"],["Takes","B"],["Thread","never idle"]],"o":{"r":{"rows":["B: go on",""],"hl":{"0":"lime"}},"w":{"rows":["A: DB answer","C: DB answer","E: socket"],"hl":{"0":"amber"}},"l":{"nm":"B runs"}},"f":[{"p":["l","w"],"t":"ink","r":2},{"p":["r","l"],"t":"teal","r":2}],"what":"At <code>await<\/code> A says: “I’m waiting for the database.” The loop <b>saves its position<\/b> and takes the next one. Such a pausable function is called a <b>coroutine<\/b>.","say":"await suspends the coroutine, stores its state, and hands control back to the loop.","ask":["What does the compiler make of it?","Usually a state machine: an object with the local variables and a number for “go on here”. Hence only a few KB and not a whole stack."]},{"title":"Nothing ready: sleep","m":[["epoll_wait","with a time limit"],["Until","data or a timer"],["CPU","0"],["Then","fill the ready queue"]],"o":{"r":{"rows":["(empty)",""],"t":"gray","hl":{"0":null}},"l":{"nm":"sleeps","t":"gray"},"w":{"hl":{"0":null,"1":"teal"}}},"f":[{"p":["k","l"],"t":"teal","r":1}],"what":"If nobody is ready, the loop calls <code>epoll_wait<\/code> and sleeps until data arrive or the next timer is due. Then it moves those concerned into the ready queue, and the next round starts.","say":"When nothing is ready, the loop blocks in epoll_wait until the next event or timer.","ask":["Who else works like this?","Node.js (libuv), Nginx, Redis, Netty, Go’s runtime under the hood, and every browser with its user interface."]},{"title":"Several loops for several cores","m":[["One loop","1 core at most"],["4 cores","4 loops"],["Python, Node","4 processes"],["Nginx, Netty","1 loop per core"]],"o":{"r":{"t":"amber","rows":["A: go on","B: go on"]},"l":{"nm":"1 of 4 loops","t":"lime"},"w":{"hl":{"1":null}}},"f":[{"p":["r","l"],"t":"teal","r":2},{"p":["k","l"],"t":"teal","r":2}],"what":"One loop uses at most <b>one core<\/b>. So you start one per core: several processes in Python and Node, several threads in Nginx and Netty. Each has its own connections.","say":"One loop per core; SO_REUSEPORT or a parent process spreads the connections.","ask":["What does the loop delay tell you?","How long a ready task waits for its turn. It’s the most important metric: normally under 10 ms. If it rises, somebody is blocking."]}]},"block":{"vb":[420,182],"label":"A blocking call in the event loop and the fix with a thread pool","mean":{"lime":"Loop runs","red":"Everybody waits","gray":"Users","amber":"Thread pool","ink":"Request","teal":"Answer"},"objects":[{"id":"c","type":"crowd","x":60,"y":85,"size":1,"n":9,"name":"users","t":"blue"},{"id":"l","type":"server","x":210,"y":91,"w":1.4,"d":1.4,"h":1.3,"t":"lime","name":"loop"},{"id":"p","type":"card","x":282,"y":11,"w":126,"name":"inside","rows":["await db.query()"],"t":"gray"},{"id":"t","type":"server","x":350,"y":137,"w":1,"d":1,"h":1,"t":"amber","name":"thread","off":1,"pb":1},{"id":"m","type":"tag","x":130,"y":157,"name":""}],"steps":[{"title":"Normal: 0.03 ms","m":[["Question","0.03 ms"],["Connections","2,000"],["Threads","1"],["Loop","free again at once"]],"o":{"m":{"p":"=0.03 ms"}},"f":[{"p":["c","l"],"t":"ink","r":4},{"p":["l","c"],"t":"teal","r":4}],"what":"All parts are short: read, pass on, answer. Whoever asks gets a turn after a few microseconds.","say":"As long as every step is short, one thread serves thousands.","ask":["What counts as short?","A guideline: under 1 ms per step. At 1,000 requests a second and 1 ms each the core is full anyway."]},{"title":"One blocks: 490 ms for everybody","m":[["time.sleep(0.5)","in one request"],["All the others","!490 ms"],["Factor","!16,000"],["CPU","!idle meanwhile"]],"o":{"c":{"t":"red"},"l":{"t":"red","nm":"blocked"},"p":{"t":"red","rows":["time.sleep(0.5)","requests.get(…)","big JSON, bcrypt","psycopg2, regex"],"hl":{"0":"red"}},"m":{"p":"=490 ms","pt":"red"}},"f":[{"p":["c","l"],"t":"red","r":4}],"what":"One single request calls <code>time.sleep(0.5)<\/code>. A completely different user, whose answer normally takes 0.03 ms, now waits <b>490 ms<\/b>. The same with a synchronous HTTP client, a big JSON or hashing a password.","say":"One blocking call stalls every connection on that loop.","ask":["Which ones are most often overlooked?","Synchronous database drivers, requests, boto3, reading files, DNS lookup, logging to a slow disk, json.loads of several MB, regular expressions that explode."]},{"title":"Out of the loop","m":[["to_thread(…)","works elsewhere"],["Pause for all","310 → 11 ms"],["For computing","a process pool"],["Best","an async library"]],"o":{"c":{"t":"blue"},"l":{"t":"lime","nm":"loop"},"p":{"t":"lime","rows":["await to_thread(","   heavy)"],"hl":{"0":null}},"t":{"off":0},"m":{"p":"=11 ms","pt":"teal"}},"f":[{"p":["c","l"],"t":"ink","r":4},{"p":["l","c"],"t":"teal","r":4},{"p":["l","t"],"t":"ink","r":1}],"what":"What can’t be made async goes into a <b>thread<\/b>: <code>await asyncio.to_thread(heavy)<\/code>. The loop stays free. In the test the longest pause for all fell from 310 to 11 ms. For computing in Python take processes instead (GIL, topic 56).","say":"Blocking work goes to a thread pool; CPU-bound work to a process pool.","ask":["How do you find blocking calls?","asyncio in debug mode reports each step over 100 ms. In Node: --trace-sync-io, clinic.js. In production: measure loop delay and trigger an alarm."]}]},"pat":{"vb":[420,142],"label":"Sequential calls, gather and a limited gather over time","mean":{"red":"One after another","lime":"All together","amber":"Limited","ink":"Time"},"objects":[{"id":"a","type":"card","x":14,"y":11,"w":124,"name":"await each","rows":["1 2 3 4 5 …","","1,003 ms"],"t":"red"},{"id":"b","type":"card","x":148,"y":11,"w":124,"name":"gather","rows":["all 10 at once","","100 ms"],"t":"lime"},{"id":"c","type":"card","x":282,"y":11,"w":124,"name":"semaphore(3)","rows":["3, 3, 3, 1","","401 ms"],"t":"amber"},{"id":"t","type":"tag","x":210,"y":121,"name":""}],"steps":[{"title":"One after another","m":[["for …: await call()","10 × 100 ms"],["Total","!1,003 ms"],["Async","yes, faster: no"],["Right if","2 depends on 1"]],"o":{"b":{"g":1},"c":{"g":1},"a":{"hl":{"2":"red"}},"t":{"p":"=nothing gained","pt":"red"}},"f":[],"what":"<code>await<\/code> in a loop waits for each one before the next starts. Others can work meanwhile, but <b>this<\/b> request takes just as long as without async.","say":"Awaiting in a loop is still sequential for this request.","ask":["Isn’t that a mistake, then?","Only if the calls are independent. If the second one needs the result of the first, it’s right."]},{"title":"All together","m":[["gather(…)","start all"],["Total","100 ms"],["Partner gets","!10 at once"],["With 10,000","!it falls over"]],"o":{"a":{"g":1},"b":{"g":0,"hl":{"2":"lime"}},"c":{"g":1},"t":{"p":"=as long as the slowest","pt":"gray"}},"f":[],"what":"<code>gather<\/code> starts all and waits for all: as long as the <b>slowest<\/b>. In JavaScript <code>Promise.all<\/code>, in Java <code>CompletableFuture.allOf<\/code>. But careful: 10,000 calls at once bring down your partner, or you run out of ports.","say":"gather runs them concurrently, so latency is the maximum, not the sum.","ask":["What if one fails?","gather passes on the first error, but the others go on running. A TaskGroup (Python 3.11+) cancels the rest: structured concurrency."]},{"title":"With a limit","m":[["Semaphore(3)","at most 3 at once"],["Total","401 ms"],["Partner","safe"],["Rule","always a limit"]],"o":{"a":{"g":1},"b":{"g":1},"c":{"g":0,"hl":{"2":"amber"}},"t":{"p":"=4 rounds of 100 ms"}},"f":[],"what":"A semaphore allows only 3 at the same time. 10 calls in rounds of 3 take 4 rounds: 401 ms. <b>Every<\/b> gather over a list of unknown length needs such a limit.","say":"Any fan-out over a variable list gets a concurrency limit.","ask":["Isn’t that backpressure?","Half of it. A bounded queue in front makes the producer wait too. Without a limit an async program accepts endlessly many tasks until memory is full."]},{"title":"Time limit and cancellation","m":[["timeout(0.05)","error after 50 ms"],["The task","is cancelled"],["Cleaning up","in finally"],["Fire and forget","!errors disappear"]],"o":{"a":{"g":0,"t":"gray","nm":"timeout","rows":["async with","timeout(0.05)","gave up: 50 ms"],"hl":{"2":null}},"b":{"g":0,"t":"gray","nm":"cancel","rows":["CancelledError","at the next","await"],"hl":{"2":null}},"c":{"g":0,"t":"gray","nm":"create_task","rows":["keep a","reference,","catch errors"],"hl":{"2":null}},"t":{"p":"=nothing without a limit"}},"f":[],"what":"Every call gets a <b>time limit<\/b>. When it’s over, the coroutine receives a <code>CancelledError<\/code> at its next <code>await<\/code> and can clean up in <code>finally<\/code>. A task that’s just started and forgotten swallows its errors, and in Python can even be garbage collected.","say":"Timeouts cancel the task at its next await; cleanup goes into finally.","ask":["What if the code never reaches an await?","Then it can’t be cancelled either. Cooperative scheduling: whoever doesn’t give way can’t be stopped."]}]}};
+const QA=[{"g":"Basics","q":"Blocking and non-blocking?","a":"Blocking: the call returns only when there’s a result, the thread sleeps. Non-blocking: it returns at once, if necessary with “nothing there yet”."},{"g":"Basics","q":"What is an event loop?","a":"A loop in one thread: take ready tasks, run each until it waits, then ask the kernel for new events, and start again."},{"g":"Basics","q":"Which programs work like this?","a":"Nginx, Redis, Node.js, Python asyncio, Netty, browsers. They keep very many connections with few threads."},{"g":"epoll","q":"What does epoll do better than select and poll?","a":"Sockets are registered once, and the kernel keeps a list of the ready ones. So the effort depends on the ready ones and not on all. 10,000 connections: 0.16 instead of 95 µs."},{"g":"epoll","q":"Level-triggered and edge-triggered?","a":"Level: reports as long as data are there. Edge: only if something new comes. With edge you have to read until EAGAIN, or you’ll never hear of the rest."},{"g":"epoll","q":"What is new with io_uring?","a":"It reports “done” instead of “ready”. Orders and results lie in shared ring buffers, so hardly any system calls, and it also works with files."},{"g":"await","q":"What happens at await?","a":"The function is paused and its state saved. The loop goes on with other tasks and continues it when the result is there."},{"g":"await","q":"Coroutine or thread?","a":"A thread is switched by the operating system, at any time. A coroutine gives way by itself, only at await, needs only a few KB and no kernel."},{"g":"await","q":"Are there races in async code?","a":"Yes, across an await: read a value, await, write back. In between other tasks may have changed it. Between two awaits nothing can happen."},{"g":"Blocking","q":"What happens with time.sleep(0.5) in an async handler?","a":"The loop stands still, and all users of this process wait 0.5 s. In the test the answer time for others rose from 0.03 to 490 ms."},{"g":"Blocking","q":"What do you do with a library that blocks?","a":"asyncio.to_thread or a pool with a limit. For computing in Python a process pool. In the long run an async library."},{"g":"Blocking","q":"How do you notice that something blocks the loop?","a":"Loop delay as a metric, asyncio debug mode (reports steps over 100 ms), py-spy dump at the moment of the standstill."},{"g":"Patterns","q":"Ten calls of 100 ms each: how long?","a":"With await one after another 1 s. With gather 100 ms. With at most 3 at the same time 400 ms."},{"g":"Patterns","q":"Why does gather need a limit?","a":"A list with 10,000 entries starts 10,000 calls at once: ports, memory and the partner can’t cope. A semaphore limits it."},{"g":"Patterns","q":"What does a time limit do with the task?","a":"It’s cancelled: at the next await it receives an exception and can clean up in finally. Code without an await can’t be cancelled."},{"g":"Patterns","q":"What is structured concurrency?","a":"Tasks belong to a block: it ends only when all are finished, and if one fails, the others are cancelled. TaskGroup in Python, coroutineScope in Kotlin."},{"g":"Leading","q":"A team wants to rewrite a Spring service with 300 requests/s reactively. Your opinion?","a":"At 300 per second and 50 ms there are 15 threads busy. Threads aren’t the bottleneck, so the rewrite brings complexity (stack traces, debugging, all libraries) without a benefit. Ask for the measured problem. If the reason is many slow partner calls: virtual threads with Java 21+ give the same without rewriting. Reactive only for streaming or tens of thousands of connections."},{"g":"Leading","q":"An async API is quick in tests, but in production all requests jump to 2 s now and then. How do you proceed?","a":"All at the same time means: the loop is blocked. Measure loop delay and compare the time with logs. Suspicious: a rare request with a large answer (JSON), password hashing, a sync client in a rare branch, DNS, garbage collection. py-spy or asyncio debug shows the place. Fix it, then prevent: lint rule against blocking calls, a time budget per step, and an alarm on loop delay."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["aC","aR","aP","aS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(c,r,p,s,f)=>{const mem=c*s/1024,am=c*8/1024,u=r*p/1000,l=Math.max(1,Math.ceil(u/.6));return [f(mem)+' MB','of memory for '+f(c)+' threads','Event loop: about '+f(am)+' MB (some 8 KB per connection).','Computing: '+f(100*u)+'% of one core, so '+l+(l>1?' loops (one per core).':' loop is enough.'),p>10?'<b>'+f(p)+' ms of computing block a loop for all.</b> Put it into a process pool.':c>5000?'<b>Many quiet connections:</b> event loop or virtual threads.':'Both will do. Choose what your team can debug better.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
