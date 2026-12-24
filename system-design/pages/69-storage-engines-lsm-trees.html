@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storage engines: LSM trees</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-69">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 69</p>
+  <h1>Storage engines: LSM trees</h1>
+  <p class="sub">The same 2 million random writes: the LSM tree manages 541,934 a second and sends 0.7 GB to the disk, the B+ tree 63,780 a second and 10.4 GB. Reading is the other way round. This page shows why, with a tiny LSM tree of 40 lines: memtable, SSTables, Bloom filters, compaction and the three kinds of amplification.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>B+ tree: change it in place</h3><p>Every random key hits another page.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>LSM tree: only add on</h3><p>Collect in memory, write sorted files, merge later.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">RocksDB against LMDB, in batches of 1,000 with fsync each, bytes counted at the disk itself. LMDB writes a new copy of each changed page at every commit. B+ trees with a WAL (Postgres, InnoDB) collect changes and write less, typically 10 to 30 times the data.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#write">1 Write path</a><a href="#read">2 Read path, Bloom filter</a><a href="#comp">3 Compaction</a><a href="#choose">4 Three amplifications</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th></th><th>LSM tree (RocksDB)</th><th>B+ tree (LMDB)</th></tr></thead><tbody><tr><th>Writes per second</th><td><b>541,934</b></td><td>63,780</td></tr><tr><th>Written to disk</th><td><b>0.7 GB (3.3 × the data)</b></td><td>10.4 GB (48 ×)</td></tr><tr><th>Reading a key</th><td>4.1 µs</td><td><b>1.4 µs</b></td></tr><tr><th>Size</th><td>271 MB</td><td>366 MB</td></tr><tr><th>Found in</th><td>Cassandra, RocksDB, ScyllaDB, HBase, CockroachDB</td><td>Postgres, MySQL, SQLite, MongoDB</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Write into memory (sorted) and into a log. Every now and then the memory becomes a sorted file.</li><li>Files are never changed. New values simply lie above the old ones.</li><li>Reading: memory, then the files from new to old. Bloom filters skip nearly all of them.</li><li>Compaction merges files in the background and throws away what’s outdated.</li><li>LSM: writing cheap, reading dearer. B+ tree: the other way round.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">LSM or B+ tree?</h3>
+  <div class="frame"><div><b>1. Mostly writing</b><span>LSM: logs, metrics, chats, events</span></div><div><b>2. Mostly reading, transactions</b><span>B+ tree: orders, accounts</span></div><div><b>3. Mixed</b><span>B+ tree until writing is the bottleneck</span></div><div><b>4. Name the price</b><span>Compaction, tombstones, read latency</span></div></div>
+  <p class="trap"><b>Common trap:</b> “LSM is faster.” At <b>writing</b>. For that, reads have to look in several places, and compaction competes with your users for the disk. If it can’t keep up, files pile up, reads get slower and slower, and at some point the database <b>stops accepting writes</b> (write stall).</p>
+ </div>
+</section>
+
+<section class="band topic" id="write">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Writing: memory, log, sorted file</h2>
+  <p class="lede">You collect receipts in a tray. When it’s full, you sort them and staple them into a booklet. No booklet is ever changed again.</p>
+  <div class="scene" data-scene="write"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>put → WAL + <b>memtable</b> → “ok”.</li><li>Full → sorted, <b>immutable</b> SSTable, written in one go.</li><li>Update = new entry, delete = <b>tombstone</b>.</li><li>3.3× instead of 48× written, 8.5× as fast.</li></ul></div>
+  <details class="code"><summary>Python: RocksDB against LMDB, bytes counted at the disk</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the same 2 million random writes into an LSM tree (RocksDB) and a B+ tree (LMDB), every 1,000 made durable: speed, bytes really written, size, reads.</span>
+import os, random, shutil, struct, time
+import lmdb
+from rocksdict import BlockBasedOptions, Options, Rdict, WriteBatch, WriteOptions
+
+N, BATCH, POOL = 2_000_000, 1_000, os.urandom(1 &lt;&lt; 20)
+rnd = random.Random(1); keys = [struct.pack("&gt;Q", rnd.getrandbits(63) * 2) for _ in range(N)]
+def value(k): at = int.from_bytes(k[-3:]) % 1_000_000; return POOL[at:at + 100]                      <span class="c"># 100 bytes, hardly compressible</span>
+found = rnd.sample(keys, 100_000)
+def written(): os.sync(); return 512 * int(open("/sys/block/vda/stat").read().split()[6])                  <span class="c"># what the disk has really received</span>
+def size(path): return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs)
+
+class LSM:
+    def __init__(self, path):
+        self.o, b = Options(raw_mode=True), BlockBasedOptions(); self.o.create_if_missing(True); self.o.set_write_buffer_size(16 &lt;&lt; 20); self.o.set_target_file_size_base(16 &lt;&lt; 20); self.o.set_max_bytes_for_level_base(64 &lt;&lt; 20)
+        b.set_bloom_filter(10, False); self.o.set_block_based_table_factory(b); self.path, self.db = path, Rdict(path, self.o); self.w = WriteOptions(); self.w.sync = True
+    def write(self, part):
+        w = WriteBatch(raw_mode=True); [w.put(k, value(k)) for k in part]; self.db.write(w, self.w)
+    def read(self, part): get = self.db.get; return sum(get(k) is not None for k in part)
+    def finish(self): self.db.flush(); self.db.close(); self.db = Rdict(self.path, self.o)
+class BTree:
+    def __init__(self, path): self.env = lmdb.open(path, map_size=8 &lt;&lt; 30)
+    def write(self, part):
+        with self.env.begin(write=True) as t: [t.put(k, value(k)) for k in part]                      <span class="c"># commit = fsync</span>
+    def read(self, part):
+        with self.env.begin() as t: get = t.get; return sum(get(k) is not None for k in part)
+    def finish(self): self.env.sync(True)
+
+for name, kind in (("LSM tree (RocksDB)", LSM), ("B+ tree (LMDB)", BTree)):
+    path = "/tmp/t69"; shutil.rmtree(path, ignore_errors=True); db = kind(path); w0, t = written(), time.perf_counter()
+    for i in range(0, N, BATCH): db.write(keys[i:i + BATCH])
+    db.finish(); s, w = time.perf_counter() - t, written() - w0; db.read(found)
+    t = time.perf_counter(); assert db.read(found) == len(found); r = 1e6 * (time.perf_counter() - t) / len(found)
+    print(f"{name:20} {N / s:9,.0f} writes/s   {w / 1e9:5.1f} GB written = {w / (N * 108):4.1f} times the data   size {size(path) / 1e6:4.0f} MB   read {r:4.1f} us")
+shutil.rmtree(path)
+
+<span class="c"># Output:</span>
+<span class="c"># LSM tree (RocksDB)     541,934 writes/s     0.7 GB written =  3.3 times the data   size  271 MB   read  4.1 us</span>
+<span class="c"># B+ tree (LMDB)          63,780 writes/s    10.4 GB written = 48.4 times the data   size  366 MB   read  1.4 us</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="read">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Reading: from new to old, and Bloom filters</h2>
+  <p class="lede">You look for a receipt in 49 booklets. On each cover it says: “certainly not in here” or “maybe”.</p>
+  <div class="scene" data-scene="read"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>memtable → files from <b>new to old</b> → first hit counts.</li><li>Bloom filter: “no” is certain, “maybe” is 1% wrong.</li><li>49 → <b>0.41</b> files for missing keys.</li><li>Ranges: merge all files, the filter doesn’t help.</li><li>10 bits per key ≈ 1.2 MB per million keys.</li></ul></div>
+  <details class="code"><summary>Python: an LSM tree in 40 lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a tiny LSM tree in 40 lines: memtable, sorted files, Bloom filters, compaction; it counts how many files a read has to open.</span>
+import bisect, hashlib, random
+
+class Bloom:                                                             <span class="c"># "certainly not in here" or "maybe"</span>
+    def __init__(self, keys, bits=10): self.n = max(64, len(keys) * bits); self.b = bytearray(self.n // 8 + 1); [self._set(p) for k in keys for p in self._at(k)]
+    def _at(self, k): h = hashlib.blake2b(k.encode(), digest_size=16).digest(); a, b = int.from_bytes(h[:8]), int.from_bytes(h[8:]); return [(a + i * b) % self.n for i in range(7)]
+    def _set(self, p): self.b[p &gt;&gt; 3] |= 1 &lt;&lt; (p &amp; 7)
+    def maybe(self, k): return all(self.b[p &gt;&gt; 3] &gt;&gt; (p &amp; 7) &amp; 1 for p in self._at(k))
+
+class SSTable:                                                           <span class="c"># sorted, never changed again</span>
+    def __init__(self, items): self.keys, self.values = [k for k, _ in items], [v for _, v in items]; self.bloom = Bloom(self.keys)
+    def get(self, k): i = bisect.bisect_left(self.keys, k); return (True, self.values[i]) if i &lt; len(self.keys) and self.keys[i] == k else (False, None)
+
+class LSM:
+    def __init__(self, limit=1000, bloom=True): self.mem, self.files, self.limit, self.use_bloom, self.opened, self.written = {}, [], limit, bloom, 0, 0
+    def put(self, k, v):
+        self.mem[k] = v                                                  <span class="c"># in a real one: first into the WAL</span>
+        if len(self.mem) &gt;= self.limit: self.flush()
+    def delete(self, k): self.put(k, None)                               <span class="c"># a tombstone, not a removal</span>
+    def flush(self): self.files.insert(0, SSTable(sorted(self.mem.items()))); self.written += len(self.mem); self.mem = {}
+    def get(self, k):
+        if k in self.mem: return self.mem[k]
+        for f in self.files:                                             <span class="c"># newest first: the first hit is the valid one</span>
+            if self.use_bloom and not f.bloom.maybe(k): continue
+            self.opened += 1; hit, v = f.get(k)
+            if hit: return v
+        return None
+    def compact(self):
+        merged = {}; [merged.update(zip(f.keys, f.values)) for f in reversed(self.files)]             <span class="c"># newer values win</span>
+        items = sorted((k, v) for k, v in merged.items() if v is not None); self.written += len(items); self.files = [SSTable(items)]
+
+for bloom in (False, True):
+    db = LSM(bloom=bloom); random.seed(3)
+    for i in range(50_000): db.put(f"user{random.randrange(20_000):05}", i)
+    db.delete("user00007"); db.flush()
+    def reads(name, keys):
+        db.opened = 0; [db.get(k) for k in keys]; print(f"   {name:24} {db.opened / len(keys):6.2f} files opened per read")
+    there, gone = [f"user{random.randrange(20_000):05}" for _ in range(2000)], [f"nobody{i}" for i in range(2000)]
+    print(f"{'with' if bloom else 'without'} Bloom filter, {len(db.files)} files:"); reads("key exists", there); reads("key does not exist", gone)
+rows, n = sum(len(f.keys) for f in db.files), len(db.files); db.compact(); print(f"compaction: {rows:,} entries in {n} files -&gt; {len(db.files[0].keys):,} in 1 file, deleted key: {db.get('user00007')}"); reads("key exists", there)
+
+<span class="c"># Output:</span>
+<span class="c"># without Bloom filter, 49 files:</span>
+<span class="c">#    key exists                19.26 files opened per read</span>
+<span class="c">#    key does not exist        49.00 files opened per read</span>
+<span class="c"># with Bloom filter, 49 files:</span>
+<span class="c">#    key exists                 1.06 files opened per read</span>
+<span class="c">#    key does not exist         0.41 files opened per read</span>
+<span class="c"># compaction: 48,765 entries in 49 files -&gt; 18,313 in 1 file, deleted key: None</span>
+<span class="c">#    key exists                 0.91 files opened per read</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="comp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Compaction: tidying up in the background</h2>
+  <p class="lede">Every evening you merge several booklets into one: outdated receipts out, everything sorted. While you do that, less gets done.</p>
+  <div class="scene" data-scene="comp"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th></th><th>Leveled</th><th>Size-tiered</th><th>Time window</th></tr></thead><tbody><tr><th>Write amplification</th><td>10–30×</td><td>4–8×</td><td>low</td></tr><tr><th>Files per read</th><td>1 per level</td><td>many</td><td>few for “latest”</td></tr><tr><th>Extra space</th><td>~10%</td><td>up to 100%</td><td>low</td></tr><tr><th>Good for</th><td>reading, updates</td><td>writing</td><td>metrics, logs with TTL</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Merge sort of sorted files, only the <b>newest</b> value remains.</li><li><b>Leveled</b>: good reading, 10–30× written. <b>Tiered</b>: 4–8×, more files, up to 2× space.</li><li>Time series: files per time window, delete whole files.</li><li>Watch pending compaction: otherwise <b>write stall</b>.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="choose">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Read, write, space: you only get two</h2>
+  <p class="lede">Fast, cheap, good: choose two. With storage engines it’s: fast reading, fast writing, little space.</p>
+  <div class="scene" data-scene="choose"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Read</b>: accesses per read. <b>Write</b>: bytes written per byte. <b>Space</b>: size ÷ data.</li><li>You can optimize two, the third pays (RUM).</li><li>B+ tree: reading, transactions, even latency.</li><li>LSM: writing, compression, big amounts of data.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “why can Cassandra write so much faster than Postgres?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. LSM tree</b><span>Append only, no page search</span></div><div><b>2. Write path</b><span>WAL + memtable → SSTable</span></div><div><b>3. Price</b><span>Read several files, compaction</span></div><div><b>4. Help</b><span>Bloom filters</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Because it uses an LSM tree. A write goes to the end of a log and into a sorted table in memory, and that’s it. When the memory table is full, it’s written out in one go as a sorted file that’s never changed again. A B+ tree, on the other hand, has to find and change the right page for each key, and with random keys that’s a different page each time: in my test it sent 48 times the data to the disk, the LSM tree 3.3 times. The price: a read has to look in the memory table and then in several files from new to old. Bloom filters help: they say from memory that a key is certainly not in a file. In the background compaction merges files and removes outdated values. If it can’t keep up, reads get slower and writes are stopped. So: LSM for a lot of writing such as events, metrics and chats, B+ tree for transactions and a lot of reading. On top of that Cassandra distributes over many nodes, but that’s a different reason.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What happens on a delete in an LSM tree?</li><li>Why can a Bloom filter say “no” with certainty but not “yes”?</li><li>Compare leveled and size-tiered compaction.</li><li>What is a write stall, and how do you prevent it?</li><li>What are the three kinds of amplification?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Capacity including compaction</th><td>Disk throughput = write rate × write amplification. 50 MB/s of data × 15 = 750 MB/s. Leave this out, and the cluster looks fine for a week and then collapses.</td></tr><tr><th>Tombstones in queues</th><td>A queue in Cassandra: a read has to skip thousands of deleted entries before it finds a live one. Classic anti-pattern. Use TTL with time windows, or a real queue.</td></tr><tr><th>gc_grace and repair</th><td>If a replica was down for longer than gc_grace_seconds (10 days) and misses the tombstone, the deleted data come back to life. So repair within this period, or throw the node away.</td></tr><tr><th>Sharing the disk</th><td>Limit compaction (rate limiter), otherwise P99 jumps with each large merge. Better a constant 50% than 0 and 100% in turns.</td></tr><tr><th>Key order counts here too</th><td>Rising keys: files hardly overlap, compaction is nearly free. That’s why time-ordered IDs also help in LSM databases.</td></tr><tr><th>Reading before writing</th><td>A check “does it exist?”, unique keys, counters: they turn a cheap blind write into a read + write. Look for such patterns before migrating to an LSM database for its speed.</td></tr><tr><th>Hybrid designs</th><td>CockroachDB and TiDB: SQL on an LSM engine (Pebble, RocksDB). ClickHouse’s MergeTree and Lucene segments are the same idea: immutable sorted files plus merging. Even Iceberg on S3.</td></tr><tr><th>The migration question</th><td>“Should we change to Cassandra because writes are at the limit?” First: batches, fewer indexes, faster disk, partitioning. Often a factor of 5 for a week of work instead of a year of migration.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Can your disks cope with the compaction?</h2>
+  <p class="lede">Write rate × write amplification is what the disk has to do.</p>
+  <div class="calc">
+   <div>
+    <label for="wR">Writes per second<input id="wR" type="number" inputmode="decimal" min="1" step="any" value="50000"></label>
+    <label for="wB">Bytes per write<input id="wB" type="number" inputmode="decimal" min="1" step="any" value="500"></label>
+    <label for="wA">Write amplification<input id="wA" type="number" inputmode="decimal" min="1" step="any" value="15"></label>
+    <label for="wD">Disk throughput per node (MB/s)<input id="wD" type="number" inputmode="decimal" min="1" step="any" value="250"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="50000,500,15,250">Leveled</button><button class="chip" type="button" data-p="50000,500,6,250">Tiered</button><button class="chip" type="button" data-p="500000,100,4,500">Metrics</button><button class="chip" type="button" data-p="500,500,15,250">Small service</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>WAL + memtable</b><span>Then “ok”</span></div><div><b>SSTable</b><span>Sorted, never changed</span></div><div><b>Tombstone</b><span>How deleting works</span></div><div><b>New → old</b><span>First hit counts</span></div><div><b>49 → 0.41</b><span>Files per miss, Bloom filter</span></div><div><b>10 bits</b><span>Per key: 1% false alarms</span></div><div><b>541,934 vs 63,780</b><span>Writes per second</span></div><div><b>3.3 vs 48 ×</b><span>Written to disk</span></div><div><b>4.1 vs 1.4 µs</b><span>Reading</span></div><div><b>Leveled / tiered</b><span>Good reading / less writing</span></div><div><b>Write stall</b><span>Compaction can’t keep up</span></div><div><b>Read, write, space</b><span>Choose two</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 69 in System Design, Volume 2. Next: topic 70, query optimization: reading EXPLAIN, N+1 queries and pagination at scale.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Random writes hitting many pages of a B+ tree","objects":[{"id":"p1","type":"box","x":60,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p2","type":"box","x":96,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p3","type":"box","x":132,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"red","name":""},{"id":"p4","type":"box","x":168,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p5","type":"box","x":204,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p6","type":"box","x":240,"y":40,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p7","type":"box","x":60,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p8","type":"box","x":96,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"red","name":""},{"id":"p9","type":"box","x":132,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p10","type":"box","x":168,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"red","name":""},{"id":"p11","type":"box","x":204,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p12","type":"box","x":240,"y":78,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p13","type":"box","x":60,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p14","type":"box","x":96,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p15","type":"box","x":132,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"red","name":""},{"id":"p16","type":"box","x":168,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p17","type":"box","x":204,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"gray","name":""},{"id":"p18","type":"box","x":240,"y":116,"w":0.85,"d":0.85,"h":0.4,"t":"red","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Memtable flushed into sorted files","objects":[{"id":"m","type":"box","x":60,"y":90,"w":1.4,"d":1.4,"h":0.8,"t":"lime","name":"memory"},{"id":"s1","type":"box","x":160,"y":96,"w":0.8,"d":1.6,"h":0.35,"t":"teal","name":""},{"id":"s2","type":"box","x":196,"y":96,"w":0.8,"d":1.6,"h":0.35,"t":"teal","name":""},{"id":"s3","type":"box","x":232,"y":96,"w":0.8,"d":1.6,"h":0.35,"t":"teal","name":""},{"id":"s4","type":"box","x":268,"y":96,"w":0.8,"d":1.6,"h":0.35,"t":"teal","name":""}],"steps":[{"o":{},"f":[{"p":["m","s1"],"t":"teal","r":2}]}]},"write":{"vb":[420,215],"label":"Write path of an LSM tree","mean":{"amber":"WAL (log)","lime":"Memtable in memory, sorted","teal":"SSTable: sorted file, never changed","ink":"put(key, value)","gray":"Not there yet"},"objects":[{"id":"i","type":"tag","x":40,"y":59.3,"name":""},{"id":"w","type":"box","x":120,"y":49.3,"w":1.6,"d":0.8,"h":0.3,"t":"amber","name":"WAL"},{"id":"m","type":"box","x":120,"y":119.3,"w":1.6,"d":1.6,"h":0.6,"t":"lime","name":"memtable"},{"id":"s1","type":"box","x":60,"y":191.3,"w":0.9,"d":1.5,"h":0.35,"t":"gray","name":"","off":1},{"id":"s2","type":"box","x":108,"y":191.3,"w":0.9,"d":1.5,"h":0.35,"t":"gray","name":"","off":1},{"id":"s3","type":"box","x":156,"y":191.3,"w":0.9,"d":1.5,"h":0.35,"t":"gray","name":"","off":1},{"id":"s4","type":"box","x":204,"y":191.3,"w":0.9,"d":1.5,"h":0.35,"t":"gray","name":"","off":1},{"id":"c","type":"card","x":232,"y":33.3,"w":178,"name":"memtable (sorted)","rows":["asha   = 100"],"t":"gray"},{"id":"t","type":"tag","x":322,"y":159.3,"name":""}],"steps":[{"title":"Into the log and into memory","m":[["WAL","append, for safety"],["Memtable","sorted structure"],["Disk accesses","1, sequential"],["Then","“ok”"]],"o":{"i":{"p":"=put"},"c":{"rows":["asha   = 100","ravi   = 70","zoya   = 30"],"hl":{"1":"lime"}},"t":{"p":"=no page looked for"}},"f":[{"p":["i","w"],"t":"ink","r":2},{"p":["i","m"],"t":"ink","r":2}],"what":"A write goes to the end of the <b>log<\/b> and into a sorted structure in memory, the <b>memtable<\/b> (usually a skip list). No page has to be looked for, read or changed.","say":"A write appends to the WAL and inserts into an in-memory sorted table.","ask":["Why a skip list and not a hash map?","Because later it’s written out sorted, and because ranges have to be possible. Skip lists can also be changed by several threads at the same time."]},{"title":"Full: write out in one go","m":[["Memtable full","64 MB, for example"],["Becomes","SSTable: sorted file"],["Writing","sequential, fast"],["WAL","can go"]],"o":{"i":{"p":"=put"},"s1":{"off":0,"t":"teal"},"m":{"nm":"new memtable"},"c":{"nm":"SSTable 1","t":"teal","rows":["asha   = 100","ravi   = 70","zoya   = 30","+ index, Bloom filter"],"hl":{"1":null}},"t":{"p":"=never changed again"}},"f":[{"p":["m","s1"],"t":"teal","r":2}],"what":"When the memtable is full, it’s written to disk <b>in one go<\/b> as a sorted file: an <b>SSTable<\/b> (sorted string table), with a small index and a Bloom filter. A new, empty one takes over at once.","say":"A full memtable is flushed as an immutable, sorted SSTable.","ask":["What’s the advantage of “never changed”?","No locks when reading, simple caching, easy copying and backing up, good compression. A crash can’t leave a half-changed file."]},{"title":"Changing means: write again","m":[["ravi = 90","a new entry"],["Old one","still in file 1"],["Valid","the newest"],["Deleting","a tombstone"]],"o":{"i":{"p":"=put"},"s2":{"off":0,"t":"teal"},"s3":{"off":0,"t":"teal"},"s4":{"off":0,"t":"teal"},"c":{"nm":"4 files","t":"gray","rows":["4: ravi = 90   ← valid","3: zoya = †  deleted","2: maya = 55","1: ravi = 70  outdated"],"hl":{"0":"lime","1":"amber","3":null}},"t":{"p":"=newest one wins"}},"f":[{"p":["m","s4"],"t":"teal","r":1}],"what":"An update is simply a <b>new entry<\/b> in a newer file. A delete writes a marker, the <b>tombstone<\/b>. Old values remain until compaction clears them away.","say":"Updates and deletes are new entries; a delete writes a tombstone.","ask":["Does an update need to read first?","No, and that’s a big advantage: blind writes. But “does the key exist?” or a unique check does require a read."]},{"title":"What reaches the disk","m":[["Data","216 MB"],["LSM","0.7 GB = 3.3×"],["B+ tree","!10.4 GB = 48×"],["Writes/s","541,934 vs 63,780"]],"o":{"i":{"p":"=measured"},"c":{"nm":"2 M random keys","t":"lime","rows":["LSM     0.7 GB   3.3×","B+ tree 10.4 GB   48×"],"hl":{"0":"lime","1":"red","3":null}},"t":{"p":"=8.5 × faster","pt":"teal"}},"f":[{"p":["i","m"],"t":"ink","r":5}],"what":"With random keys the B+ tree changes a different page for almost every key: 100 bytes changed, 4 KB written. The LSM tree writes the same data <b>sorted in one go<\/b>, and again a few times when merging.","say":"Random writes become sequential: that’s the whole point of LSM trees.","ask":["Does this still matter with SSDs?","Yes. SSDs can do random writes, but every byte written wears them out, and cloud disks limit IOPS and throughput."]}]},"read":{"vb":[420,178],"label":"Reading through SSTables with and without Bloom filters","mean":{"red":"File opened","gray":"Skipped","lime":"Found here","purple":"Bloom filter","ink":"get(key)"},"objects":[{"id":"i","type":"tag","x":36,"y":52.7,"name":""},{"id":"m","type":"box","x":100,"y":52.7,"w":1.2,"d":1.2,"h":0.5,"t":"lime","name":"memtable"},{"id":"f1","type":"box","x":46,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f2","type":"box","x":76,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f3","type":"box","x":106,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f4","type":"box","x":136,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f5","type":"box","x":166,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f6","type":"box","x":196,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f7","type":"box","x":226,"y":112.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f8","type":"box","x":46,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f9","type":"box","x":76,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f10","type":"box","x":106,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f11","type":"box","x":136,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f12","type":"box","x":166,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f13","type":"box","x":196,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"f14","type":"box","x":226,"y":156.7,"w":0.75,"d":1.1,"h":0.35,"t":"teal","name":""},{"id":"c","type":"card","x":262,"y":22.7,"w":148,"name":"files per read","rows":["…"],"t":"gray"},{"id":"t","type":"tag","x":335,"y":142.7,"name":""}],"steps":[{"title":"Without help: open file after file","m":[["Order","new → old"],["First hit","is valid"],["Key exists","!19 files"],["Doesn’t exist","!all 49"]],"o":{"i":{"p":"=get"},"f1":{"t":"red"},"f2":{"t":"red"},"f3":{"t":"red"},"f4":{"t":"red"},"f5":{"t":"red"},"f6":{"t":"red"},"f7":{"t":"red"},"f8":{"t":"red"},"f9":{"t":"red"},"f10":{"t":"red"},"f11":{"t":"red"},"f12":{"t":"red"},"f13":{"t":"red"},"f14":{"t":"red"},"c":{"t":"red","rows":["exists       19.26","not there    49.00"],"hl":{"1":"red"}},"t":{"p":"=49 files","pt":"red"}},"f":[{"p":["i","m","f1","f7"],"t":"red","r":2}],"what":"First the memtable, then the files from new to old. The first hit is the valid one. If a key <b>doesn’t exist<\/b>, you’ve looked in all 49 files for nothing.","say":"Without filters, a read may touch every SSTable, and a miss touches all.","ask":["How do you search within a file?","It’s sorted: a small index (one entry per block of 4 KB) in memory shows the block, then one block is read."]},{"title":"Bloom filter: ask first","m":[["10 bits","per key"],["Answer “no”","certain"],["Answer “maybe”","1% wrong"],["Memory","1.2 MB per million"]],"o":{"i":{"p":"=get"},"f1":{"t":"gray"},"f2":{"t":"gray"},"f3":{"t":"gray"},"f4":{"t":"gray"},"f5":{"t":"lime"},"f6":{"t":"gray"},"f7":{"t":"gray"},"f8":{"t":"gray"},"f9":{"t":"gray"},"f10":{"t":"gray"},"f11":{"t":"gray"},"f12":{"t":"gray"},"f13":{"t":"gray"},"f14":{"t":"gray"},"c":{"t":"lime","rows":["exists        1.06","not there     0.41"],"hl":{"1":"lime"}},"t":{"p":"=1 file","pt":"teal"}},"f":[{"p":["i","m","f5"],"t":"teal","r":2}],"what":"A <b>Bloom filter<\/b> answers from memory: “certainly not in here” or “maybe”. With 10 bits per key it’s wrong only 1% of the time, and always in the harmless direction. 49 files become <b>0.41<\/b>.","say":"A Bloom filter has false positives, never false negatives, so “no” skips the file safely.","ask":["How does it work?","A row of bits. Each key sets 7 of them, chosen by hashes. When asking: if one of the 7 is 0, the key was never here. If all are 1, maybe."]},{"title":"What it doesn’t help with","m":[["Ranges","!all files"],["Then","merge all of them"],["Prefix filter","helps partly"],["Newest 50","usually in 1–2 files"]],"o":{"i":{"p":"=scan"},"f1":{"t":"red"},"f2":{"t":"red"},"f3":{"t":"red"},"f4":{"t":"red"},"f5":{"t":"red"},"f6":{"t":"red"},"f7":{"t":"red"},"f8":{"t":"red"},"f9":{"t":"red"},"f10":{"t":"red"},"f11":{"t":"red"},"f12":{"t":"red"},"f13":{"t":"red"},"f14":{"t":"red"},"c":{"t":"amber","nm":"range a…f","rows":["every file has a","piece: merge 49","sorted streams"],"hl":{"1":null}},"t":{"p":"=merge all","pt":"red"}},"f":[{"p":["m","f3"],"t":"red","r":1},{"p":["m","f12"],"t":"red","r":1}],"what":"For a <b>range<\/b> the filter doesn’t know anything. Every file may contain a part, so all are read at the same time and merged. That’s why ranges are the weak point of LSM trees.","say":"Range scans must merge all overlapping SSTables; Bloom filters don’t help.","ask":["Then why does Cassandra store chats so well?","Because rows of a partition with a rising key lie together, and the newest ones are in the memtable or in the latest file."]}]},"comp":{"vb":[420,177],"label":"Leveled compaction merging files","mean":{"teal":"SSTable","amber":"Being merged","lime":"New merged file","red":"Too many files","ink":"Merge"},"objects":[{"id":"a1","type":"box","x":46,"y":26.6,"w":0.9,"d":0.9,"h":0.35,"t":"teal","name":""},{"id":"a2","type":"box","x":90,"y":26.6,"w":0.9,"d":0.9,"h":0.35,"t":"teal","name":""},{"id":"a3","type":"box","x":134,"y":26.6,"w":0.9,"d":0.9,"h":0.35,"t":"teal","name":""},{"id":"a4","type":"box","x":178,"y":26.6,"w":0.9,"d":0.9,"h":0.35,"t":"teal","name":""},{"id":"b1","type":"box","x":30,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"b2","type":"box","x":66,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"b3","type":"box","x":102,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"b4","type":"box","x":138,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"b5","type":"box","x":174,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"b6","type":"box","x":210,"y":92.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c1","type":"box","x":24,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c2","type":"box","x":58,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c3","type":"box","x":92,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c4","type":"box","x":126,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c5","type":"box","x":160,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c6","type":"box","x":194,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"c7","type":"box","x":228,"y":156.6,"w":0.85,"d":0.85,"h":0.35,"t":"teal","name":""},{"id":"k","type":"card","x":272,"y":16.6,"w":140,"name":"levels","rows":["L0: overlapping","L1: 10 × smaller","L2: than below"],"t":"gray"},{"id":"t","type":"tag","x":340,"y":136.6,"name":""}],"steps":[{"title":"Merge sorted files","m":[["Input","sorted, overlapping"],["Method","like merge sort"],["Thrown out","outdated values"],["48,765 entries","→ 18,313"]],"o":{"a1":{"t":"amber"},"a2":{"t":"amber"},"a3":{"t":"amber"},"a4":{"t":"amber"},"k":{"rows":["48,765 entries","→ 18,313 valid","49 files → 1"],"hl":{"1":"lime"}},"t":{"p":"=outdated ones out"}},"f":[{"p":["a1","b1"],"t":"ink","r":2},{"p":["a3","b3"],"t":"ink","r":2}],"what":"Several sorted files are read at the same time and merged into one, like in merge sort. Of several values for a key only the <b>newest<\/b> remains. 48,765 entries became 18,313.","say":"Compaction merge-sorts SSTables, keeping only the newest value per key.","ask":["When may a tombstone go?","Only when no older file contains the key any more, and in distributed systems only after a waiting period (Cassandra: 10 days). Otherwise the deleted value comes back."]},{"title":"Leveled: fewer files, more writing","m":[["Each level","10 × larger"],["Per level","no overlaps"],["Reading","1 file per level"],["Writing","!10–30 × the data"]],"o":{"a1":{"t":"teal"},"a2":{"t":"teal"},"a3":{"t":"teal"},"a4":{"t":"teal"},"b2":{"t":"amber"},"b3":{"t":"amber"},"c2":{"t":"lime"},"c3":{"t":"lime"},"c4":{"t":"lime"},"k":{"nm":"leveled","rows":["read:  few files","space: +10%","write: 10–30×"],"hl":{"1":null,"2":"red"}},"t":{"p":"=for a lot of reading"}},"f":[{"p":["b2","c2"],"t":"ink","r":1},{"p":["b3","c4"],"t":"ink","r":1}],"what":"Files of one level don’t overlap, so a read needs at most <b>one per level<\/b>. For that data is rewritten several times on its way down. Default in RocksDB, good for reading.","say":"Leveled compaction bounds read amplification at the cost of write amplification.","ask":["Where do 10 to 30 times come from?","Each step down merges one file with up to 10 below it. With 4 to 5 levels that adds up. In our test it was 3.3, because there was still little data."]},{"title":"Tiered: less writing, more files","m":[["Similar sizes","merge together"],["Writing","4–8 × the data"],["Reading","!more files"],["Space","!up to double"]],"o":{"b2":{"t":"teal"},"b3":{"t":"teal"},"a1":{"t":"amber"},"a2":{"t":"amber"},"a3":{"t":"amber"},"a4":{"t":"amber"},"b1":{"t":"lime"},"c2":{"t":"teal"},"c3":{"t":"teal"},"c4":{"t":"teal"},"k":{"nm":"size-tiered","rows":["read:  more files","space: up to 2×","write: 4–8×"],"hl":{"1":"red","2":"lime"}},"t":{"p":"=for a lot of writing"}},"f":[{"p":["a1","b1"],"t":"ink","r":1},{"p":["a2","b1"],"t":"ink","r":1},{"p":["a3","b1"],"t":"ink","r":1}],"what":"Four files of <b>similar size<\/b> are merged into a larger one. Each entry is rewritten less often, but more files overlap, and during the merge you need up to twice the space. Default in Cassandra.","say":"Size-tiered compaction writes less but keeps more overlapping files and needs spare space.","ask":["And for time series?","Time-window compaction: files per day. After the TTL the whole file is deleted, without merging. Ideal for metrics and logs."]},{"title":"If it can’t keep up","m":[["Files in L0","!more and more"],["Reading","!slower and slower"],["Then","!write stall"],["Alarm","pending compaction"]],"o":{"a1":{"t":"red"},"a2":{"t":"red"},"a3":{"t":"red"},"a4":{"t":"red"},"b1":{"t":"teal"},"k":{"nm":"write stall","t":"red","rows":["L0 files > 20:","writes are","slowed, stopped"],"hl":{"1":"red","2":"red"}},"t":{"p":"=too much at once","pt":"red"}},"f":[],"what":"If more is written than can be merged, files pile up at the top. Reads get slower, and as a protection the engine <b>slows down<\/b> writes and finally stops them. So a peak of an hour can hurt hours later.","say":"If compaction falls behind, reads degrade and writes stall.","ask":["What do you do then?","More compaction threads and disk throughput, larger memtable, spread the load. And capacity planning: keep 30–50% of the disk throughput free for compaction."]}]},"choose":{"vb":[420,184],"label":"Triangle of read, write and space amplification","mean":{"lime":"Good at it","red":"The price for it","gray":"In between"},"objects":[{"id":"r","type":"card","x":14,"y":11,"w":190,"name":"read amplification","rows":["disk accesses per read","B+ tree: 1–2","LSM: 1 per level + L0"],"t":"gray"},{"id":"w","type":"card","x":216,"y":11,"w":190,"name":"write amplification","rows":["bytes to disk ÷ data","LSM: 3–30","B+ tree: 10–50"],"t":"gray"},{"id":"s","type":"card","x":14,"y":99,"w":190,"name":"space amplification","rows":["size ÷ data","LSM leveled: 1.1","B+ tree: 1.3–2 (70% full)"],"t":"gray"},{"id":"c","type":"card","x":216,"y":99,"w":190,"name":"RUM conjecture","rows":["read, update, memory:","optimize two,","the third one suffers"],"t":"gray"}],"steps":[{"title":"Read amplification","m":[["Question","how many accesses?"],["B+ tree","1–2"],["LSM","several files"],["Measured","1.4 vs 4.1 µs"]],"o":{"r":{"t":"red"}},"f":[],"what":"How many disk accesses does one read need? In the B+ tree exactly one path. In the LSM tree memtable, L0 files and one per level, softened by Bloom filters and cache.","say":"Read amplification: disk reads per logical read.","ask":["Does that mean LSM is slow at reading?","No, 4 µs from memory. But the P99 fluctuates more, because compaction is running and the cache is lost for rewritten files."]},{"title":"Write amplification","m":[["Question","bytes on disk ÷ data"],["LSM","3.3 here, up to 30"],["B+ tree","48 here"],["Costs","SSD life, throughput"]],"o":{"r":{"t":"gray"},"w":{"t":"lime"}},"f":[],"what":"How often is each byte written in the end? With an LSM tree log + flush + every compaction. With a B+ tree log + a whole page for a few bytes. With <b>small random<\/b> changes the B+ tree does badly.","say":"Write amplification: bytes written to storage per byte of data.","ask":["When does the B+ tree do well?","With rising keys and large batches: then many changes hit the same page, and it’s written once."]},{"title":"Space amplification","m":[["Question","size ÷ valid data"],["Leveled","+10%"],["Tiered","!up to 2×"],["B+ tree","pages about 70% full"]],"o":{"w":{"t":"gray"},"s":{"t":"lime"}},"f":[],"what":"LSM files are packed full and compress well: 271 instead of 366 MB. That’s one reason why Facebook moved from InnoDB to RocksDB (MyRocks): <b>half<\/b> the storage.","say":"Space amplification: total size divided by live data.","ask":["What inflates an LSM tree?","Outdated values and tombstones that haven’t been cleared yet. Many updates with tiered compaction: up to double, and additional space during merging."]},{"title":"Choose by load","m":[["B+ tree","Postgres, MySQL"],["LSM","Cassandra, RocksDB"],["SQL on LSM","CockroachDB, TiDB"],["First","find the bottleneck"]],"o":{"s":{"t":"gray"},"c":{"t":"lime"}},"f":[],"what":"You don’t choose an engine but a <b>database<\/b>, and with it the trade-off. Up to some 10,000 writes per second a B+ tree is the simpler choice. For events, metrics, chats with hundreds of thousands the LSM tree pays off.","say":"I pick by the read/write mix, and start with a B+ tree database unless writes dominate.","ask":["What does the user notice about it?","B+ tree: even latency, transactions, rich queries. LSM: cheap writing, fluctuating P99, deletes that take effect late."]}]}};
+const QA=[{"g":"Write path","q":"What does LSM mean?","a":"Log-structured merge tree: write new data in sorted, unchangeable files one after the other, and merge them in the background."},{"g":"Write path","q":"What’s a memtable?","a":"A sorted table in memory that takes in all writes. When it’s full, it becomes a file. The WAL protects it against crashes."},{"g":"Write path","q":"What’s an SSTable?","a":"Sorted string table: a file with sorted keys and values, plus an index and a Bloom filter. It’s never changed, only replaced by merging."},{"g":"Write path","q":"How does an LSM tree delete?","a":"It writes a tombstone. Reads find it first and see the key as deleted. Compaction removes both later."},{"g":"Read path","q":"How does a read work?","a":"Memtable, then the files from new to old. The first hit is valid. Bloom filters and key ranges skip files that can’t contain it."},{"g":"Read path","q":"What is a Bloom filter?","a":"A compact bit array that says “certainly not contained” or “maybe contained”. 10 bits per key give 1% false alarms."},{"g":"Read path","q":"Why no false negatives?","a":"When inserting, all bits of the key are set to 1 and never back. If one is 0 when asking, the key was never inserted."},{"g":"Read path","q":"Why are ranges more expensive?","a":"Each file may contain a part. All overlapping ones have to be read and merged, and Bloom filters can’t help."},{"g":"Compaction","q":"What is compaction?","a":"Merging several sorted files into fewer. Outdated values and tombstones disappear, reads get faster."},{"g":"Compaction","q":"Leveled or size-tiered?","a":"Leveled: few files per read, little extra space, much rewriting. Tiered: less rewriting, but more files and up to twice the space."},{"g":"Compaction","q":"What is a write stall?","a":"Compaction can’t keep up, too many files in level 0. The engine slows writes down or stops them so that reads remain possible."},{"g":"Compaction","q":"Why may tombstones not be deleted immediately?","a":"An older file or another replica may still have the value. Without the tombstone it would reappear."},{"g":"Compare","q":"What is write amplification?","a":"Bytes really written to disk divided by the bytes of the data. In the test 3.3 for the LSM tree and 48 for the B+ tree with small random writes."},{"g":"Compare","q":"Name the three amplifications.","a":"Read (accesses per read), write (bytes per byte), space (size per valid data). You can’t have all three at their best."},{"g":"Compare","q":"Which databases use what?","a":"B+ tree: Postgres, MySQL, SQLite, MongoDB (WiredTiger). LSM: Cassandra, ScyllaDB, HBase, RocksDB, CockroachDB, and similar in ClickHouse and Lucene."},{"g":"Compare","q":"When LSM, when B+ tree?","a":"LSM if writing dominates: events, metrics, chats. B+ tree for many reads, transactions, ranges and even latency."},{"g":"Leading","q":"Your Cassandra cluster gets slower every evening from 8 pm. What do you suspect?","a":"Evening peak → more files → compaction falls behind → reads open more files. Check: pending compactions, SSTables per read, disk throughput, tombstones per read. In the short term: more compaction throughput, spread peaks. Then the cause: strategy unsuitable (time window instead of tiered for time series), partitions too large, reads across many partitions, disk too slow. Plan capacity with write amplification, not just with data volume."},{"g":"Leading","q":"A colleague suggests an own storage engine for your product. Your answer?","a":"No, unless storage is the product itself. Correctness after crashes, compaction, backup, tools: years. If special requirements exist, use an embedded engine such as RocksDB or SQLite, as Kafka Streams, Flink and CockroachDB (at first) did. First name the measured gap: what can’t Postgres, ClickHouse or Cassandra do? Usually it’s a problem of the data model."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["wR","wB","wA","wD"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,b,a,d,f)=>{const mb=r*b/1e6,t=mb*a,n=Math.max(1,Math.ceil(t/(d*.5)));return [f(t)+' MB/s','go to disk for '+f(mb)+' MB/s of data','That’s '+f(t*86400/1e6)+' TB written per day.','With 50% of '+f(d)+' MB/s for it: <b>'+f(n)+' node'+(n>1?'s':'')+'</b> (without replication).','With 3 copies: '+f(n*3)+' nodes.',t>d?'<b>One node alone would run into a write stall.</b>':t>d*.5?'One node is on the edge: reads will suffer during compaction.':'One node copes easily. A normal B+ tree database would probably do as well.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
