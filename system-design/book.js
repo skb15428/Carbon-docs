@@ -1017,6 +1017,7 @@
   "41": "pages/41-timeouts-retries-and-circuit-breakers.html",
   "42": "pages/42-observability.html",
   "43": "pages/43-docker.html",
-  "44": "pages/44-kubernetes-basics.html"
+  "44": "pages/44-kubernetes-basics.html",
+  "45": "pages/45-ci-cd-and-deployments.html"
  }
 };
