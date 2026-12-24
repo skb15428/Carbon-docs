@@ -984,6 +984,7 @@
   "8": "pages/08-http-basics.html",
   "9": "pages/09-http1-vs-http2-vs-http3.html",
   "10": "pages/10-sockets-and-connections.html",
+  "11": "pages/11-latency-throughput-and-percentiles.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
