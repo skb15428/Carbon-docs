@@ -1016,6 +1016,7 @@
   "40": "pages/40-availability-and-redundancy.html",
   "41": "pages/41-timeouts-retries-and-circuit-breakers.html",
   "42": "pages/42-observability.html",
-  "43": "pages/43-docker.html"
+  "43": "pages/43-docker.html",
+  "44": "pages/44-kubernetes-basics.html"
  }
 };
