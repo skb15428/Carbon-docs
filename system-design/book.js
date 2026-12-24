@@ -1012,6 +1012,7 @@
   "36": "pages/36-monolith-vs-microservices.html",
   "37": "pages/37-message-queues.html",
   "38": "pages/38-pub-sub-and-event-streams.html",
-  "39": "pages/39-batch-vs-stream-processing.html"
+  "39": "pages/39-batch-vs-stream-processing.html",
+  "40": "pages/40-availability-and-redundancy.html"
  }
 };
