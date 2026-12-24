@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a relational database stores data</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-65">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 65</p>
+  <h1>How a relational database stores data</h1>
+  <p class="sub">We pulled the plug on Postgres in the middle of 40,000 payments. After the restart not a single confirmed one was missing, and it took 0.12 seconds. This page shows why: pages of 8 KB, the buffer pool, the write-ahead log, checkpoints and fsync. And the one setting with which 19 confirmed payments were gone.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>First the log, then the page</h3><p>What’s in the log can’t get lost any more.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Everything in pages of 8 KB</h3><p>Even if you only want one row.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with Postgres 16 on a virtual machine with a fast SSD: one fsync takes 54 µs here. On cloud disks (EBS) it’s more like 0.5 to 1 ms, on hard disks 5 to 10 ms. The numbers per second are smaller there, the principle is the same.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#page">1 Pages</a><a href="#pool">2 Buffer pool</a><a href="#wal">3 Write-ahead log</a><a href="#crash">4 Crash and recovery</a><a href="#sync">5 fsync and group commit</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>Job</th><th>Measured</th></tr></thead><tbody><tr><th>Page (8 KB)</th><td>smallest unit for reading and writing</td><td>119 rows of 55 bytes</td></tr><tr><th>Buffer pool</th><td>keeps used pages in memory</td><td>3 µs per row instead of 25 µs</td></tr><tr><th>WAL</th><td>log of all changes, written in order</td><td>71 bytes for an UPDATE</td></tr><tr><th>fsync at COMMIT</th><td>really onto the disk</td><td>54 µs; <b>0 of 40,000 lost</b></td></tr><tr><th>Checkpoint</th><td>writes changed pages to the data files</td><td>every 5 minutes or 1 GB</td></tr><tr><th>Recovery</th><td>replays the WAL after a crash</td><td>0.12 s for 7.6 MB</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A database reads and writes whole pages, never single rows.</li><li>At COMMIT only the log goes to disk, not the table. The log is written in one go, one after the other.</li><li>After a crash the log is replayed from the last checkpoint.</li><li>“COMMIT ok” means: fsync has happened. Turn this off and you can lose confirmed data.</li><li>Several commits share one fsync: that’s why throughput rises with more clients.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The path of an UPDATE</h3>
+  <div class="frame"><div><b>1. 1. Page into memory</b><span>if it isn’t there yet</span></div><div><b>2. 2. Change + WAL record</b><span>both only in memory</span></div><div><b>3. 3. COMMIT</b><span>WAL onto disk, fsync, “ok”</span></div><div><b>4. 4. Later</b><span>checkpoint writes the page</span></div></div>
+  <p class="trap"><b>Common trap:</b> “On COMMIT the row is written into the table.” No: the table file can be <b>minutes</b> behind. Only the log is safe on disk. That’s exactly why COMMIT is fast, and why you never delete files in <code>pg_wal</code> by hand to make space, however full the disk is.</p>
+ </div>
+</section>
+
+<section class="band topic" id="page">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Pages: a table is a stack of 8 KB sheets</h2>
+  <p class="lede">A notebook. Even if you only change one word, you take out the whole sheet and put it back again.</p>
+  <div class="scene" data-scene="page"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 page = <b>8 KB</b> = the smallest unit of I/O.</li><li>119 rows of 55 bytes per page.</li><li>Address: <code>ctid</code> = (page, place). That’s what the index stores.</li><li>Slotted page: pointers from the front, rows from the back.</li><li>Over 2 KB: compressed or moved out (TOAST).</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="pool">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The buffer pool: the desk in memory</h2>
+  <p class="lede">The archive is in the cellar. What you’ve needed today stays on your desk. When it’s full, the thing you haven’t touched for longest goes back.</p>
+  <div class="scene" data-scene="pool"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>20,000 random rows</th><th>Time</th><th>Per row</th><th>Pages fetched</th></tr></thead><tbody><tr><th>Everything cold, from disk</th><td>506 ms</td><td>25.3 µs</td><td>10,351</td></tr><tr><th>Pool empty, OS cache warm</th><td>105 ms</td><td>5.2 µs</td><td>10,351 (from memory)</td></tr><tr><th>Everything in the pool</th><td><b>63 ms</b></td><td><b>3.1 µs</b></td><td>0</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>3 µs from the pool, 25 µs from a fast SSD, 500 µs and more in the cloud.</li><li>The <b>working set</b> has to fit in.</li><li>Changes are made in memory: <b>dirty pages</b>.</li><li>Postgres 25% of RAM, InnoDB 70–80%.</li><li>Hit rate below 99% for an OLTP system: look into it.</li></ul></div>
+  <details class="code"><summary>Python: rows from disk, OS cache and pool</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how long 20,000 random rows take: from disk, from the operating system's cache, and from Postgres' own buffer pool.</span>
+import random, subprocess, time, psycopg
+random.seed(7); ids = [random.randint(1, 1_000_000) for _ in range(20_000)]
+
+def restart(drop):                                                     <span class="c"># empty the buffer pool, and if wanted the OS cache too</span>
+    subprocess.run(["su", "postgres", "-c", "/usr/lib/postgresql/16/bin/pg_ctl -D /home/claude/pg/data -m fast -w -l /home/claude/pg/log restart"], capture_output=True)
+    if drop: subprocess.run("sync; echo 3 &gt; /proc/sys/vm/drop_caches", shell=True, check=True)
+
+def read(name):
+    with psycopg.connect("host=/tmp port=5499 user=postgres dbname=t65", autocommit=True) as db:
+        db.execute("SET plan_cache_mode = force_generic_plan"); io = "SELECT sum(heap_blks_read + idx_blks_read), sum(heap_blks_hit + idx_blks_hit) FROM pg_statio_user_tables WHERE relname = 'orders'"
+        db.execute("SELECT pg_stat_force_next_flush()"); a = db.execute(io).fetchone(); t = time.perf_counter()
+        db.execute("PREPARE q(bigint[]) AS SELECT sum(o.amount) FROM unnest($1) AS i JOIN LATERAL (SELECT amount FROM orders WHERE id = i OFFSET 0) o ON true"); db.execute("EXECUTE q(%s)" % ("ARRAY[" + ",".join(map(str, ids)) + "]::bigint[]"))
+        s = time.perf_counter() - t; db.execute("SELECT pg_stat_force_next_flush()"); db.execute("SELECT 1"); b = db.execute(io).fetchone()
+        r, h = int(b[0] - a[0]), int(b[1] - a[1]); print(f"{name:34} {1000 * s:6.0f} ms = {1e6 * s / len(ids):5.1f} us per row   pages fetched {r:6}, found in the pool {h:6} ({100 * h / (r + h):.0f}%)")
+
+restart(True);  read("everything cold: from disk")
+restart(False); read("pool empty, OS cache warm")
+read("everything in the buffer pool")
+
+<span class="c"># Output:</span>
+<span class="c"># everything cold: from disk            506 ms =  25.3 us per row   pages fetched  10351, found in the pool  69650 (87%)</span>
+<span class="c"># pool empty, OS cache warm             105 ms =   5.2 us per row   pages fetched  10351, found in the pool  69650 (87%)</span>
+<span class="c"># everything in the buffer pool          63 ms =   3.1 us per row   pages fetched      0, found in the pool  80001 (100%)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wal">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The WAL: write down first, then do it</h2>
+  <p class="lede">A waiter writes every order on his pad first. If he drops the tray, he looks at the pad and knows exactly what’s missing.</p>
+  <div class="scene" data-scene="wal"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Rule: <b>log before page</b>.</li><li>COMMIT = commit record + <code>fsync</code> of the log. The table comes later.</li><li>71 bytes instead of 8 KB, always at the end.</li><li>First change after a checkpoint: a whole page in the log.</li><li>Replicas, PITR and CDC read the same log.</li></ul></div>
+  <details class="code"><summary>SQL: pages, addresses and WAL records from the inside</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">-- Purpose: look inside: which page a row is in, how full a page is, what comes from memory, and what one UPDATE writes to the WAL.</span>
+CREATE EXTENSION IF NOT EXISTS pageinspect; CREATE EXTENSION IF NOT EXISTS pg_buffercache; CREATE EXTENSION IF NOT EXISTS pg_walinspect;
+DROP TABLE IF EXISTS orders; CREATE TABLE orders (id bigint PRIMARY KEY, customer int, amount int, note text);
+INSERT INTO orders SELECT i, i % 5000, i % 900, 'order number ' || i FROM generate_series(1, 1000000) i; VACUUM ANALYZE orders; CHECKPOINT;
+
+SELECT pg_size_pretty(pg_relation_size('orders')) AS size, pg_relation_size('orders') / 8192 AS pages, 1000000 / (pg_relation_size('orders') / 8192) AS rows_per_page;
+SELECT id, ctid AS "page,place" FROM orders WHERE id IN (1, 2, 500000);
+SELECT lp AS place, lp_off AS starts_at_byte, lp_len AS bytes, t_xmin AS made_by_tx FROM heap_page_items(get_raw_page('orders', 0)) LIMIT 3;
+
+SELECT pg_current_wal_lsn() AS before \gset
+UPDATE orders SET amount = 1 WHERE id = 500000;
+SELECT pg_current_wal_insert_lsn() AS after \gset
+SELECT resource_manager || ' ' || record_type AS wal_record, record_length AS bytes, fpi_length AS whole_page_in_it FROM pg_get_wal_records_info(:'before', :'after');
+CHECKPOINT;
+SELECT pg_current_wal_lsn() AS before \gset
+UPDATE orders SET amount = 2 WHERE id = 500000; UPDATE orders SET amount = 3 WHERE id = 500000;
+SELECT pg_current_wal_insert_lsn() AS after \gset
+SELECT resource_manager || ' ' || record_type AS wal_record, record_length AS bytes, fpi_length AS whole_page_in_it FROM pg_get_wal_records_info(:'before', :'after');
+
+<span class="c">-- Output:</span>
+<span class="c">--  size  | pages | rows_per_page</span>
+<span class="c">--  65 MB |  8334 |           119</span>
+<span class="c">-- </span>
+<span class="c">--    id   | page,place</span>
+<span class="c">--       1 | (0,1)</span>
+<span class="c">--       2 | (0,2)</span>
+<span class="c">--  500000 | (4166,69)</span>
+<span class="c">-- </span>
+<span class="c">--  place | starts_at_byte | bytes | made_by_tx</span>
+<span class="c">--      1 |           8136 |    55 |     589775</span>
+<span class="c">--      2 |           8080 |    55 |     589775</span>
+<span class="c">--      3 |           8024 |    55 |     589775</span>
+<span class="c">-- </span>
+<span class="c">-- after a checkpoint, two updates of the same row:</span>
+<span class="c">--      wal_record     | bytes | whole_page_in_it</span>
+<span class="c">--  Heap2 PRUNE        |  8180 |             8120</span>
+<span class="c">--  Heap HOT_UPDATE    |  2197 |             2132</span>
+<span class="c">--  Transaction COMMIT |    34 |                0</span>
+<span class="c">--  Heap HOT_UPDATE    |    71 |                0</span>
+<span class="c">--  Transaction COMMIT |    34 |                0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="crash">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>We pull the plug: what’s left?</h2>
+  <p class="lede">Power cut in the restaurant. The dishes are gone, but the pad is still there. In ten minutes everybody has the right food again.</p>
+  <div class="scene" data-scene="crash"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Memory gone, log there → <b>replay</b> from the last checkpoint.</li><li>0 of 39,983 confirmed payments lost, back in 0.12 s.</li><li>1 was stored, but the client didn’t know → <b>idempotency key</b>.</li><li>No commit record = aborted.</li><li>Checkpoints rarer: less I/O, longer recovery.</li></ul></div>
+  <details class="code"><summary>Python: kill Postgres and count</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: pull the plug on Postgres while 8 clients are writing, start it again, and check: is every confirmed row still there?</span>
+import os, signal, subprocess, sys, threading, time, psycopg
+
+BIN, DATA, PORT = "/usr/lib/postgresql/16/bin/", "/home/claude/pg/crash/data", 5497
+def pg(cmd): return subprocess.run(["su", "postgres", "-c", cmd], capture_output=True, text=True)
+def connect(): return psycopg.connect(f"host=/tmp port={PORT} user=postgres", autocommit=True)
+
+def experiment(sync):
+    pg(f"rm -rf {DATA}; {BIN}initdb -D {DATA} -A trust; echo \"unix_socket_directories = '/tmp'\nport = {PORT}\nsynchronous_commit = {sync}\" &gt;&gt; {DATA}/postgresql.conf; {BIN}pg_ctl -D {DATA} -w -l {DATA}/log start")
+    with connect() as db: db.execute("CREATE TABLE payments (id bigint PRIMARY KEY, amount int)")
+    confirmed = [[] for _ in range(8)]
+    def client(k):
+        try:
+            with connect() as db:
+                for i in range(k * 10_000_000, (k + 1) * 10_000_000):
+                    db.execute("INSERT INTO payments VALUES (%s, 100)", (i,)); confirmed[k].append(i)         <span class="c"># noted only after "COMMIT ok"</span>
+        except psycopg.Error: pass                                                                            <span class="c"># the server is gone</span>
+    clients = [threading.Thread(target=client, args=(k,)) for k in range(8)]
+    for c in clients: c.start()
+    time.sleep(3)
+    boss = int(open(f"{DATA}/postmaster.pid").readline())
+    others = [int(p) for p in subprocess.run(["pgrep", "-P", str(boss)], capture_output=True, text=True).stdout.split()]
+    for pid in [boss] + others:
+        try: os.kill(pid, signal.SIGKILL)                                                                     <span class="c"># no goodbye, no clean-up</span>
+        except ProcessLookupError: pass
+    for c in clients: c.join()
+    time.sleep(0.5); [os.path.exists(f) and os.remove(f) for f in (f"{DATA}/postmaster.pid", f"/tmp/.s.PGSQL.{PORT}.lock")]  <span class="c"># left behind by the crash</span>
+    t = time.perf_counter(); pg(f"{BIN}pg_ctl -D {DATA} -w -l {DATA}/log start"); again = time.perf_counter() - t
+    noted = {i for part in confirmed for i in part}
+    with connect() as db: there = {r[0] for r in db.execute("SELECT id FROM payments")}
+    log = [l.split("LOG:")[1].split("system usage")[0].strip() for l in open(f"{DATA}/log") if "redo starts" in l or "redo done" in l or "not properly" in l]
+    print(f"synchronous_commit = {sync:3}: {len(noted):6} confirmed, {len(noted - there):4} of them LOST, {len(there - noted)} there without confirmation, back after {again:.2f} s")
+    if sync == "on": print("   log:", "\n        ".join(log))
+    pg(f"{BIN}pg_ctl -D {DATA} -m immediate stop")
+
+for mode in ("on", "off"): experiment(mode)
+
+<span class="c"># Output:</span>
+<span class="c"># synchronous_commit = on :  39983 confirmed,    0 of them LOST, 1 there without confirmation, back after 0.12 s</span>
+<span class="c">#    log: database system was not properly shut down; automatic recovery in progress</span>
+<span class="c">#         redo starts at 0/15010E8</span>
+<span class="c">#         redo done at 0/1C6D0B8</span>
+<span class="c"># synchronous_commit = off:  26601 confirmed,   19 of them LOST, 0 there without confirmation, back after 0.11 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sync">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>fsync: the price of “safe”, and how to share it</h2>
+  <p class="lede">A ferry. Each crossing takes the same time, whether one car is on it or 30. So it pays to wait for a moment.</p>
+  <div class="scene" data-scene="sync"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th></th><th>1 client</th><th>8 clients</th><th>32 clients</th></tr></thead><tbody><tr><th>Commits/s, safe</th><td>7,874</td><td>22,620</td><td>29,070</td></tr><tr><th>Commits per fsync</th><td>1.0</td><td>3.3</td><td>8.0</td></tr><tr><th>Commits/s, async</th><td>19,907</td><td>72,219</td><td>57,980</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li><code>write()</code> isn’t safe, <code>fsync()</code> is.</li><li>Group commit: 32 clients share one fsync among 8.</li><li>Many rows in <b>one</b> transaction: the simplest accelerator.</li><li><code>synchronous_commit = off</code>: 3× faster, a few confirmed ones lost.</li><li><code>fsync = off</code>: never.</li></ul></div>
+  <details class="code"><summary>Shell: commits per second and per fsync</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how many commits per second are possible, and how several commits share one fsync (group commit).</span>
+export PGHOST=/tmp PGPORT=5499 PGUSER=postgres PGDATABASE=t65; echo "INSERT INTO pay(a) VALUES (1);" &gt; /tmp/ins.sql
+syncs() { psql -Atc "SELECT pg_stat_force_next_flush(); SELECT wal_sync FROM pg_stat_wal" | tail -1; }
+for mode in on off; do for clients in 1 8 32; do
+  before=$(syncs); out=$(PGOPTIONS="-c synchronous_commit=$mode" pgbench -n -c $clients -j 2 -T 4 -f /tmp/ins.sql 2&gt;/dev/null)
+  n=$(echo "$out" | awk '/actually processed/ {split($6, x, "/"); print x[1]}'); s=$(( $(syncs) - before ))
+  printf "synchronous_commit=%-3s  %2d clients: %'7d commits/s, %6d fsyncs, %6.1f commits per fsync\n" $mode $clients $((n / 4)) $s $(echo "$n / $s" | bc -l)
+done; done
+
+<span class="c"># Output:</span>
+<span class="c"># synchronous_commit=on    1 clients:    7874 commits/s,  31498 fsyncs,    1.0 commits per fsync</span>
+<span class="c"># synchronous_commit=on    8 clients:   22620 commits/s,  27466 fsyncs,    3.3 commits per fsync</span>
+<span class="c"># synchronous_commit=on   32 clients:   29070 commits/s,  14532 fsyncs,    8.0 commits per fsync</span>
+<span class="c"># synchronous_commit=off   1 clients:   19907 commits/s,     21 fsyncs, 3791.9 commits per fsync</span>
+<span class="c"># synchronous_commit=off   8 clients:   72219 commits/s,     51 fsyncs, 5664.2 commits per fsync</span>
+<span class="c"># synchronous_commit=off  32 clients:   57980 commits/s,     42 fsyncs, 5521.9 commits per fsync</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “a database confirms a COMMIT and loses power a millisecond later. Why is the data still there?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. COMMIT</b><span>WAL record + fsync, then “ok”</span></div><div><b>2. Crash</b><span>Memory gone, log there</span></div><div><b>3. Restart</b><span>Replay from the checkpoint</span></div><div><b>4. Limits</b><span>Disk broken → replica, backup</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Because at COMMIT the database doesn’t write the table, but its log, the write-ahead log, and forces it onto the disk with fsync before it says “ok”. The change itself is made on a page of 8 kilobytes in the buffer pool in memory, and that page may be written much later. The rule is: the log record has to be on disk before the page. After a power cut the memory is gone, but at startup the database takes the last checkpoint and replays the log from there. Transactions without a commit record don’t count. I’ve tried this: killed Postgres in the middle of 40,000 confirmed inserts, and not one was missing after a tenth of a second. It’s fast because the log is small and always written at the end, and because several commits share one fsync. The limit is the machine: if the disk is broken, I need a synchronous replica, and against mistakes a backup.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why is writing the log faster than writing the pages?</li><li>What does a checkpoint do, and what happens if it’s rare?</li><li>What’s the difference between synchronous_commit = off and fsync = off?</li><li>A commit was on disk, but the client got no answer. What now?</li><li>Why does the hit rate of the buffer pool matter so much?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>The WAL disk is the heart</th><td>If write latency there rises, every COMMIT becomes slower. Watch fsync times (pg_stat_io, wal_sync_time) as P99, not just CPU. On cloud disks IOPS and bandwidth limits are what you hit first.</td></tr><tr><th>Full disk because of WAL</th><td>Causes: forgotten replication slot, archive command that fails, replica down. Never delete in pg_wal. Alarm at 70%, max_slot_wal_keep_size, and know beforehand how to enlarge the disk.</td></tr><tr><th>Checkpoint spikes</th><td>Every 5 minutes a jump in latency? Check checkpoints_req vs checkpoints_timed. If many are “requested”: enlarge max_wal_size. checkpoint_completion_target = 0.9 spreads the writing.</td></tr><tr><th>Working set, not database size</th><td>2 TB of data with 40 GB in daily use needs 64 GB of RAM and not 2 TB. If the hit rate falls slowly over months: time for archiving, partitioning, better indexes or more RAM, in this order.</td></tr><tr><th>Batch your writes</th><td>One row per transaction is the most expensive way. Multi-row INSERT or COPY with 500–5,000 rows per commit is 10 to 100 times faster. Remember the drawback: longer locks, more to repeat after an error.</td></tr><tr><th>Durability per kind of data</th><td>Payments: synchronous replica. Orders: fsync locally + async replica. Clicks: synchronous_commit off, or not in the database at all. State the choice as RPO in seconds.</td></tr><tr><th>Test the restore</th><td>A backup that has never been restored is a hope. Automatic restore every week, with a check query and measured duration: that’s your real RTO.</td></tr><tr><th>Same idea everywhere</th><td>Kafka is a WAL as a product. LSM trees have one in front of the memtable (topic 69). etcd, Redis AOF, file systems (journal): write down first, then do it. Know this pattern, and new systems are quickly understood.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many commits can your disk do?</h2>
+  <p class="lede">fsync time and how many commits share it set the limit.</p>
+  <div class="calc">
+   <div>
+    <label for="dF">fsync (ms)<input id="dF" type="number" inputmode="decimal" min="0.001" step="any" value="0.8"></label>
+    <label for="dC">Clients committing at once<input id="dC" type="number" inputmode="decimal" min="1" step="any" value="16"></label>
+    <label for="dR">Rows per transaction<input id="dR" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="dW">Rows you need per second<input id="dW" type="number" inputmode="decimal" min="0" step="any" value="5000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="0.8,16,1,5000">Cloud disk</button><button class="chip" type="button" data-p="0.054,8,1,5000">Fast NVMe</button><button class="chip" type="button" data-p="8,16,1,5000">Hard disk</button><button class="chip" type="button" data-p="0.8,4,500,50000">Batches</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>8 KB</b><span>A page in Postgres</span></div><div><b>ctid (4166,69)</b><span>Page and place of a row</span></div><div><b>3 vs 25 µs</b><span>Buffer pool vs SSD</span></div><div><b>Log before page</b><span>The WAL rule</span></div><div><b>71 bytes</b><span>For an UPDATE in the log</span></div><div><b>fsync, then “ok”</b><span>That’s what COMMIT means</span></div><div><b>0 of 39,983</b><span>Lost after kill −9</span></div><div><b>19 lost</b><span>With synchronous_commit = off</span></div><div><b>0.12 s</b><span>Recovery</span></div><div><b>8 per fsync</b><span>Group commit, 32 clients</span></div><div><b>Checkpoint</b><span>Recovery starts here</span></div><div><b>Replica + backup</b><span>Against broken machine and mistakes</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 65 in System Design, Volume 2. Next: topic 66, isolation levels: what a transaction sees of the others, and which mistakes slip through.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A commit written to the log before the data file","objects":[{"id":"a","type":"server","x":46,"y":94.4,"w":1,"d":1,"h":1.1,"t":"blue","name":"COMMIT"},{"id":"w","type":"box","x":150,"y":64.4,"w":1.8,"d":0.8,"h":0.4,"t":"lime","name":"WAL"},{"id":"d","type":"cyl","x":250,"y":112.4,"r":0.95,"h":1.2,"t":"teal","name":"data"}],"steps":[{"o":{},"f":[{"p":["a","w"],"t":"teal","r":2},{"p":["w","d"],"t":"ink","r":0.5}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A page with a header, pointers and rows","objects":[{"id":"p","type":"card","x":60,"y":23,"w":180,"name":"page 0, 8,192 bytes","rows":["header, pointers →","","   free space","","← row 3, row 2, row 1"],"t":"teal"}],"steps":[{"o":{},"f":[]}]},"page":{"vb":[420,200],"label":"Layout of a heap page with line pointers and tuples","mean":{"teal":"Page of 8 KB","lime":"The row we want","amber":"Pointer (place number)","gray":"Rest"},"objects":[{"id":"p0","type":"box","x":52,"y":49,"w":1.6,"d":1.1,"h":0.25,"t":"teal","name":""},{"id":"p1","type":"box","x":72,"y":75,"w":1.6,"d":1.1,"h":0.25,"t":"teal","name":""},{"id":"p2","type":"box","x":92,"y":101,"w":1.6,"d":1.1,"h":0.25,"t":"teal","name":""},{"id":"p3","type":"box","x":112,"y":127,"w":1.6,"d":1.1,"h":0.25,"t":"teal","name":""},{"id":"p4","type":"box","x":132,"y":153,"w":1.6,"d":1.1,"h":0.25,"t":"teal","name":""},{"id":"c","type":"card","x":200,"y":11,"w":206,"name":"page 4166","rows":["header 24 bytes","pointers: 1 2 3 … 69 …","      free space","… row 69 … row 2, row 1"],"t":"teal"},{"id":"m","type":"tag","x":300,"y":129,"name":""},{"id":"n","type":"tag","x":90,"y":179,"name":""}],"steps":[{"title":"1 million rows = 8,334 pages","m":[["Table","65 MB"],["Page","8,192 bytes"],["Pages","8,334"],["Rows per page","119"]],"o":{"n":{"p":"=8,334 pages"},"m":{"p":"=1 page = 1 I/O"}},"f":[],"what":"Postgres divides the table file into <b>pages of 8 KB<\/b> (MySQL: 16 KB). A page is the smallest thing that’s read or written. The 1 million orders fill 8,334 of them.","say":"Tables are files made of fixed-size pages; all I/O happens in pages.","ask":["Why 8 KB and not single rows?","Disks and SSDs work in blocks anyway, and neighbouring rows are often needed together. Smaller would mean more administration, larger more reading for nothing."]},{"title":"The address of a row: ctid","m":[["id 500,000","ctid (4166,69)"],["Means","page 4166, place 69"],["Index stores","exactly this address"],["Finding it","1 page"]],"o":{"p3":{"t":"lime"},"c":{"hl":{"1":"amber","3":"lime"}},"m":{"p":"=ctid (4166,69)"}},"f":[{"p":["p3","c"],"t":"ink","r":1}],"what":"Each row has an address: <b>page and place<\/b>. That’s what the index stores. At the beginning of the page there are pointers, and place 69 says at which byte the row starts.","say":"An index entry points to (page, slot); the slot points to the row inside the page.","ask":["Why the detour through pointers?","So the row can move within the page, for example when tidying up, without every index having to be changed."]},{"title":"Pointers from the front, rows from the back","m":[["Pointer","4 bytes each"],["Row 1","at byte 8,136"],["Row 2","at byte 8,080"],["Row","55 bytes"]],"o":{"c":{"hl":{"1":"amber","2":"gray","3":null}},"m":{"p":"=free space in the middle"}},"f":[],"what":"Pointers grow from the front, rows from the back, with free space in the middle. If they meet, the page is <b>full<\/b>. This layout is called a slotted page, and nearly all databases use it.","say":"Slotted pages: line pointers grow from the front, tuples from the back.","ask":["What’s in the row header?","Among other things xmin and xmax: which transaction created and which one deleted it. MVCC is built on that (topic 67). 24 bytes per row, so many tiny rows are expensive."]},{"title":"What doesn’t fit: TOAST","m":[["Row over 2 KB","compressed"],["Still too big","moved elsewhere"],["In the table","only a reference"],["SELECT *","!fetches everything"]],"o":{"p3":{"t":"teal"},"c":{"nm":"large JSON","rows":["id, name, …","note → TOAST table","   pieces of 2 KB",""],"hl":{"1":"amber","2":null}},"m":{"p":"=don’t SELECT * for fun"}},"f":[],"what":"A page has 8 KB, but a JSON can have 1 MB. Large values are compressed and put into a second table (<b>TOAST<\/b>), in pieces. It’s only fetched if you ask for the column.","say":"Large values live out of line in TOAST and are read only when selected.","ask":["What follows for the design?","Large texts and files don’t belong into tables that are read often. And SELECT only the columns you need."]}]},"pool":{"vb":[420,198],"label":"Buffer pool between queries and the data files","mean":{"lime":"Found in memory","red":"Has to be fetched","teal":"Disk","amber":"Changed, not on disk yet (dirty)","blue":"Query","gray":"Unused"},"objects":[{"id":"q","type":"server","x":42,"y":87,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"query"},{"id":"f","type":"frame","x":110,"y":11,"w":150,"h":146,"name":"buffer pool"},{"id":"b1","type":"box","x":145,"y":45,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b2","type":"box","x":185,"y":45,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b3","type":"box","x":225,"y":45,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b4","type":"box","x":145,"y":79,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b5","type":"box","x":185,"y":79,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b6","type":"box","x":225,"y":79,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b7","type":"box","x":145,"y":113,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b8","type":"box","x":185,"y":113,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b9","type":"box","x":225,"y":113,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"d","type":"cyl","x":345,"y":147,"r":0.95,"h":1.2,"t":"teal","name":"disk","pb":1},{"id":"c","type":"card","x":286,"y":11,"w":126,"name":"per row","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":185,"y":177,"name":""}],"steps":[{"title":"Cold: from disk","m":[["Per row","!25 µs"],["20,000 rows","!506 ms"],["Pages fetched","10,351"],["Pool","empty"]],"o":{"b1":{"t":"red"},"b5":{"t":"red"},"c":{"rows":["disk      25.3 µs"],"hl":{"0":"red"}},"m":{"p":"=miss: fetch the page"}},"f":[{"p":["d","b5","q"],"t":"red","r":2}],"what":"After a restart the pool is empty. For each row the page has to come from the disk first: 25 µs on this fast SSD, on a cloud disk rather 500 µs.","say":"On a miss, the database reads the 8 KB page from disk into the buffer pool.","ask":["Why only 10,351 pages for 20,000 rows?","Several rows lie on the same page, and the upper index pages are needed again and again: 87% were found in the pool even here."]},{"title":"Warm: from memory","m":[["Per row","3 µs"],["Faster","8 times"],["Pages fetched","0"],["Hit rate","100%"]],"o":{"b1":{"t":"lime"},"b2":{"t":"lime"},"b3":{"t":"lime"},"b4":{"t":"lime"},"b5":{"t":"lime"},"b6":{"t":"lime"},"b7":{"t":"lime"},"b8":{"t":"lime"},"b9":{"t":"lime"},"c":{"rows":["disk      25.3 µs","OS cache   5.2 µs","pool       3.1 µs"],"hl":{"0":null,"2":"lime"}},"m":{"p":"=everything in the pool","pt":"teal"}},"f":[{"p":["b5","q"],"t":"teal","r":4}],"what":"If the page is in the pool, the disk isn’t needed at all: <b>3 instead of 25 µs<\/b>. That’s why databases want memory: the pages in daily use (working set) should fit in.","say":"If the working set fits in the buffer pool, reads never touch the disk.","ask":["How large do you make it?","Postgres: shared_buffers about 25% of RAM, the rest is used by the operating system’s cache. MySQL’s InnoDB: 70–80%, because it bypasses the OS cache."]},{"title":"Dirty pages: write later","m":[["UPDATE","changes memory only"],["Page","dirty"],["Disk","!still the old one"],["Why no danger?","it’s in the WAL"]],"o":{"b2":{"t":"amber"},"b6":{"t":"amber"},"c":{"nm":"dirty","t":"amber","rows":["in memory: new","on disk:   old"],"hl":{"2":null}},"m":{"p":"=2 dirty pages","pt":"gray"}},"f":[{"p":["q","b2"],"t":"ink","r":2}],"what":"An UPDATE changes only the page <b>in memory<\/b>. It’s then “dirty”: newer than the disk. 100 changes to the same page are written later as a single one.","say":"Writes modify pages in memory; dirty pages are flushed later in the background.","ask":["And if the power fails now?","Then the page in memory is gone. But the change is in the log, and it’s replayed. That’s the next section."]},{"title":"Full: who has to go?","m":[["Clock algorithm","counter per page"],["Used","counter up"],["Pointer passes","counter down"],["At 0","page is replaced"]],"o":{"b2":{"t":"lime"},"b6":{"t":"lime"},"b7":{"t":"gray"},"b8":{"t":"red"},"c":{"nm":"clock sweep","t":"gray","rows":["usage 3 → 2","usage 1 → 0","usage 0 → out"],"hl":{"0":null,"2":"red"}},"m":{"p":"=make room"}},"f":[{"p":["d","b8"],"t":"red","r":1}],"what":"If the pool is full, a pointer goes round like the hand of a <b>clock<\/b>: each page loses one point, and at 0 it’s replaced. Almost like LRU, but cheaper.","say":"Eviction approximates LRU with a clock sweep over usage counters.","ask":["Does one big report push everything out?","No. For large scans Postgres uses a small ring of 256 KB, so that they don’t ruin the pool. InnoDB puts new pages in the middle of the list for the same reason."]}]},"wal":{"vb":[420,197],"label":"An update writing WAL records before the page reaches disk","mean":{"amber":"Changed in memory","lime":"Safe on disk","teal":"Data file, still old","blue":"Transaction","ink":"Later, in the background"},"objects":[{"id":"t","type":"server","x":42,"y":62.1,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"UPDATE"},{"id":"p","type":"box","x":150,"y":68.1,"w":1.4,"d":1.1,"h":0.4,"t":"teal","name":"page"},{"id":"w","type":"card","x":214,"y":22.1,"w":196,"name":"WAL (append only)","rows":["…"],"t":"gray"},{"id":"d","type":"cyl","x":340,"y":172.1,"r":0.95,"h":1.2,"t":"teal","name":"table file"},{"id":"m","type":"tag","x":130,"y":172.1,"name":""},{"id":"n","type":"tag","x":212,"y":128.1,"name":""}],"steps":[{"title":"Change the page and write the record","m":[["Page","changed in memory"],["WAL record","71 bytes"],["Both","only in memory yet"],["Client","still waiting"]],"o":{"p":{"t":"amber"},"w":{"rows":["LSN 0/1C6D0B8","heap UPDATE  71 bytes"],"hl":{"1":"amber"}},"m":{"p":"=in memory"}},"f":[{"p":["t","p"],"t":"ink","r":1},{"p":["t","w"],"t":"ink","r":1}],"what":"The change is made on the page in memory. At the same time a small <b>record<\/b> is written: “page 4166, place 69: amount = 3”. Every record has a position, the LSN.","say":"Every change generates a WAL record describing it, before the page may be written.","ask":["Why is it called write-ahead?","Because of the rule: a changed page may go to disk only when its log record is already there. Otherwise there’d be a change nobody could explain after a crash."]},{"title":"COMMIT: only the log to disk","m":[["Commit record","34 bytes"],["fsync","54 µs here"],["Then","“COMMIT ok”"],["Table file","!still old"]],"o":{"w":{"t":"lime","rows":["LSN 0/1C6D0B8","heap UPDATE  71 bytes","COMMIT       34 bytes","— fsync ✓ —"],"hl":{"1":null,"3":"lime"}},"m":{"p":"=COMMIT ok","pt":"teal"}},"f":[{"p":["w","t"],"t":"teal","r":1}],"what":"At COMMIT the log is written up to this point and forced onto the disk with <b>fsync<\/b>. Only then does the client get “ok”. The table itself hasn’t been touched.","say":"Commit = flush the WAL up to the commit record; data pages follow later.","ask":["Why is that faster than writing the page?","105 bytes instead of 8 KB, and always at the end of the file, not in a hundred different places. A transaction with 100 changed pages still needs only one fsync."]},{"title":"First change after a checkpoint: a whole page","m":[["Record","!8,180 bytes"],["Next change","71 bytes"],["Reason","half-written pages"],["Name","full-page write"]],"o":{"w":{"t":"gray","rows":["1st: + whole page 8,180","2nd: heap UPDATE     71","3rd: heap UPDATE     71"],"hl":{"0":"amber","3":null}},"m":{"p":"=protection against torn pages","pt":"gray"},"n":{"p":""}},"f":[{"p":["p","w"],"t":"ink","r":1}],"what":"The disk writes 4 KB at a time. If the power fails in the middle of an 8 KB page, half is new and half is old (<b>torn page<\/b>). So Postgres puts the whole page into the log at the first change after a checkpoint.","say":"Full-page writes protect against torn pages after a crash.","ask":["What does that mean in operation?","After each checkpoint the WAL volume jumps up. Rarer checkpoints (max_wal_size larger) reduce it a lot. MySQL solves it differently: with a doublewrite buffer."]},{"title":"The log can do much more","m":[["Replica","gets the same log"],["Backup + WAL","back to any second"],["CDC","Debezium reads along"],["Log full","!database stops"]],"o":{"w":{"t":"lime","rows":["→ replica","→ archive (PITR)","→ Debezium / Kafka"],"hl":{"0":null}},"p":{"t":"teal"},"m":{"p":"=one log, many readers"}},"f":[{"p":["w","d"],"t":"ink","r":1}],"what":"Whoever has all changes in order can rebuild everything: a <b>replica<\/b> (topic 31), the state of yesterday at 14:03 (PITR), or a stream of events (topic 94).","say":"The WAL also powers replication, point-in-time recovery and change data capture.","ask":["What’s the danger?","A forgotten replication slot keeps the WAL for ever: the disk fills up, and the database stops. So set max_slot_wal_keep_size and an alarm."]}]},"crash":{"vb":[420,225],"label":"Crash recovery replaying the WAL from the last checkpoint","mean":{"lime":"Safe","red":"Gone or lost","teal":"Data file","amber":"Being replayed","ink":"Replay"},"objects":[{"id":"p","type":"server","x":56,"y":67.2,"w":1.3,"d":1.3,"h":1.3,"t":"lime","name":"Postgres"},{"id":"d","type":"cyl","x":56,"y":177.2,"r":0.95,"h":1.2,"t":"teal","name":"data","pb":1},{"id":"w0","type":"box","x":140,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w1","type":"box","x":170,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w2","type":"box","x":200,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w3","type":"box","x":230,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w4","type":"box","x":260,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w5","type":"box","x":290,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"w6","type":"box","x":320,"y":171.2,"w":0.75,"d":0.75,"h":0.4,"t":"lime","name":""},{"id":"c","type":"card","x":150,"y":21.2,"w":256,"name":"","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":230,"y":135.2,"name":""},{"id":"k","type":"tag","x":145,"y":197.2,"name":""},{"id":"e","type":"tag","x":330,"y":197.2,"name":""}],"steps":[{"title":"8 clients write, then kill -9","m":[["Confirmed","39,983 payments"],["Then","all processes killed"],["Memory","!gone"],["On disk","WAL, old pages"]],"o":{"p":{"dead":1},"c":{"nm":"kill -9","t":"red","rows":["39,983 × “COMMIT ok”","buffer pool: gone","table file: far behind"],"hl":{"1":"red","2":"red"}},"m":{"p":""},"k":{"p":"=checkpoint"},"e":{"p":"=last commit"}},"f":[],"what":"Eight clients write payments, and each notes a number only <b>after<\/b> “COMMIT ok”. After 3 seconds all processes are killed. The pages in memory are gone, the table file is far behind.","say":"After a hard crash only the WAL and older data pages are on disk.","ask":["Is kill -9 the same as a power cut?","Not quite: the operating system survives, and with it what it has already received. For a real power cut, fsync is what counts, and an honest disk."]},{"title":"Restart: replay the log","m":[["Start","last checkpoint"],["Replay","7.6 MB of WAL"],["Duration","0.12 s"],["Name","redo"]],"o":{"p":{"dead":0,"t":"amber"},"w0":{"t":"amber"},"w1":{"t":"amber"},"w2":{"t":"amber"},"w3":{"t":"amber"},"w4":{"t":"amber"},"w5":{"t":"amber"},"w6":{"t":"amber"},"c":{"nm":"log","t":"amber","rows":["not properly shut down","redo starts at 0/15010E8","redo done  at 0/1C6D0B8"],"hl":{"1":"amber","2":"amber"}},"m":{"p":"=replay everything"}},"f":[{"p":["w6","w0","d"],"t":"ink","r":2}],"what":"At startup Postgres sees: not properly shut down. It takes the last <b>checkpoint<\/b> and replays every log record after it. If a page is already newer (its LSN), the record is skipped.","say":"Recovery replays WAL from the last checkpoint; page LSNs make it idempotent.","ask":["What about transactions that weren’t finished?","No commit record, so they count as aborted. Postgres simply ignores their rows (MVCC). InnoDB has an undo log and rolls them back."]},{"title":"Check: is anything missing?","m":[["Confirmed","39,983"],["Lost","0"],["There, unconfirmed","1"],["Explanation","answer got lost"]],"o":{"p":{"t":"lime"},"w0":{"t":"lime"},"w1":{"t":"lime"},"w2":{"t":"lime"},"w3":{"t":"lime"},"w4":{"t":"lime"},"w5":{"t":"lime"},"w6":{"t":"lime"},"c":{"nm":"result","t":"lime","rows":["confirmed    39,983","lost              0","extra             1"],"hl":{"1":"lime","2":"amber"}},"m":{"p":"=nothing lost","pt":"teal"}},"f":[],"what":"Not one confirmed payment is missing. But <b>one<\/b> is there that no client had confirmed: the commit was on disk, only the answer didn’t arrive any more. The client doesn’t know. That’s why there are idempotency keys.","say":"Durable means confirmed implies stored, but stored doesn’t imply the client heard about it.","ask":["What does the client do in this case?","Ask again with the same key. Never just repeat (double payment) and never assume it failed."]},{"title":"Checkpoint: how long does a restart take?","m":[["Checkpoint","write dirty pages"],["Often","short recovery"],["Rarely","less I/O"],["Default","5 min or 1 GB"]],"o":{"w0":{"t":"gray","g":1},"w1":{"t":"gray","g":1},"w2":{"t":"gray","g":1},"w3":{"t":"gray","g":1},"k":{"p":""},"e":{"p":"=new checkpoint"},"c":{"nm":"checkpoint","t":"gray","rows":["pages → table file","older WAL no longer needed","recovery starts here"],"hl":{"1":null,"2":"lime"}},"m":{"p":"=only the rest is needed","pt":"gray"}},"f":[{"p":["p","d"],"t":"ink","r":2}],"what":"A <b>checkpoint<\/b> writes all dirty pages and notes: “everything up to here is in the table”. Older WAL can go. The rarer, the less writing, but the longer the restart.","say":"Checkpoints bound recovery time and let old WAL be recycled.","ask":["How long can it take in practice?","With max_wal_size = 50 GB a few minutes. If you can’t accept that: replica with failover, then nobody waits for the recovery."]}]},"sync":{"vb":[420,164],"label":"Commits per second and commits sharing one fsync","mean":{"blue":"Waiting for COMMIT","lime":"Safe on disk","red":"Can be lost","ink":"fsync"},"objects":[{"id":"q","type":"queue","x":26,"y":73,"dx":18,"dy":0,"t":"blue"},{"id":"w","type":"box","x":220,"y":79,"w":2,"d":1,"h":0.4,"t":"lime","name":"WAL"},{"id":"c","type":"card","x":262,"y":11,"w":148,"name":"commits per second","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":110,"y":123,"name":""},{"id":"n","type":"tag","x":300,"y":143,"name":""}],"steps":[{"title":"One client: one fsync each","m":[["fsync","54 µs here"],["Commits","7,874 per second"],["Per fsync","1.0"],["On a cloud disk","!about 1,000"]],"o":{"q":{"n":1},"c":{"rows":[" 1 client     7,874"],"hl":{"0":"blue"}},"m":{"p":"=1 per crossing"}},"f":[{"p":["q","w"],"t":"ink","r":2}],"what":"<code>write()<\/code> only puts data into the operating system’s cache. Only <code>fsync()<\/code> forces them onto the disk. A single client waits for it after each commit.","say":"write() reaches the OS cache; only fsync makes it survive a power failure.","ask":["What if the disk lies?","Cheap consumer SSDs confirm before the data are safe. Server SSDs have capacitors for that. pg_test_fsync shows suspiciously high values."]},{"title":"Group commit: share the ferry","m":[["32 clients","29,070 per second"],["Per fsync","8 commits"],["fsyncs","fewer, not more"],["Costs","a little waiting"]],"o":{"q":{"n":8},"c":{"rows":[" 1 client     7,874"," 8 clients   22,620","32 clients   29,070"],"hl":{"0":null,"2":"lime"}},"m":{"p":"=8 per crossing","pt":"teal"}},"f":[{"p":["q","w"],"t":"ink","r":2}],"what":"While one fsync is running, others collect. The next one takes them <b>all<\/b> along: 8 commits per fsync. This happens by itself, and Postgres, MySQL and Kafka all do it.","say":"Group commit lets concurrent transactions share one fsync.","ask":["And if there’s only one client?","Then put more into one transaction: 1,000 INSERTs with one COMMIT need one fsync instead of 1,000."]},{"title":"synchronous_commit = off","m":[["“ok”","before the fsync"],["Commits","72,219 per second"],["On a crash","!19 confirmed lost"],["Table","stays consistent"]],"o":{"q":{"n":8},"w":{"t":"red"},"c":{"t":"red","rows":["on, 8 cl.    22,620","off, 8 cl.   72,219","lost             19"],"hl":{"0":null,"1":null,"2":"red"}},"m":{"p":"=ok first, disk later","pt":"red"},"n":{"p":"=up to 0.6 s at risk","pt":"red"}},"f":[{"p":["q","w"],"t":"red","r":2}],"what":"The client gets “ok” <b>before<\/b> the log is on disk. Three times faster, but in the crash test 5 to 27 <b>confirmed<\/b> payments were missing each time. The database itself stays consistent, just a bit older.","say":"Asynchronous commit trades a small window of confirmed-data loss for throughput.","ask":["When is that acceptable?","For clicks, logs, sessions. It can be set per transaction: SET LOCAL synchronous_commit = off. Never for money. And never fsync = off: then the whole database can be destroyed."]},{"title":"Safe even if the machine burns","m":[["fsync","one machine"],["Machine gone","!data gone"],["So","replica confirms too"],["Costs","+ 1 network trip"]],"o":{"q":{"n":4},"w":{"t":"lime"},"c":{"t":"gray","nm":"how safe?","rows":["local fsync: restart","+ replica: machine","+ other zone: zone","+ backup: mistakes"],"hl":{"2":null}},"m":{"p":"=choose the level","pt":"gray"},"n":{"p":"","pt":"gray"}},"f":[{"p":["q","w"],"t":"ink","r":2}],"what":"fsync protects against a crash and a power cut, but not if the disk or the machine is lost. For that a second machine has to confirm the log <b>before<\/b> “ok” (synchronous replication, topic 72). And against <code>DELETE<\/code> without WHERE only a backup helps.","say":"Local durability isn’t enough: synchronous replicas cover machine loss, backups cover mistakes.","ask":["What does the cloud do?","Aurora writes only the log, to 6 storage nodes in 3 zones, and waits for 4 of them. The pages are built from it by the storage itself."]}]}};
+const QA=[{"g":"Pages","q":"What is a page?","a":"The unit in which a database reads and writes: 8 KB in Postgres, 16 KB in InnoDB. A table is a file full of pages, each with many rows."},{"g":"Pages","q":"How does an index find a row?","a":"It stores page and place (ctid). The page is loaded, and the pointer at that place says at which byte the row starts."},{"g":"Pages","q":"What is TOAST?","a":"Values over about 2 KB are compressed and, if necessary, stored in a second table in pieces. The row contains only a reference."},{"g":"Buffer pool","q":"What does the buffer pool do?","a":"Keeps recently used pages in memory. Reads from there took 3 µs instead of 25 µs from the SSD in the test, and changes are collected there."},{"g":"Buffer pool","q":"What is a dirty page?","a":"A page that has been changed in memory but not yet written to the table file. The checkpoint or a background process writes it."},{"g":"Buffer pool","q":"How large should shared_buffers be?","a":"About 25% of RAM in Postgres, since the OS cache helps too. InnoDB 70–80%. What matters is that the working set fits in."},{"g":"WAL","q":"What does write-ahead logging mean?","a":"Before a changed page goes to disk, the log record describing the change has to be there. At COMMIT the log is flushed, not the page."},{"g":"WAL","q":"Why is that faster?","a":"Little data (71 bytes instead of 8 KB), always at the end of a file, and one fsync for the whole transaction, no matter how many pages it has changed."},{"g":"WAL","q":"What are full-page writes?","a":"At the first change of a page after a checkpoint the whole page goes into the log. This lets half-written pages be repaired after a crash."},{"g":"WAL","q":"What else is the WAL used for?","a":"Replication, point-in-time recovery, change data capture."},{"g":"Crash","q":"What happens at startup after a crash?","a":"Find the last checkpoint, replay all log records after it. Transactions without a commit record count as aborted."},{"g":"Crash","q":"What is a checkpoint?","a":"A point at which all changed pages have been written. Recovery only has to start from there, and older log files can be reused."},{"g":"Crash","q":"What do you do as a client if the connection breaks at COMMIT?","a":"You don’t know whether it worked. Repeat with the same idempotency key, or look up whether the row is there."},{"g":"fsync","q":"What does fsync do?","a":"Forces the operating system to really write the data onto the disk. Before that it’s only in its cache and gone after a power cut."},{"g":"fsync","q":"What is group commit?","a":"Several transactions waiting at the same time share one fsync. With 32 clients there were 8 commits per fsync in the test."},{"g":"fsync","q":"synchronous_commit = off or fsync = off?","a":"The first: “ok” comes before the fsync, a few of the last commits may be missing after a crash, the database stays intact. The second: no protection at all, it can be corrupted."},{"g":"Leading","q":"The database is slow every evening for 30 seconds. CPU is fine. How do you narrow it down?","a":"Overlay times: checkpoints (log_checkpoints), backup, autovacuum, a report? Look at wait events in pg_stat_activity: WALSync or WALWrite → log disk; DataFileRead → missing pages, a big scan; Lock → locks. Check IOPS and burst credits of the disk. Usual cures: spread checkpoints, larger max_wal_size, WAL on its own disk, report on a replica. Then an alarm on fsync latency."},{"g":"Leading","q":"A team wants fsync = off because the import takes 6 hours. What do you suggest?","a":"No, not on a system with real data: a crash can destroy everything, not just the import. Instead: COPY instead of INSERT, 5,000 rows per transaction, create indexes afterwards, larger max_wal_size, several parallel streams, if need be an UNLOGGED staging table that’s transferred at the end. Usually hours become minutes. If the import can be repeated and the database is empty and new, fsync = off may be discussed, with a written note on switching it back."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["dF","dC","dR","dW"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(s,c,n,w,f)=>{const g=Math.max(1,c/3),cps=1000/s*g,rows=cps*n;return [f(cps)+' commits/s','is roughly the limit with group commit','One client alone: '+f(1000/s)+' commits per second.','With '+f(n)+(n>1?' rows':' row')+' per transaction: about '+f(rows)+' rows per second.',w>rows?'<b>Not enough for '+f(w)+' rows/s.</b> Put '+f(Math.ceil(w/cps*1.5))+' rows into each transaction.':'<b>Enough for '+f(w)+' rows/s</b> ('+f(100*w/rows)+'% used).','Estimate: about a third of the waiting clients share one fsync, as in the test above.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
