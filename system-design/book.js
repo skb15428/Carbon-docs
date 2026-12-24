@@ -981,6 +981,7 @@
   "5": "pages/05-ip-addresses-ports-and-dns.html",
   "6": "pages/06-tcp-vs-udp.html",
   "7": "pages/07-tls-and-https.html",
+  "8": "pages/08-http-basics.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
