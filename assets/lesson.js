@@ -104,7 +104,7 @@ function renderScene(sc){
  const objs=sc.objects.filter(b=>o[b.id].on).sort((a,b)=>a.y-b.y);
  let g=objs.filter(b=>b.type==='frame').map(frameSVG).join(''),pl='';
  for(const b of objs){if(b.type==='frame')continue;const st=o[b.id];g+=b.type==='cyl'?cylSVG(b,st):b.type==='crowd'?crowdSVG(b,st):b.type==='queue'?queueSVG(b,st):b.type==='tag'?'':boxSVG(b,st);if(b.type!=='queue')pl+=pillFor(b,st,sc.vb[0])}
- sc.gO.innerHTML=g;sc.gP.innerHTML=pl;sc.dots=[];sc.xs=[];sc.acc=sc.cur.f.map(()=>.7);sc.rr=sc.cur.f.map(()=>({}));
+ sc.gO.innerHTML=g;sc.gP.innerHTML=pl;sc.dots=[];sc.xs=[];sc.acc=sc.cur.f.map((_,k)=>.7-(k*.31)%.93);sc.rr=sc.cur.f.map(()=>({}));
  sc.gD.innerHTML=RM?staticFlows(sc):'';
  if(!sc.bare)renderText(sc)}
 function renderText(sc){
