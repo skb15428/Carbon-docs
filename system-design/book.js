@@ -1022,6 +1022,7 @@
   "46": "pages/46-security-basics.html",
   "47": "pages/47-how-a-system-design-interview-runs.html",
   "48": "pages/48-talking-about-trade-offs.html",
-  "49": "pages/49-processes-vs-threads-in-depth.html"
+  "49": "pages/49-processes-vs-threads-in-depth.html",
+  "50": "pages/50-creating-and-running-threads.html"
  }
 };
