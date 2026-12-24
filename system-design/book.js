@@ -977,6 +977,8 @@
   "1": "pages/01-cpu-memory-and-disk.html",
   "2": "pages/02-processes-and-threads.html",
   "3": "pages/03-concurrency-parallelism-sync-and-async.html",
+  "4": "pages/04-client-and-server.html",
+  "5": "pages/05-ip-addresses-ports-and-dns.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
