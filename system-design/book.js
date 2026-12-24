@@ -1002,6 +1002,7 @@
   "26": "pages/26-normalization-and-denormalization.html",
   "27": "pages/27-sql-vs-nosql.html",
   "28": "pages/28-indexes.html",
-  "29": "pages/29-transactions-and-acid.html"
+  "29": "pages/29-transactions-and-acid.html",
+  "30": "pages/30-locks-and-race-conditions.html"
  }
 };

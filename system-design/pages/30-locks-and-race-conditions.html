@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Locks and race conditions</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-30">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.6 Storing data / Topic 30</p>
+  <h1>Locks and race conditions</h1>
+  <p class="sub">Two people want the last seat, and both get it. This page shows how that happens and the three ways to prevent it: lock the row, notice the conflict, or let the database decide in one step. In the test 50 people bought from a stock of 10. The naive code sold 50 and still showed 9 left.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Race: both read “1 left”</h3><p>Both are right at that moment. Both buy.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Lock: one after the other</h3><p>Ravi waits a moment and then sees “0 left”.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Test with PostgreSQL 16: 50 customers with their own connections start at the same moment, and the code “thinks” for 5 ms between reading and writing.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#race">1 The race</a><a href="#pess">2 Pessimistic lock</a><a href="#opt">3 Optimistic lock</a><a href="#one">4 One statement</a><a href="#dead">5 Deadlocks</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Way</th><th>50 buyers, stock of 10</th><th>Time</th><th>Good when</th></tr></thead><tbody><tr><th>Read, think, write</th><td>sold 50, stock says 9</td><td>0.08 s</td><td>never</td></tr><tr><th>Pessimistic: SELECT … FOR UPDATE</th><td>sold 10</td><td>0.33 s</td><td>conflicts are frequent, logic in between</td></tr><tr><th>Optimistic: version column</th><td>sold 10, 305 retries</td><td>0.16 s</td><td>conflicts are rare, people edit for minutes</td></tr><tr><th>One statement: UPDATE … WHERE left > 0</th><td>sold 10</td><td>0.08 s</td><td>the check fits into one condition</td></tr><tr><th>UNIQUE constraint</th><td>one row per seat</td><td>no waiting</td><td>“only one may exist”</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A race condition: the result depends on who is faster.</li><li>It hides between reading and writing. Transactions alone don’t close this gap.</li><li>First try: one statement or a constraint. Then a version. Then a lock.</li><li>Always lock in the same order, or you get deadlocks.</li><li>Never hold a lock while a human thinks. Use a reservation with an end time.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer “two users at the same time”</h3>
+  <div class="frame"><div><b>1. Find the gap</b><span>Where is something read and then written?</span></div><div><b>2. Name the rule</b><span>“A seat has one owner.”</span></div><div><b>3. Choose the means</b><span>Constraint, conditional UPDATE, version, lock.</span></div><div><b>4. Say the loser’s fate</b><span>Waits, retries, or gets a clear message.</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I use a transaction, so I’m safe.” In our test every customer had a transaction. The code still sold <b>50 of 10</b> jackets. At the default isolation level, reading takes no lock.</p>
+ </div>
+</section>
+
+<section class="band topic" id="race">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>The race condition: 50 jackets sold, 10 in stock</h2>
+  <p class="lede">Two people look into the fridge, see one yoghurt, and both plan breakfast.</p>
+  <div class="scene" data-scene="race"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Pattern: <b>read, think, write</b>. The gap in the middle is the problem.</li><li>Lost update: both write “10 − 1”.</li><li>Test: 50 of 10 sold, and no error anywhere.</li><li>A transaction at the default level doesn’t help.</li><li>Test it with many threads and a barrier.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="pess">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Pessimistic: lock first, then read</h2>
+  <p class="lede">The key to the changing room: whoever has it goes in, and the others wait at the door.</p>
+  <div class="scene" data-scene="pess"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><code>SELECT … FOR UPDATE</code> locks the row <b>when reading</b>.</li><li>Throughput on a hot row = 1 / lock time: 5 ms → about 200/s.</li><li>Think first, then lock, change, commit.</li><li>Set <code>lock_timeout</code>.</li><li><code>SKIP LOCKED</code>: a simple job queue.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="opt">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Optimistic: no lock, but notice the conflict</h2>
+  <p class="lede">Edit the shared document. When saving, check: is it still the version I opened?</p>
+  <div class="scene" data-scene="opt"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Read the <b>version</b>; write <code>WHERE version = the one I read</code>.</li><li><b>0 rows</b> changed = conflict: 409 or read again.</li><li>No locks, so users may think for minutes.</li><li>Good if conflicts are <b>rare</b>. On the hot row: 305 retries for 10 sales.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="one">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Best of all: let the database do it in one step</h2>
+  <p class="lede">Don’t ask “is there one left?”. Say “give me one if there is one”.</p>
+  <div class="scene" data-scene="one"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><code>UPDATE … SET left = left − 1 WHERE left > 0</code>, then look at the number of rows.</li><li><b>UNIQUE</b> for “only one may exist”, exclusion constraint for ranges.</li><li>As fast as the wrong code: 0.08 s, 0 retries.</li><li>People think for minutes: <b>reservation with an end time</b>, not a lock.</li></ul></div>
+  <details class="code"><summary>Python: 50 buyers, 10 jackets, four versions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 50 people buy from a stock of 10 at the same moment, with four different pieces of code; shows which ones sell too much.</span>
+import threading, time, psycopg
+
+DSN, STOCK, BUYERS = "host=/tmp port=5499 user=postgres dbname=shop", 10, 50
+
+def naive(db):                                                    <span class="c"># read, think, write</span>
+    left, _ = db.execute("SELECT left_over, version FROM stock WHERE id = 1").fetchone()
+    time.sleep(0.005)                                             <span class="c"># 5 ms of business logic</span>
+    if left &lt; 1: return False
+    db.execute("UPDATE stock SET left_over = %s WHERE id = 1", (left - 1,))
+    return True
+
+def pessimistic(db):                                              <span class="c"># lock the row first, others wait</span>
+    left, _ = db.execute("SELECT left_over, version FROM stock WHERE id = 1 FOR UPDATE").fetchone()
+    time.sleep(0.005)
+    if left &lt; 1: return False
+    db.execute("UPDATE stock SET left_over = %s WHERE id = 1", (left - 1,))
+    return True
+
+def optimistic(db):                                               <span class="c"># no lock, but notice when somebody was faster</span>
+    while True:
+        left, version = db.execute("SELECT left_over, version FROM stock WHERE id = 1").fetchone()
+        time.sleep(0.005)
+        if left &lt; 1: return False
+        done = db.execute("UPDATE stock SET left_over = %s, version = version + 1 WHERE id = 1 AND version = %s", (left - 1, version))
+        db.commit()
+        if done.rowcount == 1: return True
+        retries.append(1)                                         <span class="c"># version has changed: read again</span>
+
+def one_statement(db):                                            <span class="c"># let the database check and change in one step</span>
+    return db.execute("UPDATE stock SET left_over = left_over - 1 WHERE id = 1 AND left_over &gt; 0").rowcount == 1
+
+setup = psycopg.connect(DSN, autocommit=True)
+setup.execute("DROP TABLE IF EXISTS stock"); setup.execute("CREATE TABLE stock(id INT PRIMARY KEY, left_over INT, version INT)")
+for buy in (naive, pessimistic, optimistic, one_statement):
+    setup.execute("TRUNCATE stock"); setup.execute("INSERT INTO stock VALUES (1, %s, 1)", (STOCK,))
+    sold, retries, ready = [], [], threading.Barrier(BUYERS + 1)
+    def customer():
+        with psycopg.connect(DSN) as db:                          <span class="c"># each customer has a connection and a transaction of their own</span>
+            ready.wait()
+            if buy(db): sold.append(1)
+    people = [threading.Thread(target=customer) for _ in range(BUYERS)]
+    [p.start() for p in people]; ready.wait(); start = time.perf_counter(); [p.join() for p in people]
+    left = setup.execute("SELECT left_over FROM stock").fetchone()[0]
+    print(f"{buy.__name__:14} sold {len(sold):2} of {STOCK}   stock says {left:2}   {time.perf_counter() - start:5.2f} s   retries {len(retries)}")
+
+<span class="c"># Output:</span>
+<span class="c"># naive          sold 50 of 10   stock says  9    0.08 s   retries 0</span>
+<span class="c"># pessimistic    sold 10 of 10   stock says  0    0.33 s   retries 0</span>
+<span class="c"># optimistic     sold 10 of 10   stock says  0    0.16 s   retries 305</span>
+<span class="c"># one_statement  sold 10 of 10   stock says  0    0.08 s   retries 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="dead">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deadlocks: both wait for each other</h2>
+  <p class="lede">Two people in a narrow corridor. Each says: “After you go back.”</p>
+  <div class="scene" data-scene="dead"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Deadlock: a circle of waiting. The database cancels one.</li><li>Cure: lock <b>always in the same order</b>, for example by id.</li><li>Reaction: repeat the whole transaction with a random pause.</li><li>Short transactions make them rarer. More in topic 52.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “two users want the last seat at the same moment. What happens?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. The gap</b><span>Read “free”, think, write: both succeed.</span></div><div><b>2. The rule</b><span>A seat has one owner.</span></div><div><b>3. The means</b><span>UNIQUE (show, seat), or UPDATE … WHERE free.</span></div><div><b>4. The person</b><span>Hold for 10 minutes, then confirm or release.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>If the code reads “free” and then writes, both can succeed, even inside transactions. In a test with 50 buyers and 10 items my naive version sold 50. So I close the gap between reading and writing. My first choice is to let the database decide in one step: a unique constraint on show and seat, or an UPDATE with the condition in the WHERE part, and then I look at how many rows changed. If I need logic in between, I lock the row with SELECT FOR UPDATE and keep the transaction short, because the lock time limits the throughput. If people edit for minutes, I use a version column and answer 409 on a conflict. For paying I don’t hold a lock but store a reservation with an end time. And several locks are always taken in the same order, to avoid deadlocks.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why doesn’t a transaction alone help?</li><li>Pessimistic or optimistic: how do you decide?</li><li>How many purchases per second does a hot row take with a 5 ms lock?</li><li>What does your code do when UPDATE says 0 rows?</li><li>How do you avoid deadlocks when moving money between accounts?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Start with the invariant</th><td>Write it as one sentence: “never more bookings than seats”. Then look for the lowest place that can guarantee it. A constraint in the schema is the strongest, since it also stops tomorrow’s code.</td></tr><tr><th>Do the arithmetic on the hot row</th><td>Throughput = 1 / lock time. 5 ms → 200/s, 0.2 ms → 5,000/s. If the sale needs 50,000/s, no kind of row lock helps. Then: divide the stock into 50 parts, count in Redis, or put buyers into a queue.</td></tr><tr><th>Selling a flash sale</th><td>Admit people through a waiting room, take tokens from a counter in Redis, and create orders from a queue. The database confirms the last word. Overselling by 0.1% may be cheaper than perfect correctness: ask the business.</td></tr><tr><th>Locks across services</th><td>A row lock only works in one database. Across services you need a reservation as data, or a distributed lock with a fencing token (topic 87), because a lock can expire while its owner still believes in it.</td></tr><tr><th>Isolation level or lock?</th><td>SERIALIZABLE finds conflicts you have overlooked, at the price of retries everywhere. Explicit locks are quicker where you know the place. For new, complicated rules I prefer serializable, for known hot spots a conditional update.</td></tr><tr><th>What to watch</th><td>Lock wait time, number of deadlocks, retries per successful write, oldest transaction. A rising number of retries warns you of a hot row weeks before it hurts.</td></tr><tr><th>Make conflicts normal in the interface</th><td>“This seat was just taken, here are three next to it” is a feature. An error 500 is a bug. Design the losing side together with product.</td></tr><tr><th>Test for races</th><td>A test with a barrier and 50 threads for each critical action, in the build pipeline, against a real database. SQLite in memory hides exactly these mistakes.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much does a hot row take?</h2>
+  <p class="lede">Everyone wants to change the same row. How many can do it per second?</p>
+  <div class="calc">
+   <div>
+    <label for="hL">Lock held (ms)<input id="hL" type="number" inputmode="decimal" min="0.01" step="any" value="5"></label>
+    <label for="hB">Buyers per second<input id="hB" type="number" inputmode="decimal" min="1" step="any" value="1000"></label>
+    <label for="hS">Split into parts<input id="hS" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="5,1000,1">Thinking inside the lock</button><button class="chip" type="button" data-p="0.2,1000,1">One statement</button><button class="chip" type="button" data-p="0.2,50000,1">Flash sale</button><button class="chip" type="button" data-p="0.2,50000,20">Flash sale, 20 parts</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>50 of 10</b><span>Sold by read–think–write</span></div><div><b>FOR UPDATE</b><span>Locks when reading</span></div><div><b>1 / lock time</b><span>Throughput of a hot row</span></div><div><b>version = 4</b><span>Optimistic: 0 rows = conflict</span></div><div><b>305 retries</b><span>Optimistic on a hot row</span></div><div><b>WHERE left > 0</b><span>Check and change in one step</span></div><div><b>UNIQUE (show, seat)</b><span>No double booking</span></div><div><b>held_until</b><span>Reservation instead of a lock</span></div><div><b>SKIP LOCKED</b><span>A simple job queue</span></div><div><b>ORDER BY id</b><span>Same order, no deadlock</span></div><div><b>409 / 412</b><span>Conflict in the API</span></div><div><b>lock_timeout</b><span>Never wait for ever</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 30 in System Design, Volume 1. Next: topic 31, replication: several copies of the same database.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,171],"label":"Two buyers reading the same stock","objects":[{"id":"a","type":"crowd","x":44,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":44,"y":146.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"s","type":"card","x":165,"y":61.8,"w":120,"name":"stock","rows":["Jacket   1","sold     2"],"t":"teal"}],"steps":[{"o":{"s":{"hl":{"1":"red"}}},"f":[{"p":["a","s"],"t":"red","r":3},{"p":["b","s"],"t":"red","r":3}]}]},"heroB":{"bare":1,"vb":[300,171],"label":"One buyer holds a lock and the other waits","objects":[{"id":"a","type":"crowd","x":44,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":44,"y":146.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"s","type":"card","x":165,"y":61.8,"w":120,"name":"stock","rows":["Jacket   0","sold     1"],"t":"teal"}],"steps":[{"o":{"b":{"p":"waits"},"s":{"hl":{"0":"lime"}}},"f":[{"p":["a","s"],"t":"ink","r":3}]}]},"race":{"vb":[420,206],"label":"Two buyers reading and writing the same stock","mean":{"gray":"Buyer","teal":"Table stock","red":"Wrong","amber":"What the buyer believes","ink":"Command"},"objects":[{"id":"a","type":"crowd","x":46,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":46,"y":174.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"s","type":"card","x":190,"y":64.8,"w":200,"name":"stock","rows":["id  left_over","1   10"],"t":"teal"},{"id":"p","type":"tag","x":118,"y":104.8,"name":""},{"id":"q","type":"tag","x":118,"y":184.8,"name":""},{"id":"m","type":"tag","x":290,"y":158.8,"name":""}],"steps":[{"title":"Both read","m":[["Asha reads","10"],["Ravi reads","10"],["Both think","5 ms"],["Both are","right, for now"]],"o":{"p":{"p":"=10 left"},"q":{"p":"=10 left"},"m":{"p":""}},"f":[{"p":["a","s"],"t":"ink","r":3},{"p":["b","s"],"t":"ink","r":3}],"what":"Asha and Ravi read the stock at the same moment: 10. Now the code checks, calculates and gets ready to write. In these 5 ms the number they know is already <b>getting old<\/b>.","say":"The race starts with a read whose result is used later.","ask":["5 ms is short. Does that really matter?","With 50 buyers at the start of a sale, all 50 are within these 5 ms. The better the business, the more certain the mistake."]},{"title":"Both write their result","m":[["Asha writes","10 − 1 = 9"],["Ravi writes","!10 − 1 = 9"],["Correct would be","8"],["Name","lost update"]],"o":{"s":{"rows":["id  left_over","1   9"],"hl":{"1":"red"}},"p":{"p":"=writes 9"},"q":{"p":"=writes 9","pt":"red"}},"f":[{"p":["a","s"],"t":"ink","r":3},{"p":["b","s"],"t":"red","r":3}],"what":"Asha writes 9. Ravi also calculates 10 − 1 and writes 9 over it. Two jackets sold, one counted. This is a <b>lost update<\/b>.","say":"Two read-modify-write sequences overlap, and one update is lost.","ask":["Doesn’t the database lock the row when writing?","Yes, but only while writing. Ravi’s UPDATE waits for Asha’s and then writes his old, wrong number."]},{"title":"50 buyers","m":[["Sold","!50"],["In stock","10"],["Database says","!9 left"],["Error messages","!none"]],"o":{"s":{"rows":["id  left_over","1   9","sold: 50 orders"],"hl":{"1":"red","2":"red"}},"p":{"p":"=50 × “10 left”","pt":"red"},"q":{"p":"","pt":"gray"},"m":{"p":"=40 angry customers","pt":"red"}},"f":[{"p":["a","s"],"t":"red","r":8},{"p":["b","s"],"t":"red","r":8}],"what":"The real result with 50 customers: <b>50 sold<\/b>, and the stock says 9. No error, nothing in the log. You notice when the warehouse calls.","say":"In my test 50 jackets were sold from a stock of 10, without a single error.","ask":["How do you find such mistakes in the code?","Look for the pattern SELECT, then if, then UPDATE or INSERT. And write a test that starts 50 threads at the same moment with a barrier."]}]},"pess":{"vb":[420,199],"label":"One buyer holding the row lock while others wait","mean":{"gray":"Buyer","teal":"Table stock","lime":"Has the lock","red":"Waits","ink":"Command"},"objects":[{"id":"a","type":"crowd","x":46,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":46,"y":174.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"s","type":"card","x":190,"y":64.8,"w":200,"name":"stock","rows":["id  left_over","1   10"],"t":"teal"},{"id":"z","type":"queue","x":96,"y":176.8,"dx":14,"dy":0,"t":"red"},{"id":"m","type":"tag","x":290,"y":158.8,"name":""}],"steps":[{"title":"SELECT … FOR UPDATE","m":[["Asha gets","the lock"],["Lock on","this one row"],["Ravi’s SELECT … FOR UPDATE","!waits"],["Normal reads","go on"]],"o":{"a":{"p":"🔒"},"b":{"p":"waits"},"s":{"hl":{"1":"lime"}},"z":{"n":3},"m":{"p":"=row locked for Asha"}},"f":[{"p":["a","s"],"t":"ink","r":4}],"what":"<code>FOR UPDATE<\/code> says: “I’m going to change this row”. The database locks it for everyone else who wants to change it. Ravi’s query <b>waits at the read<\/b>, before he can see an old number.","say":"With SELECT FOR UPDATE the lock is taken when reading, so nobody works with an old value.","ask":["What exactly is locked?","Only the selected rows. Others can still read them normally, because Postgres shows them the last committed version. They only can’t change or lock them."]},{"title":"One after another","m":[["Asha commits","left_over = 9"],["Then Ravi reads","9"],["Ravi commits","8"],["Nobody","reads old numbers"]],"o":{"a":{"p":"done"},"b":{"p":"🔒"},"s":{"rows":["id  left_over","1   9"],"hl":{"1":"lime"}},"z":{"n":2},"m":{"p":"=now Ravi’s turn"}},"f":[{"p":["b","s"],"t":"ink","r":4}],"what":"With Asha’s <code>COMMIT<\/code> the lock opens, and Ravi reads the <b>new<\/b> value 9. All buyers go through one by one.","say":"The lock is released at commit, and the next one sees the current value.","ask":["When is the lock released if Asha’s app hangs?","Not until the connection ends or a timeout hits. So set lock_timeout and idle_in_transaction_session_timeout."]},{"title":"Right, but in single file","m":[["Sold","10 of 10"],["Time","!0.33 s"],["Each one","5 ms of thinking"],["At most","!≈ 200 per second"]],"o":{"a":{"p":""},"b":{"p":""},"s":{"rows":["id  left_over","1   0"],"hl":{"1":"lime"}},"z":{"n":6},"m":{"p":"=50 × 5 ms in a row","pt":"red"}},"f":[{"p":["b","s"],"t":"ink","r":4}],"what":"Exactly 10 sold. But the 50 people stood in <b>one line<\/b>, 5 ms each. For a hot row that means at most about 200 purchases a second, however many servers you have.","say":"A pessimistic lock is safe but makes everything on that row sequential.","ask":["How do you make it faster?","Do the thinking before taking the lock, hold it only for the check and the write, or use a single statement. The lock time decides the throughput: 1,000 / 5 ms = 200 a second."]},{"title":"NOWAIT and SKIP LOCKED","m":[["NOWAIT","error at once"],["SKIP LOCKED","take another row"],["Good for","job queues"],["10 workers","10 different jobs"]],"o":{"s":{"nm":"jobs","rows":["1  locked by worker 1","2  locked by worker 2","3  free → worker 3"],"hl":{"0":"red","1":"red","2":"lime"}},"z":{"n":0},"a":{"nm":"Worker 3"},"b":false,"m":{"p":"=SKIP LOCKED","pt":"teal"}},"f":[{"p":["a","s"],"t":"ink","r":4}],"what":"Sometimes you don’t want to wait. <code>NOWAIT<\/code> gives an error immediately. <code>SKIP LOCKED<\/code> skips what others hold, and takes the next free row. That way ten workers share a <b>job table<\/b> without getting in each other’s way.","say":"SKIP LOCKED turns a table into a simple, safe job queue.","ask":["Is a job queue in the database a good idea?","Up to some thousand jobs a second yes, and it is part of your transactions. Beyond that a real queue is better (topic 37)."]}]},"opt":{"vb":[420,210],"label":"Two people editing a row with a version number","mean":{"gray":"User","teal":"Table row","lime":"Saved","red":"Conflict","amber":"Version the user has read","ink":"Command"},"objects":[{"id":"a","type":"crowd","x":46,"y":66.8,"size":1.5,"n":1,"name":"Asha"},{"id":"b","type":"crowd","x":46,"y":178.8,"size":1.5,"n":1,"name":"Ravi"},{"id":"s","type":"card","x":190,"y":60.8,"w":210,"name":"articles","rows":["id  title        version","7   Hello        4"],"t":"teal"},{"id":"p","type":"tag","x":118,"y":104.8,"name":""},{"id":"q","type":"tag","x":118,"y":188.8,"name":""},{"id":"m","type":"tag","x":295,"y":158.8,"name":""}],"steps":[{"title":"Both open version 4","m":[["Asha read","version 4"],["Ravi read","version 4"],["Locks","none"],["They may think","for minutes"]],"o":{"p":{"p":"=v4"},"q":{"p":"=v4"},"m":{"p":""}},"f":[{"p":["s","a"],"t":"teal","r":3},{"p":["s","b"],"t":"teal","r":3}],"what":"Both open the same article in the editor. They get the text <b>and its version number<\/b>. Nobody is locked out, however long they think. A database lock would be impossible here: Asha may have gone to lunch.","say":"Optimistic locking hands out a version number instead of a lock.","ask":["Why “optimistic”?","You assume that conflicts are rare and check only at the end. Pessimistic means you expect them and lock from the start."]},{"title":"Asha saves first","m":[["UPDATE …","SET version = 5"],["Only if","version = 4"],["Rows changed","1"],["So","saved"]],"o":{"s":{"rows":["id  title        version","7   Hello Asha   5"],"hl":{"1":"lime"}},"p":{"p":"=v4 ✓","pt":"teal"}},"f":[{"p":["a","s"],"t":"ink","r":4}],"what":"Her UPDATE has a <b>condition<\/b>: only if the version is still 4. It is. One row changed, and the version is now 5.","say":"The write succeeds only if the version is still the one that was read.","ask":["Why is that safe without a lock?","Because check and change happen in one statement. During an UPDATE the database locks the row for a moment and checks the condition on its current state."]},{"title":"Ravi comes too late","m":[["WHERE","version = 4"],["Rows changed","!0"],["So","!conflict"],["Ravi’s app","409, load again"]],"o":{"q":{"p":"=v4 ✗","pt":"red"},"s":{"hl":{"1":"red"}},"m":{"p":"=0 rows updated","pt":"red"}},"f":[{"p":["b","s"],"t":"red","r":4,"x":1}],"what":"Ravi’s UPDATE also asks for version 4, but it is 5 already. <b>0 rows changed<\/b>: that is how he notices. The app answers 409 Conflict and shows him Asha’s version. Without the check he would have silently overwritten her work.","say":"Zero updated rows means that somebody was faster, and I tell the user or retry.","ask":["How does this look in an HTTP API?","With an ETag: the server sends the version in the header, the client returns it in If-Match, and the server answers 412 if it no longer fits (topic 13)."]},{"title":"Bad when it’s crowded","m":[["50 buyers, 10 items","305 retries"],["Each success","!49 others fail"],["Rare conflicts","perfect"],["Hot row","!wrong choice"]],"o":{"a":{"nm":"50 buyers"},"b":false,"p":{"p":"=305 retries","pt":"red"},"q":false,"s":{"nm":"stock","rows":["id  left_over  version","1   0          11"],"hl":{"1":"red"}},"m":{"p":"=read again, try again","pt":"red"}},"f":[{"p":["a","s"],"t":"red","r":10,"x":0.8}],"what":"In the sale it was right (10 of 10) but needed <b>305 retries<\/b>, since after every sale all others have to start again. With rare conflicts it’s the best choice, on a hot row it is wasted work.","say":"Optimistic locking is great with rare conflicts and wasteful on a hot row.","ask":["After how many tries do you give up?","After 3 to 5, with a short random pause, and then with an honest message. If that happens often, it’s a hot row and needs another method."]}]},"one":{"vb":[420,160],"label":"Buyers sending one conditional update each","mean":{"gray":"Buyers","teal":"Table","lime":"Worked","red":"Refused","ink":"Command"},"objects":[{"id":"u","type":"crowd","x":56,"y":87,"size":2.3,"n":16,"name":"50 buyers"},{"id":"s","type":"card","x":165,"y":11,"w":242,"name":"stock","rows":["id  left_over","1   10"],"t":"teal"},{"id":"m","type":"tag","x":286,"y":105,"name":""},{"id":"n","type":"tag","x":286,"y":139,"name":""}],"steps":[{"title":"Check and change together","m":[["UPDATE stock SET","left_over − 1"],["WHERE","left_over > 0"],["Rows changed","1 = bought"],["Rows changed","0 = sold out"]],"o":{"m":{"p":"=UPDATE … WHERE left_over > 0"},"n":{"p":""}},"f":[{"p":["u","s"],"t":"ink","r":10}],"what":"The database checks the condition and changes the row in <b>one<\/b> step. No gap, nothing to overtake. The app only looks at how many rows were changed.","say":"A conditional update has no gap between check and write.","ask":["Is that also safe at the default isolation level?","Yes. If two UPDATEs hit the same row, the second waits, then checks the condition again on the new state, and changes nothing if it’s false."]},{"title":"50 buyers again","m":[["Sold","10 of 10"],["Time","0.08 s"],["Retries","0"],["Lock time","below 1 ms"]],"o":{"s":{"rows":["id  left_over","1   0"],"hl":{"1":"lime"}},"n":{"p":"=10 × 1 row, 40 × 0 rows"}},"f":[{"p":["u","s"],"t":"ink","r":14}],"what":"Exactly 10 sold, no retries, and as fast as the wrong version. The row is locked only for the moment of the change, so thousands of purchases a second are possible.","say":"It was as fast as the broken code, and correct.","ask":["What if I need more logic?","Do it before, or in the same transaction after the UPDATE: first secure the item, then create the order. If something fails, the rollback gives it back."]},{"title":"Only one may exist: UNIQUE","m":[["bookings","UNIQUE (show, seat)"],["Two inserts","1 works"],["The other","!duplicate key"],["Good for","seats, names, keys"]],"o":{"s":{"nm":"bookings  UNIQUE(show, seat)","rows":["show 9   14C   Asha","show 9   14C   Ravi  refused"],"hl":{"0":"lime","1":"red"}},"m":{"p":"=INSERT INTO bookings …"},"n":{"p":"=duplicate key","pt":"red"}},"f":[{"p":["u","s"],"t":"ink","r":6,"x":0.5}],"what":"A seat has one owner. So a table of bookings gets a <b>UNIQUE<\/b> rule on show and seat. Whoever inserts first has it, and the second gets an error that you translate into “just taken”. No lock in your code at all.","say":"For “only one may exist” a unique constraint is the simplest and safest solution.","ask":["And for time ranges, such as meeting rooms?","UNIQUE can’t compare ranges. Postgres has an exclusion constraint for this: no two bookings of the same room may overlap."]},{"title":"When people need time: reserve","m":[["Seat","held for Asha"],["Until","12:10"],["Pays in time","→ booked"],["Doesn’t","→ free again"]],"o":{"u":{"nm":"Asha","n":1},"s":{"nm":"bookings","rows":["14C   held   Asha   until 12:10","14D   booked Ravi"],"hl":{"0":"lime"}},"m":{"p":"=held_until > now()"},"n":{"p":"","pt":"gray"}},"f":[{"p":["u","s"],"t":"ink","r":3}],"what":"Asha needs ten minutes to pay. A database lock for ten minutes is out of the question. So store it as <b>data<\/b>: status held, with an end time. The seat counts as free again if the time is over, and nobody has to clean up in a hurry.","say":"For human waiting times I store a reservation with an expiry, not a database lock.","ask":["What if she pays at 12:10:01?","Confirm with a condition: UPDATE … SET booked WHERE held_by = Asha AND held_until > now(). 0 rows means too late: refund, or offer another seat. Give the payment page a shorter limit than the reservation."]}]},"dead":{"vb":[420,210],"label":"Two transactions locking two rows in opposite order","mean":{"blue":"Transaction 1","amber":"Transaction 2","teal":"Free row","red":"Waiting in a circle","lime":"Solved","ink":"Lock"},"objects":[{"id":"a","type":"server","x":56,"y":63.8,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"Asha → Ravi"},{"id":"b","type":"server","x":56,"y":163.8,"w":1.1,"d":1.1,"h":1.2,"t":"amber","name":"Ravi → Asha","pb":1},{"id":"r1","type":"box","x":275,"y":59.8,"w":1.2,"d":1.2,"h":0.8,"t":"teal","name":"account 1"},{"id":"r2","type":"box","x":275,"y":147.8,"w":1.2,"d":1.2,"h":0.8,"t":"teal","name":"account 2","pb":1},{"id":"m","type":"tag","x":370,"y":103.8,"name":""}],"steps":[{"title":"Each takes its first lock","m":[["Transfer 1 locks","account 1"],["Transfer 2 locks","account 2"],["Both","need the other too"],["So far","no problem"]],"o":{"r1":{"t":"blue","p":"🔒 T1"},"r2":{"t":"amber","p":"🔒 T2"},"m":{"p":""}},"f":[{"p":["a","r1"],"t":"blue","r":3},{"p":["b","r2"],"t":"amber","r":3}],"what":"Asha sends money to Ravi, and at the same moment Ravi sends some to Asha. Each transaction first locks the sender’s account.","say":"Two transactions each hold one lock and need the other’s.","ask":["How often does that happen?","Rarely in tests, regularly in production, because it needs the right moment. That’s why you should plan for it."]},{"title":"Now nobody can continue","m":[["T1 waits for","!account 2"],["T2 waits for","!account 1"],["Postgres notices","after 1 second"],["One is","!cancelled"]],"o":{"r1":{"p":"T2 waits","t":"red"},"r2":{"p":"T1 waits","t":"red"},"m":{"p":"=deadlock detected","pt":"red"}},"f":[{"p":["a","r2"],"t":"red","r":4},{"p":["b","r1"],"t":"red","r":4}],"what":"Each waits for the lock of the other: for ever, a <b>deadlock<\/b>. The database searches for such circles, in Postgres after 1 second, and <b>cancels one<\/b> of the two with an error. The other one goes on.","say":"The database detects the cycle and aborts one transaction, which should then be retried.","ask":["What does the app do with the error?","Repeat the whole transaction after a short random pause. In most cases the second attempt goes straight through."]},{"title":"The cure: always the same order","m":[["Rule","smaller id first"],["T1","1, then 2"],["T2","1, then 2"],["Circle","impossible"]],"o":{"r1":{"p":"🔒 T1","t":"blue"},"r2":{"p":"","t":"teal"},"b":{"p":"waits"},"m":{"p":"=ORDER BY id","pt":"teal"}},"f":[{"p":["a","r1"],"t":"blue","r":3},{"p":["a","r2"],"t":"blue","r":3}],"what":"If <b>everyone<\/b> locks in the same order, for example the smaller id first, there can’t be a circle. T2 then waits at the first lock and holds nothing the other one needs.","say":"I lock rows in a fixed order, so a cycle can’t form.","ask":["And when updating many rows at once?","First SELECT id … WHERE … ORDER BY id FOR UPDATE, then change them. An UPDATE alone locks in the order in which it finds the rows, and that can differ."]}]}};
+const QA=[{"g":"Basics","q":"What is a race condition?","a":"A mistake that depends on the timing: two processes read the same state, both act on it, and the results get in each other’s way. Typical pattern: read, think, write."},{"g":"Basics","q":"What is a lost update?","a":"Two transactions read 10, both write 9, although it should be 8. The later write covers the earlier one."},{"g":"Basics","q":"Why isn’t a transaction enough?","a":"At the default level (read committed) reading takes no lock. In the test all 50 buyers had a transaction and still 50 of 10 items were sold."},{"g":"Pessimistic","q":"What does SELECT … FOR UPDATE do?","a":"It reads rows and locks them until the end of the transaction. Others who want to change or lock them wait. Normal reads go on."},{"g":"Pessimistic","q":"What is the price of a pessimistic lock?","a":"On the locked row everything happens one after another. With 5 ms of lock time that’s 200 a second at most. Forgotten transactions block others, so there have to be timeouts."},{"g":"Pessimistic","q":"What is SKIP LOCKED good for?","a":"For job tables: SELECT … FOR UPDATE SKIP LOCKED LIMIT 1 gives each worker a different free job without waiting."},{"g":"Optimistic","q":"How does optimistic locking work?","a":"A version column. You read it with the data, and the write says WHERE id = … AND version = the one I read, and adds one. If 0 rows were changed, somebody was faster."},{"g":"Optimistic","q":"When is it better than a pessimistic lock?","a":"When conflicts are rare, or when there’s a person or a slow step between reading and writing, such as an edit form. On a hot row the retries pile up: 305 for 10 sales in the test."},{"g":"Optimistic","q":"What do you show the user at a conflict?","a":"For counters nothing: read again and repeat. For documents the other person’s changes, with a choice of taking over, merging or discarding. In the API 409 or 412."},{"g":"One step","q":"What is the best solution for “stock minus one”?","a":"UPDATE stock SET left_over = left_over − 1 WHERE id = … AND left_over > 0. 1 row: bought. 0 rows: sold out. No gap, no retries, very short lock."},{"g":"One step","q":"How do you prevent double bookings of a seat?","a":"A UNIQUE constraint on (show_id, seat). The second insert fails, and you translate that into “just taken”."},{"g":"One step","q":"How do you hold a seat for ten minutes while somebody pays?","a":"Status held, held_by and held_until as data. It counts as free once the time has passed. Confirm with a condition that it is still held by this user. No database lock over minutes."},{"g":"Deadlock","q":"What is a deadlock, and how does it end?","a":"Two transactions wait for each other’s locks. The database finds the circle, in Postgres after 1 second, and cancels one of them with an error."},{"g":"Deadlock","q":"How do you avoid it?","a":"All code locks rows in the same order, for example by id. Keep transactions short, lock everything needed at the start, and be prepared to repeat."},{"g":"Scale","q":"A flash sale: 50,000 people want 500 phones. How do you do it?","a":"A waiting room limits how many get in. A counter in Redis gives out 500 tokens in one atomic step. Token holders go through a queue to the order. The database checks again with a conditional update. The others get an honest “sold out” at once."},{"g":"Scale","q":"Your one hot row allows 5,000 changes a second, but you need 50,000. What now?","a":"Split the counter: 20 rows with a part of the stock each, chosen at random; if one is empty, try another. Or collect changes and apply them together. Or count in Redis and write to the database later."},{"g":"Leading","q":"A code review shows “if exists … else insert”. What do you write?","a":"I explain with two requests on a timeline why both can insert. Then the solution: UNIQUE constraint plus INSERT … ON CONFLICT. And I suggest a small concurrency test, so that everybody can see the mistake for themselves."},{"g":"Leading","q":"Marketing accepts overselling by 1%, the tech lead wants zero. How do you decide?","a":"Compare the costs: 1% of 10,000 orders are 100 apologies with a voucher. How much does the exact version cost in throughput and work? For T-shirts I might accept it with a clear process. For concert seats or flights with fixed numbers I wouldn’t. It’s a business decision, and I supply the numbers."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["hL","hB","hS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(l,b,s,f)=>{s=Math.max(1,Math.floor(s));const cap=s*1000/l,u=b/cap;return [f(cap)+' /s','is the maximum on this row'+(s>1?' in '+s+' parts':''),u<=.7?'At '+f(b)+' buyers/s the lock is busy '+f(100*u)+'% of the time: fine.':u<1?'At '+f(b)+' buyers/s it is '+f(100*u)+'% busy: waiting times rise sharply.':'<b>Too much:</b> '+f(b)+' buyers/s want it, so the line grows by '+f(b-cap)+' every second.','To serve everyone at 70% load you need '+Math.ceil(b*l/1000/.7)+' part'+(Math.ceil(b*l/1000/.7)>1?'s':'')+' or a lock time of '+f(s*700/b)+' ms.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
