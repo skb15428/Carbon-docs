@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replication</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-31">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.6 Storing data / Topic 31</p>
+  <h1>Replication</h1>
+  <p class="sub">Replication keeps several copies of the same database on different machines: for more reads, for failures, and for being near the user. This page shows how a replica follows the primary, why a reader sees old data even over a distance of zero metres, and what happens when the primary dies.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One primary writes</h3><p>All changes go there, so there’s one order of events.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Many replicas read</h3><p>Each has a full copy, a moment behind.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with a real PostgreSQL primary and a streaming replica on the same machine. In production the network adds to every number: about 0.5 ms within a zone, 1 to 2 ms between zones.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#how">1 How it works</a><a href="#lag">2 Lag and your own writes</a><a href="#sync">3 Sync or async</a><a href="#fail">4 Failover</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Word</th><th>Meaning</th></tr></thead><tbody><tr><th>Primary (leader)</th><td>The one copy that accepts writes</td></tr><tr><th>Replica (follower, standby)</th><td>A full copy that repeats the primary’s changes and answers reads</td></tr><tr><th>Replication lag</th><td>How far a replica is behind, in time or bytes of log</td></tr><tr><th>Asynchronous</th><td>The primary answers without waiting. Fast; the last changes can be lost</td></tr><tr><th>Synchronous</th><td>The primary waits for a replica. Nothing lost; slower, and it depends on the replica</td></tr><tr><th>Failover</th><td>A replica is made the new primary</td></tr><tr><th>Split brain</th><td>Two machines both believe they are the primary</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Replicas multiply reads and survive failures. They don’t multiply writes.</li><li>Every asynchronous replica shows old data for a moment: 68% of immediate reads in our test.</li><li>After your own write, read from the primary, or wait for the position in the log.</li><li>Asynchronous can lose the last seconds, synchronous can’t.</li><li>A replica isn’t a backup: it repeats the DROP TABLE as well.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer any replication question</h3>
+  <div class="frame"><div><b>1. Why</b><span>Reads, failure, or distance?</span></div><div><b>2. How</b><span>Async within the region, sync for money.</span></div><div><b>3. Old data</b><span>Who may see it? Own writes from the primary.</span></div><div><b>4. Failover</b><span>Who decides, how long, what is lost?</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I add read replicas, so the database scales.” Reads, yes. But <b>every replica must do every write</b>. If the primary is at its limit with writes, ten replicas don’t help at all.</p>
+ </div>
+</section>
+
+<section class="band topic" id="how">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>How a replica follows the primary</h2>
+  <p class="lede">A stenographer reads the minutes aloud, and in the next room a second person writes them down word for word.</p>
+  <div class="scene" data-scene="how"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Same start + same log = same database.</li><li>Replicas: <b>reads yes, writes no</b>.</li><li>Physical = exact copy. Logical = rows, also between versions.</li><li>More replicas don’t raise the write limit.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="lag">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Replication lag: “I just changed that!”</h2>
+  <p class="lede">You have told the head office about your move. The branch round the corner still has the old address for a minute.</p>
+  <div class="scene" data-scene="lag"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Median lag 0.15 ms on one machine, and still <b>68%</b> of immediate reads were old.</li><li><b>Read-your-writes</b>: own writes from the primary for some seconds, or wait for the log position (0% old).</li><li>Two reads from two replicas can even go back in time: keep a user on one replica.</li><li>Take replicas with too much lag out of rotation.</li><li>Decisions (payment, stock) read from the primary.</li></ul></div>
+  <details class="code"><summary>Python: write to the primary, read from the replica</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: writes to a real Postgres primary and reads at once from its replica, to show how often the reader still sees the old value.</span>
+import threading, time, psycopg
+
+primary = psycopg.connect("host=/tmp port=5499 user=postgres dbname=shop", autocommit=True)
+replica = psycopg.connect("host=/tmp port=5498 user=postgres dbname=shop", autocommit=True)
+primary.execute("DROP TABLE IF EXISTS profile"); primary.execute("CREATE TABLE profile(id INT PRIMARY KEY, version INT)")
+primary.execute("INSERT INTO profile VALUES (1, 0)"); time.sleep(0.5)
+
+def write_then_read(times=2000, wait_for_lsn=False):
+    old, lags = 0, []
+    for v in range(1, times + 1):
+        primary.execute("UPDATE profile SET version = %s", (v,)); start = time.perf_counter()
+        if wait_for_lsn:                                       <span class="c"># "I want to see at least this position of the log"</span>
+            position = primary.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+            while not replica.execute("SELECT pg_last_wal_replay_lsn() &gt;= %s::pg_lsn", (position,)).fetchone()[0]: pass
+        first = True
+        while replica.execute("SELECT version FROM profile").fetchone()[0] &lt; v:
+            old += first; first = False
+        lags.append((time.perf_counter() - start) * 1000)
+    lags.sort()
+    return f"old value seen in {old / times:4.0%} of the reads    visible after {lags[times // 2]:6.2f} ms (median), {lags[int(times * .99)]:7.2f} ms (p99)"
+
+print("quiet:                  ", write_then_read())
+print("quiet, wait for position:", write_then_read(wait_for_lsn=True))
+
+def big_job(stop=threading.Event()):                           <span class="c"># somebody rewrites a big table on the primary</span>
+    with psycopg.connect("host=/tmp port=5499 user=postgres dbname=shop", autocommit=True) as other:
+        while not stop.is_set(): other.execute("UPDATE reviews SET stars = stars WHERE id % 5 = 0")
+stop = threading.Event(); job = threading.Thread(target=big_job, args=(stop,)); job.start(); time.sleep(1)
+print("during a big update:    ", write_then_read(300)); stop.set(); job.join()
+
+<span class="c"># Output:</span>
+<span class="c"># quiet:                   old value seen in  68% of the reads    visible after   0.15 ms (median),    0.53 ms (p99)</span>
+<span class="c"># quiet, wait for position: old value seen in   0% of the reads    visible after   0.23 ms (median),    0.68 ms (p99)</span>
+<span class="c"># during a big update:     old value seen in  30% of the reads    visible after   0.05 ms (median),    8.63 ms (p99)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sync">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Synchronous or asynchronous: what may be lost?</h2>
+  <p class="lede">Do you wait until the letter has arrived, or is putting it into the box enough?</p>
+  <div class="scene" data-scene="sync"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Async</b>: fast; on failover the last moments are lost (RPO = lag).</li><li><b>Sync</b>: nothing lost, one round trip per commit (1–2 ms between zones).</li><li>One sync replica alone blocks everything when it fails: use <b>any 1 of 2</b>.</li><li>Sync within the region, async to the second region.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="fail">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Failover: when the primary dies</h2>
+  <p class="lede">The captain falls overboard. Someone must take the wheel, and it must be exactly one person.</p>
+  <div class="scene" data-scene="fail"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A <b>majority</b> decides that the primary is dead.</li><li>The most current replica takes over: 30–60 s typically.</li><li><b>Split brain</b>: two primaries. Fencing or leases prevent it.</li><li>A replica repeats <code>DROP TABLE</code>. You need <b>backups</b>, tested by restoring.</li><li>Practise a failover on purpose, in daylight.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “your database is the bottleneck. Would replicas help?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Reads or writes?</b><span>Replicas only help with reads.</span></div><div><b>2. Old data</b><span>Own writes from the primary.</span></div><div><b>3. Loss</b><span>Sync between zones for money, else async.</span></div><div><b>4. Failure</b><span>Automatic failover, fencing, backups.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I ask whether reads or writes are the problem. Replicas follow the primary by replaying its log, so each has a full copy and can answer reads. But each also has to repeat every write, so they don’t raise the write limit. If reads are the problem, I add replicas and send lists, search and reports there. The catch is replication lag: in my test 68% of reads directly after a write were old, even on the same machine. So after a write I read from the primary for a few seconds, or wait for the log position. For orders I replicate synchronously to any one of two zones, so nothing confirmed is lost. Failover is decided by a majority, and the old primary is fenced off. And because replicas also repeat mistakes, I have backups that are restored regularly.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>A user saves her profile and sees the old one. Why?</li><li>Do ten replicas help with 50,000 writes a second?</li><li>What is lost in a failover with asynchronous replication?</li><li>What is split brain, and how do you prevent it?</li><li>Why isn’t a replica a backup?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Two numbers first</th><td>RPO: how much data may be lost. RTO: how long may it take. Ask the business for both per kind of data. They decide sync or async, one region or two, and the bill.</td></tr><tr><th>Which reads may be old?</th><td>Make a list with product: search, feeds and reports yes; balance, stock at checkout and permissions no. In the code let the caller choose by name: readFresh() or readStale(). Never decide it by accident in the pool.</td></tr><tr><th>Lag is a queue</th><td>A replica replays with few threads, so one huge UPDATE delays everything behind it. Large jobs in batches with pauses, watch the lag, and stop the job when it goes above a limit.</td></tr><tr><th>Long queries on replicas</th><td>A report of 20 minutes on a replica conflicts with cleaning up old rows. Either it is cancelled, or the replica falls behind, or with hot_standby_feedback the primary bloats. Give reports a replica of their own.</td></tr><tr><th>Size the rest</th><td>With three machines at 60% a failure means 90% on the other two. Plan so that you can lose one machine at peak time.</td></tr><tr><th>Practise the failover</th><td>Once a quarter, on purpose, in working hours. You’ll find the service with the hard-coded address, the pool that never reconnects, and the job that writes to a replica.</td></tr><tr><th>Major upgrades</th><td>Logical replication to a new version, let it catch up, switch over in seconds, and keep the way back open by replicating in the other direction.</td></tr><tr><th>Costs</th><td>Each replica is a full server with full storage. Traffic between zones costs too. A cache for the ten hottest queries is often cheaper than a third replica.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many replicas do you need?</h2>
+  <p class="lede">With writes repeated on every machine, and room for one failure.</p>
+  <div class="calc">
+   <div>
+    <label for="oR">Reads per second at peak<input id="oR" type="number" inputmode="decimal" min="0" step="any" value="60000"></label>
+    <label for="oW">Writes per second at peak<input id="oW" type="number" inputmode="decimal" min="0" step="any" value="3000"></label>
+    <label for="oC">Simple queries one machine can do per second<input id="oC" type="number" inputmode="decimal" min="1" step="any" value="30000"></label>
+    <label for="oL">Target load (%)<input id="oL" type="number" inputmode="decimal" min="1" step="any" value="65"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="60000,3000,30000,65">Read-heavy</button><button class="chip" type="button" data-p="20000,25000,30000,65">Write-heavy</button><button class="chip" type="button" data-p="2000,200,30000,65">Small</button><button class="chip" type="button" data-p="400000,5000,30000,65">Large feed</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Primary</b><span>Takes all writes</span></div><div><b>Replica</b><span>Full copy, reads only, a moment behind</span></div><div><b>68%</b><span>Old value when reading at once</span></div><div><b>Read-your-writes</b><span>Primary for 5 s, or wait for the position</span></div><div><b>Async</b><span>Fast, may lose the lag</span></div><div><b>Sync</b><span>Nothing lost, + 1 round trip</span></div><div><b>ANY 1 (b, c)</b><span>One failure doesn’t block</span></div><div><b>30–60 s</b><span>Typical failover</span></div><div><b>Split brain</b><span>Two primaries: fence off</span></div><div><b>RPO / RTO</b><span>How much lost / how long down</span></div><div><b>Replica ≠ backup</b><span>DROP TABLE is replicated</span></div><div><b>Logical</b><span>Upgrades without a stop</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 31 in System Design, Volume 1. Next: topic 32, partitioning and sharding: when one machine is too small for the writes.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"An app writing to the primary","objects":[{"id":"a","type":"server","x":45,"y":83.5,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"App"},{"id":"p","type":"cyl","x":150,"y":88.5,"r":0.95,"h":1.2,"t":"teal","name":"Primary","pb":1},{"id":"r1","type":"cyl","x":255,"y":46.5,"r":0.7,"h":0.8,"t":"lime","name":""},{"id":"r2","type":"cyl","x":255,"y":116.5,"r":0.7,"h":0.8,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["a","p"],"t":"ink","r":3},{"p":["p","r1"],"t":"cream","r":3},{"p":["p","r2"],"t":"cream","r":3}]}]},"heroB":{"bare":1,"vb":[300,157],"label":"Users reading from replicas","objects":[{"id":"u","type":"crowd","x":45,"y":112.6,"size":1.8,"n":9,"name":"Readers"},{"id":"r1","type":"cyl","x":200,"y":56.6,"r":0.75,"h":0.8,"t":"lime","name":"Replica 1"},{"id":"r2","type":"cyl","x":200,"y":134.6,"r":0.75,"h":0.8,"t":"lime","name":"Replica 2"}],"steps":[{"o":{},"f":[{"p":["u",["r1","r2"]],"t":"ink","r":8}]}]},"how":{"vb":[420,195],"label":"A primary streaming its log to replicas","mean":{"blue":"App server","teal":"Primary","lime":"Replica","cream":"Log (WAL): the list of changes","red":"At its limit","ink":"Request"},"objects":[{"id":"a","type":"server","x":46,"y":111,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App"},{"id":"p","type":"cyl","x":175,"y":117,"r":1.1,"h":1.4,"t":"teal","name":"Primary","pb":1},{"id":"q","type":"queue","x":212,"y":51,"dx":14,"dy":0,"t":"cream"},{"id":"w","type":"tag","x":245,"y":21,"name":""},{"id":"r1","type":"cyl","x":350,"y":63,"r":0.8,"h":1,"t":"lime","name":"Replica 1"},{"id":"r2","type":"cyl","x":350,"y":149,"r":0.8,"h":1,"t":"lime","name":"Replica 2","pb":1},{"id":"u","type":"crowd","x":258,"y":165,"size":1.6,"n":9,"name":"Readers","off":true}],"steps":[{"title":"The primary writes its log anyway","m":[["Change","into the log (WAL)"],["Needed for","crash recovery"],["New idea","send it on"],["Extra work","small"]],"o":{"q":{"n":4},"w":{"p":"=log"},"r1":{"g":1},"r2":{"g":1}},"f":[{"p":["a","p"],"t":"ink","r":4},{"p":["p","q"],"t":"cream","r":4}],"what":"For durability every change is in the write-ahead log already (topic 29). Whoever has the <b>same start<\/b> and repeats the <b>same log<\/b> gets the same database.","say":"Replication sends the primary’s log to other machines, which replay it.","ask":["How does a new replica start?","With a full copy of the primary, a base backup, and then it catches up from the log position at which the copy began."]},{"title":"Replicas repeat it in the same order","m":[["Sent","as a stream"],["Order","as on the primary"],["Reads","allowed there"],["Writes","!refused"]],"o":{"q":{"n":4},"r1":{"g":0},"r2":{"g":0}},"f":[{"p":["p","q"],"t":"cream","r":4},{"p":["q","r1"],"t":"cream","r":4},{"p":["q","r2"],"t":"cream","r":4},{"p":["a","p"],"t":"ink","r":3}],"what":"The log flows continuously to the replicas. They repeat change after change in the same order and answer <b>reads<\/b> at the same time. A write there is refused.","say":"A replica is a read-only copy that is always a little behind.","ask":["Physical or logical replication?","Physical sends changes of pages: an exact copy, same version. Logical sends rows (“user 7 is now …”): single tables, other versions, even other systems. Good for upgrades without a stop."]},{"title":"More reads: yes","m":[["Reads","60,000/s"],["Primary alone","20,000/s"],["+ 2 replicas","60,000/s"],["Per replica","a full copy"]],"o":{"q":{"n":2},"p":{"p":""},"u":{}},"f":[{"p":["u","r1"],"t":"ink","r":7},{"p":["u","r2"],"t":"ink","r":7},{"p":["u","p"],"t":"ink","r":5}],"what":"Most systems read ten to a hundred times more often than they write. With two replicas there are <b>three<\/b> machines for reads. Reports can also go to a replica of their own, where they don’t disturb anybody.","say":"Read replicas scale reads linearly, as long as slightly old data is acceptable.","ask":["Who sends reads to the right place?","The app with two connection pools, a proxy such as Pgpool or ProxySQL, or the cloud provider’s reader address. The app knows best which read may be old."]},{"title":"More writes: no","m":[["Writes","!all to the primary"],["And on every replica","!once more"],["10 replicas","same write limit"],["Next step","sharding"]],"o":{"p":{"t":"red","p":"writes: full"},"q":{"n":6},"u":false},"f":[{"p":["a","p"],"t":"red","r":12},{"p":["q","r1"],"t":"cream","r":8},{"p":["q","r2"],"t":"cream","r":8}],"what":"Each write goes to the primary, and then <b>every replica<\/b> does it again. Ten replicas have ten times the reads and the <b>same<\/b> limit for writes. When writes are the problem, the data has to be divided (topic 32).","say":"Replication copies the write load, it doesn’t divide it.","ask":["And two primaries?","Multi-leader exists, but then the same row can be changed in two places, and you have to resolve conflicts. Useful for several regions, rarely for more throughput (topic 72)."]}]},"lag":{"vb":[420,191],"label":"A user writing to the primary and reading from a lagging replica","mean":{"gray":"User","blue":"App server","teal":"Primary","lime":"Replica, up to date","red":"Old data","ink":"Write","amber":"Read"},"objects":[{"id":"u","type":"crowd","x":40,"y":111.8,"size":1.5,"n":1,"name":"Asha"},{"id":"a","type":"server","x":125,"y":119.8,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App","pb":1},{"id":"p","type":"cyl","x":300,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"Primary"},{"id":"r","type":"cyl","x":300,"y":165.8,"r":0.95,"h":1.2,"t":"lime","name":"Replica"},{"id":"m","type":"tag","x":125,"y":33.8,"name":""}],"steps":[{"title":"Asha changes her name","m":[["Write to","the primary"],["Answer","saved ✓"],["Replica","gets it soon"],["Soon is","0.15 ms … minutes"]],"o":{"p":{"p":"Asha K."},"r":{"p":"Asha","t":"red"},"m":{"p":"=lag"}},"f":[{"p":["u","a","p"],"t":"ink","r":3},{"p":["p","r"],"t":"teal","r":2}],"what":"She saves her new name. The primary confirms at once. The replica will have it a moment later.","say":"With asynchronous replication there’s always a moment in which a replica is behind.","ask":["How long is it normally?","In our test 0.15 ms in the middle, on one machine. In a real network a few milliseconds. During big updates or long queries on the replica, seconds to minutes."]},{"title":"The page reloads and shows the old one","m":[["Read from","the replica"],["Old value","!68% of the reads"],["Asha sees","!her old name"],["She","!saves again"]],"o":{"r":{"p":"Asha","t":"red"},"m":{"p":"=68% old","pt":"red"}},"f":[{"p":["u","a"],"t":"amber","r":3},{"p":["a","r"],"t":"amber","r":3},{"p":["r","a"],"t":"red","r":3}],"what":"The app reads from a replica immediately after saving. In the test that gave the <b>old value in 68% of the cases<\/b>, even without any network. Asha thinks that saving is broken.","say":"Reading from a replica right after a write often returns the old value.","ask":["What is the property called that is missing here?","Read-your-writes consistency: you see at least your own changes. Others may see them a little later, and that hardly bothers anybody."]},{"title":"Fix 1: own data from the primary","m":[["After a write","5 s to the primary"],["Or","own profile: always"],["All others","replica"],["Simple","and enough"]],"o":{"p":{"p":"Asha K."},"r":{"p":"","t":"lime"},"m":{"p":"=5 s after a write","pt":"gray"}},"f":[{"p":["u","a","p"],"t":"amber","r":3},{"p":["p","a"],"t":"teal","r":3}],"what":"The simplest rule: whoever has just written reads from the <b>primary<\/b> for a few seconds. A cookie or a time in the session is enough. Or: you always see your own profile from the primary, and those of others from a replica.","say":"After a write I route that user’s reads to the primary for a few seconds.","ask":["What if the lag is longer than 5 seconds?","Then she sees the old value again. So measure the lag, and take a replica out of rotation when it is too far behind."]},{"title":"Fix 2: wait for the position","m":[["Write returns","log position 0/3F2A"],["Read says","“at least 0/3F2A”"],["Old value","0% of the reads"],["Price","+ 0.1 ms, or primary"]],"o":{"r":{"p":"≥ 0/3F2A ✓","t":"lime"},"m":{"p":"=position 0/3F2A","pt":"teal"}},"f":[{"p":["u","a"],"t":"amber","r":3},{"p":["a","r"],"t":"amber","r":3},{"p":["r","a"],"t":"teal","r":3}],"what":"Exact, without a guess: with the write you remember the <b>position in the log<\/b>. When reading, the replica must have reached it, or else you go to the primary. In the test: <b>0% old<\/b> reads.","say":"I pass the log position along, and a replica may answer only once it has replayed it.","ask":["Who does that in practice?","Some proxies and databases have it built in: causal sessions in MongoDB, session consistency in Azure Cosmos DB. With Postgres you use pg_last_wal_replay_lsn yourself."]}]},"sync":{"vb":[420,200],"label":"A commit waiting or not waiting for a replica","mean":{"blue":"App server","teal":"Primary","lime":"Replica","red":"Lost or blocked","ink":"Write","cream":"Log"},"objects":[{"id":"a","type":"server","x":46,"y":112,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App"},{"id":"p","type":"cyl","x":190,"y":118,"r":0.95,"h":1.2,"t":"teal","name":"Primary","pb":1},{"id":"r","type":"cyl","x":355,"y":64,"r":0.8,"h":1.2,"t":"lime","name":"Zone B"},{"id":"s","type":"cyl","x":355,"y":154,"r":0.8,"h":1.2,"t":"lime","name":"Zone C","pb":1},{"id":"m","type":"tag","x":190,"y":32,"name":""}],"steps":[{"title":"Asynchronous: don’t wait","m":[["Commit","0.33 ms here"],["Replica","a moment later"],["If the primary burns","!last changes gone"],["Common for","most data"]],"o":{"m":{"p":"=ok, then send"}},"f":[{"p":["a","p"],"t":"ink","r":5},{"p":["p","a"],"t":"teal","r":5},{"p":["p","r"],"t":"cream","r":2},{"p":["p","s"],"t":"cream","r":2}],"what":"The primary answers as soon as its own disk has the change. Fast, and a slow replica disturbs nobody. But what the replica doesn’t have yet is <b>lost<\/b> if the machine is destroyed.","say":"Asynchronous replication is fast but can lose the last moments on a failover.","ask":["How much is that?","As much as the lag at that time: usually below a second, sometimes minutes during a big import. This is your RPO, the amount of data you are ready to lose."]},{"title":"Synchronous: wait for one","m":[["Commit","0.53 ms here"],["Between zones","+ 1–2 ms"],["If the primary burns","nothing lost"],["For","orders, money"]],"o":{"m":{"p":"=wait for zone B"}},"f":[{"p":["a","p"],"t":"ink","r":4},{"p":["p","r"],"t":"cream","r":4},{"p":["r","p"],"t":"lime","r":4},{"p":["p","a"],"t":"teal","r":4}],"what":"The primary answers only when a <b>second machine<\/b> has the change on its disk. Then a fire in one data centre loses nothing. The price is one round trip per commit, 1 to 2 ms between zones.","say":"With synchronous replication a confirmed write exists on two machines.","ask":["What about another continent?","Then each commit waits 100 ms or more. So: synchronous between zones in one region, asynchronous to a second region."]},{"title":"The danger: the replica is down","m":[["Zone B","!down"],["Writes","!all wait"],["With just one","!less available"],["Fix","any 1 of 2"]],"o":{"r":{"dead":1,"p":"down"},"m":{"p":"=every write waits","pt":"red"}},"f":[{"p":["a","p"],"t":"red","r":5},{"p":["p","r"],"t":"red","r":4}],"what":"With exactly one synchronous replica the whole system stands still when <b>it<\/b> is down. You have made things worse. So have at least two and wait for <b>any one<\/b> of them: <code>ANY 1 (b, c)<\/code>.","say":"I use two synchronous candidates and wait for any one, so one failure doesn’t block writes.","ask":["What is a quorum commit?","Exactly this: waiting for k of n copies. With 2 of 3 one may fail at any time. Raft-based databases do this for every write (topic 85)."]}]},"fail":{"vb":[420,214],"label":"A replica being promoted after the primary has failed","mean":{"blue":"App server","teal":"Primary","lime":"Replica","red":"Down or dangerous","purple":"Observer","ink":"Request"},"objects":[{"id":"a","type":"server","x":46,"y":115.8,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"App"},{"id":"p","type":"cyl","x":190,"y":65.8,"r":0.95,"h":1.2,"t":"teal","name":"Primary"},{"id":"r","type":"cyl","x":190,"y":165.8,"r":0.95,"h":1.2,"t":"lime","name":"Replica","pb":1},{"id":"w","type":"lb","x":330,"y":115.8,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"3 observers"}],"steps":[{"title":"Is it really dead?","m":[["No answer","for 10 s"],["Perhaps","only the network"],["Too hasty","!needless failover"],["Decided by","a majority"]],"o":{"p":{"dead":1,"p":"silent"},"w":{"p":"2 of 3: dead"}},"f":[{"p":["w","p"],"t":"red","r":3},{"p":["a","p"],"t":"red","r":3}],"what":"The primary doesn’t answer. Is it dead, slow, or is only the line broken? One observer alone can’t know. So <b>several<\/b> decide by majority, after some seconds without an answer.","say":"Several observers agree by majority that the primary is gone, so one broken link doesn’t cause a failover.","ask":["Which tools do that?","Patroni with etcd for Postgres, Orchestrator for MySQL, or the cloud provider: RDS Multi-AZ, Cloud SQL and Aurora do it by themselves."]},{"title":"Promote the most current one","m":[["Chosen","the least lag"],["Becomes","primary"],["App","connects again"],["Takes","30–60 s typically"]],"o":{"r":{"t":"teal","nm":"New primary"},"w":{"p":"promote"}},"f":[{"p":["w","r"],"t":"purple","r":3},{"p":["a","r"],"t":"ink","r":4}],"what":"The replica with the <b>newest position in the log<\/b> is promoted to primary, and the address points to it. The apps lose their connections and reconnect. Altogether typically 30 to 60 seconds; Aurora and good set-ups are faster.","say":"The replica that is furthest ahead becomes the primary, and clients reconnect.","ask":["What does the app need for that?","Short timeouts, retries with a pause, and no DNS answers stored for ever. The JVM and connection pools are famous for holding on to the old address."]},{"title":"The old one comes back: split brain","m":[["Old primary","!still takes writes"],["New primary","too"],["Result","!two truths"],["Fix","fence off old one"]],"o":{"p":{"dead":0,"t":"red","p":"I’m the boss!"}},"f":[{"p":["a","p"],"t":"red","r":4},{"p":["a","r"],"t":"ink","r":4}],"what":"The worst case: the old one was only cut off and <b>still accepts writes<\/b>. Now there are two primaries with different data, and nobody can put that together again. So it must be <b>fenced off<\/b>: switched off, or its lease expires before the new one starts.","say":"Split brain means two primaries; fencing makes sure the old one can’t accept writes.","ask":["How does a lease help?","The primary may write only as long as it renews a lease of, say, 10 seconds with the majority. Cut off from them, it stops by itself. The new one starts only after the lease has run out."]},{"title":"A replica isn’t a backup","m":[["DROP TABLE orders","!on all copies in ms"],["Wrong UPDATE","!as well"],["Needed","backups + log"],["Tested","by restoring"]],"o":{"p":{"dead":1,"t":"red","p":""},"r":{"t":"red","nm":"Replica","p":"also empty"},"w":{"p":"can’t help"}},"f":[{"p":["p","r"],"t":"red","r":4}],"what":"If somebody deletes the wrong table, the replica repeats it <b>within milliseconds<\/b>. Against human mistakes only <b>backups<\/b> help: a daily copy plus the archived log. Then you can go back to 14:31, one minute before the mistake.","say":"Replication protects against hardware failure; backups protect against people and bugs.","ask":["How do you know that the backup works?","By restoring it, automatically, every week, and measuring the time. A backup that nobody has ever restored is a hope."]}]}};
+const QA=[{"g":"Basics","q":"What is replication for?","a":"Three things: more read throughput, survival when a machine or zone fails, and shorter ways for users in other regions."},{"g":"Basics","q":"How does a replica stay up to date?","a":"The primary sends its write-ahead log as a stream. The replica started from a full copy and repeats all changes in the same order."},{"g":"Basics","q":"Do replicas help with writes?","a":"No. All writes go to the primary, and every replica repeats them. For more writes you divide the data or reduce the writes."},{"g":"Basics","q":"What is the difference between physical and logical replication?","a":"Physical copies page changes: exact copy, same version, whole server. Logical sends row changes: single tables, other versions or systems. Logical is used for upgrades and for feeding other systems."},{"g":"Lag","q":"What is replication lag, and what causes it?","a":"The time by which a replica is behind. Causes: network, a heavy batch of writes, few replay threads, long queries on the replica, weak hardware."},{"g":"Lag","q":"A user saves something and sees the old state after reloading. Why, and what do you do?","a":"The read went to a replica that didn’t have the write yet. Read from the primary for some seconds after a write, or pass along the log position and wait until the replica has reached it."},{"g":"Lag","q":"What are monotonic reads?","a":"A guarantee that you don’t go back in time: if you have seen a comment, it doesn’t vanish on the next reload. It is violated when two reads hit replicas with different lag. Fix: keep a user on the same replica."},{"g":"Lag","q":"Which reads must never go to a replica?","a":"Those that a decision depends on: balance, stock at checkout, permissions just withdrawn, idempotency keys. And everything within a read-then-write sequence."},{"g":"Sync","q":"Synchronous or asynchronous?","a":"Synchronous: a confirmed write is on two machines, costs a round trip, and depends on the replica. Asynchronous: fast, but the last moments can be lost. Usually sync between zones for important data, async between regions."},{"g":"Sync","q":"What happens with one synchronous replica when it goes down?","a":"All commits wait, and the system stands still for writes. So at least two candidates and a wait for any one of them."},{"g":"Failover","q":"Describe a failover.","a":"Observers notice that the primary is silent, and agree by majority. The old one is fenced off. The most current replica is promoted, the address is switched, apps reconnect. Then a new replica is built. Typically 30 to 60 seconds."},{"g":"Failover","q":"What is split brain?","a":"Two machines both accept writes as the primary, for example after a network break. The data drifts apart. Prevention: majority decision plus fencing or leases that expire."},{"g":"Failover","q":"How much data can be lost?","a":"With asynchronous replication, everything the promoted replica hadn’t received: the lag at that moment. With synchronous, nothing that was confirmed."},{"g":"Failover","q":"Is a replica a backup?","a":"No. A wrong DELETE is on all replicas in milliseconds. You need backups with an archived log, so that you can return to any point in time, and regular restore tests."},{"g":"Design","q":"How do you use replicas for a social network with 100 reads per write?","a":"Primary for writes and own profile, replicas for feeds and others’ profiles, a cache in front of the hottest. Lag of a few seconds is fine for foreign posts. If writes outgrow one machine: shard by user."},{"g":"Design","q":"How do you serve users on two continents?","a":"Read replicas in each region for short ways, writes go to the main region (100 to 200 ms). If local writes are necessary: assign users to a home region, or multi-leader with conflict rules."},{"g":"Leading","q":"Your team wants a second region, active-active. What do you ask?","a":"What for: latency, a law, or failure of a region? How many minutes of outage does it save per year, and what does it cost? Which data would be written in both places, and how are conflicts resolved? Often a passive second region with tested failover is enough at half the price."},{"g":"Leading","q":"During a failover last night 40 orders were lost. How do you handle it?","a":"First help: compare with the payment provider and logs, restore or refund the orders, and inform the customers. Then the reason: asynchronous replication with a lag of 3 seconds. Then the decision with the business: synchronous for orders for 1 to 2 ms more, and an alarm on the lag. Written down without blame."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["oR","oW","oC","oL"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,w,c,l,f)=>{const cap=c*Math.min(100,l)/100,wc=w*3;if(wc>=cap)return ['Replicas don’t help','the writes alone fill each machine','One write counts here like 3 simple reads: '+f(wc)+' of '+f(cap)+' usable units on every machine.','Divide the data (sharding, topic 32), reduce writes, or take a larger machine.'];const n=Math.ceil(r/(cap-wc));return [f(n+1)+' machines','1 primary + '+f(n)+' replica'+(n>1?'s':'')+', one of them as a reserve','On every machine '+f(100*wc/cap)+'% of the usable capacity goes to repeating the writes.','Without the reserve: '+n+'. If one fails at peak, the others stay at about '+f(100*(wc+r/n)/c)+'%.','All reads, also from the primary, are counted together.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
