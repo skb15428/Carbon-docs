@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search internals</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-77">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.2 Database internals / Topic 77</p>
+  <h1>Search internals</h1>
+  <p class="sub">One text among 200,000 contains “payment”, “timeout” and “rollback”. Reading all takes 113 ms, with an inverted index 1.1 ms, and a real search engine needs 0.05. This page opens up the engine: posting lists, BM25, skipping what can’t win, segments, and what changes when the index is spread over many shards.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Turn it round</h3><p>Not “document → words” but “word → documents”.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The best on top</h3><p>Rare words count more, repeating them less and less.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">A small engine in Python shows how it works. The real numbers come from tantivy, an engine in Rust built like Lucene, with the same 200,000 texts (17 million words).</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#inv">1 Inverted index</a><a href="#rank">2 BM25</a><a href="#seg">3 Skipping, segments</a><a href="#shard">4 Sharding, hybrid</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Query on 200,000 texts</th><th>Hits</th><th>Top 10 in</th></tr></thead><tbody><tr><th>payment</th><td>4,298</td><td>0.039 ms</td></tr><tr><th>+payment +timeout +rollback (all three)</th><td>1</td><td>0.050 ms</td></tr><tr><th>payment timeout rollback (any)</th><td>7,782</td><td>0.124 ms</td></tr><tr><th>"payment timeout" (as a phrase)</th><td>2</td><td>0.047 ms</td></tr><tr><th>error server (frequent words)</th><td>45,079</td><td>0.320 ms</td></tr><tr><th>paymnet (typing error, fuzzy)</th><td>4,298</td><td>0.089 ms</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Inverted index: for each word a sorted list of the documents it occurs in.</li><li>AND = intersect lists, starting with the shortest.</li><li>BM25: rare word × how often (with a ceiling) × short document. That gives the order.</li><li>Segments are never changed. New documents become visible at the next refresh, about 1 s later.</li><li>Shards: each one delivers its best 10, the coordinator merges. Page 1,000 is therefore expensive.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The path of a search query</h3>
+  <div class="frame"><div><b>1. 1. Analyze</b><span>lower case, stem, synonyms</span></div><div><b>2. 2. Look up</b><span>a list for each word</span></div><div><b>3. 3. Score</b><span>BM25, skip hopeless ones</span></div><div><b>4. 4. Merge</b><span>top 10 from all shards</span></div></div>
+  <p class="trap"><b>Common trap:</b> treating Elasticsearch as the <b>main database</b>. A document is only visible after about a second, there are no transactions over several documents, and a changed mapping means reindexing everything. So the truth is in Postgres, and the search index is a copy that you can rebuild at any time.</p>
+ </div>
+</section>
+
+<section class="band topic" id="inv">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>The inverted index: from word to document</h2>
+  <p class="lede">The index at the back of a book: “timeout: pages 3, 42, 97”. Nobody reads the whole book to find a word.</p>
+  <div class="scene" data-scene="inv"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Analyzer: the <b>same</b> for text and query.</li><li>Word → sorted list of documents, packed: smaller than the text.</li><li>AND: the rarest word first, skip blocks.</li><li>Phrase: positions in addition.</li><li>Most “doesn’t find it” problems are in the analyzer.</li></ul></div>
+  <details class="code"><summary>Python: a small search engine</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small Lucene: build an inverted index over 200,000 texts, find, rank with BM25, skip with WAND, merge segments, and ask several shards.</span>
+import heapq, math, random, re, time
+from collections import Counter, defaultdict
+random.seed(8); syl = "ba be bi do du fa fe ga ge hi ka ko la le li ma me mi na ne no pa pe ra re ri sa se si so ta te ti to va ve wa zo".split()
+vocab = list(dict.fromkeys("".join(random.choices(syl, k=random.randint(2, 4))) for _ in range(60_000)))      <span class="c"># invented words, distributed as in real language (Zipf)</span>
+for rank, w in ((40, "error"), (150, "server"), (400, "payment"), (700, "timeout"), (1500, "rollback"), (4000, "refund")): vocab[rank] = w
+cum = []; [cum.append((cum[-1] if cum else 0) + 1 / (i + 3)) for i in range(len(vocab))]
+docs = [random.choices(vocab, cum_weights=cum, k=random.randint(20, 150)) for _ in range(200_000)]; docs[4711] = "payment timeout after deploy rollback payment refund failed".split()
+
+def build(part, first=0):
+    idx = defaultdict(list)
+    for i, d in enumerate(part, first):
+        for w, n in Counter(d).items(): idx[w].append((i, n))                       <span class="c"># word -&gt; [(document, how often)], sorted by document</span>
+    return idx
+t = time.perf_counter(); index = build(docs); length = [len(d) for d in docs]; avg = sum(length) / len(docs); N = len(docs); print(f"{N:,} texts, {sum(length):,} words -&gt; {len(index)} different words, built in {time.perf_counter() - t:.1f} s")
+def timed(f): t = time.perf_counter(); r = f(); return r, 1000 * (time.perf_counter() - t)
+hits, ms = timed(lambda: [i for i, d in enumerate(docs) if "payment" in d and "timeout" in d and "rollback" in d]); print(f"look at every text:            {ms:7.1f} ms  {len(hits)} hits")
+def both(*ws):                                                                      <span class="c"># AND: start with the rarest word</span>
+    lists = sorted((index[w] for w in ws), key=len); s = {i for i, _ in lists[0]}
+    for l in lists[1:]: s &amp;= {i for i, _ in l}
+    return s
+r, ms = timed(lambda: both("payment", "timeout", "rollback")); print(f"inverted index, AND:           {ms:7.1f} ms  {len(r)} hits")
+
+def idf(w, n=None, N_=None): n, N_ = n or len(index[w]), N_ or N; return math.log(1 + (N_ - n + .5) / (n + .5))
+def bm25(tf, dl, w, k=1.2, b=.75, i=None): return (i or idf(w)) * tf * (k + 1) / (tf + k * (1 - b + b * dl / avg))
+print("\nBM25 for 'timeout': once in 10 words %.2f, 5 times %.2f, 50 times %.2f, once in 60 words %.2f" % tuple(bm25(a, l, "timeout") for a, l in ((1, 10), (5, 10), (50, 50), (1, 60))))
+def top_all(q, k=10):
+    s = defaultdict(float)
+    for w in q:
+        for i, tf in index[w]: s[i] += bm25(tf, length[i], w)
+    top_all.seen = len(s); return heapq.nlargest(k, ((x, -i) for i, x in s.items()))
+def top_wand(q, k=10):                                                              <span class="c"># each word has a highest possible score: skip whatever can't get into the top 10</span>
+    best = {w: max(bm25(tf, length[i], w) for i, tf in index[w]) for w in q}; pos = {w: 0 for w in q}; heap, full = [], 0
+    limit = 0
+    def run():
+        nonlocal full, limit
+        while True:
+            order = sorted((w for w in q if pos[w] &lt; len(index[w])), key=lambda w: index[w][pos[w]][0]); s = 0
+            for w in order:
+                s += best[w]
+                if s &gt; limit or len(heap) &lt; k: pivot = index[w][pos[w]][0]; break
+            else: return
+            if index[order[0]][pos[order[0]]][0] == pivot:
+                full += 1; x = 0
+                for w in order:
+                    if pos[w] &lt; len(index[w]) and index[w][pos[w]][0] == pivot: x += bm25(index[w][pos[w]][1], length[pivot], w); pos[w] += 1
+                (heapq.heappush if len(heap) &lt; k else heapq.heappushpop)(heap, (x, -pivot)); limit = heap[0][0] if len(heap) == k else 0
+            else:
+                for w in order:
+                    l = index[w]
+                    if l[pos[w]][0] &lt; pivot: pos[w] = bisect.bisect_left(l, (pivot,), pos[w])
+                    else: break
+    run(); top_wand.full = full; return sorted(heap, reverse=True)
+import bisect
+q = ["payment", "timeout", "rollback"]; a, b = top_all(q), top_wand(q); assert [round(x, 9) for x, _ in a] == [round(x, 9) for x, _ in b]
+print(f"top 10 for {' '.join(q)}: document {-a[0][1]} with {a[0][0]:.2f} points; scored {top_all.seen:,} documents, with WAND only {top_wand.full:,} for the same result")
+
+parts = [build(docs[i * 40_000:(i + 1) * 40_000], i * 40_000) for i in range(5)]; print(f"\n5 shards: {q} -&gt;", end=" ")
+glob = [-i for _, i in a]; loc = []
+for p in range(5):                                                                  <span class="c"># each shard only knows its own word frequencies</span>
+    s = defaultdict(float)
+    for w in q:
+        for i, tf in parts[p][w]: s[i] += bm25(tf, length[i], w, i=idf(w, len(parts[p][w]), 40_000))
+    loc += heapq.nlargest(10, ((x, -i) for i, x in s.items()))
+print(f"each delivers 10, the coordinator keeps 10 of {len(loc)}; the same 10 as on one machine: {len(set(glob) &amp; {-i for _, i in heapq.nlargest(10, loc)})} of 10")
+
+<span class="c"># Output:</span>
+<span class="c"># 200,000 texts, 16,979,515 words -&gt; 38099 different words, built in 3.2 s</span>
+<span class="c"># look at every text:              112.7 ms  1 hits</span>
+<span class="c"># inverted index, AND:               1.1 ms  1 hits</span>
+<span class="c"># </span>
+<span class="c"># BM25 for 'timeout': once in 10 words 6.89, 5 times 8.95, 50 times 9.52, once in 60 words 5.00</span>
+<span class="c"># top 10 for payment timeout rollback: document 4711 with 22.28 points; scored 7,782 documents, with WAND only 689 for the same result</span>
+<span class="c"># </span>
+<span class="c"># 5 shards: ['payment', 'timeout', 'rollback'] -&gt; each delivers 10, the coordinator keeps 10 of 50; the same 10 as on one machine: 10 of 10</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rank">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>BM25: why this result is on top</h2>
+  <p class="lede">If somebody says “error” once, that’s nothing special, everybody says it. If somebody says “rollback”, he has something specific in mind.</p>
+  <div class="scene" data-scene="rank"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Score = <b>rare</b> × <b>often (with a ceiling)</b> × <b>short text</b>.</li><li>5 × is better than 1 ×, 50 × hardly better than 5 ×.</li><li>Weight fields, multiply by stock, newness, popularity.</li><li>Judged queries + NDCG instead of opinions.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="seg">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Skipping what can’t win, and segments</h2>
+  <p class="lede">A talent show: whoever can’t get into the top 10 even with full marks from every judge needn’t perform at all.</p>
+  <div class="scene" data-scene="seg"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>WAND</b>: 689 instead of 7,782 scored, the same result.</li><li>Refresh about every second: <b>near real time</b>.</li><li>Segments unchangeable, merged in the background.</li><li>Don’t index values that change constantly.</li><li>Fuzzy with AUTO.</li></ul></div>
+  <details class="code"><summary>Python: a real engine (tantivy) with the same texts</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a real engine of the Lucene kind (tantivy): how fast it indexes, how large the index gets, what segments are, and how it copes with typing errors.</span>
+import os, random, shutil, time, tantivy
+exec(open("/home/claude/bench/net/t77.py").read().split("def build(")[0].split("random.seed(8);")[1].join(["import random; random.seed(8);", ""]))      <span class="c"># the same 200,000 texts</span>
+b = tantivy.SchemaBuilder(); b.add_text_field("body", stored=False); b.add_integer_field("id", stored=True, fast=True); shutil.rmtree("/tmp/tan", ignore_errors=True); os.mkdir("/tmp/tan")
+index = tantivy.Index(b.build(), path="/tmp/tan"); raw = sum(sum(map(len, d)) + len(d) for d in docs); w = index.writer(heap_size=50_000_000, num_threads=1); t = time.perf_counter()
+for i, d in enumerate(docs):
+    w.add_document(tantivy.Document(body=" ".join(d), id=i))
+    if i % 20_000 == 19_999: w.commit()                                    <span class="c"># every commit makes a new segment visible</span>
+w.commit(); s = time.perf_counter() - t; index.reload(); size = lambda: sum(os.path.getsize(f"/tmp/tan/{f}") for f in os.listdir("/tmp/tan"))
+print(f"{len(docs) / s:,.0f} texts per second indexed; text {raw / 1e6:.0f} MB, index {size() / 1e6:.0f} MB, segments: {index.searcher().num_segments}")
+def ask(q, n=200):
+    s = index.searcher(); r = s.search(q, 10); t = time.perf_counter(); [s.search(q, 10, count=False) for _ in range(n)]; return r, 1000 * (time.perf_counter() - t) / n
+for text in ("payment", "+payment +timeout +rollback", "payment timeout rollback", '"payment timeout"', "error server"):
+    r, ms = ask(index.parse_query(text, ["body"])); print(f"{text:30} {r.count:7,} hits   top 10 in {ms:6.3f} ms   best: {[s.doc(a)['id'][0] for s in [index.searcher()] for _, a in r.hits[:1]]}")
+r, ms = ask(tantivy.Query.fuzzy_term_query(index.schema, "body", "paymnet", distance=1)); print(f"{'paymnet (typing error, fuzzy)':30} {r.count:7,} hits   top 10 in {ms:6.3f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># 73,813 texts per second indexed; text 121 MB, index 81 MB, segments: 10</span>
+<span class="c"># payment                          4,298 hits   top 10 in  0.039 ms   best: [4711]</span>
+<span class="c"># +payment +timeout +rollback          1 hits   top 10 in  0.050 ms   best: [4711]</span>
+<span class="c"># payment timeout rollback         7,782 hits   top 10 in  0.124 ms   best: [4711]</span>
+<span class="c"># "payment timeout"                    2 hits   top 10 in  0.047 ms   best: [164711]</span>
+<span class="c"># error server                    45,079 hits   top 10 in  0.320 ms   best: [177531]</span>
+<span class="c"># paymnet (typing error, fuzzy)    4,298 hits   top 10 in  0.089 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="shard">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Many shards, deep pages, and searching by meaning</h2>
+  <p class="lede">Five libraries, each names its ten best books. The head office makes one list of ten out of them. For place 10,000 each one has to name 10,000.</p>
+  <div class="scene" data-scene="shard"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Divided by document: each shard its top 10, then merge and fetch.</li><li>Deep pages: <code>search_after</code>, limit 10,000.</li><li>10–50 GB per shard, search via an <b>alias</b>.</li><li><b>Hybrid</b>: BM25 + vectors + RRF, then a reranker.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “how does Elasticsearch find a word in a billion documents in milliseconds?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Inverted index</b><span>Word → sorted list</span></div><div><b>2. Skip</b><span>Rarest first, WAND</span></div><div><b>3. Rank</b><span>BM25</span></div><div><b>4. Distribute</b><span>Shards, merge the top 10</span></div></div>
+  <div class="say"><b>Say it in the interview</b>It doesn’t search the documents but an inverted index. For each word there’s a sorted, compressed list of the documents that contain it. For several words the engine starts with the shortest list and skips through the others. In a small version of my own, one hit out of 200,000 texts took 1.1 milliseconds instead of 113. The order comes from BM25: a rare word counts more, repeating it helps less and less, and short texts score higher. The engine also skips documents that can’t get into the top ten even with the highest possible score; in the test it had to score only 689 of 7,782. The index consists of segments that are never changed; new documents become visible about once a second. With a billion documents it’s divided into shards of 10 to 50 gigabytes, each delivers its best ten, and a coordinator merges them. For meaning instead of words I’d add a vector search and merge both lists by rank.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why does AND start with the rarest word?</li><li>What’s the difference between BM25 and TF-IDF?</li><li>Why is a new document not findable immediately?</li><li>Why is page 1,000 so expensive?</li><li>When do you need vector search in addition?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>The index is a copy</th><td>Main data in Postgres, changes via outbox/CDC into the index (topic 94). Plan rebuilding as normal operation: new index, fill it, compare, switch the alias. How long does a complete rebuild take? You need to know that.</td></tr><tr><th>Mapping explosion</th><td>Dynamic fields from user data create thousands of fields and bring down the cluster. So strict mapping, unknown things into one flattened field.</td></tr><tr><th>Two kinds of load</th><td>Indexing and searching compete for CPU and disk. Bulk imports at night, separate nodes for hot data, refresh_interval 30 s during imports.</td></tr><tr><th>Permissions in the search</th><td>Filter by group in every query, never remove afterwards in the application: then hit counts and suggestions betray hidden documents. And permission changes must reach the index quickly.</td></tr><tr><th>P99 with shards</th><td>A query to 100 shards is as slow as the slowest (topic 73). Fewer, larger shards, routing by customer (?routing=42), adaptive replica selection.</td></tr><tr><th>Relevance is a product</th><td>Somebody has to own it: judgment list, weekly look at “no hits” and “clicked at place 8”. Without an owner every department demands a boost for its products.</td></tr><tr><th>Do you need Elasticsearch?</th><td>Postgres full text with GIN and pg_trgm is enough for some million documents and simple requirements. A cluster costs 3+ nodes, upgrades and an expert. Name the point at which it’s worth it: facets, ranking, languages, > 10 million.</td></tr><tr><th>Costs of vectors</th><td>1 million embeddings with 1,536 dimensions × 4 bytes = 6 GB in memory plus the HNSW graph. Quantization (int8, binary) reduces that by 4 to 32 times with little loss of recall. Plan it before the CFO asks.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large will your search cluster be?</h2>
+  <p class="lede">Documents, size, copies → shards and nodes.</p>
+  <div class="calc">
+   <div>
+    <label for="sD">Documents (million)<input id="sD" type="number" inputmode="decimal" min="0.001" step="any" value="50"></label>
+    <label for="sB">Bytes of text per document<input id="sB" type="number" inputmode="decimal" min="1" step="any" value="2000"></label>
+    <label for="sR">Copies (replicas)<input id="sR" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="sG">GB per shard<input id="sG" type="number" inputmode="decimal" min="1" step="any" value="30"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="5,1500,1,30">Shop</button><button class="chip" type="button" data-p="50,2000,1,30">Articles</button><button class="chip" type="button" data-p="2000,500,1,50">Logs per day</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Word → documents</b><span>Inverted index</span></div><div><b>113 → 1.1 ms</b><span>Read all vs index</span></div><div><b>0.039 ms</b><span>A real engine, 1 word</span></div><div><b>Rarest first</b><span>How AND works</span></div><div><b>BM25</b><span>Rare × often × short</span></div><div><b>6.89 / 8.95 / 9.52</b><span>1 ×, 5 ×, 50 ×</span></div><div><b>689 of 7,782</b><span>Scored with WAND</span></div><div><b>1 s</b><span>Until a document is visible</span></div><div><b>Segment</b><span>Never changed, only merged</span></div><div><b>10–50 GB</b><span>Per shard</span></div><div><b>search_after</b><span>Instead of deep pages</span></div><div><b>BM25 + vectors</b><span>Hybrid, merged by rank</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 77 in System Design, Volume 2. Next: topic 78, object storage and CDNs in depth: signed URLs, multipart upload and media pipelines.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Inverted index with posting lists","objects":[{"id":"i","type":"card","x":50,"y":38,"w":200,"name":"inverted index","rows":["payment  → 7, 42, 4711, …","rollback → 19, 4711","timeout  → 3, 42, 4711, …"],"t":"teal"}],"steps":[{"o":{"i":{"hl":{"1":"lime"}}},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"BM25 score saturation","objects":[{"id":"b1","type":"box","x":80,"y":85.8,"w":1.1,"d":1.1,"h":1.9138888888888888,"t":"lime","name":"1 ×","pb":1},{"id":"b2","type":"box","x":150,"y":85.8,"w":1.1,"d":1.1,"h":2.4861111111111107,"t":"lime","name":"5 ×","pb":1},{"id":"b3","type":"box","x":220,"y":85.8,"w":1.1,"d":1.1,"h":2.6444444444444444,"t":"amber","name":"50 ×","pb":1}],"steps":[{"o":{},"f":[]}]},"inv":{"vb":[420,177],"label":"Analyzing text and intersecting posting lists","mean":{"gray":"Text","teal":"Posting list","lime":"In all lists","amber":"Shortest list first","ink":"Look up"},"objects":[{"id":"t","type":"card","x":14,"y":11,"w":176,"name":"document 4711","rows":["“Payment timeout after","deploy: rollback!”"],"t":"gray"},{"id":"i","type":"card","x":206,"y":11,"w":200,"name":"posting lists","rows":["…"],"t":"teal"},{"id":"k","type":"card","x":14,"y":107,"w":176,"name":"measured","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":306,"y":147,"name":""}],"steps":[{"title":"Analyze the text","m":[["Text","“Payments timed …”"],["Lower case, split","payments, timed, out"],["Stem","payment, time"],["Same for","the query!"]],"o":{"i":{"nm":"words","t":"gray","rows":["Payments → payment","timed    → time","the, a   → (removed)","café     → cafe"]},"k":{"rows":["17 million words","38,099 different"]},"m":{"p":"=analyzer"}},"f":[{"p":["t","i"],"t":"ink","r":2}],"what":"First the text is taken apart: lower case, separate, reduce to the <b>stem<\/b>, remove accents. Query and documents must go through the <b>same<\/b> process, or “Payments” will never find “payment”.","say":"An analyzer tokenizes, lowercases and stems; index and query must use the same one.","ask":["Why does a search sometimes find nothing although it’s there?","Almost always the analyzer: product numbers such as “AB-12/3” are taken apart, or a different language is set. Test with the _analyze API."]},{"title":"A list per word","m":[["payment","4,298 documents"],["timeout","2,453"],["rollback","1,141"],["Stored","differences, packed"]],"o":{"i":{"nm":"posting lists","t":"teal","rows":["payment  → 7, 42, 4711, …","timeout  → 3, 42, 4711, …","rollback → 19, 4711, …"],"hl":{}},"k":{"rows":["text:   121 MB","index:   81 MB"]},"m":{"p":"=word → documents"}},"f":[{"p":["t","i"],"t":"ink","r":1}],"what":"For each word a <b>sorted<\/b> list of document numbers, with frequency and positions. Only the differences are stored (7, +35, +4669), packed in blocks of 128. The index is smaller than the text.","say":"Posting lists are sorted doc IDs, delta-encoded and bit-packed.","ask":["How is the word itself found?","In an FST, a compact automaton that maps words to list positions and fits in memory. It also allows prefixes and typing errors."]},{"title":"AND: intersect, shortest first","m":[["Shortest list","rollback"],["For each number","in the others too?"],["Hits","1"],["Time","1.1, not 113 ms"]],"o":{"i":{"hl":{"2":"amber"}},"k":{"t":"lime","nm":"all three words","rows":["read all: 112.7 ms","index:      1.1 ms"],"hl":{"1":"lime"}},"m":{"p":"=start with the rarest","pt":"teal"}},"f":[],"what":"For “all three words” you take the <b>shortest<\/b> list and look up each number in the others. Because the lists are sorted, whole blocks can be skipped. 1 hit from 200,000 texts in 1.1 ms, even in Python.","say":"Conjunctions iterate the rarest term and skip through the others.","ask":["And phrases such as “payment timeout”?","Then the positions are needed too: timeout must be exactly one place after payment. 2 hits, and a bit more work."]}]},"rank":{"vb":[420,183],"label":"Components of the BM25 score","mean":{"lime":"Counts more","amber":"Counts less and less","gray":"Average"},"objects":[{"id":"a","type":"box","x":50,"y":137,"w":1.1,"d":1.1,"h":1.9,"t":"lime","name":"1 ×","pb":1},{"id":"b","type":"box","x":110,"y":137,"w":1.1,"d":1.1,"h":2.5,"t":"lime","name":"5 ×","pb":1},{"id":"c","type":"box","x":170,"y":137,"w":1.1,"d":1.1,"h":2.65,"t":"amber","name":"50 ×","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":190,"name":"score for “timeout”","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":137,"name":""}],"steps":[{"title":"Rare words weigh more","m":[["error","in 18%: little"],["timeout","in 1.2%: a lot"],["rollback","in 0.6%: most"],["Name","IDF"]],"o":{"k":{"nm":"IDF: how rare?","rows":["error      low","timeout    high","rollback   highest"],"hl":{"2":"lime"}},"m":{"p":"=inverse frequency"}},"f":[],"what":"<b>IDF<\/b>: the rarer a word is overall, the more it says about the document. “error” is almost everywhere and hardly helps, “rollback” decides.","say":"IDF: rare terms are more informative, so they weigh more.","ask":["So you don’t need stop words any more?","Hardly. “the” gets practically no weight by itself. Removing them saves space but breaks searches such as “The Who” or “to be or not to be”."]},{"title":"More often is better, with a ceiling","m":[["1 × in the text","6.89 points"],["5 ×","8.95"],["50 ×","only 9.52"],["Prevents","keyword stuffing"]],"o":{"k":{"nm":"TF: how often?","rows":[" 1 ×   6.89"," 5 ×   8.95","50 ×   9.52"],"hl":{"2":"amber"}},"m":{"p":"=saturation"}},"f":[],"what":"If the word occurs 5 times, that’s better than once. But 50 times is hardly better than 5: the curve <b>flattens<\/b>. So it’s no use writing a word 100 times on a page.","say":"Term frequency saturates in BM25, unlike classic TF-IDF.","ask":["Which parameter is that?","k1, usually 1.2. The larger, the longer repetition helps. b = 0.75 controls the length normalization."]},{"title":"Short documents win","m":[["1 × in 10 words","6.89"],["1 × in 60 words","5.00"],["Reason","a larger share"],["Title","its own field, × 3"]],"o":{"k":{"nm":"length","rows":["1 in 10 words  6.89","1 in 60 words  5.00","title: weight 3"],"hl":{"0":"lime","2":null}},"m":{"p":"=length normalization"}},"f":[],"what":"A mention in a text of 10 words is worth more than one in 60. That’s why title hits are strong. In addition you <b>weight<\/b> fields: title × 3, description × 1.","say":"Shorter fields score higher; boost important fields such as the title.","ask":["What doesn’t BM25 know?","Whether a product is in stock, new or popular, and what the words mean. So multiply the score by business signals, and add semantic search."]},{"title":"How do you know whether it’s good?","m":[["200 real queries","judged by people"],["Measure","NDCG@10"],["Online","click rate, no hits"],["Without that","!only opinions"]],"o":{"k":{"nm":"measuring relevance","t":"lime","rows":["judgment list","NDCG@10, MRR","A/B test"],"hl":{"0":"lime"}},"m":{"p":"=measure, don’t argue","pt":"teal"}},"f":[],"what":"Changing weights by feeling improves one query and breaks ten others. So a <b>list<\/b> of real queries with judged results, and a number such as NDCG@10 for each change.","say":"Tune relevance against a judged query set with NDCG, then confirm with an A/B test.","ask":["Where do you begin?","With the queries that had no hits. Usually typing errors, synonyms and missing fields. It’s the cheapest improvement."]}]},"seg":{"vb":[420,195],"label":"Immutable segments created by refresh and merged","mean":{"amber":"In memory, not searchable yet","teal":"Segment: finished, unchangeable","lime":"Merged","red":"Deleted, still in there","ink":"New documents"},"objects":[{"id":"d","type":"server","x":40,"y":59.5,"w":1,"d":1,"h":1,"t":"gray","name":"new"},{"id":"b","type":"box","x":118,"y":65.5,"w":1.3,"d":1.3,"h":0.5,"t":"amber","name":"buffer"},{"id":"s1","type":"box","x":46,"y":153.5,"w":0.9,"d":0.9,"h":0.4,"t":"teal","name":""},{"id":"s2","type":"box","x":88,"y":153.5,"w":0.9,"d":0.9,"h":0.45,"t":"teal","name":""},{"id":"s3","type":"box","x":130,"y":153.5,"w":0.9,"d":0.9,"h":0.5,"t":"teal","name":""},{"id":"s4","type":"box","x":172,"y":153.5,"w":0.9,"d":0.9,"h":0.55,"t":"teal","name":""},{"id":"s5","type":"box","x":214,"y":153.5,"w":0.9,"d":0.9,"h":0.6000000000000001,"t":"teal","name":""},{"id":"k","type":"card","x":228,"y":27.5,"w":184,"name":"…","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":320,"y":173.5,"name":""}],"steps":[{"title":"WAND: skip the hopeless","m":[["7,782 candidates","with at least 1 word"],["Each word","has a maximum"],["Can’t win?","skip"],["Scored","only 689"]],"o":{"k":{"nm":"payment timeout rollback","t":"lime","rows":["all:     7,782 scored","WAND:      689 scored","same top 10"],"hl":{"1":"lime"}},"m":{"p":"=11 × less work","pt":"teal"}},"f":[],"what":"For each word you know the highest score it can ever give. If the sum isn’t enough to get into the current top 10, the document is <b>skipped<\/b> without calculating it. 689 instead of 7,782, and exactly the same result.","say":"WAND skips documents whose maximum possible score can’t reach the top k.","ask":["What does this mean for the total number of hits?","It would destroy the advantage. That’s why Elasticsearch says “more than 10,000” instead of counting exactly."]},{"title":"Refresh: visible after 1 second","m":[["New ones","into a buffer"],["Every 1 s","a new segment"],["Before that","!not findable"],["Name","near real time"]],"o":{"b":{"t":"amber"},"s1":{"t":"lime"},"k":{"nm":"refresh","t":"gray","rows":["buffer → segment","every 1 s","bulk load: off"],"hl":{"1":"amber"}},"m":{"p":"=near real time","pt":"gray"}},"f":[{"p":["d","b","s1"],"t":"ink","r":2}],"what":"New documents are collected in memory and become a small, finished <b>segment<\/b> once a second. Only then are they findable. Right after saving, a search may therefore not show the new product yet.","say":"Writes become searchable only after a refresh creates a new segment, about every second.","ask":["What do you do if the user has to see it at once?","Load the object itself from the database, or refresh=wait_for for this one write. Not refresh=true for each one: that creates thousands of tiny segments."]},{"title":"Never changed, only merged","m":[["Update","mark + write new"],["Delete","only a mark"],["Many segments","!search all"],["Merge","in the background"]],"o":{"s1":{"t":"red"},"s2":{"t":"red"},"s3":{"t":"lime","h":0.9},"k":{"nm":"merge","rows":["10 segments → 1","deleted ones out","costs disk I/O"],"hl":{"0":"lime","1":"red"}},"m":{"p":"=like an LSM tree"}},"f":[{"p":["s1","s3"],"t":"ink","r":1},{"p":["s2","s3"],"t":"ink","r":1}],"what":"A segment is never changed. An update marks the old document as deleted and writes a new one. In the background small segments are <b>merged<\/b> into larger ones, and deleted ones disappear: the same idea as LSM trees (topic 69).","say":"Segments are immutable; updates are delete-plus-add, and merges clean up.","ask":["What does that mean for fields that change all the time?","Stock or view counters rewrite the whole document each time. So keep them out of the index, or only update coarsely (“in stock: yes/no”)."]},{"title":"Typing errors","m":[["paymnet","distance 1"],["Found","4,298 hits, 0.09 ms"],["How","an automaton"],["In addition","synonyms"]],"o":{"s1":{"t":"teal"},"s2":{"t":"teal"},"s3":{"t":"teal","h":0.5},"k":{"nm":"fuzzy","t":"lime","rows":["paymnet → payment","distance 1","0.089 ms"],"hl":{"0":"lime","1":null}},"m":{"p":"=Levenshtein automaton"}},"f":[],"what":"For “paymnet” an <b>automaton<\/b> is built that accepts all words within distance 1, and it runs through the sorted word list. That only takes 0.09 ms, because it doesn’t compare with all 38,099 words.","say":"Fuzzy search intersects a Levenshtein automaton with the term dictionary.","ask":["Why not distance 2 for everything?","For short words that hits everything: “cat” finds “car”, “bat”, “cut”. Usual: AUTO, that is 0 up to 2 letters, 1 up to 5, 2 above."]}]},"shard":{"vb":[420,196],"label":"Query then fetch across shards","mean":{"purple":"Coordinator","teal":"Shard","lime":"In the final top 10","ink":"Query","red":"Too much"},"objects":[{"id":"c","type":"server","x":50,"y":100,"w":1.2,"d":1.2,"h":1.2,"t":"purple","name":"coordinator"},{"id":"s1","type":"box","x":170,"y":30,"w":1,"d":1,"h":0.5,"t":"teal","name":""},{"id":"s2","type":"box","x":170,"y":66,"w":1,"d":1,"h":0.5,"t":"teal","name":""},{"id":"s3","type":"box","x":170,"y":102,"w":1,"d":1,"h":0.5,"t":"teal","name":""},{"id":"s4","type":"box","x":170,"y":138,"w":1,"d":1,"h":0.5,"t":"teal","name":""},{"id":"s5","type":"box","x":170,"y":174,"w":1,"d":1,"h":0.5,"t":"teal","name":""},{"id":"k","type":"card","x":216,"y":20,"w":196,"name":"query, then fetch","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":156,"name":""}],"steps":[{"title":"Query, then fetch","m":[["Step 1","10 IDs + scores"],["Coordinator","keeps 10 of 50"],["Step 2","only fetch these 10"],["Slowest shard","decides"]],"o":{"s2":{"t":"lime"},"s4":{"t":"lime"},"k":{"rows":["5 × 10 IDs + scores","→ the best 10","→ fetch only these"],"hl":{"1":"lime"}},"m":{"p":"=scatter-gather"}},"f":[{"p":["c","s1"],"t":"ink","r":2},{"p":["c","s3"],"t":"ink","r":2},{"p":["c","s5"],"t":"ink","r":2},{"p":["s2","c"],"t":"teal","r":2},{"p":["s4","c"],"t":"teal","r":2}],"what":"Divided by <b>document<\/b>: each shard has its own small inverted index and searches in it. It returns only IDs and scores. The coordinator chooses the best 10 and gets just their contents.","say":"Document partitioning: every shard returns its top k, the coordinator merges and fetches.","ask":["Why not divide by word?","Then “payment” would be on shard 1 and “timeout” on shard 2, and huge lists would have to travel through the network for each AND. And frequent words would make a shard hot."]},{"title":"Deep pages are expensive","m":[["Page 1","5 × 10 = 50"],["Page 1,000","!5 × 10,000 = 50,000"],["Limit","10,000 hits"],["Instead","search_after"]],"o":{"s2":{"t":"red"},"s4":{"t":"red"},"s1":{"t":"red"},"s3":{"t":"red"},"s5":{"t":"red"},"k":{"t":"red","nm":"from: 9,990","rows":["5 × 10,000 entries","sorted for 10 hits","limit: 10,000"],"hl":{"0":"red","1":null}},"m":{"p":"=deep paging","pt":"red"}},"f":[{"p":["s1","c"],"t":"red","r":4},{"p":["s3","c"],"t":"red","r":4},{"p":["s5","c"],"t":"red","r":4}],"what":"For hits 9,991 to 10,000 <b>every<\/b> shard has to deliver its best 10,000, because nobody knows beforehand where they are. That’s why there’s a limit, and <code>search_after<\/code>: “after this score and ID”.","say":"Deep pagination needs from+size results from every shard; use search_after.","ask":["And for an export of everything?","search_after with a point in time (PIT), so that the view doesn’t change in between. Or export from the main database, which is usually better."]},{"title":"How many shards?","m":[["Per shard","10–50 GB"],["Too many","!overhead, slow"],["Copies","reading, failure"],["Changing later","!reindex"]],"o":{"s1":{"t":"teal"},"s2":{"t":"teal"},"s3":{"t":"teal"},"s4":{"t":"teal"},"s5":{"t":"teal"},"k":{"t":"gray","nm":"size","rows":["10–50 GB each","logs: 1 index per day","alias → new index"],"hl":{"0":"lime"}},"m":{"p":"=alias for switching","pt":"gray"}},"f":[],"what":"10 to 50 GB per shard. The number can’t simply be changed later, so always search through an <b>alias<\/b>: build a new index next to it, then switch the alias. Users don’t notice anything.","say":"Size shards at 10–50 GB, and put an alias in front so you can reindex and swap.","ask":["Logs?","An index per day or per 50 GB (rollover), old ones onto cheaper machines and then deleted. A whole index is deleted in milliseconds."]},{"title":"Hybrid: words and meaning","m":[["BM25","exact words"],["Vectors","meaning"],["Merge","RRF: by rank"],["Then","rerank the top 50"]],"o":{"k":{"t":"lime","nm":"hybrid search","rows":["BM25     top 50","vectors  top 50","→ RRF → rerank"],"hl":{"0":null,"2":"lime"}},"m":{"p":"=standard for RAG","pt":"teal"}},"f":[],"what":"“Money didn’t arrive” finds “payment failed” only by <b>meaning<\/b> (embeddings). “AB-12/3” is only found by exact words. So use both and merge by rank: 1 ÷ (60 + rank), added up (<b>RRF<\/b>).","say":"Hybrid search combines BM25 and vector similarity, fused with reciprocal rank fusion.","ask":["Why not just vectors?","They’re weak with product numbers, names and rare words, and can’t explain why something was found. In RAG systems hybrid + reranker is usually clearly better than either alone."]}]}};
+const QA=[{"g":"Index","q":"What is an inverted index?","a":"A directory from word to the documents that contain it, with sorted, compressed lists."},{"g":"Index","q":"What does the analyzer do?","a":"Splits text into words, converts to lower case, reduces to stems. Applied to documents and queries alike."},{"g":"Index","q":"How is an AND query calculated?","a":"Take the shortest list, look up its entries in the others. Sorted lists allow skipping blocks."},{"g":"Index","q":"How does a phrase search work?","a":"The lists also contain positions. “payment timeout” needs both in the same document at neighbouring positions."},{"g":"Ranking","q":"What goes into BM25?","a":"How rare the word is overall, how often it occurs in the document (with saturation), and how long the document is."},{"g":"Ranking","q":"What’s better about BM25 than TF-IDF?","a":"Frequency saturates, so repeating brings little. And the length is included in an adjustable way."},{"g":"Ranking","q":"How do you measure whether search has got better?","a":"With a list of judged queries and NDCG@10 or MRR. Then an A/B test with clicks and purchases."},{"g":"Ranking","q":"How do popularity or stock get into it?","a":"As a factor on the BM25 score (function score), or in a second step with a learned ranking of the top 100."},{"g":"Engine","q":"What’s a segment?","a":"A finished, unchangeable part of the index. New ones arise at each refresh, and small ones are merged in the background."},{"g":"Engine","q":"Why “near real time”?","a":"New documents are only findable after the next refresh, by default after 1 second."},{"g":"Engine","q":"What happens with an update?","a":"The old document is marked as deleted and the new one written completely. The space is freed only when merging."},{"g":"Engine","q":"What does WAND do?","a":"Skips documents that can’t reach the top 10 even with the highest possible scores. In the test 689 instead of 7,782 calculations."},{"g":"Shards","q":"How does a search over several shards run?","a":"Each shard returns IDs and scores of its best 10. The coordinator merges them and only then fetches the 10 documents."},{"g":"Shards","q":"Why is deep pagination expensive?","a":"For page 1,000 each shard has to deliver 10,000 entries. Use search_after."},{"g":"Shards","q":"How do you change the mapping without downtime?","a":"Build a new index next to the old one, fill it, then switch the alias."},{"g":"Shards","q":"What is hybrid search?","a":"BM25 for exact words plus vectors for meaning, merged by rank (RRF), often followed by a reranker."},{"g":"Leading","q":"Customers complain that the search in the shop is bad. How do you tackle it?","a":"First data: top 500 queries, queries without hits, clicks per place. Usually three quick wins: typing errors (fuzzy AUTO), synonyms from the no-hits list, title weighted higher. Build a judgment list of 200 queries with the product people, NDCG as the common number. Then stock and popularity as factors, A/B test. Vectors only afterwards, because they don’t repair bad data. Name an owner and a weekly look at the queries."},{"g":"Leading","q":"The search cluster is down for 40 minutes during a sale. What was wrong in the design?","a":"Not that it failed, but that the shop stood still with it. Fallback: category pages from the database, a simple Postgres search, cached top queries. Time limit of 300 ms and circuit breaker for search calls. For the cluster: 3 zones, replicas, limits against expensive queries (wildcards, deep pages), load test before the sale. And because the index can be rebuilt: a practiced way, with a known duration."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["sD","sB","sR","sG"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(d,b,r,g,f)=>{const raw=d*1e6*b/1e9,idx=raw*.9,sh=Math.max(1,Math.ceil(idx/g)),tot=idx*(1+r),nodes=Math.max(3,Math.ceil(tot/1500));return [f(sh)+(sh>1?' shards':' shard'),'with '+f(g)+' GB each, plus '+f(r)+' cop'+(r===1?'y':'ies'),'Text '+f(raw)+' GB, index about '+f(idx)+' GB, with copies <b>'+f(tot)+' GB</b>.','Nodes with 1.5 TB of disk each: '+f(nodes)+' (at least 3 for failures).','Page 1 merges '+f(sh*10)+' entries, page 100 already '+f(sh*1000)+'.',d<5?'<b>Postgres full text might be enough here.</b>':sh>100?'Many shards: divide by time or customer, so that a query doesn’t have to ask all.':'A normal size.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
