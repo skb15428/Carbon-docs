@@ -985,6 +985,8 @@
   "9": "pages/09-http1-vs-http2-vs-http3.html",
   "10": "pages/10-sockets-and-connections.html",
   "11": "pages/11-latency-throughput-and-percentiles.html",
+  "12": "pages/12-rest-and-json.html",
+  "13": "pages/13-grpc-and-graphql.html",
   "18": "pages/18-vertical-vs-horizontal-scaling.html"
  }
 };
