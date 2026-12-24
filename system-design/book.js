@@ -1048,6 +1048,7 @@
   "72": "pages/72-replication-in-depth.html",
   "73": "pages/73-sharding-in-depth.html",
   "74": "pages/74-consistent-hashing-in-depth.html",
-  "75": "pages/75-nosql-in-depth.html"
+  "75": "pages/75-nosql-in-depth.html",
+  "76": "pages/76-geospatial-indexing.html"
  }
 };
