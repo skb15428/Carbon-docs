@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timeouts, retries and circuit breakers</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-41">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 1: Fundamentals / 1.8 Keeping it running / Topic 41</p>
+  <h1>Timeouts, retries and circuit breakers</h1>
+  <p class="sub">A service that is down is harmless. A service that hangs takes all the others with it. This page shows how that happens, and the three tools against it: stop waiting (timeout), try again sensibly (retry with backoff and jitter), and stop asking for a while (circuit breaker).</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Down: an error after 1 ms</h3><p>Annoying, but everyone can go on.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Hanging: nothing for 30 seconds</h3><p>Every worker waits, and soon nobody is left.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Both simulations are on the page. Outage: 1,000 clients, a service that can do 300 requests a second and is down for 10 seconds.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#hang">1 Hanging is worse</a><a href="#to">2 Timeouts</a><a href="#re">3 Retries and jitter</a><a href="#cb">4 Circuit breaker</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Tool</th><th>What it does</th><th>Typical value</th></tr></thead><tbody><tr><th>Connect timeout</th><td>How long you wait for a connection</td><td>0.1–0.5 s inside a data centre</td></tr><tr><th>Request timeout</th><td>How long for the answer</td><td>a bit above the p99.9 of the service</td></tr><tr><th>Deadline</th><td>Remaining time for the whole request, passed along</td><td>1–2 s for a page</td></tr><tr><th>Retry</th><td>Try again after temporary errors</td><td>at most 2 more times</td></tr><tr><th>Backoff + jitter</th><td>Growing random pauses</td><td>0.5, 1, 2, 4 s × random</td></tr><tr><th>Retry budget</th><td>Retries are at most a share of the traffic</td><td>10%</td></tr><tr><th>Circuit breaker</th><td>Stop asking for a while</td><td>from 50% errors, 5–30 s pause</td></tr><tr><th>Fallback</th><td>What the user sees instead</td><td>old value, without this part</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Every network call needs a timeout. The default is often “for ever”.</li><li>Retry only what is temporary and may be done twice.</li><li>Pauses grow and are random, or all come back in the same second.</li><li>Retry at one level only: three levels with 3 tries each are 27 calls.</li><li>A circuit breaker protects both: you from waiting, them from your load.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">How to answer “the other service is slow or down”</h3>
+  <div class="frame"><div><b>1. Stop waiting</b><span>Timeout just above the p99.9.</span></div><div><b>2. Try again?</b><span>Temporary + idempotent: twice, with jitter.</span></div><div><b>3. Stop asking</b><span>Breaker opens, tests after a pause.</span></div><div><b>4. Instead</b><span>Fallback: old value or without it.</span></div></div>
+  <p class="trap"><b>Common trap:</b> “If it fails, we try three times.” On <b>every</b> level: browser, gateway, service. Then one click becomes 27 calls, just when the database at the bottom is struggling. Retries turn a small problem into a big one.</p>
+ </div>
+</section>
+
+<section class="band topic" id="hang">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Why hanging is worse than being down</h2>
+  <p class="lede">A closed shop costs you a minute. A shop where you wait an hour in a queue costs you the day.</p>
+  <div class="scene" data-scene="hang"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Down = quick error. <b>Hanging = everyone waits.</b></li><li>100 calls/s × 30 s = 3,000 workers needed. You have 50.</li><li>Even pages that don’t need the service die: 1% left.</li><li>Sign: low CPU, all threads busy, times exactly at the timeout.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="to">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Timeouts: decide how long is worth waiting</h2>
+  <p class="lede">“I’ll wait ten minutes for the bus. Then I walk.” You decide that before, not after an hour.</p>
+  <div class="scene" data-scene="to"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>No network call without a timeout.</b> Defaults are often endless.</li><li>Value: slightly above the <b>p99.9</b>, or what the page can afford.</li><li>30 s → 0.3 s: 1% → 100% of the other pages work.</li><li>Shorter towards the inside. Pass on the <b>remaining time</b>.</li><li>A timeout doesn’t mean “not done”: it may have worked.</li></ul></div>
+  <details class="code"><summary>Python: a hanging service and 50 workers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a shop with 50 workers calls a review service that hangs; shows how timeout and circuit breaker save the pages that don't even need reviews.</span>
+import heapq
+
+def shop(timeout, breaker=False, workers=50, per_second=200, seconds=60):
+    busy, fine, failures, open_until = [], 0, 0, -1                  <span class="c"># busy: when does each occupied worker become free again?</span>
+    total = per_second * seconds
+    for i in range(total):
+        now = i / per_second
+        while busy and busy[0][0] &lt;= now:
+            end, hung = heapq.heappop(busy)
+            if hung:
+                failures += 1
+                if breaker and failures &gt;= 10: open_until, failures = end + 5, 0     <span class="c"># 10 failures: don't ask for 5 seconds</span>
+        needs_reviews = i % 2 == 0                                   <span class="c"># every second page shows reviews</span>
+        if needs_reviews and breaker and now &lt; open_until: continue  <span class="c"># page without reviews, at once</span>
+        if len(busy) == workers: continue                            <span class="c"># no worker free: error for the customer</span>
+        heapq.heappush(busy, (now + (timeout if needs_reviews else 0.02), needs_reviews))
+        fine += not needs_reviews
+    return fine / (total / 2)
+
+for name, args in (("timeout 30 s", (30,)), ("timeout 1 s", (1,)), ("timeout 1 s + circuit breaker", (1, True)), ("timeout 0.3 s", (0.3,))):
+    print(f"{name:30} pages WITHOUT reviews that still work: {shop(*args):4.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># timeout 30 s                   pages WITHOUT reviews that still work:   1%</span>
+<span class="c"># timeout 1 s                    pages WITHOUT reviews that still work:  49%</span>
+<span class="c"># timeout 1 s + circuit breaker  pages WITHOUT reviews that still work:  95%</span>
+<span class="c"># timeout 0.3 s                  pages WITHOUT reviews that still work: 100%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="re">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Retries: again, but not all at once</h2>
+  <p class="lede">If the line is busy, you call again later. If everyone calls again at exactly 9:00, the line is busy again.</p>
+  <div class="scene" data-scene="re"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Only <b>temporary</b> errors, only <b>idempotent</b> calls.</li><li>Pause = random(0, 0.5 × 2ⁿ), at most 2–3 tries.</li><li>Without jitter 29.7 s, with jitter <b>7.7 s</b>.</li><li>Only <b>one level</b> repeats: 3 × 3 × 3 = 27.</li><li>Budget: retries ≤ 10% of the traffic.</li></ul></div>
+  <details class="code"><summary>Python: 1,000 clients after an outage</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 1,000 clients call a service that is down for 10 seconds; shows how the kind of retry decides whether it can get up again.</span>
+import heapq, random
+random.seed(2)
+
+CLIENTS, CAPACITY, OUTAGE = 1000, 300, 10.0                      <span class="c"># the service can do 300 requests a second and is down until second 10</span>
+
+def run(wait):
+    events = [(random.uniform(0, 0.2), c, 0) for c in range(CLIENTS)]        <span class="c"># the outage hits all of them at the same moment</span>
+    heapq.heapify(events)
+    per_second, served, last = {}, 0, 0
+    while events and served &lt; CLIENTS:
+        now, client, tries = heapq.heappop(events)
+        if now &gt; 120: break
+        second = int(now)
+        per_second[second] = per_second.get(second, 0) + 1
+        overloaded = per_second[second] &gt; CAPACITY                           <span class="c"># more than it can do: these fail as well</span>
+        if now &gt;= OUTAGE and not overloaded: served += 1; last = now
+        else: heapq.heappush(events, (now + wait(tries), client, tries + 1))
+    peak = max(n for s, n in per_second.items() if s &gt;= OUTAGE)
+    return f"requests in total {sum(per_second.values()):6,}   busiest second after the outage {peak:5,}   all served after {last - OUTAGE:4.1f} s"
+
+print("every 0.1 s:                     ", run(lambda n: 0.1))
+print("every second:                    ", run(lambda n: 1.0))
+print("backoff 0.5, 1, 2, 4, 8 s:       ", run(lambda n: min(8, 0.5 * 2 ** n)))
+print("backoff with full jitter:        ", run(lambda n: random.uniform(0, min(8, 0.5 * 2 ** n))))
+
+<span class="c"># Output:</span>
+<span class="c"># every 0.1 s:                      requests in total 112,496   busiest second after the outage 7,300   all served after  3.1 s</span>
+<span class="c"># every second:                     requests in total 12,200   busiest second after the outage 1,000   all served after  3.2 s</span>
+<span class="c"># backoff 0.5, 1, 2, 4, 8 s:        requests in total  7,200   busiest second after the outage 1,000   all served after 29.7 s</span>
+<span class="c"># backoff with full jitter:         requests in total  7,240   busiest second after the outage   241   all served after  7.7 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cb">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Circuit breaker: stop asking for a while</h2>
+  <p class="lede">The fuse in your house: at a short circuit it cuts the power, before the cable burns.</p>
+  <div class="scene" data-scene="cb"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Closed</b> → too many errors → <b>open</b> (fail at once) → pause → <b>half open</b> (1 test).</li><li>Protects you from waiting and them from load.</li><li>With 1 s timeout: 49% → 95% of the other pages.</li><li><b>Fallback</b> per dependency: leave out, old value, honest error.</li><li>Test it by switching the dependency off.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “a service you depend on becomes slow. What happens, and what do you do?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Danger</b><span>Hanging calls use up all workers: cascade.</span></div><div><b>2. Timeout</b><span>≈ p99.9; pass on the deadline.</span></div><div><b>3. Retry</b><span>Temporary, idempotent, jitter, one level, budget.</span></div><div><b>4. Breaker</b><span>Open, fallback, half-open test.</span></div></div>
+  <div class="say"><b>Say it in the interview</b>A slow service is more dangerous than a dead one, because my workers wait. With 100 calls a second and a 30-second timeout, 50 workers are gone in half a second, and pages that don’t even need this service fail too. So first a timeout, set slightly above the p99.9, not the default. In my simulation 0.3 instead of 30 seconds kept all other pages alive. Then retries, only for temporary errors on idempotent calls, two at most, with exponential backoff and jitter, because otherwise all clients come back in the same second. And only on one level, with a budget, or retries multiply. If more than half of the calls fail, a circuit breaker opens: we answer at once with a fallback, for example a page without reviews, and test with single calls whether it works again. The fallback is agreed with product beforehand.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why is a slow service worse than a dead one?</li><li>How do you find the right value for a timeout?</li><li>What does jitter do, and why isn’t backoff enough?</li><li>Three levels each try three times. How many calls is that?</li><li>What are the three states of a circuit breaker?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>One table for all calls</th><td>For each dependency: timeout, retries, breaker, fallback, owner. Most teams discover while filling it in that half have no timeout. Check it automatically: no client without explicit values.</td></tr><tr><th>Budgets instead of counts</th><td>“3 tries” triples the load in a crisis. “Retries at most 10% of requests” adds 10% at most. Envoy, gRPC and Finagle support this. It is the most effective single setting against retry storms.</td></tr><tr><th>Metastable failures</th><td>A system can stay down although the cause is long gone, because retries alone keep the load above capacity. The way out: throw away load on purpose, stop retries by switch, let users back in step by step.</td></tr><tr><th>Timeouts and pools belong together</th><td>A timeout of 1 s on the call, but endless waiting for a free connection from the pool? Then it hangs there. Limit the waiting time for the pool as well.</td></tr><tr><th>Hedged requests</th><td>For reads with a long tail: if there’s no answer after the p95, send a second request to another copy and take the first answer. About 5% more load, much better p99. Only with a budget too.</td></tr><tr><th>Breaker per what?</th><td>Per target and per kind of operation. One breaker for the whole partner API turns off payments because the statement download is broken.</td></tr><tr><th>Library or mesh?</th><td>Timeouts, retries and breakers in the mesh apply to every language. But only the application knows what is idempotent and what the fallback looks like. So usually both, and only one of them repeats.</td></tr><tr><th>Rehearse it</th><td>Add 2 s of delay to a dependency in test, not only “off”. Slowness finds more bugs than a crash. Then in production, with a small share of the traffic.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does a hanging service do to your workers?</h2>
+  <p class="lede">Little’s law: occupied workers = calls per second × waiting time.</p>
+  <div class="calc">
+   <div>
+    <label for="tW">Workers<input id="tW" type="number" inputmode="decimal" min="1" step="any" value="50"></label>
+    <label for="tC">Calls per second to this service<input id="tC" type="number" inputmode="decimal" min="0" step="any" value="100"></label>
+    <label for="tT">Timeout (s)<input id="tT" type="number" inputmode="decimal" min="0.001" step="any" value="30"></label>
+    <label for="tR">Tries in total<input id="tR" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="50,100,30,1">Default timeout</button><button class="chip" type="button" data-p="50,100,0.3,1">0.3 s</button><button class="chip" type="button" data-p="50,100,0.3,3">0.3 s, 3 tries</button><button class="chip" type="button" data-p="50,100,1,1">1 s</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Timeout</b><span>≈ p99.9, never the default</span></div><div><b>30 s → 0.3 s</b><span>1% → 100% of the other pages</span></div><div><b>calls/s × time</b><span>Occupied workers</span></div><div><b>Deadline</b><span>Pass on the remaining time</span></div><div><b>random(0, 0.5·2ⁿ)</b><span>Backoff with full jitter</span></div><div><b>29.7 → 7.7 s</b><span>Without and with jitter</span></div><div><b>3 × 3 × 3 = 27</b><span>Retries on three levels</span></div><div><b>≤ 10%</b><span>Retry budget</span></div><div><b>Closed</b><span>Calls pass, errors counted</span></div><div><b>Open</b><span>Fails at once, fallback</span></div><div><b>Half open</b><span>A few test calls</span></div><div><b>Fallback</b><span>Agreed beforehand</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 41 in System Design, Volume 1. Next: topic 42, observability: how you find out what is going on in there.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A call that fails immediately","objects":[{"id":"a","type":"server","x":80,"y":99.1,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"Shop"},{"id":"b","type":"server","x":220,"y":99.1,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"Reviews","p":"off"}],"steps":[{"o":{"b":{"dead":1}},"f":[{"p":["a","b"],"t":"red","r":2},{"p":["b","a"],"t":"red","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Calls piling up in front of a hanging service","objects":[{"id":"a","type":"server","x":60,"y":99.1,"w":1.4,"d":1.4,"h":1.6,"t":"red","name":"Shop"},{"id":"q","type":"queue","x":100,"y":91.1,"dx":13,"dy":0,"t":"red"},{"id":"b","type":"server","x":250,"y":99.1,"w":1.4,"d":1.4,"h":1.6,"t":"amber","name":"Reviews","p":"…"}],"steps":[{"o":{"q":{"n":9}},"f":[{"p":["a","b"],"t":"red","r":1}]}]},"hang":{"vb":[420,223],"label":"Workers of a shop being tied up by a hanging review service","mean":{"gray":"Customers","lime":"Free worker","red":"Waiting for the reviews","amber":"The hanging service","teal":"Database, healthy","ink":"Request"},"objects":[{"id":"u","type":"crowd","x":44,"y":125.1,"size":1.9,"n":9,"name":"Customers"},{"id":"f","type":"frame","x":105,"y":49.1,"w":140,"h":142,"name":"shop: 50 workers"},{"id":"w1","type":"box","x":175,"y":75.4,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w2","type":"box","x":159.5,"y":84.3,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w3","type":"box","x":144.1,"y":93.3,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w4","type":"box","x":128.6,"y":102.2,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w5","type":"box","x":113.2,"y":111.1,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w6","type":"box","x":190.5,"y":84.3,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w7","type":"box","x":175,"y":93.3,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w8","type":"box","x":159.5,"y":102.2,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w9","type":"box","x":144.1,"y":111.1,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w10","type":"box","x":128.6,"y":120,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w11","type":"box","x":205.9,"y":93.3,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w12","type":"box","x":190.5,"y":102.2,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w13","type":"box","x":175,"y":111.1,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w14","type":"box","x":159.5,"y":120,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w15","type":"box","x":144.1,"y":129,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w16","type":"box","x":221.4,"y":102.2,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w17","type":"box","x":205.9,"y":111.1,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w18","type":"box","x":190.5,"y":120,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w19","type":"box","x":175,"y":129,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w20","type":"box","x":159.5,"y":137.9,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w21","type":"box","x":236.8,"y":111.1,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w22","type":"box","x":221.4,"y":120,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w23","type":"box","x":205.9,"y":129,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w24","type":"box","x":190.5,"y":137.9,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"w25","type":"box","x":175,"y":146.8,"w":0.7,"d":0.7,"h":0.5,"name":"","t":"lime"},{"id":"r","type":"server","x":335,"y":73.1,"w":1.4,"d":1.4,"h":1.6,"t":"amber","name":"Reviews"},{"id":"d","type":"cyl","x":335,"y":175.1,"r":0.95,"h":1.2,"t":"teal","name":"Orders","pb":1},{"id":"m","type":"tag","x":175,"y":31.1,"name":""}],"steps":[{"title":"Everything normal","m":[["Reviews answer in","50 ms"],["Workers busy","≈ 7 of 50"],["Checkout","fast"],["Everyone","happy"]],"o":{"m":{"p":"=7 of 50 busy"},"w1":{"t":"red"},"w2":{"t":"red"},"w3":{"t":"red"},"w4":{"t":"lime","g":0,"dead":0},"w5":{"t":"lime","g":0,"dead":0},"w6":{"t":"lime","g":0,"dead":0},"w7":{"t":"lime","g":0,"dead":0},"w8":{"t":"lime","g":0,"dead":0},"w9":{"t":"lime","g":0,"dead":0},"w10":{"t":"lime","g":0,"dead":0},"w11":{"t":"lime","g":0,"dead":0},"w12":{"t":"lime","g":0,"dead":0},"w13":{"t":"lime","g":0,"dead":0},"w14":{"t":"lime","g":0,"dead":0},"w15":{"t":"lime","g":0,"dead":0},"w16":{"t":"lime","g":0,"dead":0},"w17":{"t":"lime","g":0,"dead":0},"w18":{"t":"lime","g":0,"dead":0},"w19":{"t":"lime","g":0,"dead":0},"w20":{"t":"lime","g":0,"dead":0},"w21":{"t":"lime","g":0,"dead":0},"w22":{"t":"lime","g":0,"dead":0},"w23":{"t":"lime","g":0,"dead":0},"w24":{"t":"lime","g":0,"dead":0},"w25":{"t":"lime","g":0,"dead":0}},"f":[{"p":["u","w13"],"t":"ink","r":5},{"p":["w1","r"],"t":"ink","r":3},{"p":["w20","d"],"t":"teal","r":3}],"what":"The shop has 50 workers. Half of the pages show reviews, and the review service answers in 50 ms. A few workers are always waiting for it, most are free.","say":"Normally only a few workers wait for a dependency at any moment.","ask":["How do you calculate the number?","Requests per second × time (Little’s law): 100 calls a second × 0.05 s = 5 workers."]},{"title":"The review service hangs","m":[["Answer after","!never"],["Timeout","!30 s, the default"],["Waiting per second","+ 100 workers"],["After half a second","!all 50 occupied"]],"o":{"r":{"p":"hangs"},"w1":{"t":"red","g":0,"dead":0},"w2":{"t":"red","g":0,"dead":0},"w3":{"t":"red","g":0,"dead":0},"w4":{"t":"red","g":0,"dead":0},"w5":{"t":"red","g":0,"dead":0},"w6":{"t":"red","g":0,"dead":0},"w7":{"t":"red","g":0,"dead":0},"w8":{"t":"red","g":0,"dead":0},"w9":{"t":"red","g":0,"dead":0},"w10":{"t":"red","g":0,"dead":0},"w11":{"t":"red","g":0,"dead":0},"w12":{"t":"red","g":0,"dead":0},"w13":{"t":"red","g":0,"dead":0},"w14":{"t":"red","g":0,"dead":0},"w15":{"t":"red","g":0,"dead":0},"w16":{"t":"red","g":0,"dead":0},"w17":{"t":"red","g":0,"dead":0},"w18":{"t":"red","g":0,"dead":0},"w19":{"t":"red","g":0,"dead":0},"w20":{"t":"red","g":0,"dead":0},"w21":{"t":"red","g":0,"dead":0},"w22":{"t":"red","g":0,"dead":0},"w23":{"t":"red","g":0,"dead":0},"w24":{"t":"red","g":0,"dead":0},"w25":{"t":"red","g":0,"dead":0},"m":{"p":"=50 of 50 waiting","pt":"red"}},"f":[{"p":["u","w13"],"t":"red","r":5,"x":1},{"p":["w1","r"],"t":"red","r":4}],"what":"Suddenly there are no more answers. Each worker that asks waits <b>30 seconds<\/b>. 100 new ones a second: after half a second <b>all 50<\/b> are standing there. The CPU is at 2%, and nothing works any more.","say":"A hanging dependency ties up every worker within seconds.","ask":["How do you recognise it?","Low CPU, all threads busy, response time exactly at the timeout. A thread dump shows them all in the same line, waiting for the same service."]},{"title":"And the checkout is down too","m":[["Checkout needs","no reviews"],["Still","!no free worker"],["Pages that work","!1%"],["Because of","!stars under a photo"]],"o":{"d":{"p":"idle"},"m":{"p":"=1% of pages work","pt":"red"}},"f":[{"p":["u","w13"],"t":"red","r":7,"x":1}],"what":"The checkout needs no reviews at all. But there is <b>no worker left<\/b> for it. In the simulation only 1% of the pages without reviews still work. A detail has taken down the shop, and whoever calls the shop hangs next: a <b>cascade<\/b>.","say":"The failure spreads upwards: unrelated features fail because they share the same workers.","ask":["What is the first measure?","A timeout that fits the case. The second: a limit on how many workers may wait for reviews at the same time (bulkhead, topic 97)."]}]},"to":{"vb":[420,216],"label":"A request passing its remaining time along a chain of services","mean":{"gray":"User","blue":"Service","lime":"Works again","red":"Too late or too long","amber":"The hanging service","ink":"Call"},"objects":[{"id":"u","type":"crowd","x":38,"y":116.3,"size":1.5,"n":1,"name":"User"},{"id":"g","type":"server","x":120,"y":122.3,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"Gateway","pb":1},{"id":"s","type":"server","x":215,"y":122.3,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"Shop","pb":1},{"id":"r","type":"server","x":345,"y":66.3,"w":1.2,"d":1.2,"h":1.3,"t":"amber","name":"Reviews"},{"id":"d","type":"cyl","x":345,"y":168.3,"r":0.9,"h":1.2,"t":"teal","name":"Orders","pb":1},{"id":"m","type":"tag","x":165,"y":36.3,"name":""}],"steps":[{"title":"How long? Look at the p99.9","m":[["p50","50 ms"],["p99","180 ms"],["p99.9","300 ms"],["Timeout","300–400 ms"]],"o":{"r":{"p":"50 ms"},"m":{"p":"=timeout 0.3 s"}},"f":[{"p":["u","g","s","r"],"t":"ink","r":4},{"p":["s","d"],"t":"teal","r":3}],"what":"Not a round number by feeling. Look at how long the service <b>really<\/b> takes. A timeout slightly above the p99.9 costs you one request in a thousand on good days and saves you on bad ones.","say":"I set timeouts from measured latency, slightly above the p99.9.","ask":["What if that is too long for the user?","Then the budget of the page decides: if it has 1 second in total, reviews get 300 ms, whatever their p99.9 is."]},{"title":"What it brings","m":[["30 s","!1% of pages work"],["1 s","49%"],["0.3 s","100%"],["Code","1 number"]],"o":{"r":{"p":"hangs"},"m":{"p":"=1% → 100%","pt":"teal"}},"f":[{"p":["u","g","s"],"t":"ink","r":5},{"p":["s","d"],"t":"teal","r":5},{"p":["s","r"],"t":"red","r":2,"x":1}],"what":"The same hanging service, only the number changed: with 30 s <b>1%<\/b> of the other pages work, with 1 s 49%, with 0.3 s <b>all of them<\/b>. 100 calls a second × 0.3 s occupy just 30 of 50 workers.","say":"Lowering one timeout from 30 seconds to 0.3 kept the whole shop alive.","ask":["What’s the default in common libraries?","Python’s requests: none at all, it waits for ever. Many HTTP clients in Java too. So: always set connect and read timeouts, and check that in code review."]},{"title":"Hand on the remaining time","m":[["User waits","1 s"],["Gateway passes on","900 ms"],["Shop passes on","700 ms"],["Nothing left?","don’t even start"]],"o":{"r":{"p":"600 ms left"},"m":{"p":"=deadline 1 s","pt":"gray"}},"f":[{"p":["u","g"],"t":"ink","r":3},{"p":["g","s"],"t":"ink","r":3},{"p":["s","r"],"t":"ink","r":3}],"what":"If the user gives up after a second, nobody should work for them after that. So the <b>remaining time<\/b> is passed along with the call. Each service checks it and stops when it is over. gRPC has this built in (deadline).","say":"I propagate a deadline, so no one keeps working on a request that nobody is waiting for.","ask":["Why must timeouts get shorter towards the inside?","Otherwise the outer one gives up first and repeats, while the inner ones are still working on the first try. Then the load doubles."]}]},"re":{"vb":[420,134],"label":"A thousand clients retrying after an outage","mean":{"gray":"1,000 clients","blue":"Service","red":"Too many at once","lime":"Fits","ink":"Request","purple":"Waiting"},"objects":[{"id":"u","type":"crowd","x":50,"y":103,"size":2.3,"n":25,"name":"1,000 clients"},{"id":"q","type":"queue","x":118,"y":95,"dx":12,"dy":0,"t":"red"},{"id":"s","type":"server","x":355,"y":103,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"Service: 300/s"},{"id":"m","type":"tag","x":210,"y":21,"name":""}],"steps":[{"title":"Every 0.1 seconds","m":[["Service","down for 10 s"],["Each client","10 tries a second"],["Requests in total","!112,496"],["Then in 1 second","!7,300, not 300"]],"o":{"s":{"dead":1},"q":{"n":13},"m":{"p":"=112,496 requests","pt":"red"}},"f":[{"p":["u","s"],"t":"red","r":18}],"what":"The service is down for 10 seconds, and 1,000 clients hammer at it ten times a second. When it gets up, <b>7,300<\/b> requests hit it in the first second, and it can do 300. Real services go straight down again.","say":"Immediate retries keep a service down: a retry storm.","ask":["But everyone was served after 3 seconds?","In the simulation yes, because refused requests cost nothing there. In reality each one takes CPU and connections, and the service often doesn’t get back up at all."]},{"title":"Growing pauses, but in step","m":[["Pauses","0.5, 1, 2, 4, 8 s"],["Requests in total","7,200"],["But all at","!the same moment"],["Done after","!29.7 s"]],"o":{"s":{"dead":0,"p":"waves"},"q":{"n":13},"m":{"p":"=1,000 at once, then silence","pt":"red"}},"f":[{"p":["u","s"],"t":"red","r":14}],"what":"<b>Backoff<\/b>: the pauses double. Much fewer requests. But all clients failed at the same moment, so they all come back at the same moment: 1,000 at once, 300 get through, 700 wait <b>8 seconds<\/b> again. It takes 29.7 s.","say":"Backoff without jitter makes synchronized waves.","ask":["Why are the clients in step?","Because the outage hit them all at the same second. From then on they all calculate the same."]},{"title":"Plus chance: jitter","m":[["Pause","random(0, 0.5·2ⁿ)"],["Spread","evenly"],["Busiest second","241 of 300"],["Done after","7.7 s"]],"o":{"q":{"n":4,"t":"purple"},"s":{"p":""},"m":{"p":"=spread evenly","pt":"teal"}},"f":[{"p":["u","s"],"t":"ink","r":5}],"what":"With <b>jitter<\/b> everyone waits a random time between 0 and the current limit. The requests spread evenly: 241 in the busiest second, below the 300 the service can do. All done after <b>7.7 s<\/b>, four times faster, with one word of code: <code>random<\/code>.","say":"Random jitter spreads the retries, so the service can recover.","ask":["Which formula do you use?","Full jitter: sleep = random(0, min(cap, base × 2^n)). Simple, and about the best in published comparisons, for example by AWS."]},{"title":"What you may repeat, and where","m":[["Timeout, 503, 429","yes"],["400, 401, 404","!no, never changes"],["Not idempotent","!only with a key"],["3 levels × 3 tries","!27 calls"]],"o":{"q":{"n":0},"m":{"p":"=3 × 3 × 3 = 27","pt":"red"}},"f":[{"p":["u","s"],"t":"ink","r":4}],"what":"Only repeat what is <b>temporary<\/b> and may be done twice (topic 16). And only at <b>one level<\/b>. If browser, gateway and service each try three times, one click becomes 27 calls. Plus a <b>budget<\/b>: retries may be at most 10% of all requests.","say":"Retry only temporary errors on idempotent calls, at one layer, with a retry budget.","ask":["At which level?","As a rule the one directly above the failing service, since it knows best whether a repeat makes sense. All others pass the error on."]}]},"cb":{"vb":[420,153],"label":"A circuit breaker between the shop and a failing service","mean":{"blue":"Shop","lime":"Closed: calls pass","red":"Open: nothing passes","amber":"Half open: one test","gray":"User","ink":"Call","teal":"Fallback"},"objects":[{"id":"u","type":"crowd","x":38,"y":99,"size":1.5,"n":1,"name":"User"},{"id":"s","type":"server","x":125,"y":105,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"Shop","pb":1},{"id":"b","type":"box","x":235,"y":103,"w":1.3,"d":1.3,"h":0.7,"t":"lime","name":"closed"},{"id":"r","type":"server","x":360,"y":99,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"Reviews"},{"id":"m","type":"tag","x":125,"y":21,"name":""}],"steps":[{"title":"Closed: normal","m":[["Calls","pass through"],["It counts","errors, slow answers"],["Last 20 calls","1 error = 5%"],["Limit","50%"]],"o":{"m":{"p":"=5% errors"}},"f":[{"p":["u","s"],"t":"ink","r":4},{"p":["s","b","r"],"t":"ink","r":4}],"what":"A <b>circuit breaker<\/b> sits between caller and service. Normally it is closed, like a switch that lets current flow, and only counts how many of the last calls went wrong.","say":"A closed breaker lets calls pass and counts failures.","ask":["Is that a separate device?","No, usually a few lines in a library (resilience4j, Polly, opossum) or a setting in the service mesh."]},{"title":"Open: error at once, without a call","m":[["Errors","!12 of 20 = 60%"],["Breaker","!opens for 10 s"],["Answer","after 0 ms"],["User sees","page without reviews"]],"o":{"b":{"t":"red","nm":"open"},"r":{"dead":1},"m":{"p":"=fallback","pt":"teal"}},"f":[{"p":["u","s"],"t":"ink","r":4},{"p":["s","b"],"t":"red","r":4,"x":1},{"p":["s","u"],"t":"teal","r":4}],"what":"More than half went wrong: the breaker <b>opens<\/b>. For 10 seconds no call goes out at all, and the answer is there at once: the <b>fallback<\/b>, a page without reviews. Workers stay free, and the sick service gets <b>rest<\/b>.","say":"An open breaker fails fast, frees the workers and gives the other side time to recover.","ask":["What does it bring compared with a short timeout?","In the simulation with a 1 s timeout: 49% of the other pages without a breaker, 95% with it. The longer the timeout has to be, the more a breaker brings."]},{"title":"Half open: one test","m":[["After 10 s","1 call may pass"],["Works?","closed again"],["Fails?","open for 10 s more"],["All others","get the fallback"]],"o":{"b":{"t":"amber","nm":"half open"},"r":{"dead":0},"m":{"p":"=1 test call","pt":"gray"}},"f":[{"p":["u","s"],"t":"ink","r":4},{"p":["s","b","r"],"t":"amber","r":0.6},{"p":["s","u"],"t":"teal","r":3}],"what":"After the pause a <b>single<\/b> call is let through as a test. If it works, the breaker closes and everything is normal. If not, another 10 seconds. So the recovering service isn’t hit by everyone at once.","say":"Half-open lets a few probes through before it closes again.","ask":["Does each server have its own breaker?","Usually, and that’s fine: each decides for itself by what it sees. A shared one would be another thing that can fail."]},{"title":"What the user gets instead","m":[["Reviews","hide them"],["Price","the last known one"],["Recommendations","bestsellers"],["Payment","!an honest error"]],"o":{"b":{"t":"red","nm":"open"},"r":{"dead":1},"m":{"p":"=decide it beforehand","pt":"teal"}},"f":[{"p":["u","s"],"t":"ink","r":4},{"p":["s","u"],"t":"teal","r":4}],"what":"The best breaker is useless without a <b>plan B<\/b>. For each dependency decide <b>in advance<\/b>: leave it out, show an old value, or give an honest error. A payment isn’t guessed. This decision belongs to product as well as to engineering.","say":"For each dependency there’s an agreed fallback: omit, stale value or a clear error.","ask":["How do you test it?","By switching the dependency off in a test environment and looking at the page. Fallback code that never runs usually doesn’t work when it has to."]}]}};
+const QA=[{"g":"Basics","q":"Why is a slow service more dangerous than one that is down?","a":"An error comes immediately, and the worker is free again. A hanging call occupies it until the timeout. Soon all workers wait, and parts that don’t need the service fail as well."},{"g":"Basics","q":"What is a cascading failure?","a":"A failure that travels upwards: service C hangs, so B’s workers are used up, B hangs, then A. Timeouts, limits and circuit breakers stop it at the first step."},{"g":"Timeouts","q":"How do you choose a timeout?","a":"From measurements: slightly above the p99.9 of the service, but not more than the budget of the whole request allows. Separate values for connecting and for the answer."},{"g":"Timeouts","q":"What is deadline propagation?","a":"The caller passes on how much time is left. Every service checks it, uses it for its own calls, and stops when nobody is waiting any more. Built into gRPC."},{"g":"Timeouts","q":"What do you know after a timeout?","a":"Only that no answer came. The work may be done, not done, or still running. That’s why only idempotent calls may simply be repeated."},{"g":"Retries","q":"Which errors do you repeat?","a":"Temporary ones: connection errors, timeouts, 429, 502, 503, 504. Not 400, 401, 403, 404, 422, because they give the same result. And only if the operation may happen twice."},{"g":"Retries","q":"What are exponential backoff and jitter?","a":"Backoff: the pause doubles with each try. Jitter: a random share, so that clients don’t all come back at the same moment. In the simulation 7.7 s with it instead of 29.7 s without."},{"g":"Retries","q":"What is a retry storm?","a":"Retries raise the load on a service that is already overloaded, so more requests fail, and there are more retries. In the simulation 112,496 requests instead of about 7,000."},{"g":"Retries","q":"Why should only one level repeat?","a":"Because tries multiply: 3 levels with 3 tries each are 27 calls to the lowest service. The level directly above the failing service repeats, all others pass the error on."},{"g":"Retries","q":"What is a retry budget?","a":"A limit as a share: retries may be at most 10% of the normal requests, for example. In good times single errors are repaired, in bad ones the load hardly rises."},{"g":"Breaker","q":"How does a circuit breaker work?","a":"Closed: calls pass and errors are counted. Above a limit it opens: errors at once, without a call. After a pause half open: a few tests. If they work, it closes, otherwise it stays open."},{"g":"Breaker","q":"What does it bring besides the timeout?","a":"You no longer wait at all, workers stay free, and the sick service gets no load and can recover. In the simulation 95% instead of 49% of the other pages, with a timeout of 1 s."},{"g":"Breaker","q":"What do you return when it’s open?","a":"What was agreed: the last known value, a simpler version, the page without this part, or a clear error message. For payments an honest error, never a guess."},{"g":"Breaker","q":"How do you set the limits?","a":"For example open at 50% errors with at least 20 calls in 10 seconds, pause 10 s, then 3 test calls. Slow answers count as errors too. Too sensitive, and it opens because of two chance errors."},{"g":"Practice","q":"CPU at 2%, but no request is answered. What’s wrong?","a":"Probably all threads or connections are waiting for something. A thread dump shows where. Usually it’s a call without a timeout, or a connection pool that is used up."},{"g":"Practice","q":"The database was down for a minute. Now it’s back, but goes down again and again. Why?","a":"Retries and waiting requests hit it all at once, with a cold cache on top. Reduce the load: stop retries, let users in step by step, open connections slowly. Afterwards introduce backoff with jitter and a budget."},{"g":"Leading","q":"A partner’s API is slow twice a week and takes our checkout down with it. What do you do?","a":"Today: a timeout of 2 s, a breaker and a limited number of workers for this partner. This week: agree the fallback with product, perhaps “order accepted, we’ll confirm payment by e-mail”. Then a queue, so that checkout no longer waits for them. And with their numbers in hand: talk to the partner about the SLA, and look at a second provider."},{"g":"Leading","q":"How do you make sure that all 40 services have sensible timeouts?","a":"A common client library with safe defaults, an error in the build for clients without a timeout, the mesh as a safety net, and a dashboard with timeout against p99.9 for each connection. Then a game day with 2 s of artificial delay. The results persuade more than a guideline."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["tW","tC","tT","tR"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(w,c,t,r,f)=>{r=Math.max(1,Math.round(r));const need=c*t*r;return [f(need)+' workers','would be needed while it hangs; you have '+f(w),need>=w?'<b>All '+f(w)+' are occupied after '+f(w/c)+' s.</b> Nothing works any more, not even pages that don’t need this service.':'The others stay free: '+f(w-need)+' workers for everything else.','Largest timeout at which half of the workers stay free: '+f(w/2/(c*r)*1000)+' ms.',r>1?'The sick service gets '+f(c*r)+' instead of '+f(c)+' calls a second because of the retries.':'','With an open circuit breaker: practically 0 workers.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

@@ -1013,6 +1013,7 @@
   "37": "pages/37-message-queues.html",
   "38": "pages/38-pub-sub-and-event-streams.html",
   "39": "pages/39-batch-vs-stream-processing.html",
-  "40": "pages/40-availability-and-redundancy.html"
+  "40": "pages/40-availability-and-redundancy.html",
+  "41": "pages/41-timeouts-retries-and-circuit-breakers.html"
  }
 };
