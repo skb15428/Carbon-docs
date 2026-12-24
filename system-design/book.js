@@ -1039,6 +1039,7 @@
   "63": "pages/63-concurrency-practice-set.html",
   "64": "pages/64-concurrency-mock-interviews.html",
   "65": "pages/65-how-a-relational-database-stores-data.html",
-  "66": "pages/66-isolation-levels-and-anomalies.html"
+  "66": "pages/66-isolation-levels-and-anomalies.html",
+  "67": "pages/67-mvcc.html"
  }
 };
