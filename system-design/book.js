@@ -1006,6 +1006,7 @@
   "30": "pages/30-locks-and-race-conditions.html",
   "31": "pages/31-replication.html",
   "32": "pages/32-partitioning-and-sharding.html",
-  "33": "pages/33-consistent-hashing.html"
+  "33": "pages/33-consistent-hashing.html",
+  "34": "pages/34-object-block-and-file-storage.html"
  }
 };
