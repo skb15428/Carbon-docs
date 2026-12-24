@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concurrency mock interviews</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-64">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.1 Concurrency and OS internals / Topic 64</p>
+  <h1>Concurrency mock interviews</h1>
+  <p class="sub">Three complete tasks of the kind you get in a 45-minute round: a task scheduler, a thread-safe token-bucket rate limiter, and a concurrent hash map. Each one from the first question to working, tested code, with the follow-ups that separate a senior from a mid-level candidate.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Sleep until the next one is due</h3><p>A heap, a condition, a clock thread.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>54,272 instead of 21,000</h3><p>A rate limiter without protection.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">All three programs are Java 21 and really ran, on 2 cores with 8 threads. The unprotected versions are included on purpose: they show what goes wrong.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#sched">1 Task scheduler</a><a href="#rate">2 Rate limiter</a><a href="#map">3 Concurrent hash map</a><a href="#score">4 How it’s judged</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Task</th><th>Core of the solution</th><th>Measured</th><th>Popular follow-up</th></tr></thead><tbody><tr><th>Task scheduler</th><td>heap + condition with a time limit</td><td>100,000 tasks, at most 13 ms late</td><td>“And if a task takes long?”</td></tr><tr><th>Rate limiter, unprotected</th><td>check, then change</td><td><b>54,272</b> instead of 21,000</td><td>“Where exactly is the race?”</td></tr><tr><th>Rate limiter, lock</th><td>refill when asked, one lock</td><td>20,995</td><td>“For a million users?”</td></tr><tr><th>Rate limiter, lock-free</th><td>one number, compareAndSet</td><td>20,997, 5.7× faster</td><td>“And over 10 servers?”</td></tr><tr><th>HashMap, unprotected</th><td>—</td><td><b>7 of 8 threads crashed</b></td><td>“Why does it crash?”</td></tr><tr><th>Own map with 16 stripes</th><td>a lock per stripe</td><td>13.5 instead of 10.6 M/s</td><td>“And size()?”</td></tr><tr><th>ConcurrentHashMap</th><td>CAS + a lock per bin</td><td>28.3 M/s</td><td>“Why is it faster?”</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ask first: which operations, how many threads, exact or approximate?</li><li>A simple right version with one lock first. Then improve it, with reasons.</li><li>Say for every shared value: which lock protects it?</li><li>Never run foreign code while holding your lock.</li><li>Finish on your own: tests, limits, what would change with many servers.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">45 minutes, divided up</h3>
+  <div class="frame"><div><b>1. 0–5</b><span>Clarify: operations, load, guarantees</span></div><div><b>2. 5–12</b><span>Data structures, locks, API</span></div><div><b>3. 12–32</b><span>Write code, talk while doing it</span></div><div><b>4. 32–45</b><span>Race hunt, tests, extensions</span></div></div>
+  <p class="trap"><b>Common trap:</b> starting with the clever solution. A lock-free hash map with a mistake after 30 minutes counts less than a right one with 16 locks after 15 minutes, for which you can explain why it’s right and when you’d improve it.</p>
+ </div>
+</section>
+
+<section class="band topic" id="sched">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Mock 1: “Build a scheduler: once, repeated, cancellable”</h2>
+  <p class="lede">An alarm clock with many alarms. It rings for the earliest one, and if you set an even earlier one, it has to notice.</p>
+  <div class="scene" data-scene="sched"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Min-heap by due time + <b>one</b> clock thread + worker pool.</li><li><code>awaitNanos(until the next one)</code>, never <code>Thread.sleep</code>.</li><li>A new earliest one → <code>signal()</code>.</li><li>Never run tasks under the lock or in the clock thread.</li><li>Repeat: planned time + period. Catch exceptions.</li></ul></div>
+  <details class="code"><summary>Java: the scheduler, complete with a test</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a task scheduler (once, repeated, cancel) with one lock, one condition and a heap; the clock thread sleeps until the next task is due.</span>
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.*;
+
+public class T64a {
+    static class Scheduler {
+        private static class Task { long due; final long every, number; final Runnable job; volatile boolean cancelled; Task(long due, long every, long number, Runnable job) { this.due = due; this.every = every; this.number = number; this.job = job; } }
+        private final PriorityQueue&lt;Task&gt; heap = new PriorityQueue&lt;&gt;(Comparator.&lt;Task&gt;comparingLong(t -&gt; t.due).thenComparingLong(t -&gt; t.number));
+        private final ReentrantLock lock = new ReentrantLock(); private final Condition changed = lock.newCondition();
+        private final ExecutorService workers; private long count; private boolean stopped;
+
+        Scheduler(int threads) { workers = Executors.newFixedThreadPool(threads); Thread t = new Thread(this::loop, "clock"); t.setDaemon(true); t.start(); }
+
+        Runnable schedule(Runnable job, long delayMs, long everyMs) {                          <span class="c">// returns: how to cancel it</span>
+            lock.lock(); try { Task t = new Task(System.nanoTime() + delayMs * 1_000_000, everyMs * 1_000_000, count++, job); heap.add(t);
+                if (heap.peek() == t) changed.signal();                                       <span class="c">// new earliest task: the clock has to set its alarm anew</span>
+                return () -&gt; t.cancelled = true; } finally { lock.unlock(); }
+        }
+        private void loop() {
+            lock.lock(); try { while (!stopped) {
+                Task t = heap.peek(); if (t == null) { changed.await(); continue; }
+                long wait = t.due - System.nanoTime(); if (wait &gt; 0) { changed.awaitNanos(wait); continue; }     <span class="c">// look again after every wake-up</span>
+                heap.poll(); if (t.cancelled) continue;
+                workers.execute(() -&gt; { try { t.job.run(); } catch (RuntimeException e) { System.out.println("        a task failed, the scheduler lives on: " + e.getMessage()); } });
+                if (t.every &gt; 0) { t.due += t.every; heap.add(t); }                           <span class="c">// planned time + period: no drift</span>
+            } } catch (InterruptedException e) { } finally { lock.unlock(); }
+        }
+        void stop() throws InterruptedException { lock.lock(); try { stopped = true; changed.signal(); } finally { lock.unlock(); } workers.shutdown(); workers.awaitTermination(1, TimeUnit.SECONDS); }
+    }
+    static long t0; static void say(String s) { System.out.printf("%4d ms  %s%n", Math.round((System.nanoTime() - t0) / 1e6), s); }
+
+    public static void main(String[] a) throws Exception {
+        Scheduler s = new Scheduler(2); t0 = System.nanoTime(); say("start"); t0 = System.nanoTime();
+        s.schedule(() -&gt; say("mail, planned for 150"), 150, 0);
+        s.schedule(() -&gt; say("urgent, planned for 50, added later"), 50, 0);
+        Runnable stop = s.schedule(() -&gt; say("every 100 ms"), 100, 100);
+        s.schedule(() -&gt; { throw new RuntimeException("no printer"); }, 180, 0);
+        Runnable never = s.schedule(() -&gt; say("must never appear"), 200, 0); never.run();
+        Thread.sleep(430); stop.run(); say("cancelled"); Thread.sleep(150);
+        CountDownLatch done = new CountDownLatch(100_000); long t = System.nanoTime(); Random r = new Random(1); long[] late = new long[1];
+        for (int i = 0; i &lt; 100_000; i++) { long d = r.nextInt(500), due = System.nanoTime() + d * 1_000_000; s.schedule(() -&gt; { long l = System.nanoTime() - due; synchronized (late) { late[0] = Math.max(late[0], l); } done.countDown(); }, d, 0); }
+        done.await(); System.out.printf("100,000 tasks within 500 ms: all done after %d ms, the latest one %d ms late%n", (System.nanoTime() - t) / 1_000_000, late[0] / 1_000_000); s.stop();
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">//   53 ms  urgent, planned for 50, added later</span>
+<span class="c">//  102 ms  every 100 ms</span>
+<span class="c">//  151 ms  mail, planned for 150</span>
+<span class="c">//         a task failed, the scheduler lives on: no printer</span>
+<span class="c">//  202 ms  every 100 ms</span>
+<span class="c">//  302 ms  every 100 ms</span>
+<span class="c">//  402 ms  every 100 ms</span>
+<span class="c">//  433 ms  cancelled</span>
+<span class="c">// 100,000 tasks within 500 ms: all done after 566 ms, the latest one 13 ms late</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rate">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Mock 2: “Build a thread-safe token bucket”</h2>
+  <p class="lede">A bucket with a dripping tap. But instead of watching the tap, you only look at the clock when somebody wants water.</p>
+  <div class="scene" data-scene="rate"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>8 threads, 2 s, right would be 21,000</th><th>Allowed</th><th>Per question</th></tr></thead><tbody><tr><th>wrong</th><td><b>54,272</b></td><td>186 ns</td></tr><tr><th>lock</th><td>20,995</td><td>320 ns</td></tr><tr><th>lock-free (GCRA)</th><td>20,997</td><td><b>56 ns</b></td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Refill by the clock when somebody asks. No timer.</li><li>Refill, check, take = <b>one</b> step.</li><li>Monotonic clock: <code>nanoTime()</code>.</li><li>One bucket per user in a <code>ConcurrentHashMap</code>, remove old ones.</li><li>Lock-free: one number (GCRA) + CAS.</li></ul></div>
+  <details class="code"><summary>Java: token bucket, wrong, right and lock-free</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a token bucket that stays right with many threads: wrong without protection, right with a lock, and lock-free with one packed value.</span>
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class T64b {
+    interface Limiter { boolean tryAcquire(); }
+
+    static class Wrong implements Limiter {                                                   <span class="c">// check, then change: a race</span>
+        final double perNano, max; double tokens; long last = System.nanoTime(); Wrong(double perSecond, double burst) { perNano = perSecond / 1e9; max = tokens = burst; }
+        public boolean tryAcquire() { long now = System.nanoTime(); tokens = Math.min(max, tokens + (now - last) * perNano); last = now; if (tokens &lt; 1) return false; tokens -= 1; return true; }
+    }
+    static class Locked implements Limiter {                                                  <span class="c">// the answer for the interview</span>
+        final double perNano, max; double tokens; long last = System.nanoTime(); Locked(double perSecond, double burst) { perNano = perSecond / 1e9; max = tokens = burst; }
+        public synchronized boolean tryAcquire() {
+            long now = System.nanoTime(); tokens = Math.min(max, tokens + (now - last) * perNano); last = now;    <span class="c">// refill when somebody asks: no timer</span>
+            if (tokens &lt; 1) return false; tokens -= 1; return true; }
+    }
+    static class LockFree implements Limiter {                                                <span class="c">// GCRA: one number instead of two, so CAS is enough</span>
+        final long gap, slack; final AtomicLong next = new AtomicLong(System.nanoTime()); LockFree(double perSecond, double burst) { gap = (long) (1e9 / perSecond); slack = (long) ((burst - 1) * gap); }
+        public boolean tryAcquire() { while (true) { long now = System.nanoTime(), n = next.get(), from = Math.max(n, now);
+                if (from - now &gt; slack) return false; if (next.compareAndSet(n, from + gap)) return true; } }
+    }
+    static void test(String name, Limiter l) throws Exception {
+        LongAdder yes = new LongAdder(), asked = new LongAdder(); long end = System.nanoTime() + 2_000_000_000L; Thread[] ts = new Thread[8];
+        for (int i = 0; i &lt; 8; i++) (ts[i] = new Thread(() -&gt; { while (System.nanoTime() &lt; end) { asked.increment(); if (l.tryAcquire()) yes.increment(); } })).start();
+        for (Thread t : ts) t.join(); System.out.printf("%-10s allowed %,7d of %,12d in 2 s   (right: 1000 burst + 2 x 10,000 = 21,000)   %3.0f ns per question%n", name, yes.sum(), asked.sum(), 2 * 2e9 / asked.sum());
+    }
+    public static void main(String[] a) throws Exception { test("warm-up", new Locked(10_000, 1000)); test("wrong", new Wrong(10_000, 1000)); test("locked", new Locked(10_000, 1000)); test("lock-free", new LockFree(10_000, 1000)); }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// wrong      allowed  54,272 of   21,535,811 in 2 s   (right: 1000 burst + 2 x 10,000 = 21,000)   186 ns per question</span>
+<span class="c">// locked     allowed  20,995 of   12,492,197 in 2 s   (right: 1000 burst + 2 x 10,000 = 21,000)   320 ns per question</span>
+<span class="c">// lock-free  allowed  20,997 of   71,678,946 in 2 s   (right: 1000 burst + 2 x 10,000 = 21,000)    56 ns per question</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="map">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Mock 3: “Build a concurrent hash map”</h2>
+  <p class="lede">A cloakroom with one counter, or with 16 counters for different numbers. And at closing time all 16 have to be counted together.</p>
+  <div class="scene" data-scene="map"></div>
+  <div style="margin-top:18px"><div class="scroll"><table class="stack"><thead><tr><th>8 threads on 2 cores</th><th>Million/s</th><th>Result</th></tr></thead><tbody><tr><th>HashMap</th><td>—</td><td>7 of 8 crashed</td></tr><tr><th>1 lock</th><td>10.6</td><td>right</td></tr><tr><th>16 stripes</th><td>13.5</td><td>right</td></tr><tr><th>64 stripes</th><td>14.0</td><td>right</td></tr><tr><th>ConcurrentHashMap</th><td><b>28.3</b></td><td>right</td></tr></tbody></table></div></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Unprotected: 7 of 8 threads crashed.</li><li>First one lock, then stripes: <code>locks[hash & (n − 1)]</code>.</li><li>Each stripe has its own table and grows alone.</li><li><code>size()</code>: all locks, <b>always in the same order</b>.</li><li>JDK: CAS for empty bins, a lock per bin, reading without a lock.</li></ul></div>
+  <details class="code"><summary>Java: striped map against the JDK</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a concurrent hash map with lock striping, compared with one lock and with the JDK's map, which uses CAS and one lock per bin.</span>
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.*;
+import java.util.function.*;
+
+public class T64c {
+    static class Striped&lt;K, V&gt; {
+        private static class Node&lt;K, V&gt; { final K key; volatile V value; final Node&lt;K, V&gt; next; Node(K k, V v, Node&lt;K, V&gt; n) { key = k; value = v; next = n; } }
+        private static class Stripe&lt;K, V&gt; extends ReentrantLock { Node&lt;K, V&gt;[] bins = make(16); int size; }
+        @SuppressWarnings("unchecked") static &lt;K, V&gt; Node&lt;K, V&gt;[] make(int n) { return (Node&lt;K, V&gt;[]) new Node[n]; }
+        private final Stripe&lt;K, V&gt;[] stripes;
+        @SuppressWarnings("unchecked") Striped(int n) { stripes = new Stripe[n]; for (int i = 0; i &lt; n; i++) stripes[i] = new Stripe&lt;&gt;(); }   <span class="c">// n = power of 2</span>
+        private static int spread(Object k) { int h = k.hashCode() * 0x9E3779B9; return h ^ (h &gt;&gt;&gt; 16); }
+        private Stripe&lt;K, V&gt; stripe(int h) { return stripes[h &amp; (stripes.length - 1)]; }
+
+        V get(K k) { int h = spread(k); Stripe&lt;K, V&gt; s = stripe(h); s.lock(); try { for (var n = s.bins[(h &gt;&gt;&gt; 8) &amp; (s.bins.length - 1)]; n != null; n = n.next) if (n.key.equals(k)) return n.value; return null; } finally { s.unlock(); } }
+        V merge(K k, V v, BinaryOperator&lt;V&gt; f) {                                              <span class="c">// read and change in one step, under the lock of this stripe</span>
+            int h = spread(k); Stripe&lt;K, V&gt; s = stripe(h); s.lock(); try {
+                int i = (h &gt;&gt;&gt; 8) &amp; (s.bins.length - 1); for (var n = s.bins[i]; n != null; n = n.next) if (n.key.equals(k)) return n.value = f.apply(n.value, v);
+                s.bins[i] = new Node&lt;&gt;(k, v, s.bins[i]); if (++s.size &gt; s.bins.length * 3 / 4) grow(s); return v; } finally { s.unlock(); } }
+        private void grow(Stripe&lt;K, V&gt; s) { Node&lt;K, V&gt;[] big = make(s.bins.length * 2); for (var b : s.bins) for (var n = b; n != null; n = n.next) { int i = (spread(n.key) &gt;&gt;&gt; 8) &amp; (big.length - 1); big[i] = new Node&lt;&gt;(n.key, n.value, big[i]); } s.bins = big; }
+        int size() { for (var s : stripes) s.lock(); try { int n = 0; for (var s : stripes) n += s.size; return n; } finally { for (var s : stripes) s.unlock(); } }      <span class="c">// all locks, always in the same order</span>
+    }
+    static final java.util.concurrent.atomic.AtomicInteger crashed = new java.util.concurrent.atomic.AtomicInteger();
+    interface Count { void add(Integer k); }
+    static void test(String name, Count c, IntSupplier size, LongSupplier sum) throws Exception {
+        int threads = 8, each = 500_000; Thread[] ts = new Thread[threads]; long t = System.nanoTime();
+        for (int i = 0; i &lt; threads; i++) { int seed = i; (ts[i] = new Thread(() -&gt; { SplittableRandom r = new SplittableRandom(seed); for (int k = 0; k &lt; each; k++) c.add(r.nextInt(100_000)); })).start(); }
+        for (Thread x : ts) x.join(); double s = (System.nanoTime() - t) / 1e9; if (name != null) System.out.printf("%-30s %5.1f million/s   keys %,d   sum %,d%n", name, threads * each / s / 1e6, size.getAsInt(), sum.getAsLong());
+    }
+    static long total(Function&lt;Integer, Integer&gt; get) { long s = 0; for (int i = 0; i &lt; 100_000; i++) { Integer v = get.apply(i); if (v != null) s += v; } return s; }
+    public static void main(String[] a) throws Exception {
+        for (int round = 0; round &lt; 3; round++) { boolean show = round == 2;
+            Map&lt;Integer, Integer&gt; bad = new HashMap&lt;&gt;(); if (show) { Thread.setDefaultUncaughtExceptionHandler((x, e) -&gt; crashed.incrementAndGet());
+                test("HashMap, no lock", k -&gt; bad.merge(k, 1, Integer::sum), bad::size, () -&gt; total(bad::get)); System.out.println("   ^ " + crashed.get() + " of 8 threads crashed with an exception"); }
+            Map&lt;Integer, Integer&gt; one = Collections.synchronizedMap(new HashMap&lt;&gt;()); test(show ? "1 lock (synchronizedMap)" : null, k -&gt; one.merge(k, 1, Integer::sum), one::size, () -&gt; total(one::get));
+            for (int n : new int[]{1, 16, 64}) { Striped&lt;Integer, Integer&gt; m = new Striped&lt;&gt;(n); test(show ? "own map, " + n + (n == 1 ? " stripe" : " stripes") : null, k -&gt; m.merge(k, 1, Integer::sum), m::size, () -&gt; total(m::get)); }
+            ConcurrentHashMap&lt;Integer, Integer&gt; jdk = new ConcurrentHashMap&lt;&gt;(); test(show ? "ConcurrentHashMap" : null, k -&gt; jdk.merge(k, 1, Integer::sum), jdk::size, () -&gt; total(jdk::get)); }
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// HashMap, no lock               159.3 million/s   keys 99,368   sum 508,332</span>
+<span class="c">//    ^ 7 of 8 threads crashed with an exception</span>
+<span class="c">// 1 lock (synchronizedMap)        10.6 million/s   keys 100,000   sum 4,000,000</span>
+<span class="c">// own map, 1 stripe               10.1 million/s   keys 100,000   sum 4,000,000</span>
+<span class="c">// own map, 16 stripes             13.5 million/s   keys 100,000   sum 4,000,000</span>
+<span class="c">// own map, 64 stripes             14.0 million/s   keys 100,000   sum 4,000,000</span>
+<span class="c">// ConcurrentHashMap               28.3 million/s   keys 100,000   sum 4,000,000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="score">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>What interviewers write down, and how you lead the round</h2>
+  <p class="lede">A driving test isn’t only about arriving. The examiner notes whether you looked over your shoulder.</p>
+  <div class="scene" data-scene="score"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>3–5 questions, API, then code.</li><li>For each field: “protected by …”.</li><li>Walk through two threads by hand.</li><li>Decision + reason + when it would change.</li><li>At the end unasked: tests, metrics, several servers.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “design and code a thread-safe rate limiter. 40 minutes.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>Per user? Exact? One server?</span></div><div><b>2. Structure</b><span>tokens + last, map per user</span></div><div><b>3. Protection</b><span>1 lock per bucket</span></div><div><b>4. Further</b><span>GCRA, Redis, cleaning up, tests</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First some questions: per user or global, how many requests per second, are bursts allowed, one server or several? I take a token bucket, because it allows bursts and needs only two numbers per user. There’s no timer: when somebody asks, I calculate from the elapsed time how many tokens have been added, using a monotonic clock. Refilling, checking and taking away must be one step, otherwise two threads take the same token; without protection my test let through 54,000 instead of 21,000. So one lock per bucket, and the buckets are in a ConcurrentHashMap with computeIfAbsent. The lock holds for a few calculations, so that’s fast enough. If one key gets really hot, I’d use GCRA: only one timestamp, changed by compare-and-set. Buckets not used for a while are removed, or memory grows without end. With several servers the same calculation goes into Redis as a Lua script. I’d test it with many threads and check that the total is never above burst plus rate times time.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why does the scheduler use await with a time limit and not sleep?</li><li>What if a scheduled task takes longer than its period?</li><li>Where exactly is the race in the unprotected token bucket?</li><li>How does size() work in a striped map without a deadlock?</li><li>What changes for each of the three with ten servers?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Scheduler on ten servers</th><td>Durable tasks in a table, workers fetch due ones with FOR UPDATE SKIP LOCKED, or a leader. Each task idempotent, because it can run twice. That’s case study C11, or a workflow engine.</td></tr><tr><th>Millions of timers</th><td>A heap costs O(log n) for each one. Kafka, Netty and the Linux kernel use timing wheels: O(1), but only roughly exact (e.g. 100 ms). Ideal for time limits that are mostly cancelled.</td></tr><tr><th>Limiter: who gets removed?</th><td>One bucket per IP is a memory leak and an attack surface. Remove those not used for longer than burst ÷ rate: such a bucket is full, so forgetting it changes nothing.</td></tr><tr><th>Fail open or closed</th><td>If Redis is away: let everything through (service stays up, no protection), or block (protection, but an outage)? Usually open with a local emergency limit. For logins closed. Say it unasked.</td></tr><tr><th>Map: bad hash</th><td>If all keys fall into one bin, striping is worthless, and an attacker can force that. Java turns long lists into trees, others randomize the hash function (SipHash in Python and Rust).</td></tr><tr><th>Atomic operations are part of the API</th><td>A map with only get and put forces its users into races. So offer compute, merge and putIfAbsent. In the interview that’s a strong point.</td></tr><tr><th>Tests that prove something</th><td>Invariants under load: never more than burst + rate × time, each task exactly once, sum of the counts = number of calls. Fixed seeds, thousands of rounds, race detector, and a version with the lock removed that must fail.</td></tr><tr><th>Recognize when not to build it</th><td>Bucket4j, Resilience4j, ScheduledExecutorService, ConcurrentHashMap, Caffeine exist. Say this at the beginning and then ask whether you should still write it. Shows judgement, and the answer is always yes.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Heap + await</b><span>Scheduler</span></div><div><b>signal() if on top</b><span>Set the alarm anew</span></div><div><b>due += period</b><span>No drift</span></div><div><b>≤ 13 ms late</b><span>With 100,000 tasks</span></div><div><b>elapsed × rate</b><span>Refill without a timer</span></div><div><b>54,272 vs 21,000</b><span>Unprotected limiter</span></div><div><b>GCRA + CAS</b><span>56 instead of 320 ns</span></div><div><b>7 of 8 crashed</b><span>HashMap without a lock</span></div><div><b>locks[hash & 15]</b><span>Striping</span></div><div><b>10.6 → 28.3 M/s</b><span>1 lock vs JDK map</span></div><div><b>Simple first</b><span>Then improve with reasons</span></div><div><b>Tests, metrics, 10 servers</b><span>Offer them unasked</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 64 in System Design, Volume 2. End of the module on concurrency. Next: topic 65, how a relational database really stores its data.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Scheduler sleeping until the next task","objects":[{"id":"h","type":"card","x":14,"y":38,"w":110,"name":"heap","rows":["50 ms","100 ms","150 ms"],"t":"pink"},{"id":"c","type":"server","x":185,"y":96,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"clock"},{"id":"w","type":"server","x":262,"y":96,"w":1,"d":1,"h":1,"t":"lime","name":"worker"}],"steps":[{"o":{"h":{"hl":{"0":"lime"}}},"f":[{"p":["h","c","w"],"t":"teal","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Allowed requests with and without protection","objects":[{"id":"a","type":"box","x":100,"y":107.6,"w":1.4,"d":1.4,"h":2.6,"t":"red","name":"54,272"},{"id":"b","type":"box","x":200,"y":107.6,"w":1.4,"d":1.4,"h":1,"t":"lime","name":"20,995"}],"steps":[{"o":{},"f":[]}]},"sched":{"vb":[420,219],"label":"Scheduler with heap, clock thread and worker pool","mean":{"pink":"Heap: earliest task on top","purple":"Clock thread, asleep","amber":"Clock thread, awake","lime":"Worker","ink":"schedule()","teal":"Task is due"},"objects":[{"id":"i","type":"tag","x":44,"y":58.6,"name":""},{"id":"h","type":"card","x":90,"y":24.6,"w":124,"name":"heap by due time","rows":["100 every 100","150 mail","180 print"],"t":"pink"},{"id":"c","type":"server","x":270,"y":64.6,"w":1.2,"d":1.2,"h":1.2,"t":"purple","name":"clock"},{"id":"w1","type":"server","x":375,"y":48.6,"w":0.9,"d":0.9,"h":0.9,"t":"gray","name":""},{"id":"w2","type":"server","x":375,"y":98.6,"w":0.9,"d":0.9,"h":0.9,"t":"gray","name":""},{"id":"l","type":"card","x":90,"y":118.6,"w":290,"name":"loop of the clock","rows":["t = heap.peek()","none  → await()","later → awaitNanos(t.due − now)","due   → poll(), hand to a worker"],"t":"gray"}],"steps":[{"title":"Clarify and choose the structure","m":[["Once, repeated","both"],["Cancel","yes"],["Exact to","some ms"],["Structure","min-heap: O(log n)"]],"o":{"i":{"p":"=schedule()"}},"f":[],"what":"Ask: once or repeated? Cancel? How exact? What if a task takes longer than its period? Then the core: a <b>heap<\/b>, ordered by due time. The earliest is always on top.","say":"A min-heap by due time gives the next task in O(1) and inserts in O(log n).","ask":["Why not a thread with sleep per task?","100,000 tasks would be 100,000 threads. One clock thread is enough: it only has to know the earliest due time."]},{"title":"Sleep, but wakeable","m":[["Next task","in 100 ms"],["awaitNanos(100 ms)","lock released"],["CPU","0"],["Not","!Thread.sleep()"]],"o":{"l":{"hl":{"2":"purple"}},"i":{"p":""}},"f":[],"what":"The clock sleeps exactly until the next due time, at the <b>condition<\/b> and with a limit. <code>Thread.sleep()<\/code> would be a mistake: it can’t be woken when an earlier task arrives, and it holds the lock.","say":"The clock waits on a condition with a timeout equal to the next deadline.","ask":["Why not check every 10 ms?","It would work, but costs CPU for nothing, and it’s up to 10 ms late."]},{"title":"An earlier one arrives","m":[["schedule(50 ms)","on top of the heap"],["Therefore","changed.signal()"],["Clock","calculates anew"],["Then sleeps","only 50 ms"]],"o":{"i":{"p":"=urgent: 50"},"h":{"rows":["50  urgent","100 every 100","150 mail"],"hl":{"0":"amber"}},"c":{"t":"amber"},"l":{"hl":{"2":"amber"}}},"f":[{"p":["i","h"],"t":"ink","r":1},{"p":["h","c"],"t":"teal","r":1}],"what":"If the new task is <b>on top<\/b>, <code>signal()<\/code> wakes the clock. It goes back to the start of the loop, sees the new one, and sleeps for a shorter time. In the test it ran at 53 ms, although it was added later.","say":"If a new task becomes the earliest, I signal so the clock recomputes its wait.","ask":["Why only signal if it’s on top?","Otherwise nothing changes for the clock. It saves unnecessary wake-ups, but always signalling would be right too."]},{"title":"Due: hand it over, don’t do it yourself","m":[["Clock","only hands over"],["Worker","runs the task"],["Exception","caught, logged"],["Repeated","due += period"]],"o":{"c":{"t":"amber"},"w1":{"t":"lime"},"h":{"rows":["100 every 100","150 mail","180 print"],"hl":{"0":null}},"l":{"hl":{"2":null,"3":"lime"}},"i":{"p":""}},"f":[{"p":["h","c","w1"],"t":"teal","r":2}],"what":"The clock thread never runs a task itself, or a slow one would delay all the others. Repeated tasks get <b>planned time + period<\/b>, not “now + period”, so nothing drifts: 102, 202, 302, 402 ms.","say":"The clock only dispatches; workers execute, so one slow task can’t delay the rest.","ask":["What if the task takes longer than its period?","Two policies: fixed rate (may overlap or catch up) or fixed delay (the period starts after it has finished). Ask which is wanted."]}]},"rate":{"vb":[420,174],"label":"Token bucket refilled lazily, wrong and right versions","mean":{"red":"Race: too many allowed","lime":"Right","amber":"Tokens in the bucket","purple":"Lock","blue":"8 threads","ink":"May I?"},"objects":[{"id":"t1","type":"server","x":46,"y":36,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"t2","type":"server","x":46,"y":90,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"t3","type":"server","x":46,"y":144,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"b","type":"box","x":160,"y":100,"w":1.6,"d":1.6,"h":1,"t":"amber","name":"1,000 tokens"},{"id":"c","type":"card","x":228,"y":16,"w":182,"name":"tryAcquire()","rows":["refill by the clock","tokens < 1 → false","tokens −= 1 → true"],"t":"gray"},{"id":"r","type":"card","x":228,"y":104,"w":182,"name":"allowed in 2 s","rows":["right:     21,000"],"t":"gray"}],"steps":[{"title":"Refill without a timer","m":[["Rate","10,000 per second"],["Burst","1,000"],["When asked","+ elapsed × rate"],["At most","the burst"]],"o":{"c":{"hl":{"0":"amber"}}},"f":[{"p":["t1","b"],"t":"ink","r":2}],"what":"No thread that keeps filling up. When somebody asks, calculate: <b>time since the last question × rate<\/b>, at most the burst. Two numbers are enough: <code>tokens<\/code> and <code>last<\/code>.","say":"Lazy refill: compute tokens from elapsed time on each call, no background thread.","ask":["Which clock?","System.nanoTime(), a monotonic one. The wall clock can jump (NTP), and then there would suddenly be thousands of tokens, or none for an hour."]},{"title":"Without protection: 2.5 times too many","m":[["Allowed","!54,272"],["Right","21,000"],["Why","!check, then change"],["Two values","!don’t fit together"]],"o":{"b":{"t":"red"},"c":{"t":"red","hl":{"0":null,"1":"red","2":"red"}},"r":{"t":"red","rows":["right:     21,000","measured:  54,272"],"hl":{"1":"red"}}},"f":[{"p":["t1","b"],"t":"red","r":4},{"p":["t2","b"],"t":"red","r":4},{"p":["t3","b"],"t":"red","r":4}],"what":"Two threads see the same last token and both take it. Or both refill for the <b>same<\/b> period of time. The limit of 21,000 becomes 54,272: useless as protection.","say":"Refill, check and decrement must be one atomic step.","ask":["Would volatile fields help?","No. Each access would be visible, but the three steps still aren’t one."]},{"title":"One lock: right","m":[["synchronized","all three steps"],["Allowed","20,995"],["Per question","320 ns"],["Enough?","almost always"]],"o":{"b":{"t":"amber"},"c":{"t":"purple","nm":"synchronized","hl":{"1":null,"2":null}},"r":{"t":"lime","rows":["right:     21,000","lock:      20,995"],"hl":{"1":"lime"}}},"f":[{"p":["t1","b"],"t":"ink","r":2},{"p":["t2","b"],"t":"ink","r":1},{"p":["t3","b"],"t":"ink","r":1}],"what":"Refilling, checking and taking together under <b>one<\/b> lock. No I/O inside, only a few calculations. This is the answer to begin with, and it’s enough for nearly every service.","say":"A short synchronized block is correct and fast enough: a few arithmetic operations.","ask":["One lock for all users?","No, one bucket per user in a ConcurrentHashMap with computeIfAbsent. Different users then never meet. And buckets not used for a while have to be removed."]},{"title":"Without a lock: from two numbers one","m":[["Trick (GCRA)","only 1 timestamp"],["Ahead by more than the burst","false"],["Otherwise","CAS the timestamp"],["Per question","56 ns, 5.7× faster"]],"o":{"b":{"nm":"next: 12.0831 s","t":"lime"},"c":{"t":"lime","nm":"GCRA","rows":["from = max(next, now)","from − now > slack → no","CAS(next, from + gap)"],"hl":{"2":"lime"}},"r":{"rows":["right:     21,000","lock-free: 20,997"],"hl":{"1":"lime"}}},"f":[{"p":["t1","b"],"t":"ink","r":4},{"p":["t2","b"],"t":"ink","r":4},{"p":["t3","b"],"t":"ink","r":4}],"what":"CAS changes only <b>one<\/b> number. So think differently: store the time at which the next request would be due. Each one pushes it forward by a gap. If it’s too far in the future, refuse. Refusals don’t even write.","say":"GCRA stores a single timestamp, so one CAS replaces the lock.","ask":["And across 10 servers?","The same calculation in Redis as a Lua script, or GCRA with one key. Alternatively 1/10 of the limit per server. That’s topic 47."]}]},"map":{"vb":[420,188],"label":"Hash map with one lock, stripes and per-bin locks","mean":{"purple":"Lock taken","gray":"Free","lime":"Thread works","red":"Waits or crashes","ink":"Access by hash"},"objects":[{"id":"t1","type":"server","x":40,"y":34.7,"w":0.85,"d":0.85,"h":0.85,"t":"lime","name":""},{"id":"t2","type":"server","x":40,"y":88.7,"w":0.85,"d":0.85,"h":0.85,"t":"lime","name":""},{"id":"t3","type":"server","x":40,"y":142.7,"w":0.85,"d":0.85,"h":0.85,"t":"lime","name":""},{"id":"s1","type":"box","x":120,"y":46.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s2","type":"box","x":150,"y":46.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s3","type":"box","x":180,"y":46.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s4","type":"box","x":210,"y":46.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s5","type":"box","x":120,"y":82.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s6","type":"box","x":150,"y":82.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s7","type":"box","x":180,"y":82.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s8","type":"box","x":210,"y":82.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s9","type":"box","x":120,"y":118.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s10","type":"box","x":150,"y":118.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s11","type":"box","x":180,"y":118.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s12","type":"box","x":210,"y":118.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s13","type":"box","x":120,"y":154.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s14","type":"box","x":150,"y":154.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s15","type":"box","x":180,"y":154.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"s16","type":"box","x":210,"y":154.7,"w":0.65,"d":0.65,"h":0.45,"t":"gray","name":""},{"id":"c","type":"card","x":244,"y":16.7,"w":168,"name":"8 threads, 4 M adds","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":328,"y":166.7,"name":""}],"steps":[{"title":"Unprotected: crash","m":[["HashMap","when growing"],["7 of 8 threads","!exception"],["Counted","!0.5 of 4 million"],["Never","!if anybody writes"]],"o":{"t1":{"t":"red"},"t2":{"t":"red"},"t3":{"t":"red"},"c":{"t":"red","rows":["HashMap: 7 of 8","threads crashed","508,332 of 4 M"],"hl":{"0":"red","1":"red"}},"m":{"p":"=not thread-safe","pt":"red"}},"f":[{"p":["t1","s2"],"t":"red","r":2},{"p":["t2","s6"],"t":"red","r":2},{"p":["t3","s10"],"t":"red","r":2}],"what":"While one thread moves everything into a larger table, others go on writing to the old one. Seven of eight threads <b>crashed<\/b>, and most counts are gone.","say":"Concurrent resize of a plain HashMap loses entries and corrupts its structure.","ask":["Which exception?","ConcurrentModificationException, but that’s luck. HashMap only tries to notice it. In old Java versions there was an endless loop at 100% CPU instead."]},{"title":"One lock: right, one at a time","m":[["Throughput","10.6 million/s"],["In the lock","always 1"],["Enough","for many cases"],["Say it","first"]],"o":{"s1":{"t":"purple"},"s2":{"t":"purple"},"s3":{"t":"purple"},"s4":{"t":"purple"},"s5":{"t":"purple"},"s6":{"t":"purple"},"s7":{"t":"purple"},"s8":{"t":"purple"},"s9":{"t":"purple"},"s10":{"t":"purple"},"s11":{"t":"purple"},"s12":{"t":"purple"},"s13":{"t":"purple"},"s14":{"t":"purple"},"s15":{"t":"purple"},"s16":{"t":"purple"},"t1":{"t":"lime"},"t2":{"t":"red"},"t3":{"t":"red"},"c":{"t":"gray","rows":["1 lock      10.6 M/s"],"hl":{"0":"amber","1":null}},"m":{"p":"=1 lock for everything","pt":"gray"}},"f":[{"p":["t1","s2"],"t":"ink","r":2},{"p":["t2","s6"],"t":"red","r":1},{"p":["t3","s10"],"t":"red","r":1}],"what":"The first right version: everything under one lock. State the bottleneck yourself: even accesses to different keys wait for each other.","say":"Start with one lock, then name its bottleneck: unrelated keys contend.","ask":["How does the interviewer react to this?","Usually: “Good. Now make it scale.” You’ve got something right in hand and can improve it with reasons."]},{"title":"Lock striping: 16 locks","m":[["Stripe","hash & 15"],["Own table","per stripe"],["Growing","only this stripe"],["Throughput","13.5 million/s"]],"o":{"s1":{"t":"gray"},"s2":{"t":"purple"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"gray"},"s6":{"t":"purple"},"s7":{"t":"gray"},"s8":{"t":"gray"},"s9":{"t":"gray"},"s10":{"t":"gray"},"s11":{"t":"gray"},"s12":{"t":"purple"},"s13":{"t":"gray"},"s14":{"t":"gray"},"s15":{"t":"gray"},"s16":{"t":"gray"},"t2":{"t":"lime"},"t3":{"t":"lime"},"c":{"t":"gray","rows":["1 lock      10.6 M/s","16 stripes  13.5 M/s"],"hl":{"0":null,"1":"lime"}},"m":{"p":"=1 lock per stripe"}},"f":[{"p":["t1","s2"],"t":"ink","r":2},{"p":["t2","s6"],"t":"ink","r":2},{"p":["t3","s12"],"t":"ink","r":2}],"what":"Each stripe has its own lock and its own small table. The lower bits of the hash choose the stripe, others the bin. A stripe <b>grows on its own<\/b>, without stopping the rest.","say":"Each stripe has its own lock and table, so it also resizes independently.","ask":["Why only 27% more?","There are only 2 cores, so at most 2 threads really run at once. With 32 cores the gap would be far bigger. Measured numbers belong to the machine."]},{"title":"How the JDK does it: CAS and a lock per bin","m":[["Empty bin","CAS, no lock"],["Occupied bin","lock its first node"],["Reading","no lock at all"],["Throughput","28.3 million/s"]],"o":{"s1":{"t":"gray"},"s2":{"t":"purple"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"gray"},"s6":{"t":"gray"},"s7":{"t":"purple"},"s8":{"t":"gray"},"s9":{"t":"gray"},"s10":{"t":"gray"},"s11":{"t":"gray"},"s12":{"t":"gray"},"s13":{"t":"gray"},"s14":{"t":"gray"},"s15":{"t":"gray"},"s16":{"t":"gray"},"c":{"t":"lime","rows":["1 lock      10.6 M/s","16 stripes  13.5 M/s","64 stripes  14.0 M/s","JDK map     28.3 M/s"],"hl":{"1":null,"3":"lime"}},"m":{"p":"=1 lock per bin","pt":"teal"}},"f":[{"p":["t1","s2"],"t":"ink","r":3},{"p":["t2","s7"],"t":"ink","r":3},{"p":["t3","s12"],"t":"teal","r":3}],"what":"<code>ConcurrentHashMap<\/code>: an empty bin is filled with <b>CAS<\/b>, an occupied one locks only its first node, and reading takes no lock because the values are volatile. When growing, all threads help to move.","say":"The JDK map uses CAS for empty bins, a per-bin lock otherwise, and lock-free reads.","ask":["What about size()?","With stripes: take all locks in the same order and add up. The JDK map uses split counters as in LongAdder and gives an estimate while others are writing."]}]},"score":{"vb":[420,184],"label":"Four areas scored in a concurrency interview","mean":{"lime":"Senior","amber":"Mid-level","gray":"Not reached yet"},"objects":[{"id":"a","type":"card","x":14,"y":11,"w":190,"name":"clarify and plan","rows":["asks for guarantees","names shared state","API before code"],"t":"gray"},{"id":"b","type":"card","x":216,"y":11,"w":190,"name":"correctness","rows":["which lock for what","no foreign code in it","end and errors"],"t":"gray"},{"id":"c","type":"card","x":14,"y":99,"w":190,"name":"depth","rows":["why, not only how","cost and alternatives","measured numbers"],"t":"gray"},{"id":"d","type":"card","x":216,"y":99,"w":190,"name":"looking further","rows":["tests, metrics","several servers","what I’d leave out"],"t":"gray"}],"steps":[{"title":"Clarify: 5 minutes","m":[["Questions","3 to 5, no more"],["Write down","the answers"],["Then","API on the board"],["Say","your assumptions"]],"o":{"a":{"t":"lime"}},"f":[],"what":"How many threads, which operations most often, exact or approximate, what happens when it’s full, how does it end? Then write the <b>API<\/b> with types. That alone sets you apart.","say":"I clarify the guarantees first, then write the API before any code.","ask":["What if the interviewer says “you decide”?","Decide, say why, and write it down. That’s exactly what they want to see from a senior."]},{"title":"Correctness: name it","m":[["For each field","“lock X guards it”"],["Order","if 2 locks: fixed"],["Outside","I/O, callbacks"],["Trace","two threads by hand"]],"o":{"a":{"t":"gray"},"b":{"t":"lime"}},"f":[],"what":"While writing, say for each shared field which lock protects it. At the end go through it with <b>two threads<\/b>: “Thread 1 stops here, thread 2 comes in, what does it see?”","say":"I walk through an interleaving of two threads to prove there’s no race.","ask":["And if you find a mistake?","Say it, fix it, done. A mistake found by yourself is a plus, not a minus."]},{"title":"Depth: why?","m":[["Alternatives","2, with a reason"],["Cost","ns, memory, O(n)"],["Limit","“up to about …”"],["Upgrade","only if necessary"]],"o":{"b":{"t":"gray"},"c":{"t":"lime"}},"f":[],"what":"“I take a lock, because there are only calculations inside. At very high contention I’d switch to GCRA with CAS.” Decision, <b>reason<\/b>, and the point at which it changes.","say":"I state the decision, the reason, and the condition that would change it.","ask":["How exact must numbers be?","Orders of magnitude: a lock 20–50 ns, under contention microseconds, a network call 1 ms. This is enough to justify decisions."]},{"title":"Looking further","m":[["Tests","check invariants"],["Operation","metrics, limits"],["Several servers","Redis, partitions"],["Offer it","unasked"]],"o":{"c":{"t":"gray"},"d":{"t":"lime"}},"f":[],"what":"In the last minutes, offer on your own: how you’d test it, which metrics you’d want in operation, and what changes when there are ten servers. Mid-level waits for the question, <b>senior<\/b> brings it up.","say":"I close with tests, metrics and what changes across many servers.","ask":["What do you do if time runs out?","Say what’s missing and how you’d do it: “cancel() is still missing: a flag in the task, checked when it’s due.” Better than writing hastily."]}]}};
+const QA=[{"g":"Scheduler","q":"Which data structure does a scheduler need?","a":"A min-heap by due time: the earliest in O(1), inserting and removing in O(log n). With very many short timers a timing wheel."},{"g":"Scheduler","q":"How does the clock thread wait?","a":"With awaitNanos until the next due time at a condition. It releases the lock, uses no CPU, and can be woken when an earlier task arrives."},{"g":"Scheduler","q":"When do you have to wake it?","a":"When a new task becomes the earliest one, and when stopping. For all others nothing changes."},{"g":"Scheduler","q":"Fixed rate or fixed delay?","a":"Fixed rate: planned time + period, no drift, but may overlap or catch up. Fixed delay: period after the end of the previous run, never overlaps."},{"g":"Scheduler","q":"How do you cancel a task?","a":"A flag in the task, checked when it’s due (lazy deletion). Removing it from the heap would be O(n). If very many are cancelled, clean up from time to time."},{"g":"Rate limiter","q":"Why no timer that refills?","a":"One thread per bucket or a pass over all of them every few ms would be expensive. From the elapsed time you can calculate it exactly when somebody asks."},{"g":"Rate limiter","q":"Where’s the race?","a":"Between reading and writing tokens and last: two threads see the same token, or both refill for the same period."},{"g":"Rate limiter","q":"How does GCRA work?","a":"Only one time is stored: when the next request would be due. Each allowed one pushes it forward by 1 ÷ rate. If it’s further ahead than the burst allows, refuse."},{"g":"Rate limiter","q":"How do you do it per user?","a":"ConcurrentHashMap from user to bucket, computeIfAbsent, lock per bucket. Remove idle ones."},{"g":"Rate limiter","q":"Which clock?","a":"A monotonic one: nanoTime. The wall clock can jump forwards or backwards."},{"g":"Hash map","q":"Why does an unprotected HashMap crash?","a":"While growing, one thread rebuilds the table and others are writing to it. Entries get lost, structure is damaged. In the test 7 of 8 threads threw an exception."},{"g":"Hash map","q":"What is lock striping?","a":"n locks, each protecting part of the table, chosen by the hash. Different parts can be changed at the same time."},{"g":"Hash map","q":"How does a striped map grow?","a":"Each stripe on its own, under its own lock. Then the rest goes on working."},{"g":"Hash map","q":"How do you implement size()?","a":"Take all locks in a fixed order, add up, release. Or maintain split counters and give an estimate."},{"g":"Hash map","q":"Why is ConcurrentHashMap faster than 16 stripes?","a":"A lock per bin instead of per stripe, no lock for empty bins (CAS), and none for reading. 28.3 versus 13.5 million per second in the test."},{"g":"Round","q":"How do you start the interview?","a":"3 to 5 questions about operations, load and guarantees, write down assumptions, then the API, and only then code."},{"g":"Leading","q":"Build this scheduler for the whole company: 50 teams, 10 million tasks a day. What do you do?","a":"First ask whether an existing one will do: Temporal, Airflow, EventBridge, Quartz. If self-built: tasks in a partitioned table (due time, status), workers fetch with SKIP LOCKED, at-least-once with idempotency key, limits per team so that nobody takes everything, a dead letter list. Exactness of a second, not of a ms. Metrics: delay between planned and started. Start with 2 teams and publish the guarantees in writing."},{"g":"Leading","q":"How would you design this round as an interviewer?","a":"One task with clear steps: simple version within 20 minutes, then two extensions, so that everyone can show something. Rubric with four areas (clarify, correctness, depth, looking further) and examples for each level, written before the first candidate. The same help for all. Notes with quotes instead of impressions, and the decision only after comparing them in the group."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+}
+</script>
+</body>
+</html>

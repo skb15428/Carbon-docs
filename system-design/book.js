@@ -1036,6 +1036,7 @@
   "60": "pages/60-readers-writers-problem.html",
   "61": "pages/61-green-threads-and-goroutines.html",
   "62": "pages/62-cpu-caches-and-false-sharing.html",
-  "63": "pages/63-concurrency-practice-set.html"
+  "63": "pages/63-concurrency-practice-set.html",
+  "64": "pages/64-concurrency-mock-interviews.html"
  }
 };
