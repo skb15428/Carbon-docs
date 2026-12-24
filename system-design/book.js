@@ -994,6 +994,7 @@
   "18": "pages/18-vertical-vs-horizontal-scaling.html",
   "19": "pages/19-stateless-services-and-sessions.html",
   "20": "pages/20-load-balancers.html",
-  "21": "pages/21-reverse-proxies.html"
+  "21": "pages/21-reverse-proxies.html",
+  "22": "pages/22-caching-basics.html"
  }
 };

@@ -18,8 +18,9 @@ const GHOST='stroke="#8f8a80" stroke-width="1.2" stroke-dasharray="3 3" fill-opa
 const EDGE=t=>'stroke="'+PAL[t][3]+'" stroke-width="1.1" stroke-opacity=".9" stroke-linejoin="round"';
 const MONO='JetBrains Mono, ui-monospace, Menlo, monospace';
 function geo(o,st){return {w:st.w??o.w??1.2,d:st.d??o.d??o.w??1.2,h:st.h??o.h??1.4,r:st.r??o.r??1}}
+function cardH(o,st){return 24+((st.rows||o.rows||[]).length)*15+5}
 function toneOf(o,st){return st.dead?'red':st.g?'gray':(st.t||o.t||'blue')}
-function anchor(o,st){const g=geo(o,st);if(o.type==='crowd')return [o.x,o.y-10];if(o.type==='tag')return [o.x,o.y];return [o.x,o.y-g.h*U*.5]}
+function anchor(o,st){const g=geo(o,st);if(o.type==='crowd')return [o.x,o.y-10];if(o.type==='tag')return [o.x,o.y];if(o.type==='card')return [o.x+o.w/2,o.y+cardH(o,st)/2];return [o.x,o.y-g.h*U*.5]}
 function topY(o,st){const g=geo(o,st);if(o.type==='cyl')return o.y-g.h*U-g.r*.7071*U;if(o.type==='crowd')return o.y-o.size*S*U-20;return o.y-g.h*U-((g.w+g.d)/2)*S*U}
 function halfW(o,st){const g=geo(o,st);if(o.type==='cyl')return g.r*1.2247*U;if(o.type==='crowd')return o.size*C*U;return ((g.w+g.d)/2)*C*U}
 function boxSVG(o,st){
@@ -64,7 +65,14 @@ function gridSVG(id,W,H){
  for(let c=0;c<=Math.ceil((H+W*t)/g)+1;c++){const y0=c*g,a=Math.max(0,(y0-H)/t),b=Math.min(W,y0/t);if(b-a>.5)d+='M'+r1(a)+','+r1(y0-a*t)+'L'+r1(b)+','+r1(y0-b*t)}
  return '<defs><radialGradient id="gf-'+id+'" cx="50%" cy="50%" r="70%"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient><mask id="gm-'+id+'" maskUnits="userSpaceOnUse" x="0" y="0" width="'+W+'" height="'+H+'"><rect width="'+W+'" height="'+H+'" fill="url(#gf-'+id+')"/></mask></defs><path d="'+d+'" stroke="#ffffff" stroke-opacity=".11" stroke-width=".8" fill="none" mask="url(#gm-'+id+')"/>'}
 function frameSVG(o){return '<rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+o.h+'" rx="12" fill="#ffffff" fill-opacity=".025" stroke="#ffffff" stroke-opacity=".24" stroke-width="1"/>'+(o.name?'<text x="'+(o.x+10)+'" y="'+(o.y+o.h-9)+'" font-size="11.5" font-weight="700" fill="#a7a196" font-family="'+MONO+'">'+esc(o.name)+'</text>':'')}
+function cardSVG(o,st){
+ const rows=st.rows||o.rows||[],h=cardH(o,st),tn=toneOf(o,st),c=PAL[tn],gh=st.g&&!st.dead,hl=st.hl||{},T='font-family="'+MONO+'" xml:space="preserve" style="white-space:pre"';
+ let s='<g opacity="'+(gh?.45:1)+'"><rect x="'+o.x+'" y="'+o.y+'" width="'+o.w+'" height="'+h+'" rx="7" fill="#1d1c1a" stroke="'+c[3]+'" stroke-width="1.1"'+(gh?' stroke-dasharray="3 3"':'')+'/><path d="M'+o.x+','+(o.y+19)+' V'+(o.y+7)+' a7,7 0 0 1 7,-7 H'+(o.x+o.w-7)+' a7,7 0 0 1 7,7 V'+(o.y+19)+' Z" fill="'+c[1]+'"/><text x="'+(o.x+8)+'" y="'+(o.y+13.5)+'" font-size="11" font-weight="700" fill="#f1ede6" '+T+'>'+esc(st.nm??o.name??'')+'</text>';
+ rows.forEach((r,i)=>{const y=o.y+24+i*15,k=hl[i];if(k)s+='<rect x="'+(o.x+3)+'" y="'+(y-1)+'" width="'+(o.w-6)+'" height="15" rx="3" fill="'+PAL[k][1]+'" stroke="'+PAL[k][3]+'" stroke-width=".8"/>';s+='<text x="'+(o.x+8)+'" y="'+(y+10.5)+'" font-size="10.5" fill="'+(k?'#ffffff':'#d6d0c5')+'" '+T+'>'+esc(r)+'</text>'});
+ if(st.dead)s+=xMark([o.x+o.w-4,o.y+4],8);
+ return s+'</g>'}
 function pillFor(o,st,VW){
+ if(o.type==='card')return '';
  let t;if(st.p&&st.p[0]==='=')t=st.p.slice(1);else t=[st.nm??o.name,st.p].filter(Boolean).join(' · ');
  if(!t)return '';
  const tone=st.pt||(st.dead?'red':st.g?'gray':(o.type==='crowd'||o.type==='tag')?'gray':toneOf(o,st));
@@ -86,7 +94,7 @@ function stateAt(sc,i){
  for(let k=0;k<=i;k++){const st=sc.steps[k];if(st.o)for(const id in st.o){if(!o[id])continue;const v=st.o[id];if(v===false)o[id].on=false;else Object.assign(o[id],v,{on:true})}if(st.f)f=st.f}
  return {o,f}}
 function resolve(sc,fl,k){
- const o=sc.cur.o,pts=[];let dead=false;
+ const o=sc.cur.o,pts=[],cards=[];let dead=false;
  for(let j=0;j<fl.p.length;j++){
   const tok=fl.p[j];let id=tok;
   if(Array.isArray(tok)||tok[0]==='@'){
@@ -95,7 +103,8 @@ function resolve(sc,fl,k){
    if(!ok.length)return null;
    const rr=sc.rr[k];rr[j]=((rr[j]??-1)+1)%ok.length;id=ok[rr[j]]}
   const b=sc.byId[id],st=o[id];if(!b||!st||!st.on)return null;
-  pts.push(anchor(b,st));if(st.dead){dead=true;break}}
+  pts.push(anchor(b,st));if(b.type==='card')cards.push([pts.length-1,b,cardH(b,st)]);if(st.dead){dead=true;break}}
+ for(const [k,b,h] of cards){const n=pts[k-1]||pts[k+1];if(n)pts[k]=[Math.max(b.x,Math.min(b.x+b.w,n[0])),Math.max(b.y+10,Math.min(b.y+h-8,n[1]))]}
  return {pts,dead}}
 function staticFlows(sc){
  let s='';(sc.cur.f||[]).forEach((fl,k)=>{for(let n=0;n<5;n++){const R=resolve(sc,fl,k);if(R&&R.pts.length>1)s+='<polyline points="'+R.pts.map(pp).join(' ')+'" fill="none" stroke="'+DOTC[fl.t||'blue']+'" stroke-width="2" stroke-dasharray="4 4" opacity=".6"/>'}});return s}
@@ -103,7 +112,7 @@ function renderScene(sc){
  sc.cur=stateAt(sc,sc.i);const o=sc.cur.o;
  const objs=sc.objects.filter(b=>o[b.id].on).sort((a,b)=>a.y-b.y);
  let g=objs.filter(b=>b.type==='frame').map(frameSVG).join(''),pl='';
- for(const b of objs){if(b.type==='frame')continue;const st=o[b.id];g+=b.type==='cyl'?cylSVG(b,st):b.type==='crowd'?crowdSVG(b,st):b.type==='queue'?queueSVG(b,st):b.type==='tag'?'':boxSVG(b,st);if(b.type!=='queue')pl+=pillFor(b,st,sc.vb[0])}
+ for(const b of objs){if(b.type==='frame')continue;const st=o[b.id];g+=b.type==='card'?cardSVG(b,st):b.type==='cyl'?cylSVG(b,st):b.type==='crowd'?crowdSVG(b,st):b.type==='queue'?queueSVG(b,st):b.type==='tag'?'':boxSVG(b,st);if(b.type!=='queue')pl+=pillFor(b,st,sc.vb[0])}
  sc.gO.innerHTML=g;sc.gP.innerHTML=pl;sc.dots=[];sc.xs=[];sc.acc=sc.cur.f.map((_,k)=>.7-(k*.31)%.93);sc.rr=sc.cur.f.map(()=>({}));
  sc.gD.innerHTML=RM?staticFlows(sc):'';
  if(!sc.bare)renderText(sc)}
@@ -129,8 +138,8 @@ function curveSVG(b){
  return s}
 function legendHTML(sc){
  const used=new Set(),M=Object.assign({},MEAN,sc.mean||{});
- sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue')used.add(b.t||'blue')});
- sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v)continue;if(v.t)used.add(v.t);if(v.dead)used.add('red');if(v.g)used.add('gray');if(v.pt==='red')used.add('red')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
+ sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue'||b.type==='card')used.add(b.t||'blue')});
+ sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v)continue;if(v.t)used.add(v.t);for(const k in v.hl||{})if(v.hl[k])used.add(v.hl[k]);if(v.dead)used.add('red');if(v.g)used.add('gray');if(v.pt==='red')used.add('red')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
  return ['blue','pink','lime','cream','purple','coral','teal','amber','red','gray','ink'].filter(t=>used.has(t)).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+M[t]+'</span>').join('')}
 function build(host,sc){
  sc.byId={};sc.objects.forEach(b=>sc.byId[b.id]=b);sc.i=0;
