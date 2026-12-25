@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notification system (push, SMS, email)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c5">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C5</p>
+  <h1>Notification system (push, SMS, email)</h1>
+  <p class="sub">Marketing sends a newsletter to 400,000 people, and for half an hour nobody can sign in any more: the one-time codes are standing behind it in the same queue. The hard part of notifications isn’t the sending. It’s that foreign companies deliver them, that nothing may arrive twice, and that people don’t switch them off.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The code stands behind the newsletter</h3><p>3,978 of 7,200 one-time codes come too late or never.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>50 likes, one message</h3><p>93,905 events, 31,528 messages, none of them at night.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">This is the first case study with foreign providers on which you have no influence. It uses queues (37), timeouts and circuit breakers (41), idempotency (110) and outbox (89). The three deep dives were measured with real PostgreSQL or simulated.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements and numbers</a><a href="#ap">2 API and data</a><a href="#bp">3 The big picture</a><a href="#qu">4 Deep dive: lanes</a><a href="#tw">5 Deep dive: never twice</a><a href="#an">6 Deep dive: not annoying</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Taking in</th><td>API → outbox/queue, 202</td><td>nobody waits for a provider</td></tr><tr><th>Queues</th><td>one per channel and urgency</td><td>codes P99 0.0 instead of 1,926 s</td></tr><tr><th>Never twice</th><td>key per message, passed on</td><td>0 instead of 208 twice</td></tr><tr><th>Provider fails</th><td>circuit breaker, second provider</td><td>or a different channel</td></tr><tr><th>Not annoying</th><td>bundle, quiet hours, 5 a day</td><td>93,905 → 31,528</td></tr><tr><th>Dead addresses</th><td>clear up from the feedback</td><td>otherwise you’re seen as a spammer</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Accept and deliver are two things. In between there’s a queue.</li><li>Urgent ones get their own queue. A priority field in the same one isn’t enough.</li><li>First send, then mark. And pass on a key, so the provider throws away the second one.</li><li>“Accepted by the provider” doesn’t mean “arrived”. Read their feedback.</li><li>The best notification is often the one you leave out.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–10</b><span>channels, urgency, numbers</span></div><div><b>2. 10–20</b><span>API, preferences, big picture</span></div><div><b>3. 20–35</b><span>queues, never twice, provider down</span></div><div><b>4. 35–45</b><span>not annoying, measuring, ×10</span></div></div>
+  <p class="trap"><b>Common trap:</b> Drawing a queue, three workers for push, SMS and e-mail, and being finished. That’s <b>minute ten</b>. What’s asked: a provider takes 20 seconds to answer, what happens to the rest? The answer got lost, do you send again? A user has switched off “likes”, where is that checked? And who protects Anna from 155 messages a day?</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements: urgent is not the same as important</h2>
+  <p class="lede">At the post office there’s the ambulance’s message and the advertising brochure. Both are “post”. Nobody would think of putting them on the same pile.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Per day</th><th>Has to arrive in</th><th>If it’s lost</th></tr></thead><tbody><tr><th>Codes, alarms</th><td>2 M</td><td>5 seconds</td><td>bad: no login</td></tr><tr><th>Events</th><td>100 M</td><td>minutes</td><td>annoying</td></tr><tr><th>Newsletter</th><td>20 M</td><td>hours</td><td>doesn’t matter</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Classify by <b>urgency</b>.</li><li>SMS: 5 cents. Push: free.</li><li>Peaks: news, sport, campaigns.</li><li>“Sent” isn’t “arrived”.</li><li>Ringing at night = uninstalled.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ap">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>API and data: who gets what, on which way?</h2>
+  <p class="lede">The sender writes “birthday invitation for Anna”. Whether that comes by post or by telephone and in which language is decided by somebody who knows Anna.</p>
+  <div class="scene" data-scene="ap"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Others report <b>what</b>, not how.</li><li>202 at once, the rest in the background.</li><li>Wishes: checked just before sending.</li><li>Codes can’t be switched off.</li><li>(event, user, channel) is unique.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>The big picture: a separate lane for each</h2>
+  <p class="lede">A motorway with a hard shoulder. Even if there are three lorries side by side, the ambulance gets through.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Accept → decide → lane → worker → provider.</li><li><b>Own workers per channel.</b></li><li>Two providers for SMS and e-mail.</li><li>Feedback by webhook, checked and idempotent.</li><li>“Everyone” = 1,000 jobs of 10,000.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="qu">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 1: the newsletter before the one-time code</h2>
+  <p class="lede">At the supermarket somebody with three full trolleys is in front of you, and you only have a bottle of water and the bus is leaving. That’s why there’s an express till.</p>
+  <div class="scene" data-scene="qu"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One queue: <b>3,978 of 7,200</b> codes useless.</li><li>Own lane: P99 0.0 s, free of charge.</li><li>Provider’s limit: a common token bucket.</li><li>Expired messages: throw away.</li><li>Limit SMS per number and country (fraud).</li></ul></div>
+  <details class="code"><summary>Python: newsletter and one-time codes at the same provider</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a foreign provider sends push and SMS. It's sometimes slow, sometimes down, and allows only 200 messages per second. What happens to a one-time code when a newsletter goes out at the same time?</span>
+import heapq, random
+def run(mode, seconds=3600, rate=200):                            <span class="c"># a one-time code every 0.5 s, a newsletter to 400,000 people after 60 s</span>
+    r = random.Random(2); codes = [(i * .5, "code") for i in range(int(seconds / .5))]; news = [(60 + i * .0001, "news") for i in range(400_000)]; wait = []; done_news = 0
+    if mode == "one queue": q = sorted(codes + news); lanes = [(q, rate)]
+    elif mode == "own queue, fixed share": lanes = [(codes, rate * .2), (news, rate * .8)]
+    else: lanes = None
+    if lanes:
+        for q, rt in lanes:
+            t = 0.0
+            for at, kind in q:
+                t = max(t, at) + 1 / rt
+                if t &gt; seconds: break
+                if kind == "code": wait.append(t - at)
+                else: done_news += 1
+    else:                                                         <span class="c"># own queues, the urgent one always first, and it may use everything</span>
+        t, i, j = 0.0, 0, 0
+        while t &lt; seconds:
+            if i &lt; len(codes) and codes[i][0] &lt;= t: wait.append(t + 1 / rate - codes[i][0]); i += 1
+            elif j &lt; len(news) and news[j][0] &lt;= t: done_news += 1; j += 1
+            else: t = min(codes[i][0] if i &lt; len(codes) else seconds, news[j][0] if j &lt; len(news) else seconds); continue
+            t += 1 / rate
+    late = sum(w &gt; 30 for w in wait) + (len(codes) - len(wait)); wait.sort(); return len(codes), wait[len(wait) // 2], wait[int(len(wait) * .99)], late, done_news
+print("provider: 200/s. Newsletter: 400,000 at once. One-time codes: 2 per second (useless after 30 s)\n")
+print(f"{'':34}{'codes P50':&gt;11}{'P99':&gt;10}{'too late or never':&gt;20}{'newsletter in 1 h':&gt;20}")
+for m in ("one queue", "own queue, fixed share", "own queue, urgent ones first"): n, a, b, late, news = run(m); print(f"{m:34}{a:9.2f} s{b:8.1f} s{late:12,} of {n:,}{news:20,}")
+
+<span class="c"># Output:</span>
+<span class="c"># provider: 200/s. Newsletter: 400,000 at once. One-time codes: 2 per second (useless after 30 s)</span>
+<span class="c"># </span>
+<span class="c">#                                     codes P50       P99   too late or never   newsletter in 1 h</span>
+<span class="c"># one queue                            214.05 s  1925.8 s       3,978 of 7,200             400,000</span>
+<span class="c"># own queue, fixed share                 0.03 s     0.0 s           0 of 7,200             400,000</span>
+<span class="c"># own queue, urgent ones first           0.01 s     0.0 s           0 of 7,200             400,000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tw">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 2: never twice, and never not at all</h2>
+  <p class="lede">You throw a letter into the box, and at that moment somebody talks to you. Did you throw it in? If you write another one, two may arrive. If you don’t, perhaps none.</p>
+  <div class="scene" data-scene="tw"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First “done”: 195 lost. First send: 208 twice.</li><li>A timeout says <b>nothing</b> about what happened.</li><li>Key passed on: 0 and 0.</li><li>Push: collapse ID replaces the old one.</li><li>Decide per class what’s worse.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: lost, twice, or exactly once</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: never twice, never zero times. A worker calls the provider and can crash or get a timeout. The provider books what it has accepted, even if we don't hear about it. Real PostgreSQL.</span>
+import random, psycopg
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); q = lambda s, p=None: db.execute(s, p)
+class Provider:                                                   <span class="c"># e.g. an SMS service. Some recognize a repeated key, some don't</span>
+    def __init__(s, r, keys): s.r, s.keys, s.phone, s.seen = r, keys, {}, set()
+    def send(s, to, key):
+        x = s.r.random()
+        if x &lt; .03: raise ConnectionError("not reached")          <span class="c"># nothing has happened</span>
+        if not (s.keys and key in s.seen): s.phone[to] = s.phone.get(to, 0) + 1; s.seen.add(key)
+        if x &lt; .06: raise TimeoutError("no answer")               <span class="c"># but it's already on its way!</span>
+class Crash(BaseException): ...
+def run(way, keys, n=5000, crash=.01):
+    r = random.Random(3); p = Provider(r, keys); q("DROP TABLE IF EXISTS note"); q("CREATE TABLE note(id int PRIMARY KEY, state text, tries int DEFAULT 0)"); q("INSERT INTO note SELECT i, 'new' FROM generate_series(1, %s) i", (n,)); unclear = 0
+    for _ in range(6):                                            <span class="c"># up to 6 rounds: whatever isn't finished is tried again</span>
+        todo = [i for i, in q("SELECT id FROM note WHERE state IN ('new', 'sending') ORDER BY id").fetchall()]
+        for i in todo:
+            try:
+                if way == "mark first":                           <span class="c"># first “done”, then send: a crash = never arrives</span>
+                    q("UPDATE note SET state = 'done' WHERE id = %s", (i,)); r.random() &lt; crash and (_ for _ in ()).throw(Crash()); p.send(i, i)
+                else:                                             <span class="c"># first send, then “done”: a crash = sent once more</span>
+                    p.send(i, i); r.random() &lt; crash and (_ for _ in ()).throw(Crash()); q("UPDATE note SET state = 'done' WHERE id = %s", (i,))
+            except (ConnectionError, TimeoutError): way != "mark first" and q("UPDATE note SET state = 'sending', tries = tries + 1 WHERE id = %s", (i,))
+            except Crash: pass
+    c = [p.phone.get(i, 0) for i in range(1, n + 1)]; return sum(x == 0 for x in c), sum(x &gt; 1 for x in c), max(c)
+print("5,000 SMS. In 3% of cases the provider isn't reached, in 3% the answer is lost, in 1% our worker crashes\n"); print(f"{'':52}{'never arrived':&gt;14}{'twice or more':&gt;15}")
+for name, way, keys in (("mark as done, then send (at most once)", "mark first", False), ("send, then mark as done (at least once)", "send first", False), ("send with a key the provider recognizes", "send first", True)): z, t, m = run(way, keys); print(f"{name:52}{z:14}{t:15}" + (f"   (up to {m} ×)" if m &gt; 1 else ""))
+
+<span class="c"># Output:</span>
+<span class="c"># 5,000 SMS. In 3% of cases the provider isn't reached, in 3% the answer is lost, in 1% our worker crashes</span>
+<span class="c"># </span>
+<span class="c">#                                                      never arrived  twice or more</span>
+<span class="c"># mark as done, then send (at most once)                         195              0</span>
+<span class="c"># send, then mark as done (at least once)                          0            208   (up to 4 ×)</span>
+<span class="c"># send with a key the provider recognizes                          0              0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="an">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Deep dive 3: 155 messages a day, and how you get to 8</h2>
+  <p class="lede">A friend who rings because of every little thing soon isn’t put through any more. One who rings in the evening and says “three things” gets an answer.</p>
+  <div class="scene" data-scene="an"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First at once, the rest in <b>30 minutes</b>.</li><li>Quiet from 22 to 8, in their time zone.</li><li>At most 5 a day, the rest in the app.</li><li>93,905 → 31,528. 155 → 8.</li><li>Figure number 1: how many switch it off?</li></ul></div>
+  <details class="code"><summary>Python: a day with 10,000 people</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 50 likes in ten minutes: 50 times ringing, or one message? And who's awake? Bundling, quiet hours and an upper limit per person, over one day with 10,000 people.</span>
+import random
+from collections import Counter
+r = random.Random(5); people = 10_000; ev = []
+for p in range(people):
+    popular = r.random() &lt; .02
+    for _ in range(int(r.expovariate(1 / (200 if popular else 6)))): ev.append((r.triangular(0, 24, 20) * 3600, p, r.choices(["like", "comment", "follow", "code"], [80, 12, 6, 2])[0]))
+ev.sort(); zone = [r.choice([-5, 0, 1, 5.5, 9]) for _ in range(people)]
+def count(rules):
+    sent, night, open_, per = 0, 0, {}, Counter(); last = {}
+    for t, p, kind in ev:
+        hour = (t / 3600 + zone[p]) % 24; asleep = hour &gt;= 22 or hour &lt; 8
+        if kind != "code":
+            if "bundle" in rules and t - last.get((p, kind), -1e9) &lt; 1800: continue        <span class="c"># within 30 minutes: goes into the same message (“Anna and 12 others”)</span>
+            last[(p, kind)] = t
+            if "quiet" in rules and asleep: continue                                       <span class="c"># collected, comes as one summary at 8 a.m. (counted below)</span>
+            if "limit" in rules and per[p] &gt;= 5: continue                                  <span class="c"># at most 5 a day, the rest only in the app</span>
+        sent += 1; per[p] += 1; night += asleep and kind != "code"
+    if "quiet" in rules: sent += len({p for t, p, k in ev if k != "code" and ((t / 3600 + zone[p]) % 24 &gt;= 22 or (t / 3600 + zone[p]) % 24 &lt; 8)})
+    return sent, night, sorted(per.values())[int(len(per) * .99)] if per else 0
+print(f"{len(ev):,} events for {people:,} people in one day\n{'':44}{'messages':&gt;9}{'at night':&gt;10}{'busiest 1% get':&gt;16}")
+for name, rules in (("every event at once", ()), ("+ bundled over 30 minutes", ("bundle",)), ("+ quiet from 22 to 8, summary in the morning", ("bundle", "quiet")), ("+ at most 5 a day", ("bundle", "quiet", "limit"))): s, n, p = count(rules); print(f"{name:44}{s:9,}{n:10,}{p:12}+")
+
+<span class="c"># Output:</span>
+<span class="c"># 93,905 events for 10,000 people in one day</span>
+<span class="c">#                                              messages  at night  busiest 1% get</span>
+<span class="c"># every event at once                            93,905    32,212         155+</span>
+<span class="c"># + bundled over 30 minutes                      55,794    19,326          52+</span>
+<span class="c"># + quiet from 22 to 8, summary in the morning   42,718         0          35+</span>
+<span class="c"># + at most 5 a day                              31,528         0           8+</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design a system that sends push messages, SMS and e-mails.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Classify</b><span>by urgency, not by channel</span></div><div><b>2. Build</b><span>decide, lanes, workers per channel</span></div><div><b>3. Deliver</b><span>key, breaker, second provider</span></div><div><b>4. Protect</b><span>bundle, quiet hours, upper limit</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I sort by urgency. One-time codes and alarms have to arrive within seconds, events such as “parcel sent” within minutes, newsletters any time. I assume 100 million push messages a day, that’s about 1,000 per second with peaks ten times as high, and a million SMS, which cost the most. Other services only report what has happened, with a key, and get a 202 at once. Then one part decides: whom does it concern, what has this person switched on, which language, which channel. The finished messages go into queues, one per channel and class, because in a test with a single queue a newsletter to 400,000 people made more than half of all one-time codes useless, and with a lane of its own none. Every channel has its own workers, so a hanging SMS provider doesn’t stop push. After several errors a circuit breaker switches to the second provider. Now never twice: if I mark first and then send, I lose messages. If I send first, a timeout leads to duplicates. So I pass on a key made of event, person and channel, and the provider throws away the second one. “Accepted” isn’t “arrived”, so I process feedback by webhook and delete dead addresses, otherwise we’re regarded as spammers. And finally the person: bundle likes over 30 minutes, quiet at night in their time zone, at most five a day. That turned 94,000 messages into 31,000, and nobody switches them off.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What happens when a provider is down for an hour?</li><li>How do you send a message to 10 million people in one minute?</li><li>How do you make sure a code doesn’t arrive twice?</li><li>Where do you check whether somebody has unsubscribed?</li><li>How do you keep SMS costs under control?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Protect the reputation</th><td>Own domains and IP addresses for advertising and for invoices. If the newsletter lands in spam, the password mail still arrives. SPF, DKIM, DMARC, and warm up new addresses slowly.</td></tr><tr><th>10 million in one minute</th><td>170,000 per second: prepare the texts and lists beforehand, 1,000 workers, topics at the push provider (one call, many recipients). And be ready for the rush: everybody opens the app at the same moment.</td></tr><tr><th>SMS fraud</th><td>“SMS pumping”: bots request codes to numbers they earn from. Limit per number, IP and country, only allow countries where you have customers, alarm on a jump in costs.</td></tr><tr><th>Cost per channel</th><td>Push first, wait 10 seconds for the confirmation, then SMS. That typically saves over half of the SMS bill.</td></tr><tr><th>Provider as an adapter</th><td>Own interface, adapters per provider (topic 105), a table for the routing by country and price. A change is then a setting. Send 5% through the second one all the time, so you know that it works.</td></tr><tr><th>Templates with care</th><td>Texts as versioned data, checked for missing variables before use. “Hello {name}” to a million people is a classic. Send to yourselves first.</td></tr><tr><th>Data protection</th><td>Texts on the lock screen can be read by anybody: “New message from the clinic” instead of the result. Delete contents after a few days, keep the state longer.</td></tr><tr><th>Measure the benefit</th><td>Does the message bring anything? A control group that gets none. Many turn out to change nothing, and then they can go. That’s the best optimization of all.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does a day of messages cost?</h2>
+  <p class="lede">People, events, channels → load, costs, bundling.</p>
+  <div class="calc">
+   <div>
+    <label for="uP">Active people per day<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="10000000"></label>
+    <label for="uE">Events per person<input id="uE" type="number" inputmode="decimal" min="0.1" step="any" value="9.4"></label>
+    <label for="uB">Left after bundling and limits (%)<input id="uB" type="number" inputmode="decimal" min="1" step="any" value="34"></label>
+    <label for="uS">SMS per 100 people<input id="uS" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="uM">E-mails per person<input id="uM" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="uF">Peak factor<input id="uF" type="number" inputmode="decimal" min="1" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10000000,9.4,34,10,2,10">Large app</button><button class="chip" type="button" data-p="10000000,9.4,100,10,2,10">Everything at once, no bundling</button><button class="chip" type="button" data-p="50000,2,80,30,3,5">Shop</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>3 classes</b><span>Codes, events, news</span></div><div><b>5 ¢</b><span>An SMS</span></div><div><b>3,978 of 7,200</b><span>Codes behind the newsletter</span></div><div><b>0.0 s</b><span>P99 with an own lane</span></div><div><b>202</b><span>Accepted, not arrived</span></div><div><b>195 / 208 / 0</b><span>Lost, twice, with a key</span></div><div><b>event + user + channel</b><span>The key</span></div><div><b>Breaker → B</b><span>Second provider</span></div><div><b>30 minutes</b><span>“and 12 others”</span></div><div><b>22–8</b><span>In their time zone</span></div><div><b>155 → 8</b><span>A day, busiest 1%</span></div><div><b>Off rate</b><span>Figure number 1</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C5 in System Design, Volume 3. Next: C6, search suggestions while typing: a trie, prepared answers and 50 milliseconds.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Priority inversion in one queue","objects":[{"id":"q","type":"queue","x":46,"y":97,"dx":15,"dy":0,"t":"gray","n":0},{"id":"c","type":"box","x":34,"y":93,"w":0.9,"d":0.9,"h":0.8,"t":"red","name":"code"},{"id":"p","type":"box","x":256,"y":93,"w":1.2,"d":1.2,"h":0.9,"t":"amber","name":"provider"}],"steps":[{"o":{"q":{"n":12}},"f":[{"p":["q","p"],"t":"cream","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Bundling events","objects":[{"id":"e1","type":"server","x":76,"y":48.7,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e2","type":"server","x":59.1,"y":58.5,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e3","type":"server","x":42.1,"y":68.2,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e4","type":"server","x":25.2,"y":78,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e5","type":"server","x":92.9,"y":58.5,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e6","type":"server","x":76,"y":68.2,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e7","type":"server","x":59.1,"y":78,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e8","type":"server","x":42.1,"y":87.8,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e9","type":"server","x":109.9,"y":68.2,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e10","type":"server","x":92.9,"y":78,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e11","type":"server","x":76,"y":87.8,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e12","type":"server","x":59.1,"y":97.6,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e13","type":"server","x":126.8,"y":78,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e14","type":"server","x":109.9,"y":87.8,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e15","type":"server","x":92.9,"y":97.6,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"e16","type":"server","x":76,"y":107.3,"w":0.85,"d":0.85,"h":0.35,"name":"","t":"coral"},{"id":"b","type":"box","x":172,"y":90,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"bundle"},{"id":"u","type":"crowd","x":254,"y":94,"size":1.5,"n":1,"name":"Anna"}],"steps":[{"o":{},"f":[{"p":["e8","b"],"t":"coral","r":6},{"p":["b","u"],"t":"lime","r":1}]}]},"rq":{"vb":[420,177],"label":"Message classes and volumes","mean":{"red":"Urgent: seconds","amber":"Soon: minutes","gray":"Any time: hours"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":0.2,"t":"red","name":"codes","pb":1},{"id":"b","type":"box","x":100,"y":131,"w":1.1,"d":1.1,"h":3.4,"t":"amber","name":"events","pb":1},{"id":"c","type":"box","x":166,"y":131,"w":1.1,"d":1.1,"h":0.8,"t":"gray","name":"news","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what gets sent?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Three classes","m":[["Code, alarm","within 5 s"],["Like, parcel","within minutes"],["Newsletter","within hours"],["Each","with its own rules"]],"o":{"k":{"t":"blue","rows":["codes   5 s   never bundle","events  min   bundle","news    h     only with a yes","each: own queue"],"hl":{"0":"red","1":"amber","2":null}},"m":{"p":"=don’t mix them","pt":"red"}},"f":[],"what":"The first question isn’t “which channels?” but “how <b>urgent<\/b>?”. A one-time code is useless after 30 seconds. A newsletter may arrive tonight. This separation goes through the whole design: queues, limits, quiet hours.","say":"Classify by urgency first: transactional, activity, marketing.","ask":["Why is that so important legally as well?","Advertising needs consent and an unsubscribe link. A code or an invoice doesn’t. If you mix them up, you either break the law or lock out customers."]},{"title":"How much?","m":[["People","50 M, 10 M daily"],["Push","1,150 per second"],["Peak","× 10 = 11,500/s"],["SMS","1 M a day, expensive"]],"o":{"k":{"t":"amber","nm":"per day","rows":["push   100 M   ≈ $0","email   20 M   ≈ $2,000","SMS      1 M   ≈ $50,000"],"hl":{"2":"red"}},"m":{"p":"=SMS costs real money","pt":"red"}},"f":[],"what":"The number per second is harmless. The <b>money<\/b> isn’t: an SMS costs about 5 cents and more, an e-mail a hundredth of a cent, a push nothing. So the most expensive channel only for codes and alarms, and even there a push first, if the app is installed.","say":"Volume is modest; SMS cost dominates, so route to the cheapest adequate channel.","ask":["Where do the peaks come from?","A goal at the World Cup, breaking news, a campaign: 10 million people at the same second. It’s not the average that decides."]},{"title":"What it must be able to do","m":[["Never lose","codes, invoices"],["Never twice","as far as possible"],["Respect","switched off, night"],["See","did it arrive?"]],"o":{"k":{"t":"red","nm":"non-functional","rows":["lost code      = no login","twice “paid!”  = complaint","3 a.m.         = uninstalled","“sent” ≠ “arrived”"],"hl":{"2":"red"}},"m":{"p":"=trust is quickly gone","pt":"red"}},"f":[],"what":"An app that rings at night gets <b>uninstalled<\/b>, and then you’ve lost the channel for ever. So “not annoying” isn’t a nice extra but a requirement, and belongs on the board beside “doesn’t get lost”.","say":"Protecting user attention is a core requirement, not a feature.","ask":["What do you leave out?","The editor for templates and campaigns. In-app messages I mention: a table that the app reads."]}],"own":1},"ap":{"vb":[420,174],"label":"API and preference model","mean":{"blue":"Other services","purple":"Notification service","teal":"What people want"},"objects":[{"id":"s","type":"box","x":30,"y":54.4,"w":1,"d":1,"h":0.7,"t":"blue","name":"orders"},{"id":"s2","type":"box","x":30,"y":142.4,"w":1,"d":1,"h":0.7,"t":"blue","name":"login"},{"id":"n","type":"box","x":106,"y":102.4,"w":1.2,"d":1.2,"h":0.9,"t":"purple","name":"notify"},{"id":"p","type":"cyl","x":176,"y":102.4,"r":0.95,"h":1,"t":"teal","name":"wishes","w":1.1},{"id":"k","type":"card","x":212,"y":14.4,"w":200,"name":"POST /notify","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":152.4,"name":""}],"steps":[{"title":"The others say what, not how","m":[["Service sends","type, person, data"],["Not","channel and text"],["Key","event ID"],["Answer","202, at once"]],"o":{"k":{"t":"blue","rows":["{\"type\": \"order.shipped\","," \"user\": 7,"," \"data\": {\"order\": \"A17\"},"," \"key\": \"ord-A17-shipped\"}"],"hl":{"0":"blue","3":"amber"}},"m":{"p":"=an event, no text","pt":"teal"}},"f":[{"p":["s","n"],"t":"blue","r":2},{"p":["s2","n"],"t":"red","r":2}],"what":"The order service reports <b>what<\/b> has happened, not “send a push with this text”. Channel, language and wording are decided in one place. The key comes from the event, so that two reports of the same thing remain one.","say":"Callers emit typed events with an idempotency key; the service picks channel and copy.","ask":["Synchronous or an event?","Best through the outbox of the calling service (topic 89). Then nothing is lost if the notification service is down at the moment."]},{"title":"What does Anna want?","m":[["Per type + channel","on or off"],["Night","22 to 8, her time"],["Language","from the profile"],["Codes","always, can’t be off"]],"o":{"k":{"t":"teal","nm":"preference","rows":["user 7  like      push off","user 7  shipped   push on","user 7  shipped   mail on","tz Asia/Kolkata  22–8"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=checked just before sending","pt":"teal"}},"f":[{"p":["n","p"],"t":"teal","r":3}],"what":"For every type and channel yes or no, plus time zone and language. This is checked <b>just before sending<\/b> and not when it’s accepted: between the two there may be hours, and in the meantime somebody has unsubscribed.","say":"Evaluate preferences at send time, not at enqueue time.","ask":["And the devices?","A table of its own: user → tokens for push. One person has two or three devices, and tokens expire. More on that in the last section."]},{"title":"One row per message","m":[["State","new, sent, arrived"],["Per channel","one row"],["Key","unique, see card"],["Also","a history"]],"o":{"k":{"t":"purple","nm":"message","rows":["(event, user, channel) KEY","state   sent","provider_id  SM9f…","tries   2"],"hl":{"0":"purple","2":"amber"}},"m":{"p":"=what happened to it?","pt":"purple"}},"f":[{"p":["n","p"],"t":"teal","r":1}],"what":"Support asks: “The customer says he hasn’t got a code.” Then you have to see it: accepted at 14:03, sent through provider A, arrived at 14:03:07. The same table with its <b>unique key<\/b> prevents a repeated event from becoming a second message.","say":"A per-channel message row gives dedup, status and an audit trail.","ask":["100 million rows a day?","In partitions by day, keep them for 30 days. Or a store such as Cassandra, because you only ever ask by user and time."]}],"own":1},"bp":{"vb":[420,191],"label":"Notification system architecture","mean":{"blue":"Services","purple":"Decides: whom, what, how","red":"Urgent lane","gray":"Lane that can wait","amber":"Workers per channel","coral":"Foreign providers","lime":"Feedback"},"objects":[{"id":"s","type":"box","x":34,"y":112.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"senders"},{"id":"d","type":"box","x":110,"y":112.1,"w":1.2,"d":1.2,"h":0.9,"t":"purple","name":"decide"},{"id":"q1","type":"queue","x":160,"y":56.1,"dx":8,"dy":0,"t":"red","n":0,"name":""},{"id":"q2","type":"queue","x":158,"y":112.1,"dx":8,"dy":0,"t":"amber","n":0,"name":""},{"id":"q3","type":"queue","x":158,"y":168.1,"dx":8,"dy":0,"t":"gray","n":0,"name":""},{"id":"w1","type":"server","x":262,"y":56.1,"w":1,"d":1,"h":0.8,"t":"amber","name":"push"},{"id":"w2","type":"server","x":262,"y":112.1,"w":1,"d":1,"h":0.8,"t":"amber","name":"email"},{"id":"w3","type":"server","x":262,"y":168.1,"w":1,"d":1,"h":0.8,"t":"amber","name":"SMS"},{"id":"p1","type":"box","x":376,"y":56.1,"w":1.1,"d":1.1,"h":0.7,"t":"coral","name":"Apple/Google"},{"id":"p2","type":"box","x":376,"y":112.1,"w":1.1,"d":1.1,"h":0.7,"t":"coral","name":"mail provider"},{"id":"p3","type":"box","x":376,"y":168.1,"w":1.1,"d":1.1,"h":0.7,"t":"coral","name":"SMS A / B"}],"steps":[{"title":"From the event to the device","m":[["Accept","event into the queue"],["Decide","who, channel, text"],["Lane","by urgency"],["Worker","calls the provider"]],"o":{"q1":{"n":2},"q2":{"n":5},"q3":{"n":8}},"f":[{"p":["s","d"],"t":"blue","r":3},{"p":["d","q1"],"t":"red","r":1},{"p":["d","q2"],"t":"cream","r":2},{"p":["d","q3"],"t":"cream","r":3},{"p":["q1","w1"],"t":"red","r":2},{"p":["q2","w2"],"t":"cream","r":2},{"p":["q3","w3"],"t":"cream","r":1},{"p":["w1","p1"],"t":"coral","r":2},{"p":["w2","p2"],"t":"coral","r":2},{"p":["w3","p3"],"t":"coral","r":1}],"what":"First somebody decides: whom does it concern, what do they want, in which language, on which channel? Then the finished message lands in a <b>lane<\/b> by urgency. A group of workers per channel fetches from the lanes and speaks with exactly one kind of provider.","say":"Fan-out and preference resolution first, then per-channel, per-priority queues and workers.","ask":["How do you turn “everyone” into 10 million messages?","In stages: “campaign 9” becomes 1,000 jobs of 10,000 people each. Each one can be repeated on its own."]},{"title":"A provider hangs","m":[["SMS provider","20 s per answer"],["Push, e-mail","notice nothing"],["SMS lane","fills up, all right"],["Breaker","over to provider B"]],"o":{"q1":{"n":1},"q2":{"n":3},"q3":{"n":12},"p3":{"t":"red","dead":1}},"f":[{"p":["q1","w1"],"t":"red","r":2},{"p":["q2","w2"],"t":"cream","r":3},{"p":["w1","p1"],"t":"coral","r":2},{"p":["w2","p2"],"t":"coral","r":3},{"p":["w3","p3"],"t":"red","r":2,"x":1}],"what":"Because each channel has its <b>own<\/b> workers, the hanging SMS provider only blocks SMS. Its queue grows, but nothing is lost. After a few errors the circuit breaker opens, and codes go through the second provider.","say":"Isolate channels so one slow provider cannot stall the others.","ask":["Do you keep two providers for everything?","For SMS and e-mail yes. For push there’s nobody else: Apple and Google are the only way to their devices."]},{"title":"Feedback comes later","m":[["Provider reports","arrived, bounced"],["Webhook","minutes later"],["Dead address","is deleted"],["Many bounces","bad reputation"]],"o":{"q1":{"n":1},"q2":{"n":2},"q3":{"n":3},"p3":{"t":"coral","dead":0}},"f":[{"p":["p1","d"],"t":"lime","r":1},{"p":["p2","d"],"t":"lime","r":2},{"p":["p3","d"],"t":"lime","r":1}],"what":"“Accepted” from the provider only means that it’s <b>trying<\/b>. Whether it arrived comes minutes later through a webhook. If addresses no longer exist, they have to go: whoever keeps writing to dead mailboxes is soon regarded as a spammer, and then nobody’s mail arrives.","say":"Treat provider acceptance as in-progress; process delivery and bounce webhooks.","ask":["How do you check webhooks?","Signature of the provider, idempotent by its message ID, and into a queue at once, because after a campaign a million arrive in ten minutes."]}],"own":1},"qu":{"vb":[420,170],"label":"Queue separation results","mean":{"gray":"Newsletter","red":"One-time code","amber":"Provider, 200/s"},"objects":[{"id":"q","type":"queue","x":24,"y":79,"dx":11,"dy":0,"t":"gray","n":0},{"id":"c","type":"queue","x":24,"y":137,"dx":11,"dy":0,"t":"red","n":0},{"id":"p","type":"box","x":178,"y":109,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"200/s"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"one queue","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"One queue for all","m":[["Newsletter","400,000 at once"],["Provider","200 per second"],["Code waits","!P99 1,926 s"],["Too late","!3,978 of 7,200"]],"o":{"q":{"n":12},"c":{"n":0},"k":{"t":"red","rows":["news news news news news …","… news news CODE","P50 214 s, P99 1,926 s","3,978 of 7,200 useless"],"hl":{"1":"red","3":"red"}},"m":{"p":"=half an hour without login","pt":"red"}},"f":[{"p":["q","p"],"t":"cream","r":4}],"what":"The provider allows 200 per second. 400,000 newsletters are 33 minutes of work, and every code that comes afterwards stands <b>behind<\/b> them. More than half of all codes arrived too late or not at all. And nothing was “broken” the whole time, no alarm rang.","say":"In one FIFO, a bulk send blocks every urgent message behind it.","ask":["Wouldn’t more workers help?","No. The limit lies with the provider. More workers only get more refusals (429)."]},{"title":"A lane of its own","m":[["Codes","own queue"],["P99","0.0 s"],["Newsletter","also done"],["Costs","nothing"]],"o":{"q":{"n":10},"c":{"n":2},"k":{"t":"lime","nm":"urgent ones first","rows":["codes: P99 0.0 s","0 of 7,200 too late","newsletter: 400,000 done","the same provider, 200/s"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=only the order","pt":"teal"}},"f":[{"p":["q","p"],"t":"cream","r":4},{"p":["c","p"],"t":"red","r":2}],"what":"Two queues, and the worker always looks into the urgent one <b>first<\/b>. Every code goes out at once, and the newsletter is still finished. It hasn’t cost a single server, only the order has changed.","say":"Separate queues with strict priority fix latency at zero extra capacity.","ask":["Can’t the newsletter then starve?","If there were constantly urgent ones, yes. So reserve a small share for it (say 10%), or a fixed split: that also gave P99 0.0 s in the test."]},{"title":"Why not a priority field?","m":[["Kafka","has none"],["SQS","none either"],["RabbitMQ","has one, costs a lot"],["So","one queue per class"]],"o":{"k":{"t":"amber","nm":"and also:","rows":["limit per provider","  as a common token bucket","  (C4), 200/s for all","30 s old? throw it away"],"hl":{"0":"amber","3":"red"}},"m":{"p":"=an old code isn’t sent","pt":"amber"}},"f":[{"p":["q","p"],"t":"cream","r":4},{"p":["c","p"],"t":"red","r":2}],"what":"Most queues know no priority. So <b>one per class<\/b>. All the workers together have to keep to the provider’s limit, so there’s a common token bucket. And give each message an expiry: a code that’s two minutes old only confuses people.","say":"Use one queue per class, a shared provider rate limiter, and message expiry.","ask":["And if codes themselves become too many?","Limit per phone number and per country. Fraudsters let you send SMS to expensive foreign numbers (“SMS pumping”), and earn money from it."]}],"own":1},"tw":{"vb":[420,170],"label":"At-most-once vs at-least-once with a provider key","mean":{"amber":"Worker","coral":"Provider","red":"Lost or twice","lime":"Exactly once"},"objects":[{"id":"w","type":"server","x":34,"y":99,"w":1.1,"d":1.1,"h":1,"t":"amber","name":"worker"},{"id":"p","type":"box","x":110,"y":99,"w":1.1,"d":1.1,"h":0.9,"t":"coral","name":"provider"},{"id":"u","type":"crowd","x":182,"y":107,"size":1.2,"n":1,"name":"Anna"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"done, then send","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"First “done”, then send","m":[["Mark","state = done"],["Crash","!before sending"],["Never arrived","!195 of 5,000"],["Twice","0"]],"o":{"w":{"t":"red"},"k":{"t":"red","nm":"at most once","rows":["UPDATE done","   ← crash","send(…)  never happens","195 people have no code"],"hl":{"1":"red","3":"red"}},"m":{"p":"=fine for likes only","pt":"amber"}},"f":[{"p":["w","p"],"t":"red","r":2,"x":1}],"what":"If you mark it first and then send, nothing arrives <b>twice<\/b>. But whatever goes wrong in between is lost, without anybody noticing: 195 of 5,000. For a like that’s all right, for a one-time code it isn’t.","say":"Marking before sending gives at-most-once: losses on every failure.","ask":["Isn’t that a bit much, 195?","In the example 3% weren’t reached and 1% crashed. The proportion is exaggerated, the pattern is real."]},{"title":"First send, then “done”","m":[["Answer lost","3% of cases"],["So","sent once more"],["Never arrived","0"],["Twice","!208, up to 4 ×"]],"o":{"w":{"t":"amber"},"k":{"t":"amber","nm":"at least once","rows":["send(…) → timeout","accepted? nobody knows","again → 2nd SMS","208 people get it 2–4 ×"],"hl":{"1":"amber","3":"red"}},"m":{"p":"=nothing lost, but twice","pt":"amber"}},"f":[{"p":["w","p"],"t":"cream","r":3},{"p":["p","u"],"t":"red","r":3}],"what":"The other way round nothing gets lost. But a <b>timeout<\/b> doesn’t say whether the message is already on its way. Send again, and 208 people get it twice, some four times. “You’ve paid €99” twice causes a call to support.","say":"Retrying after an ambiguous timeout duplicates messages the provider already accepted.","ask":["Can’t you simply not retry after a timeout?","Then you’re back with losses. The decision depends on the class: codes yes (two codes don’t hurt), advertising no."]},{"title":"With a key the provider knows","m":[["Key","from the event"],["Second time","he throws it away"],["Never arrived","0"],["Twice","0"]],"o":{"w":{"t":"amber"},"p":{"t":"lime"},"k":{"t":"lime","nm":"exactly once, effectively","rows":["send(to, text,","     key=\"ord-A17-7-sms\")","known? → same answer","0 lost · 0 twice"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=topic 110 again","pt":"teal"}},"f":[{"p":["w","p"],"t":"lime","r":3},{"p":["p","u"],"t":"lime","r":2}],"what":"If the provider accepts an idempotency key, it’s solved: send as often as you like, <b>one<\/b> arrives. Ask about this when choosing a provider. Push has something similar: with the same collapse ID the new message replaces the old one on the phone.","say":"Pass an idempotency key (or collapse ID) so retries are harmless.","ask":["And if the provider can’t do that?","Before repeating ask whether he has the message (search by our reference). Or accept duplicates and word them so that they do no harm."]}],"own":1},"an":{"vb":[420,176],"label":"Bundling, quiet hours and caps","mean":{"coral":"Events","purple":"Bundled","lime":"Messages that go out","gray":"Kept until morning"},"objects":[{"id":"a","type":"box","x":26,"y":131,"w":1,"d":1,"h":3.6,"t":"coral","name":"all","pb":1},{"id":"b","type":"box","x":77,"y":131,"w":1,"d":1,"h":2.14,"t":"purple","name":"bundle","pb":1},{"id":"c","type":"box","x":134,"y":131,"w":1,"d":1,"h":1.64,"t":"lime","name":"quiet","pb":1},{"id":"d","type":"box","x":182,"y":131,"w":1,"d":1,"h":1.21,"t":"lime","name":"cap","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"93,905 events","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Every event at once","m":[["Events","93,905"],["At night","!32,212"],["Busiest 1%","!155 a day"],["Result","!notifications off"]],"o":{"b":{"g":1},"c":{"g":1},"d":{"g":1},"k":{"t":"coral","rows":["“Ben likes your picture”","“Cara likes your picture”","… × 155","→ settings → off"],"hl":{"3":"red"}},"m":{"p":"=channel lost for ever","pt":"red"}},"f":[],"what":"10,000 people, one day, 94,000 events. If each becomes a message, a third arrive at night, and the most popular get over 155. They switch it <b>off<\/b>, and after that not even the important ones arrive any more.","say":"Unthrottled notifications train users to disable the channel.","ask":["How do you notice?","Share of people who have switched notifications off, per week. That’s the most important figure of the whole system."]},{"title":"Bundle: “Anna and 12 others”","m":[["Window","30 minutes"],["Messages","93,905 → 55,794"],["First one","straight away"],["Codes","never bundled"]],"o":{"b":{"g":0},"k":{"t":"purple","nm":"30-minute window","rows":["14:02 “Ben likes …”","14:05 14:09 14:20 → wait","14:32 “Cara and 12 others”","−41%"],"hl":{"0":"lime","2":"purple"}},"m":{"p":"=first at once, rest later","pt":"teal"}},"f":[],"what":"The first like goes out at once, that’s pleasant. What comes in the next 30 minutes is collected and becomes <b>one<\/b> message. In Redis that’s a counter with an expiry and a job that looks after 30 minutes.","say":"Send the first immediately, then aggregate per user and type for a window.","ask":["How do you build the window?","SET NX with 30 minutes: if it works, send at once. Otherwise raise a counter. A delayed job then sends “and 12 others” if the counter is over 0."]},{"title":"Quiet at night, and an upper limit","m":[["22 to 8","only codes, alarms"],["In the morning","one summary"],["At most","5 a day"],["Sent","31,528, a third"]],"o":{"c":{"g":0},"d":{"g":0},"k":{"t":"lime","nm":"the result","rows":["+ quiet hours   42,718","   at night          0","+ 5 a day       31,528","busiest 1%:   155 → 8"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=a third, no loss","pt":"teal"}},"f":[],"what":"In each person’s <b>own time zone<\/b> it’s quiet at night, and in the morning there’s one summary. More than five a day only appear in the app. In the end it’s a third of the messages, and the busiest get 8 instead of 155. Everything is still there in the app.","say":"Quiet hours in the user’s time zone plus a daily cap cut volume by two thirds.","ask":["And who decides which five?","First a simple order by type. Later a small model that estimates whether somebody will open it. That’s how large networks do it."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"What gets sent and how urgent is it, which channels, how much, may something get lost or arrive twice, is there consent for advertising?"},{"g":"Requirements","q":"Why classify by urgency?","a":"A code has to be there in seconds, a newsletter can wait. In a common queue the newsletter blocks the codes."},{"g":"Requirements","q":"Which channel is the most expensive?","a":"SMS, about 5 cents and more each. E-mail costs a hundredth of a cent, push nothing."},{"g":"Build","q":"What does the calling service send?","a":"Type, person, data and a key. Not channel and text, those are decided in one place."},{"g":"Build","q":"Where are preferences checked?","a":"Just before sending, because hours may lie between accepting and sending."},{"g":"Build","q":"Why own workers per channel?","a":"So that a slow provider only holds up its own channel."},{"g":"Build","q":"How do you send to everyone?","a":"A campaign becomes many jobs of 10,000 recipients each, which can be repeated singly."},{"g":"Delivery","q":"How do you keep to a provider’s limit?","a":"A common token bucket for all the workers of this provider."},{"g":"Delivery","q":"How do you avoid duplicates?","a":"Key of event + person + channel, unique in the table, and passed on to the provider."},{"g":"Delivery","q":"What do you do on a timeout?","a":"Repeat with the same key. Without support by the provider, first ask whether it has the message."},{"g":"Delivery","q":"What if a provider fails?","a":"Circuit breaker opens, second provider takes over, or another channel. The queue keeps everything, old codes expire."},{"g":"Delivery","q":"How do you know whether it arrived?","a":"By webhook from the provider: arrived, bounced, reported as spam. Accepted isn’t arrived."},{"g":"Person","q":"How do you prevent too many messages?","a":"Bundle over 30 minutes, quiet hours, an upper limit per day. The rest only in the app."},{"g":"Person","q":"How do quiet hours work worldwide?","a":"By the person’s time zone. Codes and alarms still go through."},{"g":"Person","q":"Why delete dead addresses?","a":"Many bounces ruin the reputation with mail providers, and then real mails land in spam, too."},{"g":"Person","q":"What’s the most important figure?","a":"Share of people who switch off notifications or unsubscribe, per type."},{"g":"Leading","q":"Your SMS bill has gone from $30,000 to $180,000 in a month. What do you do?","a":"First look where: by country, purpose, number prefix and hour. An increase of six times without more sign-ups is almost always fraud: bots request codes to expensive numbers and share the income. Today: only allow countries in which we have customers, at most 3 codes per number and hour, 10 per IP, and a puzzle before the request. That usually stops 90% on the same day. Then talk to the provider: many refund part of it if you can prove it, and they have protection you only need to switch on. In the second step lower the normal costs: push first, an authenticator app instead of SMS, longer sign-ins on known devices. And an alarm on costs per hour and per country, not only the monthly bill. What I’d take from it: money that goes out through an API needs the same alarms as errors."},{"g":"Leading","q":"Five teams each send messages in their own way. You’re to bring it together. How?","a":"I wouldn’t begin with a platform but with the user’s view: what did an average customer get last week, from whom and when? This picture convinces everyone, because usually nobody knew. Then one common thing first: the preferences and quiet hours, as a service everybody has to ask before sending. That already helps, without changing the way of sending. Then the first team moves completely, best the one with the most trouble, and I build exactly what it needs. The others follow when they see it saves them work: provider contracts, templates, feedback, costs per team on one page. I’d plan half a year and wouldn’t force anyone in the first quarter. What I’d insist on from day one: one-time codes are separate from everything else, and every message has an owner."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uP","uE","uB","uS","uM","uF"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(p,e,b,s,m,k,f)=>{const push=p*e*b/100,sms=p*s/100,mail=p*m,cs=sms*.05,cm=mail*.0001;return ['≈ $'+f(Math.round(cs+cm))+' a day','of which SMS $'+f(Math.round(cs)),'Push: '+f(push/1e6)+' million a day = '+f(push/86400)+'/s, at the peak <b>'+f(push/86400*k)+'/s</b>.','Per person and day '+f(e*b/100)+' push messages'+(e*b/100>5?' – <b>that’s too many, people will switch them off</b>':'')+'.','E-mails: '+f(mail/1e6)+' million, about $'+f(Math.round(cm))+' a day.',cs>cm*3?'<b>SMS is almost the whole bill: try push first, SMS only if there’s no confirmation after 10 s.</b>':'No single channel dominates the costs.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
