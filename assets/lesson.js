@@ -139,7 +139,16 @@ function curveSVG(b){
  s+='<text x="'+(x0-6)+'" y="'+(y0+10)+'" text-anchor="end" font-size="11.5" fill="#a7a196" font-family="'+MONO+'">×20</text><text x="'+(x0-6)+'" y="'+y1+'" text-anchor="end" font-size="11.5" fill="#a7a196" font-family="'+MONO+'">0</text><text x="'+r1(X(.84))+'" y="'+(y0+14)+'" text-anchor="middle" font-size="11.5" fill="#ff8f86" font-family="'+MONO+'">danger</text>';
  s+='<circle cx="'+r1(mx)+'" cy="'+r1(my)+'" r="6" fill="'+(hot?'#ff6b6b':'#7ab4ff')+'" stroke="#232220" stroke-width="2"/><text x="'+r1(Math.min(mx+10,W-110))+'" y="'+r1(Math.max(my-10,y0+28))+'" font-size="12" font-weight="700" fill="#ece7de" font-family="'+MONO+'">'+wv+'</text></svg><figcaption>How long a request waits, compared with its work time, as the server gets busier.</figcaption></figure>';
  return s}
+/* pages with their own colour meanings (sc.own): never show a default that belongs to another scene */
+const GEN={red:'Problem, overload or down',gray:'Off, waiting or not involved',cream:'Message or request on its way'};
+function ownLegend(sc){
+ const used=new Set(),O={};sc.objects.forEach(b=>O[b.id]=b);const solid=b=>b&&['server','box','lb','cyl','queue','crowd','core','user'].includes(b.type);let dbs=0;
+ sc.objects.forEach(b=>{if(solid(b)&&b.type!=='crowd')used.add(b.t||'blue');if(b.type==='cyl'&&(b.t||'teal')==='teal')dbs=1});
+ sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v||!solid(O[id]))continue;if(v.t)used.add(v.t);if(v.dead)used.add('red');if(v.g)used.add('gray')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
+ const M=Object.assign({},GEN,dbs?{teal:'Database'}:{},sc.mean||{});for(const t in sc.mean||{})used.add(t);
+ return ['blue','pink','lime','cream','purple','coral','teal','amber','red','gray','ink'].filter(t=>used.has(t)&&M[t]).map(t=>'<span><i style="background:'+(t==='ink'?'#fff':t==='gray'?'transparent;border:1.5px dashed #9a958c':PAL[t][3])+'"></i>'+M[t]+'</span>').join('')}
 function legendHTML(sc){
+ if(sc.own)return ownLegend(sc);
  const used=new Set(),M=Object.assign({},MEAN,sc.mean||{});
  sc.objects.forEach(b=>{if(b.type==='server'||b.type==='box'||b.type==='lb'||b.type==='cyl')used.add(b.t||'blue');if(b.type==='queue'||b.type==='card')used.add(b.t||'blue')});
  sc.steps.forEach(st=>{for(const id in st.o||{}){const v=st.o[id];if(!v)continue;if(v.t)used.add(v.t);for(const k in v.hl||{})if(v.hl[k])used.add(v.hl[k]);if(v.dead)used.add('red');if(v.g)used.add('gray');if(v.pt==='red')used.add('red')}(st.f||[]).forEach(f=>{used.add(f.t||'blue');if(f.x)used.add('red')})});
