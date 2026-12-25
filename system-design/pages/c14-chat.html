@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat app (WhatsApp)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c14">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C14</p>
+  <h1>Chat app (WhatsApp)</h1>
+  <p class="sub">Anna writes “See you at 8?”. Ben is in the underground. The message should arrive, exactly once, in the right order, and nobody in between may read it. Not even you, who built the system.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>5,000 messages, bad reception</h3><p>Just pushed out: 1,472 are missing. With a box and a number: 0.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>“Online” costs more than chatting</h3><p>Tell all contacts of every change: 175 × as many messages as real ones.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Uses real-time connections (14), IDs (90), delivery guarantees (89) and queues (C10). Measured: a real WebSocket gateway with 18,000 connections, delivery over a line that keeps breaking off, encryption with real keys, and how expensive the little word “online” is.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#dl">3 Deep dive: delivery</a><a href="#gw">4 Deep dive: connections</a><a href="#en">5 Deep dive: encryption</a><a href="#gr">6 Deep dive: groups and history</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Connection</th><td>WebSocket to a gateway</td><td>server has to be able to speak first</td></tr><tr><th>Delivery</th><td>box per device + confirmation</td><td>0 instead of 1,472 lost</td></tr><tr><th>Order</th><td>number per chat</td><td>0 instead of 901 in the wrong place</td></tr><tr><th>Encryption</th><td>double ratchet on the phones</td><td>stolen key: 10 messages, not 1,000</td></tr><tr><th>Online status</th><td>only to those looking</td><td>0.1 × instead of 175 ×</td></tr><tr><th>Big groups</th><td>fetch instead of distributing</td><td>from about 1,000 members on</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Store first, then deliver. The first tick means: the server has it.</li><li>A box per device. Only what the phone has confirmed is deleted.</li><li>A number per chat makes gaps, doubles and order visible.</li><li>The server forwards sealed letters. It knows who and when, not what.</li><li>Gateways hold connections and nothing else. They may fall over any time.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>1:1, groups, devices, secrecy?</span></div><div><b>2. 8–18</b><span>gateway → store → box → gateway</span></div><div><b>3. 18–35</b><span>ticks, reconnecting, encryption</span></div><div><b>4. 35–45</b><span>online status, big groups, history</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Anna’s server sends the message to Ben’s server over WebSocket, done.” And if Ben is in the underground? Or his phone changes from Wi-Fi to mobile at this very moment? A WebSocket is only a line, and lines break off. The heart of a chat isn’t the line but the <b>box</b> in front of it.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements: a postal service with a reply slip</h2>
+  <p class="lede">A registered letter: it’s handed in, it’s delivered, somebody has signed for it. If nobody’s at home, it waits at the post office. Nobody opens it on the way.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Ask: group size, devices, encrypted?</li><li>50 M connections, 230,000 messages/s.</li><li>First tick = <b>stored</b>.</li><li>Order only per chat.</li><li>WhatsApp deletes, Slack keeps.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>The big picture: gateways, a store and boxes</h2>
+  <p class="lede">The switchboard keeps the lines open but knows nothing. The clerk at the back writes everything down, looks up where the person is right now, and puts the letter into his pigeonhole.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Gateway: only lines. Chat service: only logic.</li><li>(chat, number) → message, split by chat.</li><li>“Where?” may be wrong, the box isn’t.</li><li>Receipt: “have everything up to n”.</li><li>Push only <b>wakes</b>, it doesn’t deliver.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="dl">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Deep dive 1: nothing missing, nothing twice, in the right order</h2>
+  <p class="lede">You read a book aloud to somebody over a bad phone line. Without agreement whole sentences are missing. With “did you get that?” some come twice. Only with page numbers does it work.</p>
+  <div class="scene" data-scene="dl"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Pushed out: <b>1,472 missing</b>.</li><li>Box + tick: 0 missing, 135 twice, 901 wrong.</li><li>+ number: 0, 0, 0.</li><li>The phone remembers one number per chat.</li><li>Sender’s ID against sending twice.</li></ul></div>
+  <details class="code"><summary>Python + Redis: three ways of delivering over a bad line</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 5,000 messages to a phone that keeps losing its connection. Three ways of delivering. How many are missing, how many are shown twice, how many are in the wrong order? The server keeps its data in real Redis.</span>
+import random, redis
+R = redis.Redis(port=6399, db=8, decode_responses=True); N = 5000
+class Net:                                                        <span class="c"># the way to the phone: sometimes gone for a while, and now and then a packet is lost</span>
+    def __init__(s): s.r = random.Random(3); s.down = 0
+    def up(s):
+        if s.down: s.down -= 1; return False
+        if s.r.random() &lt; .02: s.down = s.r.randrange(1, 40); return False
+        return True
+    def lost(s): return s.r.random() &lt; .03
+def result(shown, tries): u = set(shown); return N - len(u), len(shown) - len(u), sum(a &gt; b for a, b in zip(shown, shown[1:])), tries
+def push_only():                                                  <span class="c"># send it and forget it</span>
+    n, shown, tries = Net(), [], 0
+    for i in range(N):
+        tries += 1
+        if n.up() and not n.lost(): shown.append(i)
+    return result(shown, tries)
+def with_box(number):                                             <span class="c"># first into a box on the server, deleted only when the phone has confirmed it</span>
+    n, shown, tries, seen = Net(), [], 0, -1; R.delete("box"); i = 0
+    while i &lt; N or R.llen("box"):
+        if i &lt; N: R.rpush("box", i); i += 1
+        if not n.up(): continue
+        batch = R.lrange("box", 0, 4)
+        if not number: n.r.shuffle(batch)                         <span class="c"># several in flight at the same time: they arrive in any order</span>
+        for m in map(int, batch):
+            tries += 1
+            if n.lost(): continue                                 <span class="c"># didn't arrive: stays in the box</span>
+            if number and m != seen + 1:
+                if m &gt; seen + 1: break                            <span class="c"># there's a gap: wait for the missing one</span>
+            else: shown.append(m); seen = m
+            if n.lost(): continue                                 <span class="c"># arrived, but the tick got lost: comes again</span>
+            R.lrem("box", 1, m)
+    return result(shown, tries)
+print(f"{'5,000 messages, connection often gone':52}{'missing':&gt;9}{'twice':&gt;7}{'wrong order':&gt;13}{'sent':&gt;8}")
+for name, f in (("push it out, that's it", push_only), ("+ box on the server, deleted after confirmation", lambda: with_box(False)), ("+ a number per chat: phone checks for gaps and doubles", lambda: with_box(True))): a, b, c, t = f(); print(f"{name:52}{a:9,}{b:7,}{c:13,}{t:8,}")
+
+<span class="c"># Output:</span>
+<span class="c"># 5,000 messages, connection often gone                 missing  twice  wrong order    sent</span>
+<span class="c"># push it out, that's it                                  1,472      0            0   5,000</span>
+<span class="c"># + box on the server, deleted after confirmation             0    135          901   5,307</span>
+<span class="c"># + a number per chat: phone checks for gaps and doubles        0      0            0   5,365</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="gw">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 2: a million open lines, and who’s “online”?</h2>
+  <p class="lede">A hotel switchboard holds 200 lines, that’s easy. If there’s a short circuit, all the guests ring at the same time to complain. And if every guest wants to know whenever another picks up the receiver, nobody gets round to talking.</p>
+  <div class="scene" data-scene="gw"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A line: 5.7 kB. Not the bottleneck.</li><li>200,000 per gateway because of the <b>rush</b>.</li><li>Random waiting before coming back.</li><li>Online: only to those looking, 0.1 × instead of 175 ×.</li><li>Status in Redis with an expiry date.</li></ul></div>
+  <details class="code"><summary>Go: a real WebSocket gateway with 18,000 connections</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a real chat gateway. 18,000 phones hold an open WebSocket on two gateways. What does an idle connection cost, how quickly does a message get from one gateway to the other, and how long does it take until all are back after a restart?</span>
+package main
+
+import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Gate struct { sync.RWMutex; conns map[string]net.Conn; ln net.Listener }
+var where sync.Map <span class="c">// user → gateway. In real life this is in Redis</span>
+
+func frame(b []byte) []byte { return append([]byte{0x82, 126, byte(len(b) &gt;&gt; 8), byte(len(b))}, b...) }
+func (g *Gate) serve(c net.Conn) {
+	r := bufio.NewReaderSize(c, 512); req, err := http.ReadRequest(r); if err != nil { return } <span class="c">// the way in is an ordinary HTTP request …</span>
+	h := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	fmt.Fprintf(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(h[:]))
+	me := strings.TrimPrefix(req.URL.Path, "/"); g.Lock(); g.conns[me] = c; g.Unlock(); where.Store(me, g)
+	defer func() { c.Close(); g.Lock(); delete(g.conns, me); g.Unlock() }()
+	var hd [8]byte
+	for { <span class="c">// … from here on frames: 2 bytes head, 2 length, 4 mask, content “to\nmessage”</span>
+		if _, err := io.ReadFull(r, hd[:]); err != nil { return }
+		p := make([]byte, binary.BigEndian.Uint16(hd[2:4])); io.ReadFull(r, p); for i := range p { p[i] ^= hd[4+i%4] }
+		to, _, _ := strings.Cut(string(p), "\n")
+		if x, ok := where.Load(to); ok { o := x.(*Gate); o.RLock(); t := o.conns[to]; o.RUnlock(); if t != nil { t.Write(frame(p)) } } <span class="c">// the other gateway delivers</span>
+	}
+}
+func start() *Gate {
+	g := &amp;Gate{conns: map[string]net.Conn{}}; g.ln, _ = net.Listen("tcp", "127.0.0.1:0")
+	go func() { for { c, err := g.ln.Accept(); if err != nil { time.Sleep(time.Millisecond); continue }; go g.serve(c) } }(); return g
+}
+func dial(addr, me string) (net.Conn, *bufio.Reader) {
+	c, err := net.Dial("tcp", addr); if err != nil { fmt.Println(err); os.Exit(1) }
+	fmt.Fprintf(c, "GET /%s HTTP/1.1\r\nHost: chat\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", me)
+	r := bufio.NewReaderSize(c, 512); http.ReadResponse(r, nil); return c, r
+}
+func memory() string { var m runtime.MemStats; runtime.GC(); runtime.ReadMemStats(&amp;m); return fmt.Sprint(m.HeapInuse + m.StackInuse) }
+func main() {
+	if len(os.Args) &gt; 1 { <span class="c">// the server: a process of its own, reports its addresses and, when asked, its memory</span>
+		a, b := start(), start(); fmt.Println(a.ln.Addr(), b.ln.Addr()); for in := bufio.NewScanner(os.Stdin); in.Scan(); { fmt.Println(memory()) }; return
+	}
+	srv := exec.Command(os.Args[0], "server"); in, _ := srv.StdinPipe(); o, _ := srv.StdoutPipe(); srv.Start(); defer srv.Process.Kill(); out := bufio.NewReader(o); var adr [2]string; fmt.Fscan(out, &amp;adr[0], &amp;adr[1])
+	mem := func() (n float64) { io.WriteString(in, "\n"); fmt.Fscan(out, &amp;n); return }
+	const N = 18_000; cs := make([]net.Conn, N); rs := make([]*bufio.Reader, N)
+	all := func() time.Duration { t := time.Now(); var wg sync.WaitGroup; for w := 0; w &lt; 50; w++ { wg.Add(1); go func(w int) { defer wg.Done(); for i := w; i &lt; N; i += 50 { cs[i], rs[i] = dial(adr[i%2], fmt.Sprintf("u%d", i)) } }(w) }; wg.Wait(); return time.Since(t) }
+	m0 := mem(); d := all(); time.Sleep(300 * time.Millisecond); m1 := mem()
+	fmt.Printf("18,000 phones connected in %.1f s (%.0f a second)\n", d.Seconds(), N/d.Seconds())
+	fmt.Printf("one idle connection costs the server %.1f kB → 1 million: %.0f GB\n", (m1-m0)/N/1024, (m1-m0)/N*1e6/1e9)
+	var ms []float64
+	for k := 0; k &lt; 5000; k++ { <span class="c">// u0 sits on one gateway, u1 on the other</span>
+		b := []byte(fmt.Sprintf("u%d\nhello", k+1)); f := append([]byte{0x82, 254, byte(len(b) &gt;&gt; 8), byte(len(b)), 0, 0, 0, 0}, b...); t := time.Now(); cs[k].Write(f)
+		var h [4]byte; io.ReadFull(rs[k+1], h[:]); io.CopyN(io.Discard, rs[k+1], int64(binary.BigEndian.Uint16(h[2:]))); ms = append(ms, time.Since(t).Seconds()*1e3)
+	}
+	sort.Float64s(ms); fmt.Printf("a message from one gateway to the other: P50 %.3f ms, P99 %.3f ms (without any distance)\n", ms[2500], ms[4950])
+	for _, c := range cs { c.Close() }; time.Sleep(time.Second); d = all(); fmt.Printf("everybody thrown out at once: %.1f s until all are back, and that without encryption and login. Memory afterwards %.1f kB each\n", d.Seconds(), (mem()-m0)/N/1024)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 18,000 phones connected in 0.9 s (20434 a second)</span>
+<span class="c">// one idle connection costs the server 5.7 kB → 1 million: 6 GB</span>
+<span class="c">// a message from one gateway to the other: P50 0.014 ms, P99 0.096 ms (without any distance)</span>
+<span class="c">// everybody thrown out at once: 0.6 s until all are back, and that without encryption and login. Memory afterwards 6.1 kB each</span></code></pre></details>
+  <details class="code"><summary>Python: who has to know that Anna is online?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: “online”. 100,000 people with 200 contacts each, one hour. Who has to be told when somebody opens the app? Three rules, counted.</span>
+import random
+r = random.Random(1); N, CONT, HOUR = 100_000, 200, 3600; opens = [(r.uniform(0, HOUR), u, r.lognormvariate(3.6, 1)) for u in range(N) if r.random() &lt; .6 for _ in range(r.randrange(1, 7))]; ev = [e for t, u, d in opens for e in ((t, u, 1, d), (t + d, u, 0, d))]
+online = sum(d for *_, d in opens) / HOUR / N; print(f"{len(opens):,} times somebody opens the app, on average for {sum(d for *_, d in opens) / len(opens):.0f} s. On average {online * 100:.1f}% are online")
+everyone = len(ev) * CONT; to_online = everyone * online
+watch = .03                                                       <span class="c"># of the online contacts only a few have exactly this chat open</span>
+hold = sum(1 for t, u, on, d in ev if d &gt; 30) * CONT * online * watch
+msgs = N * .6 * 8
+print(f"messages in this hour for comparison:                     {msgs:12,.0f}")
+for n, v in (("report every change to all contacts", everyone), ("only to contacts who are online themselves", to_online), ("only to those who have the chat open", to_online * watch), ("… and only if it lasts longer than 30 s", hold)): print(f"{n:58}{v:12,.0f}   {v / msgs:8.2f} × as many as messages")
+beat = N * .6; print(f"\nsign of life every 30 s from {online * N:,.0f} open apps: {online * N / 30:.0f}/s. For 500 million users that'd be {online * 5e8 / 30 / 1e6:.2f} million/s")
+
+<span class="c"># Output:</span>
+<span class="c"># 209,905 times somebody opens the app, on average for 60 s. On average 3.5% are online</span>
+<span class="c"># messages in this hour for comparison:                          480,000</span>
+<span class="c"># report every change to all contacts                         83,962,000     174.92 × as many as messages</span>
+<span class="c"># only to contacts who are online themselves                   2,940,909       6.13 × as many as messages</span>
+<span class="c"># only to those who have the chat open                            88,227       0.18 × as many as messages</span>
+<span class="c"># … and only if it lasts longer than 30 s                         50,831       0.11 × as many as messages</span>
+<span class="c"># </span>
+<span class="c"># sign of life every 30 s from 3,503 open apps: 117/s. For 500 million users that'd be 0.58 million/s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="en">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 3: sealed, and a stolen key that’s soon worthless</h2>
+  <p class="lede">Two people change the lock of their shared mailbox after every letter. Whoever steals the key today can’t open yesterday’s letters. And as soon as both have agreed on a new lock, not tomorrow’s either.</p>
+  <div class="scene" data-scene="en"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The server sees who, when, how much. Not what.</li><li>Stolen: 1,000 → 500 → <b>10</b>.</li><li>Prekeys for people who are offline.</li><li>Group: one letter, the server copies.</li><li>No search, no spam check on the server.</li></ul></div>
+  <details class="code"><summary>Python: keys, theft and a group of 1,000</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: end-to-end encryption in small, with real keys. What does the server see? And if somebody steals a phone's keys after 500 of 1,000 messages: how many can he read? Then: what does a group with 1,000 members cost?</span>
+import os, time
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey as Priv
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives import hashes, hmac
+def h(k, x): m = hmac.HMAC(k, hashes.SHA256()); m.update(x); return m.finalize()
+def seal(k, t): n = os.urandom(12); return n + AESGCM(k).encrypt(n, t, None)
+def opens(k, c):
+    try: AESGCM(k).decrypt(c[:12], c[12:], None); return True
+    except Exception: return False
+anna, ben = Priv.generate(), Priv.generate(); a, b = anna.exchange(ben.public_key()), ben.exchange(anna.public_key()); print("both calculate the same secret without ever sending it:", a == b)
+c = seal(a, "See you at 8?".encode()); print("the server sees:", c.hex()[:44], "…  and: Anna → Ben, 14:03, 41 bytes")
+N, STEAL = 1000, 500; TURN = 10                                   <span class="c"># after 10 messages the other one answers</span>
+def talk(kind):                                                   <span class="c"># returns all ciphertexts, and what's on the phone at the moment of the theft</span>
+    root = a; chain = h(root, b"chain"); out = []; loot = None
+    for i in range(N):
+        if kind == "double" and i and i % TURN == 0: e1, e2 = Priv.generate(), Priv.generate(); root = h(root, e1.exchange(e2.public_key())); chain = h(root, b"chain")   <span class="c"># new random keys with every answer</span>
+        if i == STEAL: loot = (root, chain)
+        if kind == "one key": key = root
+        else: key = h(chain, b"message"); chain = h(chain, b"next")            <span class="c"># key used once, then on to the next. There's no way back</span>
+        out.append(seal(key, b"hello"))
+    return out, loot
+def thief(kind):
+    out, (root, chain) = talk(kind); got = set()
+    if kind == "one key": got = {i for i in range(N) if opens(root, out[i])}
+    else:
+        for i in range(STEAL, N):
+            if opens(h(chain, b"message"), out[i]): got.add(i); chain = h(chain, b"next")
+    return sum(i &lt; STEAL for i in got), sum(i &gt;= STEAL for i in got)
+print(f"\nkeys stolen after 500 of 1,000 messages{'old ones read':&gt;18}{'later ones read':&gt;18}")
+for k, n in (("one key", "one key for the chat"), ("chain", "a new key per message (chain)"), ("double", "+ new secret with every answer (double ratchet)")): p, f = thief(k); print(f"{n:48}{p:9}{f:18}")
+M = 1000; keys = [os.urandom(32) for _ in range(M * 2)]; text = os.urandom(200); t = time.perf_counter(); x = [seal(k, text) for k in keys]; t1 = time.perf_counter() - t; t = time.perf_counter(); y = seal(keys[0], text); t2 = time.perf_counter() - t
+print(f"\ngroup with {M:,} members, 2 devices each, message of 200 bytes\n  for every device singly: {len(x):,} × encrypting, {t1 * 1e3:.0f} ms, the phone sends {sum(map(len, x)) / 1e3:.0f} kB\n  one key per sender:      1 × encrypting, {t2 * 1e3:.2f} ms, the phone sends {len(y) / 1e3:.2f} kB. The server copies. (Somebody leaves: new key to {M * 2 - 2:,} devices)")
+
+<span class="c"># Output:</span>
+<span class="c"># both calculate the same secret without ever sending it: True</span>
+<span class="c"># the server sees: 257bf47302add18f8c0ba043b59f6250bdc4683623cb …  and: Anna → Ben, 14:03, 41 bytes</span>
+<span class="c"># </span>
+<span class="c"># keys stolen after 500 of 1,000 messages     old ones read   later ones read</span>
+<span class="c"># one key for the chat                                  500               500</span>
+<span class="c"># a new key per message (chain)                           0               500</span>
+<span class="c"># + new secret with every answer (double ratchet)         0                10</span>
+<span class="c"># </span>
+<span class="c"># group with 1,000 members, 2 devices each, message of 200 bytes</span>
+<span class="c">#   for every device singly: 2,000 × encrypting, 3 ms, the phone sends 456 kB</span>
+<span class="c">#   one key per sender:      1 × encrypting, 0.00 ms, the phone sends 0.23 kB. The server copies. (Somebody leaves: new key to 1,998 devices)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="gr">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Deep dive 4: 10 friends, 1,000 colleagues, 5 million fans</h2>
+  <p class="lede">For a birthday party you write to each person. For a street party you put a notice in every letterbox. For a whole country you put up a poster, and whoever’s interested comes to look.</p>
+  <div class="scene" data-scene="gr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Text once, <b>hints</b> into the boxes.</li><li>From about 1,000 on: fetch instead of distributing.</li><li>“Read up to” per member, not a tick per message.</li><li>A box and a position per device.</li><li>After 30 days: empty, sign out.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design WhatsApp.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>groups, devices, encryption</span></div><div><b>2. Build</b><span>gateways, chat service, boxes, push</span></div><div><b>3. Go deeper</b><span>delivery, reconnecting, ratchet</span></div><div><b>4. At the end</b><span>presence, big groups, history</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’ll clarify three things: how big groups get, whether there are several devices, and whether it’s encrypted end to end. With 500 million users and 20 billion messages a day that’s 230,000 a second, and about 50 million open connections. Phones hold a WebSocket to a gateway that does nothing except hold connections. Behind it a chat service gives every message a number within its chat, stores it, puts a hint into the box of each of the recipient’s devices, and only then sends back the first tick. If the recipient is online, a table in Redis tells which gateway he’s on, and it’s pushed out. If not, Apple or Google wakes the phone, and it fetches everything after its last number. This box is the heart. I simulated 5,000 messages over a bad line: simply pushed out, 1,472 were missing. With confirmation none, but 135 came twice and 901 in the wrong order. With a number per chat it was right. Gateways I keep small, 200,000 connections, not because of the memory, that’s 5.7 kilobytes each, but because they all come back at the same time after a crash. So phones wait for a random time. The encryption is a double ratchet: a stolen key opens ten messages in my test instead of a thousand. For groups each sender has a key, and the server copies the sealed letter. The online status I only send to those who have this chat open, otherwise it would be 175 times as much traffic as the messages. And from about a thousand members on I don’t distribute any more, but let people fetch.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What happens if the recipient is offline?</li><li>How do you prevent duplicates and wrong order?</li><li>How do you scale to millions of connections?</li><li>How does encryption work in a group?</li><li>How do you show who’s online?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Two products, two designs</th><td>WhatsApp: phone holds the history, server deletes, encrypted. Slack: server holds everything, search, rights, legal retention. Ask which one is meant, otherwise you design the wrong half.</td></tr><tr><th>Release without anybody noticing</th><td>Gateways are drained over 30 minutes. That’s why they contain as little logic as possible: they change twice a year, the chat service twice a day.</td></tr><tr><th>Old apps</th><td>Millions use a version that’s two years old. The protocol needs a version number, unknown fields must be ignored, and there has to be a switch “please update”.</td></tr><tr><th>Spam without reading along</th><td>Work with what’s visible: how many strangers does somebody write to, how many report him, how old is the account? Plus “forward to at most 5 chats”.</td></tr><tr><th>Several regions</th><td>A chat has a home region that gives out the numbers. The gateways are close to the people. If the home region fails, another takes over, with a jump in the numbers so that none is given out twice.</td></tr><tr><th>Deleting and laws</th><td>Delete after delivery saves storage, money and the discussion about handing data over. But companies must keep messages for years. That’s a separate product.</td></tr><tr><th>Battery</th><td>The most expensive part of a chat is the radio of the phone. In the background no line of your own: only the push of the system, and fetch everything bundled.</td></tr><tr><th>What do you measure?</th><td>Time from “send” to the second tick when both are online, share of messages older than an hour in a box, reconnections per second. Not the number of open lines alone.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Plan your chat</h2>
+  <p class="lede">Users, messages, lines → gateways, storage, rush.</p>
+  <div class="calc">
+   <div>
+    <label for="uU">Users a day (millions)<input id="uU" type="number" inputmode="decimal" min="0.001" step="any" value="500"></label>
+    <label for="uM">Messages per user<input id="uM" type="number" inputmode="decimal" min="1" step="any" value="40"></label>
+    <label for="uO">Open lines at the peak (%)<input id="uO" type="number" inputmode="decimal" min="0.1" step="any" value="10"></label>
+    <label for="uG">Lines per gateway<input id="uG" type="number" inputmode="decimal" min="1000" step="any" value="200000"></label>
+    <label for="uB">Bytes per message<input id="uB" type="number" inputmode="decimal" min="50" step="any" value="300"></label>
+    <label for="uK">Kept (days, 0 = delete at once)<input id="uK" type="number" inputmode="decimal" min="0" step="any" value="0"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="500,40,10,200000,300,0">WhatsApp</button><button class="chip" type="button" data-p="0.02,60,70,20000,500,1095">Slack in a company</button><button class="chip" type="button" data-p="500,40,10,1000000,300,0">Million per gateway</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>50 M lines</b><span>250 gateways</span></div><div><b>First tick</b><span>Means: stored</span></div><div><b>1,472 → 0</b><span>Missing, with a box</span></div><div><b>135 / 901 → 0</b><span>Twice / wrong order</span></div><div><b>Number per chat</b><span>Gap, double, order</span></div><div><b>5.7 kB</b><span>A quiet line</span></div><div><b>Random waiting</b><span>Against the rush</span></div><div><b>175 × → 0.11 ×</b><span>Cost of “online”</span></div><div><b>1,000 → 10</b><span>Readable after a theft</span></div><div><b>456 → 0.23 kB</b><span>Group with a sender key</span></div><div><b>1,000 members</b><span>Then fetch, not distribute</span></div><div><b>Push</b><span>Only wakes the phone</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C14 in System Design, Volume 3. Next: C15, a news feed: a star with 100 million followers posts a picture. Do you write 100 million entries?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Message delivery","objects":[{"id":"a","type":"crowd","x":46,"y":96.3,"size":1.5,"n":1,"name":"Anna"},{"id":"s","type":"server","x":146,"y":96.3,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"server"},{"id":"b","type":"crowd","x":250,"y":96.3,"size":1.5,"n":1,"name":"Ben"}],"steps":[{"o":{},"f":[{"p":["a","s"],"t":"blue","r":3},{"p":["s","b"],"t":"red","r":4,"x":0.4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Presence fan-out","objects":[{"id":"m","type":"box","x":98,"y":117.8,"w":1.2,"d":1.2,"h":0.2,"t":"blue","name":"chat"},{"id":"p","type":"box","x":202,"y":117.8,"w":1.2,"d":1.2,"h":3.8,"t":"red","name":"“online”"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,170],"label":"Chat requirements","mean":{"blue":"Anna and Ben","teal":"Post office","lime":"Ticks"},"objects":[{"id":"a","type":"crowd","x":34,"y":99,"size":1.5,"n":1,"name":"Anna"},{"id":"s","type":"server","x":104,"y":99,"w":1.2,"d":1.2,"h":1,"t":"teal","name":"server"},{"id":"b","type":"crowd","x":174,"y":99,"size":1.5,"n":1,"name":"Ben"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"must","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["1:1 and groups","up to 1,000"],["Ben offline?","arrives later"],["Ticks","sent, there, read"],["Secret","end to end"]],"o":{"k":{"t":"blue","rows":["text to one or to a group","offline for up to 30 days","✓ sent  ✓✓ delivered  read","only the phones can read it"],"hl":{"1":"amber","3":"lime"}},"m":{"p":"=nothing lost, nothing double","pt":"red"}},"f":[{"p":["a","s"],"t":"blue","r":3},{"p":["s","b"],"t":"blue","r":3}],"what":"The basis is quickly said: send, receive later, ticks, groups. Ask about three things, because they change the design: how <b>large<\/b> do groups get, several <b>devices<\/b> per person, and is it encrypted <b>end to end<\/b>? The last one forbids the server search, preview pictures and spam checks of the content.","say":"Clarify group size, multi-device and end-to-end encryption; each reshapes the design.","ask":["What do you leave out?","Calls (C29), stories and payments. Pictures I mention: they go to object storage, encrypted, and only the link and the key are in the message."]},{"title":"Numbers on the board","m":[["Users","500 M a day"],["Messages","20 bn/day, 230,000/s"],["Peak","700,000/s"],["Connections","50 M at once"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["500 M × 40 = 20 bn a day","÷ 86,400 = 230,000/s","50 M ÷ 200,000 = 250 gateways","20 bn × 300 B = 6 TB a day"],"hl":{"1":"amber","2":"lime"}},"m":{"p":"=many lines, small letters","pt":"teal"}},"f":[],"what":"The messages are tiny, but there are 50 million <b>open connections<\/b> at the same time. One costs the server 5.7 kB (measured), so 200,000 per gateway are only about 1 GB. So memory isn’t the limit. What limits it is that after a crash all of them want to come back at the same time.","say":"Tens of millions of idle connections matter more than message bytes.","ask":["Do you store 6 TB a day for ever?","With WhatsApp’s way no: once delivered, deleted. With Slack’s way yes, because the history on the server is the product. Ask which one is meant."]},{"title":"What it promises","m":[["Loses nothing","stored, then ✓"],["Shown once","by its number"],["Order","per chat"],["Speed","below 200 ms"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["✓ only when it’s stored","order: within one chat","not across all chats","rather late than lost"],"hl":{"0":"lime"}},"m":{"p":"=✓ is a promise","pt":"teal"}},"f":[],"what":"The first tick is the decisive promise: from now on the server is responsible for it, even if it crashes the next moment. Order only applies <b>within a chat<\/b>. That’s all people notice, and it makes splitting up easy.","say":"Acknowledge only after durable write; guarantee order per conversation only.","ask":["Which side of CAP?","Per chat rather available: you may write offline, and the number is given out as soon as the server is reached."]}],"own":1},"bp":{"vb":[420,228],"label":"Chat architecture","mean":{"blue":"Gateways: hold lines","purple":"Chat service","teal":"Messages and boxes","amber":"Who’s on which gateway?","pink":"Push from Apple / Google"},"objects":[{"id":"a","type":"crowd","x":32,"y":66.8,"size":1.5,"n":1,"name":"Anna"},{"id":"g1","type":"server","x":104,"y":66.8,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"gateway 1"},{"id":"c","type":"server","x":196,"y":114.8,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"chat"},{"id":"d","type":"cyl","x":196,"y":202.8,"r":0.95,"h":0.9,"t":"teal","name":"messages","w":1.2},{"id":"r","type":"box","x":104,"y":178.8,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"where?"},{"id":"g2","type":"server","x":292,"y":66.8,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"gateway 7"},{"id":"b","type":"crowd","x":380,"y":66.8,"size":1.5,"n":1,"name":"Ben"},{"id":"p","type":"box","x":300,"y":178.8,"w":1.1,"d":1.1,"h":0.7,"t":"pink","name":"push"},{"id":"h","type":"box","x":380,"y":178.8,"w":0.7,"d":0.7,"h":1,"t":"gray","name":"phone"}],"steps":[{"title":"Anna sends","m":[["Phone","gives it an ID"],["Gateway","passes it on"],["Chat service","number 1,042, stores"],["Back","✓"]],"o":{},"f":[{"p":["a","g1"],"t":"blue","r":3},{"p":["g1","c"],"t":"blue","r":3},{"p":["c","d"],"t":"teal","r":3},{"p":["g1","a"],"t":"lime","r":1}],"what":"Anna’s phone invents an ID for the message, so that a repeated sending is recognised. The chat service gives it the next <b>number in this chat<\/b>, stores it and puts it into Ben’s box. Only then does the tick go back.","say":"Assign a per-chat sequence, persist message and inbox entry, then acknowledge.","ask":["How do you split up the store?","By chat ID. All the messages of a chat are together, sorted by number: (chat, number) → text. Cassandra or ScyllaDB are built for exactly this."]},{"title":"Ben is online","m":[["Where’s Ben?","gateway 7"],["Deliver","over his line"],["Ben’s phone","“have up to 1,042”"],["Anna sees","✓✓"]],"o":{},"f":[{"p":["c","r"],"t":"amber","r":2},{"p":["c","g2"],"t":"blue","r":3},{"p":["g2","b"],"t":"blue","r":3},{"p":["b","g2"],"t":"lime","r":1}],"what":"A small table in Redis knows on which gateway Ben is at the moment. There it’s pushed out. Ben’s phone answers “I have everything <b>up to 1,042<\/b>”, the box is emptied, and Anna gets the second tick, which is just another small message in the other direction.","say":"A presence registry maps users to gateways; receipts are cumulative acknowledgements.","ask":["And if the table is wrong?","Then the gateway says “not with me”, and the message stays in the box. That’s why the table may be out of date without anything getting lost."]},{"title":"Ben is offline","m":[["Box","keeps it for 30 days"],["Push","“new message”"],["Phone wakes up","connects"],["Asks","“I have up to 1,038”"]],"o":{"g2":{"t":"gray","g":1},"h":{"t":"blue"}},"f":[{"p":["c","p"],"t":"pink","r":2},{"p":["p","h"],"t":"pink","r":2},{"p":["d","c"],"t":"teal","r":1}],"what":"If Ben isn’t there, Apple or Google get a request to <b>wake<\/b> his phone. This push only says “there’s something”, without content, because it isn’t reliable and shouldn’t be readable. The phone then connects and fetches everything from number 1,039 on.","say":"Push is only a wake-up hint; the client syncs from its last sequence number.","ask":["Why not send the text by push?","It may get lost, arrive twice or late, and Apple and Google would see it. With encryption the text can be in it, sealed."]}],"own":1},"dl":{"vb":[420,180],"label":"Inbox, acknowledgements and sequence numbers","mean":{"blue":"Sent","teal":"Box on the server","lime":"Arrived correctly","red":"Missing","amber":"Twice or in the wrong place"},"objects":[{"id":"s","type":"server","x":30,"y":63,"w":1,"d":1,"h":0.9,"t":"blue","name":"server"},{"id":"x","type":"cyl","x":30,"y":155,"r":0.95,"h":0.7,"t":"teal","name":"box","w":1,"off":1},{"id":"m1","type":"box","x":86,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"lime","name":"1"},{"id":"m2","type":"box","x":111,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"lime","name":"2"},{"id":"m3","type":"box","x":136,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"lime","name":"3"},{"id":"m4","type":"box","x":161,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"lime","name":"4"},{"id":"m5","type":"box","x":186,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"lime","name":"5"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"push it out","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Push it out, that’s it","m":[["Sent","5,000"],["Missing","!1,472"],["Because","nobody asks back"],["Good for","“is typing …”"]],"o":{"m2":{"t":"red","g":1},"m4":{"t":"red","g":1},"k":{"t":"red","rows":["1 → arrived","2 → underground","3 → arrived","4 → lost, nobody knows"],"hl":{"1":"red","3":"red"}},"m":{"p":"=1,472 of 5,000 gone","pt":"red"}},"f":[{"p":["s","m1"],"t":"blue","r":3,"x":0.3}],"what":"The phone keeps losing its connection, and what’s sent then is gone. The server thinks it has delivered it. That’s how it works with everything that’s simply pushed out, including pub/sub in Redis. For <b>“is typing …”<\/b> it’s just right, for messages it isn’t.","say":"Fire-and-forget over sockets silently loses whatever is sent while disconnected.","ask":["But TCP is reliable?","Only while the connection exists. If it breaks off, neither side knows what of it arrived."]},{"title":"A box and a confirmation","m":[["Missing","0"],["Twice","!135"],["Wrong order","!901"],["Because","the tick got lost"]],"o":{"x":{"off":0},"m2":{"t":"amber","g":0,"p":"=3"},"m3":{"t":"amber","p":"=2"},"m4":{"t":"amber","g":0,"p":"=2"},"m5":{"t":"lime","p":"=4"},"k":{"t":"amber","nm":"+ box on the server","rows":["store, send, wait for ✓","✓ missing? send again","→ the 2 comes twice","→ the 3 overtakes the 2"],"hl":{"2":"amber","3":"amber"}},"m":{"p":"=nothing lost, but chaos","pt":"amber"}},"f":[{"p":["x","m1"],"t":"teal","r":3},{"p":["s","x"],"t":"teal","r":1}],"what":"Now it’s in a box until the phone has confirmed it. Nothing gets lost any more. But if it arrived and only the <b>confirmation<\/b> got lost, it comes again. And if several are on the way, they overtake one another.","say":"At-least-once delivery brings duplicates and reordering.","ask":["Can’t you prevent that by sending them singly?","Then every message waits for the one before. With 100 ms of round trip that’s 10 a second, and after an hour offline Ben waits for minutes."]},{"title":"A number per chat","m":[["Missing / twice","0 / 0"],["Wrong order","0"],["Gap?","wait or fetch"],["Already there?","ignore"]],"o":{"m2":{"t":"lime","p":"=2"},"m3":{"t":"lime","p":"=3"},"m4":{"t":"lime","p":"=4"},"m5":{"t":"lime","p":"=5"},"k":{"t":"lime","nm":"+ number per chat","rows":["I have up to 3","4 arrives → show, up to 4","4 arrives again → away","6 arrives → where’s the 5?"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=the phone checks it itself","pt":"teal"}},"f":[{"p":["x","m1"],"t":"lime","r":4}],"what":"The number per chat solves everything at once. Too small: already there, away with it. One too large: there’s a <b>gap<\/b>, so ask. Fits: show it. That cost 365 additional sendings for 5,000 messages, and the phone only has to remember one number per chat.","say":"Per-chat sequence numbers give dedup, ordering and gap detection on the client.","ask":["Who gives out the number?","One place per chat, for example a counter in the row of the chat. Never the clock of the phone: it’s wrong, and two people write at the same moment."]}],"own":1},"gw":{"vb":[420,176],"label":"Gateways and presence","mean":{"blue":"Phones, connected","purple":"Gateway","red":"All at once","amber":"“Anna is online”"},"objects":[{"id":"p1","type":"server","x":70,"y":63.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p2","type":"server","x":56.5,"y":71.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p3","type":"server","x":42.9,"y":79.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p4","type":"server","x":29.4,"y":87.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p5","type":"server","x":15.8,"y":94.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p6","type":"server","x":83.5,"y":71.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p7","type":"server","x":70,"y":79.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p8","type":"server","x":56.5,"y":87.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p9","type":"server","x":42.9,"y":94.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p10","type":"server","x":29.4,"y":102.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p11","type":"server","x":97.1,"y":79.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p12","type":"server","x":83.5,"y":87.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p13","type":"server","x":70,"y":94.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p14","type":"server","x":56.5,"y":102.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p15","type":"server","x":42.9,"y":110.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p16","type":"server","x":110.6,"y":87.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p17","type":"server","x":97.1,"y":94.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p18","type":"server","x":83.5,"y":102.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p19","type":"server","x":70,"y":110.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p20","type":"server","x":56.5,"y":118.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p21","type":"server","x":124.2,"y":94.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p22","type":"server","x":110.6,"y":102.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p23","type":"server","x":97.1,"y":110.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p24","type":"server","x":83.5,"y":118.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"p25","type":"server","x":70,"y":126.2,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"blue"},{"id":"g","type":"server","x":172,"y":62.9,"w":1.2,"d":1.2,"h":1.1,"t":"purple","name":"gateway"},{"id":"h","type":"server","x":172,"y":144.9,"w":1.2,"d":1.2,"h":1.1,"t":"purple","name":""},{"id":"k","type":"card","x":216,"y":16.9,"w":196,"name":"one connection","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":154.9,"name":""}],"steps":[{"title":"What does a line cost?","m":[["Memory","5.7 kB"],["1 million","6 GB"],["To the other gateway","0.014 ms"],["Sign of life","every 30 s"]],"o":{"k":{"t":"purple","rows":["18,000 real connections","5.7 kB each on the server","→ 1 million: 6 GB","the limit is something else"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=quiet lines are cheap","pt":"teal"}},"f":[{"p":["p8","g"],"t":"blue","r":3},{"p":["p18","h"],"t":"blue","r":3}],"what":"A quiet connection costs almost nothing. The phone sends a sign of life every 30 seconds, so that both sides notice when the line is dead, and so that routers on the way don’t forget it. A gateway could hold <b>a million<\/b>. It shouldn’t.","say":"Idle WebSockets cost a few kilobytes; heartbeats detect dead peers and keep NATs open.","ask":["How does the load balancer distribute them?","By the number of connections (least connections). And a new gateway stays empty, because nobody moves. So once in a while send some of them away."]},{"title":"The gateway falls over","m":[["200,000 phones","come back at once"],["Plain","about 10 s of CPU"],["+ TLS, login","!minutes"],["So","small, spread out"]],"o":{"g":{"t":"red","dead":1},"k":{"t":"red","nm":"everybody comes back","rows":["18,000 hellos: 0.6 – 0.9 s","without TLS, 2 cores busy","with TLS + login ~10 ×","wait random(1 … 60 s)"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=the rush is the problem","pt":"red"}},"f":[{"p":["p8","h"],"t":"red","r":6},{"p":["p13","h"],"t":"red","r":6}],"what":"In the test 2 cores managed about 20,000 hellos a second, without encryption and login. With them it’s perhaps a tenth. If a gateway with a million falls over, that’s <b>minutes<\/b> in which the others are drowning. So 200,000 per gateway, and every phone waits for a random time before it comes back.","say":"Limit connections per gateway and reconnect with random backoff to avoid a stampede.","ask":["And with each release?","Drain: accept no new ones, and send the phones away bit by bit over 10 to 30 minutes. That’s why gateways should change seldom, and the logic is in another service."]},{"title":"“Anna is online”","m":[["To all contacts","!175 × the messages"],["Only those online","6 ×"],["Only those looking","0.18 ×"],["And if it lasts 30 s","0.11 ×"]],"o":{"g":{"t":"purple","dead":0},"p3":{"t":"amber"},"p9":{"t":"amber"},"p17":{"t":"amber"},"k":{"t":"amber","nm":"told in one hour","rows":["all 200 contacts    84 M","those online         3 M","chat is open      88,000","+ lasts > 30 s    51,000"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=1,650 × fewer","pt":"teal"}},"f":[{"p":["g","p3"],"t":"amber","r":2},{"p":["g","p9"],"t":"amber","r":2}],"what":"100,000 people opened the app 210,000 times in an hour. Reporting that to all contacts would be 84 million messages, against 480,000 real ones. But only those who have <b>exactly this chat open<\/b> want to know. So subscribe when opening the chat, cancel when closing it. 1,650 times fewer.","say":"Publish presence only to subscribers viewing that chat, with a short debounce.","ask":["Where’s the status?","In Redis with an expiry date: every sign of life extends it by 60 seconds. If it fails to come, the person is offline automatically. “Last seen” is written when the line is closed."]}],"own":1},"en":{"vb":[420,186],"label":"End-to-end encryption and key ratchets","mean":{"blue":"Phones","gray":"Server: sees nothing","red":"Readable for a thief","lime":"Stays secret"},"objects":[{"id":"a","type":"crowd","x":28,"y":66.8,"size":1.5,"n":1,"name":"Anna"},{"id":"s","type":"server","x":104,"y":66.8,"w":1,"d":1,"h":0.9,"t":"gray","name":"server"},{"id":"b","type":"crowd","x":178,"y":66.8,"size":1.5,"n":1,"name":"Ben"},{"id":"m0","type":"box","x":24,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m1","type":"box","x":46,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m2","type":"box","x":68,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m3","type":"box","x":90,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m4","type":"box","x":112,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m5","type":"box","x":134,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m6","type":"box","x":156,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"m7","type":"box","x":178,"y":154.8,"w":0.7,"d":0.7,"h":0.7,"t":"lime","name":""},{"id":"k","type":"card","x":216,"y":26.8,"w":196,"name":"the server sees","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":164.8,"name":""}],"steps":[{"title":"Only the phones can read","m":[["Private key","stays on the phone"],["Public keys","on the server"],["Both calculate","the same secret"],["Server sees","who, when, how long"]],"o":{"k":{"t":"gray","rows":["Anna → Ben, 14:03, 41 bytes","257bf47302add18f8c0b…","no search, no spam check","but: who with whom, when"],"hl":{"1":"gray","3":"amber"}},"m":{"p":"=you can’t read it yourself","pt":"teal"}},"f":[{"p":["a","s"],"t":"blue","r":3},{"p":["s","b"],"t":"blue","r":3}],"what":"Each phone has a private key and puts the public part onto the server. From its own private and the other’s public one both calculate <b>the same<\/b> secret, without it ever going over the line (topic 7). The server forwards sealed letters. It still knows who writes to whom and when.","say":"Diffie-Hellman gives both phones a shared key; the server only sees metadata.","ask":["What if the server gives out a false public key?","Then it could read along. That’s why there’s the safety number (QR code) that two people compare, and a public list of all the keys (key transparency)."]},{"title":"The phone is stolen","m":[["One key for all","!1,000 of 1,000"],["New per message","!500 later ones"],["+ with every answer","10"],["The past","stays closed"]],"o":{"m0":{"t":"lime"},"m1":{"t":"lime"},"m2":{"t":"lime"},"m3":{"t":"lime"},"m4":{"t":"red"},"m5":{"t":"lime"},"m6":{"t":"lime"},"m7":{"t":"lime"},"k":{"t":"red","nm":"stolen after 500 of 1,000","rows":["             before  after","one key         500    500","chain             0    500","double ratchet    0     10"],"hl":{"1":"red","2":"amber","3":"lime"}},"m":{"p":"=1,000 → 500 → 10","pt":"teal"}},"f":[],"what":"The key is used <b>once<\/b> and then turned into the next one by a one-way function. Whoever steals today’s can’t calculate yesterday’s. In addition, with every answer the two agree on a completely new secret. So the thief only gets the messages up to the next answer: 10 instead of 1,000.","say":"The double ratchet gives forward secrecy and heals after compromise.","ask":["And if Ben is offline while Anna writes for the first time?","His phone left a stack of one-time keys on the server beforehand (prekeys). Anna takes one of them."]},{"title":"A group with 1,000 people","m":[["Each device singly","456 kB"],["One key per sender","0.23 kB"],["Server","copies the letter"],["Somebody leaves","!new keys"]],"o":{"m4":{"t":"lime"},"k":{"t":"lime","nm":"2,000 devices","rows":["each singly: 2,000 letters","sender key: 1 letter","the server copies it","leaves → 1,998 new keys"],"hl":{"1":"lime","3":"red"}},"m":{"p":"=encrypt once, copy often","pt":"teal"}},"f":[{"p":["a","s"],"t":"lime","r":2},{"p":["s","b"],"t":"lime","r":5}],"what":"For a group each member would have to encrypt the message singly for every device: 456 kB from the phone for one “ok”. So each one hands out a <b>sender key<\/b> once and then only sends one letter that the server copies. If somebody leaves, everybody hands out new ones, which is why such groups are limited in size.","say":"Sender keys make group sends O(1) for the phone; membership changes trigger rekeying.","ask":["What does encryption forbid you?","Search on the server, preview of links, spam detection by content, and restoring the history without a backup key. Everything of that has to happen on the phone."]}],"own":1},"gr":{"vb":[420,170],"label":"Group fan-out","mean":{"blue":"Message, stored once","teal":"Boxes of the members","purple":"Only fetched when looking"},"objects":[{"id":"m","type":"box","x":34,"y":99,"w":1.1,"d":1.1,"h":0.8,"t":"blue","name":"message"},{"id":"b1","type":"server","x":134,"y":62.7,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b2","type":"server","x":120,"y":70.8,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b3","type":"server","x":106,"y":78.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b4","type":"server","x":92,"y":86.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b5","type":"server","x":78.1,"y":95,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b6","type":"server","x":148,"y":70.8,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b7","type":"server","x":134,"y":78.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b8","type":"server","x":120,"y":86.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b9","type":"server","x":106,"y":95,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b10","type":"server","x":92,"y":103.1,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b11","type":"server","x":162,"y":78.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b12","type":"server","x":148,"y":86.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b13","type":"server","x":134,"y":95,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b14","type":"server","x":120,"y":103.1,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b15","type":"server","x":106,"y":111.2,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b16","type":"server","x":176,"y":86.9,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b17","type":"server","x":162,"y":95,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b18","type":"server","x":148,"y":103.1,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b19","type":"server","x":134,"y":111.2,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b20","type":"server","x":120,"y":119.2,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b21","type":"server","x":189.9,"y":95,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b22","type":"server","x":176,"y":103.1,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b23","type":"server","x":162,"y":111.2,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b24","type":"server","x":148,"y":119.2,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"b25","type":"server","x":134,"y":127.3,"w":0.85,"d":0.85,"h":0.3,"name":"","t":"teal"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"group of 200","rows":["…"],"t":"gray"},{"id":"m2","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Normal groups: distribute","m":[["Text","stored once"],["Into each box","only (chat, number)"],["200 members","200 small entries"],["Reading","immediately there"]],"o":{"k":{"t":"teal","rows":["messages: (chat 7, 1042)","boxes: 200 × “chat 7, 1042”","200 × 30 bytes = 6 kB","online ones: straight away"],"hl":{"1":"teal"}},"m2":{"p":"=write a lot, read easily","pt":"teal"}},"f":[{"p":["m","b3"],"t":"teal","r":2},{"p":["m","b13"],"t":"teal","r":2},{"p":["m","b23"],"t":"teal","r":2}],"what":"The text is stored <b>once<\/b>. Each member’s box only gets a hint: “something new in chat 7”. That’s 30 bytes. Whoever’s online gets it immediately, the others when they come back. That works well up to about a thousand members.","say":"Store the message once and fan out small pointers to each member’s inbox.","ask":["And the ticks in a group?","Per member one number: “read up to 1,040”. From that you calculate how many have read a message, instead of storing 200 ticks per message."]},{"title":"Huge channels: fetch","m":[["5 M subscribers","!5 M entries"],["Instead","1 entry"],["On opening","“from 1,038 on”"],["Wake up","only on request"]],"o":{"b1":{"g":1},"b2":{"g":1},"b3":{"g":1},"b4":{"g":1},"b5":{"g":1},"b6":{"g":1},"b7":{"g":0,"t":"purple"},"b8":{"g":1},"b9":{"g":1},"b10":{"g":1},"b11":{"g":1},"b12":{"g":1},"b13":{"g":0,"t":"purple"},"b14":{"g":1},"b15":{"g":1},"b16":{"g":1},"b17":{"g":1},"b18":{"g":1},"b19":{"g":0,"t":"purple"},"b20":{"g":1},"b21":{"g":1},"b22":{"g":1},"b23":{"g":1},"b24":{"g":1},"b25":{"g":1},"k":{"t":"purple","nm":"channel, 5 million","rows":["distributing: 5 M writes","fetching: 1 write","+ cache, everybody reads","  the same last page"],"hl":{"0":"red","1":"lime"}},"m2":{"p":"=write once, read often","pt":"teal"}},"f":[{"p":["b7","m"],"t":"purple","r":2},{"p":["b13","m"],"t":"purple","r":2},{"p":["b19","m"],"t":"purple","r":2}],"what":"For a channel with 5 million, distributing would be 5 million entries for each post, and most people never look. So turn it round: <b>store once<\/b>, and whoever opens the channel fetches what’s new. Because everybody wants the same thing, it’s in a cache. That’s the same question as with a news feed (C15).","say":"Large channels switch to fan-out on read with a cached tail.","ask":["Where’s the border?","Somewhere around 1,000 to 10,000. It’s a setting per chat, not a separate system."]},{"title":"Phone, tablet, laptop","m":[["A box","per device"],["Each has","its own number"],["New device","asks the old one"],["Read somewhere","read everywhere"]],"o":{"b1":{"g":1},"b2":{"g":1},"b3":{"g":1},"b4":{"g":1},"b5":{"g":1},"b6":{"g":1},"b7":{"g":0,"t":"teal"},"b8":{"g":1},"b9":{"g":1},"b10":{"g":1},"b11":{"g":1},"b12":{"g":1},"b13":{"g":0,"t":"teal"},"b14":{"g":1},"b15":{"g":1},"b16":{"g":1},"b17":{"g":1},"b18":{"g":1},"b19":{"g":0,"t":"teal"},"b20":{"g":1},"b21":{"g":1},"b22":{"g":1},"b23":{"g":1},"b24":{"g":1},"b25":{"g":1},"k":{"t":"blue","nm":"Ben has three devices","rows":["phone:   up to 1,042","tablet:  up to 0,871","laptop:  up to 1,042","read → a message to himself"],"hl":{"1":"amber","3":"lime"}},"m2":{"p":"=each device catches up alone","pt":"teal"}},"f":[{"p":["m","b7"],"t":"teal","r":2},{"p":["m","b13"],"t":"teal","r":1},{"p":["m","b19"],"t":"teal","r":2}],"what":"Every <b>device<\/b> has its own box and its own position, because the tablet was in a drawer for three weeks. “Read” is a small message to your own other devices. With encryption the server doesn’t have the history, so a new device gets it from the old one, sealed.","say":"Treat every device as its own recipient with its own cursor.","ask":["And if the tablet is never switched on again?","After 30 days the box is emptied and the device signed out. Otherwise the boxes grow for ever."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Which three questions do you ask first?","a":"How large do groups get, are there several devices per person, is it encrypted end to end?"},{"g":"Requirements","q":"What does the first tick mean?","a":"The server has stored the message safely. From now on it’s responsible for it."},{"g":"Requirements","q":"Which order do you guarantee?","a":"Only within a chat. More nobody notices, and it can be split up easily."},{"g":"Build","q":"Why WebSockets?","a":"The server has to be able to speak first. Asking every few seconds would cost battery and be slow (topic 14)."},{"g":"Build","q":"How does a message find the right gateway?","a":"A table in Redis: user → gateway. If it’s out of date, the message stays in the box."},{"g":"Build","q":"What does the push from Apple or Google do?","a":"It only wakes the phone. It isn’t reliable, so the phone then fetches everything from the box."},{"g":"Build","q":"How do you store messages?","a":"Key (chat, number), split by chat, for example in Cassandra. Boxes only contain hints."},{"g":"Delivery","q":"What happens if a connection breaks off in the middle?","a":"The message stays in the box. After reconnecting the phone says which number it has, and gets the rest."},{"g":"Delivery","q":"How do you recognise doubles?","a":"Recipient: number per chat. Sender: an ID that his phone has given the message."},{"g":"Delivery","q":"Who gives out the numbers?","a":"One place per chat on the server. Clocks of phones are wrong, and two people write at the same time."},{"g":"Connections","q":"What limits a gateway?","a":"Not the memory (5.7 kB per line) but the rush when everybody comes back after a crash."},{"g":"Connections","q":"How do you make the online status cheap?","a":"Only tell those who have the chat open, and only if it lasts. 0.11 × instead of 175 × the messages."},{"g":"Encryption","q":"What can the server still see?","a":"Who writes to whom, when, how often, how much. Not the content."},{"g":"Encryption","q":"What does the double ratchet do?","a":"A new key for every message, a new secret with every answer. A theft reveals neither the past nor much of the future."},{"g":"Encryption","q":"How do you encrypt for a group?","a":"Each sender hands out a sender key once, then encrypts once, and the server copies. If somebody leaves, there are new keys."},{"g":"Groups","q":"When do you distribute, when do you fetch?","a":"Up to about 1,000 members distribute hints into boxes. Above that store once and let people fetch."},{"g":"Leading","q":"Your company wants to add end-to-end encryption to a chat that’s been running for five years. How do you go about it?","a":"First clarify what’s lost, because that surprises everybody: search on the server, spam detection by content, support that can look into a chat, bots, and a history that’s simply there on a new phone. These teams have to be at the table before a line of code is written. Then I wouldn’t invent any cryptography but take the Signal library and have the whole thing checked from outside. The order: first give all devices keys, invisibly. When over 95% of the active apps can do it, new 1:1 chats are encrypted, one country first, then all of them. Groups only afterwards, because changes of members are where most mistakes happen. Old messages stay as they are, honestly marked with a line in the chat. The hardest part is usually the backup: without it people lose their history with their phone, with a simple one the encryption is pointless. So a backup with a key of the user’s own, and a lot of time for explaining it well. I’d plan a year, not a quarter, and say from the start what we’ll measure: messages that couldn’t be opened. That number has to be below one in ten thousand before the next country gets it."},{"g":"Leading","q":"On New Year’s Eve at midnight your chat collapsed. How do you prepare for the next one?","a":"Last time’s data first: what broke first? Usually it’s not the messages but the reconnecting: a gateway falls over, 200,000 phones come back at once, and that brings down the next one. So first change the app, because that takes longest to reach people: random waiting before reconnecting, and longer every time. That has to be out by October. Then decide in advance what we switch off when it gets tight, in this order: online status, “is typing”, read receipts, preview pictures. Each of those is a switch that we test in November in real operation. Messages come last, and if they’re late, they wait in the box and nobody loses one. Then a load test with three times last year’s peak, including a gateway that we kill at full load. Capacity is ordered early and is running from the 30th on, not automatically from midnight, because scaling up takes longer than the peak lasts. On the evening there’s a small team with a written plan, and a rule: no releases from the 20th on. And afterwards I give them the days off, because otherwise nobody volunteers next year."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uU","uM","uO","uG","uB","uK"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(u,m,o,g,b,k,f)=>{const us=u*1e6,d=us*m,s=d/86400,l=us*o/100,n=Math.max(2,Math.ceil(l/g)),back=g/ (2000);return [f(n)+' gateways',f(s)+' messages/s, peak '+f(s*3),'Open lines: '+f(l/1e6)+' million × 5.7 kB = '+f(l*5700/1e9)+' GB altogether.','One gateway falls over: '+f(g)+' phones come back. At 2,000 logins with TLS a second per machine, spread over the other '+f(Math.max(1,n-1))+': '+f(g/2000/Math.max(1,n-1))+' s of full load. If they all land on the freshly started one: <b>'+f(back/60)+' minutes</b>.','Written per day: '+f(d*b/1e12)+' TB'+(k>0?', kept for '+f(k)+' days: '+f(d*b*k*3/1e12)+' TB with 3 copies.':'. Deleted after delivery, only the boxes of those offline remain.'),'“Online” to all 200 contacts would be about '+f(s*175)+' messages/s. <b>Only to those looking: '+f(s*.11)+'.</b>']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
