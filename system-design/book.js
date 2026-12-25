@@ -1120,6 +1120,7 @@
   "L1": "pages/l1-parking-lot.html",
   "L2": "pages/l2-vending-machine.html",
   "L3": "pages/l3-elevator-system.html",
-  "L4": "pages/l4-tic-tac-toe-and-chess.html"
+  "L4": "pages/l4-tic-tac-toe-and-chess.html",
+  "L5": "pages/l5-snake-and-ladder.html"
  }
 };
