@@ -1067,6 +1067,7 @@
   "91": "pages/91-kafka-internals.html",
   "92": "pages/92-kafka-consumers.html",
   "93": "pages/93-cqrs-event-sourcing.html",
-  "94": "pages/94-change-data-capture.html"
+  "94": "pages/94-change-data-capture.html",
+  "95": "pages/95-stream-and-batch-depth.html"
  }
 };
