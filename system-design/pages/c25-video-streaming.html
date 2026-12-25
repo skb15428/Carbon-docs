@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video streaming (YouTube, Netflix)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c25">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C25</p>
+  <h1>Video streaming (YouTube, Netflix)</h1>
+  <p class="sub">A film is uploaded once and watched ten million times: on a television with fibre, on a phone in a tunnel, on a tablet from 2016. None of them gets the same file, and none of them notices.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The picture stands still for 494 seconds</h3><p>Always 1080p on a normal mobile line. With the right rule it’s 1.5.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>0.5% of the catalogue, 41% of the traffic</h3><p>A box with 1 TB at the internet provider, for 213 TB of films.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Uses object storage and CDNs (34, 78), queues (37) and percentiles (11). Measured with real ffmpeg: a film converted into four qualities, cut up and shared out between machines. In addition simulations of 300 viewers with bad reception and of caches at the internet provider.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#tc">3 Deep dive: converting</a><a href="#ab">4 Deep dive: choosing the quality</a><a href="#cd">5 Deep dive: delivering</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Format</th><td>pieces of 4 s in 4 to 8 qualities</td><td>the player can change at any piece</td></tr><tr><th>Who chooses the quality?</th><td>the player, not the server</td><td>only it knows its line and its buffer</td></tr><tr><th>Converting</th><td>film in pieces, many machines</td><td>17.7 → 9.1 s with two</td></tr><tr><th>New codec (AV1)</th><td>only for the popular ones</td><td>less than half the size, 4.5 × the computing</td></tr><tr><th>Delivering</th><td>CDN, boxes at the providers</td><td>1 TB takes over 41%</td></tr><tr><th>Around it</th><td>ordinary services + events</td><td>the film is only an ID</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Three parts: converting in advance, delivering through a CDN, a clever player.</li><li>A stream is a list of small files. Plain HTTP, nothing special.</li><li>The player decides for every piece: how quick was the last one, how much is in advance?</li><li>Converting is work that can be divided up. So divide it up.</li><li>Traffic is the largest cost. Everything revolves around it.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>upload or only watching? live?</span></div><div><b>2. 8–18</b><span>upload → convert → CDN → player</span></div><div><b>3. 18–33</b><span>pieces, choosing quality, boxes</span></div><div><b>4. 33–45</b><span>costs, popular ones, rights, failures</span></div></div>
+  <p class="trap"><b>Common trap:</b> “The server sends the video over a WebSocket.” Then it has to keep an open connection for every viewer, no CDN can help, and in a tunnel everything breaks off. Video on demand is <b>downloading many small files</b>. The clever part is in the player and in the boxes on the way.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: uploaded once, watched ten million times</h2>
+  <p class="lede">A book’s printed once and read a million times. In large print, in small print and in Braille. The printing may take a day. Turning a page may not.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>YouTube or Netflix? Live or recorded?</li><li>1.35 EB a day: <b>traffic is everything</b>.</li><li>Rather blurred than stopped.</li><li>Start and standing still are the two numbers.</li><li>The player measures, not the server.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: upload, convert, spread, play</h2>
+  <p class="lede">A baker bakes at night and delivers to the branches in the morning. The customers go to the branch round the corner. Nobody would think of having each roll baked when somebody orders it.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Section × quality = <b>a task in the queue</b>.</li><li>The result: small files + a list.</li><li>Low quality first.</li><li>Plain HTTP, any CDN can do it.</li><li>The state is in the player.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="tc">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: one film, four qualities, many machines</h2>
+  <p class="lede">A recipe for one person, for four and for forty. And if there’s a hurry: everybody in the kitchen makes a part, and in the end it’s put together on one table.</p>
+  <div class="scene" data-scene="tc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Every quality in pieces with aligned <b>full pictures</b>.</li><li>Sections are independent: 17.7 → 9.1 s.</li><li>AV1: 2.2 instead of 5.4 MB, but 4.5 × the computing.</li><li>First simple, better only for the popular ones.</li><li>H.264 stays for old devices.</li></ul></div>
+  <details class="code"><summary>Python + ffmpeg: ladder, codec and sections</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: from one film to a “ladder” of qualities, cut into pieces of 4 seconds (HLS), with real ffmpeg. How long does it take, how large does it become? And does it get quicker if several machines each take a piece of the film?</span>
+import concurrent.futures as cf, glob, os, re, shutil, subprocess, sys, time
+W = "/tmp/c25"; SRC = f"{W}/src.mp4"; run = lambda *a: subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", *map(str, a)], check=True, capture_output=True, text=True)
+def info(f): o = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", f], capture_output=True, text=True).stdout; return int(re.findall(r"\d+", o)[0])
+def ssim(f): e = subprocess.run(["ffmpeg", "-nostdin", "-i", f, "-i", SRC, "-lavfi", "[0:v]scale=1920:1080:flags=bicubic[a];[a][1:v]ssim", "-f", "null", "-"], capture_output=True, text=True).stderr; return float(re.findall(r"All:([\d.]+)", e)[-1])
+print(f"the film: 30 s, 1080p, {os.path.getsize(SRC) / 1e6:.0f} MB, {info(SRC)} frames\n\n{'quality':12}{'time':&gt;8}{'Mbit/s':&gt;9}{'pieces':&gt;8}{'similarity to the original':&gt;28}"); total = 0; t0 = time.perf_counter()
+for h, rate in ((1080, "5000k"), (720, "2800k"), (480, "1200k"), (240, "350k")):
+    d = f"{W}/{h}"; shutil.rmtree(d, ignore_errors=True); os.makedirs(d); t = time.perf_counter()
+    run("-i", SRC, "-vf", f"scale=-2:{h}", "-c:v", "libx264", "-preset", "veryfast", "-b:v", rate, "-maxrate", rate, "-bufsize", str(int(rate[:-1]) * 2) + "k", "-g", 120, "-keyint_min", 120, "-sc_threshold", 0, "-c:a", "aac", "-b:a", "96k", "-hls_time", 4, "-hls_playlist_type", "vod", "-hls_segment_filename", f"{d}/%03d.ts", f"{d}/index.m3u8")
+    b = sum(os.path.getsize(x) for x in glob.glob(d + "/*.ts")); total += b; n = len(glob.glob(d + "/*.ts")); print(f"{h}p{'':7}{time.perf_counter() - t:6.1f} s{b * 8 / 30 / 1e6:9.1f}{n:8}{ssim(d + '/index.m3u8'):28.3f}")
+print(f"all four: {total / 1e6:.0f} MB. A single piece begins with a full picture (keyframe), so a player can start or change the quality at any of them")
+for n, a in (("H.264", ("libx264", "-preset", "medium", "-crf", 26)), ("AV1", ("libsvtav1", "-preset", 7, "-crf", 38))):
+    t = time.perf_counter(); run("-i", SRC, "-an", "-vf", "scale=-2:720", "-c:v", *a, "-g", 120, f"{W}/x.mkv"); d = time.perf_counter() - t; print(f"720p as {n:6}: {os.path.getsize(W + '/x.mkv') / 1e6:5.1f} MB, similarity {ssim(W + '/x.mkv'):.3f}, {d:5.1f} s of computing")
+def piece(k):                                                     <span class="c"># one machine: 5 seconds of the film, begins exactly on a keyframe</span>
+    run("-threads", 1, "-ss", k * 5, "-t", 5, "-i", SRC, "-an", "-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "veryfast", "-crf", 23, "-threads", 1, "-filter_threads", 1, "-video_track_timescale", 15360, f"{W}/p{k}.mp4")
+for n in (1, 2):
+    t = time.perf_counter()
+    with cf.ThreadPoolExecutor(n) as ex: list(ex.map(piece, range(6)))
+    open(f"{W}/l.txt", "w").write("".join(f"file 'p{k}.mp4'\n" for k in range(6))); run("-f", "concat", "-safe", 0, "-i", f"{W}/l.txt", "-c", "copy", f"{W}/joined.mp4"); print(f"\n6 pieces of the film, {n} at the same time: {time.perf_counter() - t:5.1f} s, put together again: {info(W + '/joined.mp4')} frames", end="")
+print()
+
+<span class="c"># Output:</span>
+<span class="c"># the film: 30 s, 1080p, 54 MB, 900 frames</span>
+<span class="c"># </span>
+<span class="c"># quality         time   Mbit/s  pieces  similarity to the original</span>
+<span class="c"># 1080p         16.9 s      5.4       8                       0.985</span>
+<span class="c"># 720p         10.3 s      3.1       8                       0.974</span>
+<span class="c"># 480p          7.2 s      1.4       8                       0.960</span>
+<span class="c"># 240p          5.1 s      0.5       8                       0.929</span>
+<span class="c"># all four: 38 MB. A single piece begins with a full picture (keyframe), so a player can start or change the quality at any of them</span>
+<span class="c"># 720p as H.264 :   5.4 MB, similarity 0.954,   8.2 s of computing</span>
+<span class="c"># 720p as AV1   :   2.2 MB, similarity 0.957,  36.7 s of computing</span>
+<span class="c"># </span>
+<span class="c"># 6 pieces of the film, 1 at the same time:  17.7 s, put together again: 900 frames</span>
+<span class="c"># 6 pieces of the film, 2 at the same time:   9.1 s, put together again: 900 frames</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ab">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: which piece comes next?</h2>
+  <p class="lede">A camel drinks when there’s water, because the next oasis may be a long way off. A player does the same: as long as the line’s good, it stocks up. In a tunnel it lives on that.</p>
+  <div class="scene" data-scene="ab"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Fixed quality: <b>494 s</b> of standing still.</li><li>Speed: careful. Stock: restless.</li><li>Both: 1.5 s, 3.0 Mbit/s.</li><li>Begin small: start in 0.3 s.</li><li>Down quickly, up slowly.</li></ul></div>
+  <details class="code"><summary>Python: 300 viewers, five rules</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: which quality does the player fetch next? 300 people watch 10 minutes, on the train, at home, with a full mobile cell. Four rules. How long does the picture stand still, and how good is it?</span>
+import random, statistics as S
+LADDER, SEG, CAP = (0.35, 1.2, 2.8, 5.0), 4, 30                    <span class="c"># Mbit/s, seconds per piece, at most 30 s in advance</span>
+def line(r):                                                      <span class="c"># the line, second by second: good and bad stretches, and now and then a tunnel</span>
+    out, level = [], r.lognormvariate(1.5, .6)
+    while len(out) &lt; 2000: level = min(20, max(.4, level * r.lognormvariate(0, .45))); n = r.randrange(8, 40); out += [.02] * r.randrange(5, 25) if r.random() &lt; .06 else [max(.1, level * r.gauss(1, .2)) for _ in range(n)]
+    return out
+def watch(net, rule):
+    t = buf = still = 0.0; start = None; seen = []; est = 1.5; q = 0
+    for i in range(150):
+        if buf &gt; CAP - SEG: t += buf - (CAP - SEG); buf = CAP - SEG          <span class="c"># enough in advance: wait</span>
+        q = rule(est, buf, q); bits = LADDER[q] * SEG; t0 = t
+        while bits &gt; 0: s = min(1 - t % 1, bits / net[int(t) % 2000]); s = max(s, 1e-6); bits -= s * net[int(t) % 2000]; t += s
+        d = t - t0; est = .7 * est + .3 * LADDER[q] * SEG / max(d, .01)      <span class="c"># measured: how quick was the last piece?</span>
+        if start is None: start = d
+        else: still += max(0, d - buf)
+        buf = max(0, buf - d) + SEG; seen.append(q)
+    return still, S.fmean(LADDER[q] for q in seen), sum(a != b for a, b in zip(seen, seen[1:])), start
+best = lambda x: max([k for k, l in enumerate(LADDER) if l &lt;= x], default=0)
+def speed(est, buf, q): return best(est * .8)                      <span class="c"># as quick as the last pieces were, with some reserve</span>
+def buffer(est, buf, q): return 0 if buf &lt; 6 else 1 if buf &lt; 12 else 2 if buf &lt; 20 else 3      <span class="c"># only looks at how much is in advance</span>
+def both(est, buf, q):                                            <span class="c"># speed, but careful with little in advance, and up only one step at a time</span>
+    if buf &lt; 5: return 0
+    w = best(est * (.7 if buf &lt; 12 else .95)); return min(w, q + 1) if w &gt; q else (q if buf &gt; 18 and w == q - 1 else w)
+nets = [line(random.Random(k)) for k in range(300)]
+print(f"{'300 people, 10 minutes each':42}{'stands still':&gt;14}{'nobody notices':&gt;16}{'Mbit/s':&gt;8}{'changes':&gt;9}{'start':&gt;9}")
+for n, f in (("always 1080p", lambda *a: 3), ("always 480p", lambda *a: 1), ("by the speed of the last pieces", speed), ("by what's in advance (buffer)", buffer), ("both together", both)):
+    x = [watch(w, f) for w in nets]; print(f"{n:42}{S.fmean(a for a, *_ in x):12.1f} s{sum(a &lt; .5 for a, *_ in x) / 3:15.0f}%{S.fmean(b for _, b, *_ in x):8.1f}{S.fmean(c for *_, c, _ in x):9.0f}{S.median(d for *_, d in x):7.1f} s")
+
+<span class="c"># Output:</span>
+<span class="c"># 300 people, 10 minutes each                 stands still  nobody notices  Mbit/s  changes    start</span>
+<span class="c"># always 1080p                                     494.4 s             15%     5.0        0    4.7 s</span>
+<span class="c"># always 480p                                       65.3 s             54%     1.2        0    1.1 s</span>
+<span class="c"># by the speed of the last pieces                    1.3 s             86%     2.7        8    1.1 s</span>
+<span class="c"># by what's in advance (buffer)                     19.1 s             43%     3.3       38    0.3 s</span>
+<span class="c"># both together                                      1.5 s             82%     3.0        8    0.3 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cd">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: a box at your internet provider</h2>
+  <p class="lede">The village shop has only 500 of the 200,000 articles in the wholesale warehouse. Yet 9 of 10 customers find what they want, because everybody wants the same: milk, bread, eggs.</p>
+  <div class="scene" data-scene="cd"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 TB of 213: <b>41%</b> of the traffic.</li><li>Filled at night, for the evening.</li><li>Rare films: only the beginning.</li><li>Failure: the player has a second address.</li><li>Layers + “only one asks” protect the store.</li></ul></div>
+  <details class="code"><summary>Go: 200,000 films, boxes of different sizes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: how much of the video traffic can a box at the internet provider take over? 200,000 films in 4 qualities, cut into pieces. 20 million pieces are watched. A few films are watched all the time, and many people stop after a minute.</span>
+package main
+
+import (
+	"container/list"
+	"fmt"
+	"math"
+	"math/rand"
+)
+
+func main() {
+	r := rand.New(rand.NewSource(1)); const FILMS, PARTS = 200_000, 15 <span class="c">// pieces of 1 minute, 15 MB on average</span>
+	z := rand.NewZipf(r, 1.15, 40, FILMS-1); size := [4]float64{3, 9, 21, 38}
+	views := func() (f, q, n int) { f = int(z.Uint64()); q = []int{0, 1, 1, 2, 2, 2, 3, 3, 3, 3}[r.Intn(10)]; n = 1 + int(math.Min(PARTS-1, r.ExpFloat64()*6)); return } <span class="c">// stops after … minutes</span>
+	run := func(gb float64, admit, warm bool) (float64, float64) {
+		l := list.New(); m := map[int]*list.Element{}; used, hit, all, start, starts := 0.0, 0.0, 0.0, 0.0, 0.0; once := map[int]bool{}
+		for i := 0; i &lt; 5_000_000; i++ { f, q, n := views(); hot := i &gt; 1_500_000
+			for p := 0; p &lt; n; p++ { k := f*64 + q*16 + p; s := size[q]; e, ok := m[k]; if hot { all += s; if p == 0 { starts++ } }
+				if ok { l.MoveToFront(e); if hot { hit += s; if p == 0 { start++ } }; continue }
+				if admit &amp;&amp; !once[k] { once[k] = true; continue } <span class="c">// only store what's wanted a second time</span>
+				if warm &amp;&amp; p &gt; 0 &amp;&amp; f &gt; 20000 { continue } <span class="c">// of rare films only the first piece</span>
+				m[k] = l.PushFront(k); used += s
+				for used &gt; gb*1000 { b := l.Back(); x := b.Value.(int); used -= size[x/16%4]; delete(m, x); l.Remove(b) }
+			} }
+		return hit / all * 100, start / starts * 100
+	}
+	total := 0.0; for _, s := range size { total += s * PARTS * FILMS }; fmt.Printf("everything together: %.0f TB\n%-46s%18s%26s\n", total/1e6, "box at the provider", "bytes from the box", "starts from the box")
+	for _, gb := range []float64{100, 1000, 5000, 20000} { a, b := run(gb, false, false); fmt.Printf("%6.1f TB, everything that comes along %19.0f%%%25.0f%%\n", gb/1000, a, b) }
+	a, b := run(1000, true, false); fmt.Printf("%6.1f TB, only what's wanted a second time %14.0f%%%25.0f%%\n", 1.0, a, b)
+	a, b = run(1000, true, true); fmt.Printf("%6.1f TB, + of rare films only the beginning %12.0f%%%25.0f%%\n", 1.0, a, b)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// everything together: 213 TB</span>
+<span class="c">// box at the provider                           bytes from the box       starts from the box</span>
+<span class="c">//    0.1 TB, everything that comes along                  10%                       14%</span>
+<span class="c">//    1.0 TB, everything that comes along                  41%                       47%</span>
+<span class="c">//    5.0 TB, everything that comes along                  63%                       68%</span>
+<span class="c">//   20.0 TB, everything that comes along                  79%                       83%</span>
+<span class="c">//    1.0 TB, only what's wanted a second time             42%                       48%</span>
+<span class="c">//    1.0 TB, + of rare films only the beginning           44%                       50%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design YouTube or Netflix.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>who uploads? live? devices?</span></div><div><b>2. Build</b><span>upload → convert → CDN → player</span></div><div><b>3. Go deeper</b><span>sections, quality, boxes</span></div><div><b>4. Costs</b><span>traffic, codec, cold storage</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The most important number first: a billion hours a day at 3 megabits is more than an exabyte of traffic. So everything revolves around delivering. The system has three parts. First converting: the original goes straight into object storage, an event starts the work, and the film’s cut at keyframes into sections. Each section in each quality is a task in a queue. In my test with real ffmpeg two machines were twice as quick as one, and no picture was missing afterwards. The result is small files of four seconds plus a list, that’s HLS. Newer codecs such as AV1 needed less than half the bytes but four and a half times the computing, so I only do that for what’s popular. Second, delivering: plain HTTP from boxes close to the viewers. Because few films make up most of the views, a box with half a percent of the catalogue took over 41 percent of the traffic in my simulation. It’s filled at night. Third, the player decides on the quality, piece by piece, because only it knows its line. A fixed 1080p stood still for 494 of 600 seconds with a changing mobile line. If it looks at the speed of the last pieces and at how much is in advance, it’s 1.5 seconds. It begins with a small piece so that the picture’s there at once, goes down quickly and up slowly. Around it are ordinary services: title, rights, history. If a box fails, the player takes the second address and lives on its 30 seconds. And I measure start time and standing still in the player, not on the server.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why pieces instead of one file?</li><li>How do you convert a two-hour film quickly?</li><li>How does the player choose the quality?</li><li>How do you reduce the traffic costs?</li><li>What happens when a new series is released at midnight?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Conversion per film</th><td>A cartoon needs 1.5 Mbit/s for the same quality for which football needs 6. So measure each film and choose its own ladder. Saves about 20% of the traffic without anybody noticing.</td></tr><tr><th>Most videos are never watched</th><td>For user videos: convert into two qualities at once, the rest when somebody asks. After 90 days without a view keep only the original in the cold.</td></tr><tr><th>Copyright</th><td>A fingerprint of picture and sound, compared with a database before release. That belongs into the pipeline from the first day, otherwise a lawyer does the design.</td></tr><tr><th>DRM</th><td>Every piece encrypted, the key from a licence server with an expiry. This server is small and critical: if it fails, nobody can watch, although all the bytes are there.</td></tr><tr><th>Release at midnight</th><td>Fill the boxes the day before with an unpublished address, switch the list at midnight. The rush then hits the info service and not the store.</td></tr><tr><th>Carry on on another device</th><td>The position is reported every 10 s, the last one wins. A lost report costs 10 seconds. Nothing more is needed.</td></tr><tr><th>Costs by unit</th><td>Euros per hour watched, by country and device. A change to the player that raises the bitrate by 5% without being visible is an expensive mistake, and only this number shows it.</td></tr><tr><th>Green light for the pipeline</th><td>Automatic checks: black pictures, silence, wrong length, sound out of sync. And 1% are watched by a person. Millions see a mistake immediately.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does your video platform cost?</h2>
+  <p class="lede">Hours, bitrate, boxes, codec → traffic and euros.</p>
+  <div class="calc">
+   <div>
+    <label for="uH">Hours watched a day (millions)<input id="uH" type="number" inputmode="decimal" min="0.0001" step="any" value="1000"></label>
+    <label for="uB">Mbit/s on average<input id="uB" type="number" inputmode="decimal" min="0.1" step="any" value="3"></label>
+    <label for="uE">Taken over by the boxes (%)<input id="uE" type="number" inputmode="decimal" min="0" step="any" value="79"></label>
+    <label for="uC">Euros per GB beyond them<input id="uC" type="number" inputmode="decimal" min="0" step="any" value="0.005"></label>
+    <label for="uA">Share with AV1 (%)<input id="uA" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="uU">Hours uploaded a day<input id="uU" type="number" inputmode="decimal" min="0" step="any" value="720000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000,3,79,0.005,30,720000">YouTube</button><button class="chip" type="button" data-p="0.002,2,0,0.05,0,5">Company academy</button><button class="chip" type="button" data-p="1,4,60,0.01,20,50">Regional streaming</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>1.35 EB</b><span>Traffic a day</span></div><div><b>4 seconds</b><span>A piece, plain HTTP</span></div><div><b>Keyframes</b><span>At the same place everywhere</span></div><div><b>17.7 → 9.1 s</b><span>Two machines, sections</span></div><div><b>5.4 → 2.2 MB</b><span>H.264 → AV1</span></div><div><b>4.5 ×</b><span>The computing for it</span></div><div><b>494 → 1.5 s</b><span>Picture stands still</span></div><div><b>0.3 s</b><span>Start with a small piece</span></div><div><b>0.5% → 41%</b><span>Box takes over traffic</span></div><div><b>Only the start</b><span>Of rare films in the box</span></div><div><b>30 s in advance</b><span>Bridges a failure</span></div><div><b>€ per hour</b><span>The number to steer by</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C25 in System Design, Volume 3. Next: C26, live: 25 million people watch the same ball at the same time, and nobody wants to hear the neighbour cheer first.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Adaptive bitrate vs fixed quality","objects":[{"id":"a","type":"box","x":92,"y":117.5,"w":1.4,"d":1.4,"h":3.8,"t":"red","name":"494 s"},{"id":"b","type":"box","x":204,"y":117.5,"w":1.4,"d":1.4,"h":0.15,"t":"lime","name":"1.5 s"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"CDN edge cache","objects":[{"id":"o","type":"box","x":56,"y":97.8,"w":1.8,"d":1.8,"h":1.5,"t":"purple","name":"213 TB"},{"id":"e","type":"box","x":160,"y":101.8,"w":1,"d":1,"h":0.5,"t":"lime","name":"1 TB"},{"id":"u","type":"crowd","x":248,"y":97.8,"size":1.5,"n":3,"name":"viewers"}],"steps":[{"o":{},"f":[{"p":["e","u"],"t":"lime","r":6},{"p":["o","e"],"t":"purple","r":2}]}]},"rq":{"vb":[420,182],"label":"Upload versus watch volume","mean":{"amber":"Uploaded","blue":"Watched","purple":"Converted"},"objects":[{"id":"u","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":0.15,"t":"amber","name":"upload","pb":1},{"id":"c","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":0.5,"t":"purple","name":"versions","pb":1},{"id":"w","type":"box","x":174,"y":135,"w":1.2,"d":1.2,"h":4.3,"t":"blue","name":"watch","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Upload","up to 10 GB"],["Watch","any device, any line"],["Start","below 1 second"],["Jump","to any place"]],"o":{"k":{"t":"blue","rows":["upload a film","ready to watch in minutes","play, jump, carry on later","phone … television"],"hl":{"2":"red"}},"m":{"p":"=it mustn’t stand still","pt":"red"}},"f":[],"what":"Ask: <b>YouTube<\/b> (anybody uploads, a hundred million videos) or <b>Netflix<\/b> (a few thousand films, prepared very carefully)? Live or only recorded? Live is C26. Two numbers decide whether people stay: how quickly it starts, and how often the picture stands still.","say":"Distinguish user-generated from curated; optimise startup time and rebuffering.","ask":["What do you leave out?","Recommendations (as with the feed, C15), comments, advertising. I’d mention protection against copying (DRM) and rights by country."]},{"title":"Numbers on the board","m":[["Hours watched","1 bn a day"],["At 3 Mbit/s","1.35 EB/day"],["Peak","250 Tbit/s"],["Upload","500 hours a minute"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["1 bn h × 3,600 s × 3 Mbit/s","= 1.35 EB a day","≈ 125 Tbit/s, peak 250","one server: 40 Gbit/s → 6,000"],"hl":{"1":"red","3":"red"}},"m":{"p":"=traffic is everything","pt":"red"}},"f":[],"what":"A billion hours a day are 1.35 <b>exabytes<\/b> of traffic. From normal cloud servers that would cost tens of millions a day. No other system in this book moves so many bytes. That’s why everything here revolves around one question: how do the bytes get to the viewer by the shortest way?","say":"Egress dominates: exabytes a day make delivery the core cost.","ask":["And storage?","500 hours a minute × 7 GB per hour for all the qualities = 5 PB a day. Large, but dull: object storage, and rarely watched things into the cold class."]},{"title":"What it promises","m":[["Start","P95 below 2 s"],["Standing still","below 0.5%"],["Uploaded","ready in minutes"],["A failure","blurred, not black"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["starts quickly","rather blurred than stopped","ready bit by bit: 480p first","one CDN down → the other"],"hl":{"1":"lime"}},"m":{"p":"=rather blurred than stopped","pt":"teal"}},"f":[],"what":"People accept a picture that’s blurred for a moment. They <b>don’t<\/b> accept a spinning circle. This one sentence decides almost every question: what the player does, which quality comes first, how large the pieces are.","say":"Degrade quality before stalling; startup and rebuffer ratio are the SLOs.","ask":["How do you measure it?","The player reports it: start time, seconds of standing still, average quality, per provider and device. Servers can’t see it."]}],"own":1},"bp":{"vb":[420,223],"label":"Video platform architecture","mean":{"amber":"Original","purple":"Converting","blue":"Services","lime":"Boxes near the viewers","teal":"Store of all versions"},"objects":[{"id":"a","type":"crowd","x":30,"y":73.6,"size":1.5,"n":1,"name":"creator"},{"id":"o","type":"box","x":112,"y":73.6,"w":1.2,"d":1.2,"h":0.8,"t":"amber","name":"original"},{"id":"t0","type":"server","x":188,"y":53.6,"w":0.9,"d":0.9,"h":0.7,"t":"purple","name":"convert"},{"id":"t1","type":"server","x":188,"y":93.6,"w":0.9,"d":0.9,"h":0.7,"t":"purple","name":""},{"id":"t2","type":"server","x":188,"y":133.6,"w":0.9,"d":0.9,"h":0.7,"t":"purple","name":""},{"id":"s","type":"cyl","x":276,"y":93.6,"r":0.95,"h":1.2,"t":"teal","name":"versions","w":1.3},{"id":"m","type":"server","x":104,"y":197.6,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":"film info"},{"id":"c","type":"box","x":276,"y":197.6,"w":1.4,"d":1.4,"h":0.6,"t":"lime","name":"CDN"},{"id":"v","type":"crowd","x":380,"y":197.6,"size":1.5,"n":3,"name":"viewers"}],"steps":[{"title":"Uploading and converting","m":[["Original","straight to storage"],["Event","“film 881 is there”"],["Cut up","into 100s of pieces"],["Each one","× quality × codec"]],"o":{},"f":[{"p":["a","o"],"t":"amber","r":3},{"p":["o","t0"],"t":"purple","r":2},{"p":["o","t1"],"t":"purple","r":2},{"p":["o","t2"],"t":"purple","r":2}],"what":"The original goes into the store in parts (topic 78). An event starts the conversion: the film’s cut at keyframes into short sections, and each section in each quality is a <b>task of its own<\/b> in a queue. A hundred machines work on one film. Every task can be repeated without harm.","say":"Split at keyframes and fan out section × rendition tasks over a worker fleet.","ask":["Which machines?","The cheapest: cloud machines that may be taken away at any time (spot). If one disappears, its task simply goes back into the queue."]},{"title":"Putting it together","m":[["Versions","pieces of 4 s"],["List","what lies where"],["Checked","sound, length, black"],["Released","low ones first"]],"o":{},"f":[{"p":["t0","s"],"t":"teal","r":2},{"p":["t1","s"],"t":"teal","r":2},{"p":["t2","s"],"t":"teal","r":2},{"p":["s","m"],"t":"blue","r":1}],"what":"The result is thousands of <b>small files<\/b> and a text list (manifest) that says which piece lies where in which quality. That’s HLS or DASH. 480p is ready first, so the film can be watched after a few minutes, and the better versions are added to the list later.","say":"Output is thousands of immutable segments plus manifests; publish low renditions first.","ask":["What’s the information service for?","Title, owner, rights, state, list of versions. A normal database. Films themselves never pass through it."]},{"title":"Watching","m":[["List","from info service"],["Pieces","from the closest box"],["Not there?","from the store"],["The player","chooses the quality"]],"o":{},"f":[{"p":["v","m"],"t":"blue","r":1},{"p":["c","v"],"t":"lime","r":7},{"p":["s","c"],"t":"teal","r":2}],"what":"The player fetches the list and then piece after piece by ordinary HTTP from the <b>closest<\/b> box of the CDN. Because the pieces never change, they can be kept for ever. The server knows nothing about the viewer’s state: jump, pause, carry on is all in the player.","say":"The player pulls immutable segments over HTTP from the nearest edge; servers stay stateless.","ask":["How does it know which box is closest?","The info service puts it into the list, depending on provider, place and how busy the boxes are. If one fails, the player takes the second address."]}],"own":1},"tc":{"vb":[420,181],"label":"Transcoding ladder and parallel sections","mean":{"amber":"Original","purple":"Quality, then section","lime":"Newer codec"},"objects":[{"id":"s","type":"box","x":26,"y":135,"w":1.1,"d":1.1,"h":4,"t":"amber","name":"film","pb":1},{"id":"a","type":"box","x":74,"y":135,"w":1,"d":1,"h":1.6,"t":"purple","name":"1080","pb":1},{"id":"b","type":"box","x":116,"y":135,"w":1,"d":1,"h":0.95,"t":"purple","name":"720","pb":1},{"id":"c","type":"box","x":154,"y":135,"w":1,"d":1,"h":0.45,"t":"purple","name":"480","pb":1},{"id":"d","type":"box","x":190,"y":135,"w":1,"d":1,"h":0.18,"t":"purple","name":"240","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"the ladder","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"The ladder","m":[["1080p","5.4 Mbit/s, 16.9 s"],["720p","3.1, 10.3 s"],["480p","1.4, 7.2 s"],["240p","0.5, 5.1 s"]],"o":{"k":{"t":"purple","rows":["1080p  5.4 Mbit/s  sim. 0.985","720p   3.1         sim. 0.974","480p   1.4         sim. 0.960","240p   0.5         sim. 0.929"],"hl":{"0":"purple","3":"purple"}},"m":{"p":"=30 s of film, real ffmpeg","pt":"teal"}},"f":[],"what":"Each quality is a complete film of its own, cut into pieces of 4 seconds, each beginning with a <b>full picture<\/b> (keyframe) at the same place. Only that way can the player change from one to the other at any piece. Together all four are 38 MB, less than the original with 54.","say":"Renditions share aligned keyframes so the player can switch at any segment.","ask":["Why 4 seconds?","Shorter: quicker to change and start, but more requests and more full pictures, so larger. Longer: the other way round. 2 to 6 is usual, for live rather 2."]},{"title":"Cut up, all at the same time","m":[["1 machine","17.7 s"],["2 machines","9.1 s"],["Together again","900 of 900 pictures"],["2 hours of film","minutes, not hours"]],"o":{"a":{"h":0.9,"p":"=1"},"b":{"h":0.9,"p":"=2"},"c":{"h":0.9,"p":"=3"},"d":{"h":0.9,"p":"=4"},"k":{"t":"lime","nm":"divided up","rows":["cut at keyframes, not through","every section on its own","put together: nothing missing","100 machines: 100 × quicker"],"hl":{"2":"lime"}},"m":{"p":"=nothing lost at the seams","pt":"teal"}},"f":[],"what":"Whoever converts a two-hour film on one machine waits for two hours. But the sections have <b>nothing to do with one another<\/b>, if you cut at a full picture. So a hundred machines work at the same time. In the test: twice as many, half the time, and afterwards all 900 pictures were there.","say":"Sections are independent when split at keyframes, so transcoding scales linearly.","ask":["What’s the danger?","Sound that jumps at the seams (so convert the sound in one piece), and different brightness if each section decides on its own."]},{"title":"A newer codec","m":[["H.264","5.4 MB, 8 s"],["AV1","2.2 MB"],["Similarity","0.954 / 0.957"],["But","!37 s of computing"]],"o":{"a":{"p":"=H.264","h":2.4},"b":{"t":"lime","p":"=AV1","h":1},"c":false,"d":false,"k":{"t":"lime","nm":"720p, the same quality","rows":["H.264   5.4 MB    8.2 s","AV1     2.2 MB   36.7 s","3 MB less × 10 M views","= 32 TB less traffic"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=worth it for popular films","pt":"teal"}},"f":[],"what":"AV1 needed <b>less than half<\/b> the bytes for the same quality, but 4.5 times as much computing. (With this artificial film; for real ones 30 to 50% is typical.) So calculate: for a holiday video with 12 views never, for a hit always. YouTube converts everything once in simple form and does it again only for whatever becomes popular.","say":"Better codecs trade CPU for bandwidth, so spend them on popular titles only.","ask":["Can all devices play it?","No. That’s why H.264 always stays there as the common one. The list contains both, and the player takes what it can."]}],"own":1},"ab":{"vb":[420,172],"label":"Adaptive bitrate selection","mean":{"blue":"What the line manages","lime":"In advance (buffer)","red":"The picture stands still","purple":"Quality of the piece"},"objects":[{"id":"n0","type":"box","x":26,"y":71,"w":0.9,"d":0.9,"h":1.6,"t":"blue","name":"line"},{"id":"n1","type":"box","x":52,"y":71,"w":0.9,"d":0.9,"h":1.8,"t":"blue","name":""},{"id":"n2","type":"box","x":78,"y":71,"w":0.9,"d":0.9,"h":1,"t":"blue","name":""},{"id":"n3","type":"box","x":104,"y":71,"w":0.9,"d":0.9,"h":0.12,"t":"blue","name":""},{"id":"n4","type":"box","x":130,"y":71,"w":0.9,"d":0.9,"h":0.12,"t":"blue","name":""},{"id":"n5","type":"box","x":156,"y":71,"w":0.9,"d":0.9,"h":1.2,"t":"blue","name":""},{"id":"n6","type":"box","x":182,"y":71,"w":0.9,"d":0.9,"h":1.7,"t":"blue","name":""},{"id":"q0","type":"box","x":26,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":"piece"},{"id":"q1","type":"box","x":52,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"q2","type":"box","x":78,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"q3","type":"box","x":104,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"q4","type":"box","x":130,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"q5","type":"box","x":156,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"q6","type":"box","x":182,"y":151,"w":0.9,"d":0.9,"h":1.5,"t":"purple","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"always 1080p","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Always the same","m":[["Always 1080p","!494 of 600 s"],["Always 480p","!65 s"],["Nobody notices","15% / 54%"],["Because","of tunnels"]],"o":{"q2":{"t":"red"},"q3":{"t":"red"},"q4":{"t":"red"},"k":{"t":"red","rows":["1080p needs 5 Mbit/s","the line: 0.4 … 20","piece takes 9 s for 4 s","→ the picture stands still"],"hl":{"3":"red"}},"m":{"p":"=a circle that spins","pt":"red"}},"f":[],"what":"The line of a phone goes up and down between 0.4 and 20 Mbit/s, and now and then there’s a tunnel. A <b>fixed<\/b> quality is always wrong: too much or too little. With 1080p the picture stood still for 494 seconds on average during 10 minutes of film.","say":"A fixed bitrate either stalls or wastes quality on variable networks.","ask":["Why not simply load more in advance?","More than 30 to 60 s is wasteful: many people stop, and then you’ve paid for bytes that nobody sees."]},{"title":"By speed, or by stock","m":[["Last one’s speed","1.3 s still"],["How much in stock?","19 s still"],["Changes of quality","8 / !38"],["Mbit/s","2.7 / 3.3"]],"o":{"q0":{"t":"purple","h":1.2},"q1":{"t":"purple","h":1.5},"q2":{"t":"purple","h":0.9},"q3":{"t":"purple","h":0.2},"q4":{"t":"purple","h":0.2},"q5":{"t":"purple","h":0.3},"q6":{"t":"purple","h":0.9},"k":{"t":"purple","nm":"two rules","rows":["speed   1.3 s   2.7 Mbit/s","        8 changes","stock  19.1 s   3.3 Mbit/s","       38 changes  ← restless"],"hl":{"0":"lime","3":"amber"}},"m":{"p":"=each one has a weakness","pt":"amber"}},"f":[],"what":"One rule measures how quickly the last pieces came and takes a little less than that. Cautious, but good. The other only looks at the <b>stock<\/b>: a lot in advance → take high quality. More beautiful on average, but it changes all the time, and at the start of a tunnel it’s got the wrong piece in hand.","say":"Throughput-based ABR is safe but conservative; buffer-based is aggressive but unstable.","ask":["Does changing the quality bother people?","Yes, more than a slightly lower one. So upwards slowly, downwards quickly."]},{"title":"Both together","m":[["Stands still","1.5 s in 10 min"],["Mbit/s","3.0"],["Start","0.3 s, small first"],["Up slowly","down quickly"]],"o":{"q0":{"t":"lime","h":0.2},"q1":{"t":"lime","h":0.6},"q2":{"t":"lime","h":1},"q3":{"t":"lime","h":0.2},"q4":{"t":"lime","h":0.2},"q5":{"t":"lime","h":0.6},"q6":{"t":"lime","h":1},"k":{"t":"lime","nm":"the player decides","rows":["< 5 s in advance → smallest","otherwise speed × 0.7…0.95","up: only one step","1.5 s still, start in 0.3 s"],"hl":{"3":"lime"}},"m":{"p":"=494 → 1.5 seconds","pt":"teal"}},"f":[],"what":"Start with a <b>small<\/b> piece so that the picture’s there after 0.3 seconds. Then estimate the speed and look at the stock: with little in advance be careful, with a lot be braver, and only go up one step at a time. In real players a few hundred lines, tuned by A/B tests over years.","say":"Hybrid ABR: start low, combine throughput and buffer, step up gradually.","ask":["Why does the player decide and not the server?","Only it knows its own line and its stock. And the servers can remain simple file servers."]}],"own":1},"cd":{"vb":[420,170],"label":"Edge cache size versus offload","mean":{"teal":"Store: everything","lime":"Box at the provider","blue":"Viewers"},"objects":[{"id":"s","type":"cyl","x":32,"y":91,"r":0.95,"h":1.6,"t":"teal","name":"213 TB","w":1.4},{"id":"b","type":"box","x":112,"y":99,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"box"},{"id":"v","type":"crowd","x":180,"y":99,"size":1.5,"n":3,"name":"viewers"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"how large a box?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"A few things are wanted by all","m":[["1 TB","41% of the bytes"],["5 TB","63%"],["20 TB","79%"],["Catalogue","213 TB"]],"o":{"b":{"w":0.9,"h":0.8},"k":{"t":"lime","rows":["0.1 TB (0.05%)     10%","1 TB   (0.5%)      41%","5 TB   (2.3%)      63%","20 TB  (9.4%)      79%"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=9% of the films, 79% of traffic","pt":"teal"}},"f":[{"p":["b","v"],"t":"lime","r":6},{"p":["s","b"],"t":"teal","r":2}],"what":"A box that contains only half a percent of the catalogue takes over 41% of the traffic. With 9% it’s 79. That’s because a <b>few<\/b> films are watched all the time. Netflix knows in the afternoon what will be watched in the evening, and fills its boxes during the night.","say":"Popularity skew means a tiny edge cache absorbs most traffic.","ask":["Why directly at the provider?","Because then the bytes don’t have to go through the internet at all. The provider saves his expensive lines to the outside, you save the traffic, the viewer gets it quicker. All three win."]},{"title":"What do you let in?","m":[["Everything","41%"],["From the 2nd time","42%"],["Rare: only the start","44%"],["Starts from the box","50%"]],"o":{"k":{"t":"amber","nm":"1 TB, used better","rows":["everything        41%  47%","2nd time          42%  48%","+ only the start  44%  50%","(bytes / starts)"],"hl":{"2":"lime"}},"m":{"p":"=the beginning counts most","pt":"teal"}},"f":[{"p":["b","v"],"t":"lime","r":5},{"p":["s","v"],"t":"teal","r":2}],"what":"Many people stop after a minute. So for rare films it’s enough to have the <b>beginning<\/b> in the box: it starts immediately, and the rest comes from further away while you’re watching. And whatever’s only been asked for once isn’t stored at all. Small gains, but with exabytes every percent is worth millions.","say":"Cache first segments of the tail and admit on second request to raise offload.","ask":["What about seeking?","The player asks for the piece at that place. If it’s rare, it takes half a second longer. Nobody expects otherwise."]},{"title":"If a box falls over","m":[["Player","has a second address"],["Next layer","a box per region"],["Store","behind a shield"],["New hit","100,000 at once"]],"o":{"b":{"t":"red","dead":1},"k":{"t":"red","nm":"three layers","rows":["box at the provider  ✗","→ box of the region","→ shield in front of store","→ the store (only 1 request)"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=no straight line to the store","pt":"teal"}},"f":[{"p":["s","v"],"t":"teal","r":4}],"what":"If the box fails, the player takes the next address by itself, usually without the viewer noticing, because there are 30 seconds in advance. Behind it there are <b>layers<\/b>, so that not everybody runs to the store. And if 100,000 people want the same new piece, only one request goes back, the others wait for it (topic 23).","say":"Tiered caches with request collapsing shield the origin during failures and premieres.","ask":["Several CDNs?","Large services have two or three and compare them all the time: per provider and city, whoever’s quicker or cheaper gets more. The player’s measurements decide."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What dominates the costs?","a":"The traffic. A billion hours a day are more than an exabyte."},{"g":"Requirements","q":"Which two numbers do viewers care about?","a":"Time until it starts, and how long the picture stands still. Both are measured in the player."},{"g":"Requirements","q":"What does “rather blurred than stopped” mean?","a":"If the line gets bad, reduce the quality. A stop is what drives people away."},{"g":"Build","q":"What’s HLS or DASH?","a":"A list (manifest) and many small files, in several qualities, fetched by ordinary HTTP."},{"g":"Build","q":"Why not a permanent connection from the server?","a":"Then no CDN could help, and the server would have to keep a state for each viewer."},{"g":"Build","q":"How can a film be watched after a few minutes?","a":"The low quality is finished first and goes onto the list. Better ones are added later."},{"g":"Converting","q":"How do you divide up the conversion?","a":"Cut at keyframes, each section × quality is a task in a queue, put together at the end."},{"g":"Converting","q":"Why do all qualities have keyframes at the same places?","a":"Only at a full picture can the player change from one quality to another."},{"g":"Converting","q":"When is AV1 worth it?","a":"With many views. It needs a multiple of the computing and saves 30 to 50% of the bytes, every time somebody watches."},{"g":"Player","q":"What does the player look at when choosing?","a":"How quickly the last pieces came, and how many seconds it has in advance."},{"g":"Player","q":"Why does it begin with low quality?","a":"A small piece is there quickly, so the picture starts after 0.3 s. After that it goes up."},{"g":"Player","q":"Why not load the whole film in advance?","a":"Many people stop. Bytes that nobody sees cost money. 30 to 60 seconds are enough."},{"g":"Delivering","q":"Why does a small box help so much?","a":"Few films make up most of the views. 0.5% of the catalogue took over 41% of the traffic."},{"g":"Delivering","q":"What do you put into the box for rare films?","a":"Only the beginning. It starts at once, and the rest comes from further away."},{"g":"Delivering","q":"What protects the store?","a":"Layers of caches, and only one request for the same piece goes back, the others wait."},{"g":"Operation","q":"A CDN fails in the evening. What do viewers notice?","a":"Little: the player has 30 s in advance and takes the second address. The other CDN needs room for it."},{"g":"Leading","q":"The traffic bill has doubled in a year, but there are only 30% more viewers. How do you find out why?","a":"I’d break it down into factors: viewers × hours × bitrate × share that isn’t covered by the boxes. One of the last two must have jumped. The bitrate can rise without anybody having decided it: more people watch on televisions, or somebody made the player braver in an A/B test, because the average quality looked good in the report. The share of the boxes falls if the catalogue has grown faster than the boxes, or if a change in the address of the pieces makes them new for the cache every time, for example a token in the URL. That’s my first suspicion, because I’ve seen it before and it takes half an hour to check. Then I’d look by country and provider, usually it’s three of them. Once the cause is clear, there’s the quick repair and the slower savings: AV1 for the top 1 percent of films, a ladder per film, prefilling at night. I’d sort them by euros per week of work. And for the future there’s “euros per hour watched” on the dashboard, with an alarm at plus 10 percent, and it’s part of every A/B test of the player. Otherwise we’ll be sitting here again next year."},{"g":"Leading","q":"You’re starting a learning platform with video, a team of six. Do you build all this yourself?","a":"No, almost nothing of it. For 2,000 hours a day there are finished services: upload, conversion, delivery, player, for a few hundred euros a month. Building it ourselves would tie up two people for half a year and the result would be worse. What I’d build ourselves is what makes our product: courses, progress, exercises, recommendations. But I’d draw the border cleanly: a small module of our own that knows “upload, state, address for playing”, and only behind it the provider. And the originals are always in our own storage, not only with the provider, otherwise we’re stuck with him. Then I’d define when we’d reconsider: if the bill goes above, let’s say, 20,000 a month, or if we need something that he can’t do, such as offline with DRM for a large customer. The first step then would be a CDN contract of our own, because traffic is the largest item, and only much later the conversion. What I’d pay attention to from the first day although we’re buying: subtitles, because they’re expensive to add later, and the two numbers from the player, start and standing still. Whoever learns and sees a spinning circle does something else."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uH","uB","uE","uC","uA","uU"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(h,b,e,c,a,u,f)=>{const g0=h*1e6*3600*b/8/1000,g=g0*(1-a/100*.4),far=g*(1-e/100),eu=far*c,st=u*7;return [f(eu)+' € a day','for traffic beyond the boxes','Traffic: '+f(g/1e6)+' PB a day, peak about '+f(g*8/86400/1000*2)+' Tbit/s.','AV1 for '+f(a)+'% of it saves '+f((g0-g)/1e6)+' PB. For everything it’d be '+f(g0*.4/1e6)+'.','Without boxes: '+f(g*c)+' € a day. <b>10 more percentage points in the boxes save '+f(g*.1*c)+' € a day.</b>','New storage: '+f(st/1000)+' TB a day for all qualities. '+(eu*30>st*30*.021*6?'Traffic is the larger item, so work on that.':'Here storage and converting count more than traffic.')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
