@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Food ordering (Zomato, Swiggy)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l15">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L15</p>
+  <h1>Food ordering (Zomato, Swiggy)</h1>
+  <p class="sub">A pizza, a coupon, three for the price of two, plus delivery, plus evening surcharge. In which order? And while the kitchen’s switching on the oven, the customer’s pressing “cancel”. The money’s back, the pizza’s ready.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>17.79, or 13.99</h3><p>The same cart, the same two discounts, only the other way round.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Money back and cooked</h3><p>“Cancel” and “accept” in the same moment: 294 of 300 orders were both.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">C18 was about the whole system with drivers and maps. Here it’s about the classes: a price made of rules that never contradict each other, and an order in which only allowed steps are possible. In Python, tested with 20,000 random carts, the race in PostgreSQL.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes</a><a href="#co">3 The price</a><a href="#cc">4 Cancel or accept</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Price</th><td>a list of rules, each adds lines</td><td>receipt = sum of its lines</td></tr><tr><th>Order of the rules</th><td>fixed, written down in one place</td><td>53% of carts depend on it</td></tr><tr><th>Order</th><td>a table: state + action → state, who</td><td>nothing impossible, and by whom</td></tr><tr><th>Tell others</th><td>listeners</td><td>the order doesn’t know mail or app</td></tr><tr><th>Nobody accepts</th><td>a time limit of 5 minutes</td><td>no state lasts for ever</td></tr><tr><th>Cancel or accept</th><td><code>WHERE state = 'PLACED'</code></td><td>294 → 0 orders that are both</td></tr><tr><th>Price shown = price paid</th><td>lines are kept in the order</td><td>tomorrow’s menu changes nothing</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The receipt is a list of lines, the total is their sum.</li><li>The order of the rules is part of the contract.</li><li>Who may do what, and when, is in one table.</li><li>The old state belongs in the condition of the UPDATE.</li><li>The order keeps the price that was shown.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–6</b><span>one restaurant? coupons? cancel until?</span></div><div><b>2. 6–16</b><span>cart, rules, order, states</span></div><div><b>3. 16–32</b><span>receipt, table, listeners</span></div><div><b>4. 32–45</b><span>both at once, new discount, refund</span></div></div>
+  <p class="trap"><b>Common trap:</b> A method <code>calculate_price()</code> with 90 lines and seven ifs into each other. It’s right until marketing adds the eighth discount. And at the bottom it says <code>order.status = "cooking"</code>, set from four different places, none of which asks whether that’s allowed at the moment.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: what does it cost, and until when may I change my mind?</h2>
+  <p class="lede">At the market you say: “Three apples, and the bruised one cheaper.” You agree before you pay. Afterwards nobody wants to talk about it again.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Ask <b>who</b> may do each step.</li><li>Ask in which order discounts apply.</li><li>One restaurant per order.</li><li>Paying and riders: different boxes.</li><li>The next discount is sure to come.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: a receipt and a path</h2>
+  <p class="lede">A receipt has lines and a total at the bottom. If the total’s wrong, you look at the lines. If there were only the total, you’d have an argument.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The path of an order</h3><div class="scroll"><table class="stack"><thead><tr><th>State</th><th>Action → next state</th><th>Who</th><th>Time limit</th></tr></thead><tbody><tr><th>PLACED</th><td>accept → ACCEPTED, reject → CANCELLED, cancel → CANCELLED</td><td>kitchen, kitchen, customer</td><td>5 min, then money back</td></tr><tr><th>ACCEPTED</th><td>cook → COOKING, cancel → CANCELLED</td><td>kitchen, customer</td><td>–</td></tr><tr><th>COOKING</th><td>ready → READY</td><td>kitchen</td><td>–</td></tr><tr><th>READY</th><td>pick_up → ON_THE_WAY</td><td>rider</td><td>30 min</td></tr><tr><th>ON_THE_WAY</th><td>hand_over → DELIVERED</td><td>rider</td><td>–</td></tr><tr><th>DELIVERED, CANCELLED</th><td>the end</td><td>–</td><td>–</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Price = <b>lines</b>, total = sum.</li><li>A rule: a function with a place in the list.</li><li>Cart: changes. Order: a contract.</li><li>The table knows state <i>and</i> person.</li><li>The order doesn’t know who’s listening.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The price: the order of the rules is money</h2>
+  <p class="lede">“20% off, and then 5 euros off.” Or first 5 euros and then 20%? You learn it at school and forget it. At the till it’s suddenly important.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The order of the rules: up to <b>7.91 euros</b>.</li><li>The business decides it, a test guards it.</li><li>A line that says why not.</li><li>Say what must never happen.</li><li>Percentages: from the lines so far.</li></ul></div>
+  <details class="code"><summary>Python: cart, price rules and order</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete food order: cart, price made of rules, and an order that only allows the steps in its table.</span>
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from enum import Enum
+
+<span class="c"># ---- the price: every rule looks at the cart and adds lines. The receipt is the sum of its lines</span>
+@dataclass(frozen=True)
+class Item: name: str; cents: int; extras: tuple = ()      <span class="c"># extras: (name, cents)</span>
+@dataclass(frozen=True)
+class Line: text: str; cents: int
+@dataclass
+class Cart:
+    restaurant: str; items: list = field(default_factory=list); km: float = 2.0; coupon: str | None = None; first_order: bool = False; when: datetime = datetime(2026, 5, 4, 19, 30)
+    def add(self, restaurant, item, n=1):
+        if restaurant != self.restaurant: raise ValueError(f'one order, one kitchen: {self.restaurant}')
+        self.items += [item] * n
+
+def food(c, so_far): return [Line(i.name + ''.join(f' + {n}' for n, _ in i.extras), i.cents + sum(x for _, x in i.extras)) for i in c.items]
+def menu_deal(c, so_far):                                  <span class="c"># every third pizza is free: the cheapest ones</span>
+    p = sorted(i.cents for i in c.items if 'pizza' in i.name.lower()); return [Line('3 for 2', -x) for x in p[:len(p) // 3]]
+def coupon(c, so_far):
+    if c.coupon == 'HELLO20' and c.first_order: return [Line('20% off, at most 6.00', -min(total(so_far) * 20 // 100, 600))]
+    if c.coupon == 'FIVE' and total(so_far) &gt;= 2000: return [Line('5.00 off from 20.00', -500)]
+    return []
+def small_order(c, so_far): t = total(so_far); return [Line('up to the minimum of 12.00', 1200 - t)] if t &lt; 1200 else []
+def delivery(c, so_far): return [Line(f'delivery {c.km:.1f} km', 0 if total(so_far) &gt;= 3000 else 199 + round(max(c.km - 2, 0) * 60))]
+def rush(c, so_far): return [Line('evening', 100)] if 18 &lt;= c.when.hour &lt; 21 else []
+total = lambda lines: sum(l.cents for l in lines)
+RULES = [food, menu_deal, coupon, small_order, delivery, rush]                 <span class="c"># the order is part of the contract with the customer</span>
+def receipt(cart, rules=RULES):
+    lines = []
+    for r in rules: lines += r(cart, tuple(lines))
+    return lines
+
+<span class="c"># ---- the order: states, who may do what, and what has to be made good again</span>
+class S(Enum): PLACED = 1; ACCEPTED = 2; COOKING = 3; READY = 4; ON_THE_WAY = 5; DELIVERED = 6; CANCELLED = 7
+STEPS = {                                                  <span class="c"># (from, action): (to, who may)</span>
+    (S.PLACED, 'accept'): (S.ACCEPTED, 'kitchen'), (S.PLACED, 'reject'): (S.CANCELLED, 'kitchen'), (S.PLACED, 'cancel'): (S.CANCELLED, 'customer'),
+    (S.ACCEPTED, 'cook'): (S.COOKING, 'kitchen'), (S.ACCEPTED, 'cancel'): (S.CANCELLED, 'customer'), (S.COOKING, 'ready'): (S.READY, 'kitchen'),
+    (S.READY, 'pick_up'): (S.ON_THE_WAY, 'rider'), (S.ON_THE_WAY, 'hand_over'): (S.DELIVERED, 'rider'),
+    (S.PLACED, 'timeout'): (S.CANCELLED, 'clock'), (S.READY, 'timeout'): (S.CANCELLED, 'clock')}
+LIMITS = {S.PLACED: timedelta(minutes=5), S.READY: timedelta(minutes=30)}
+class NotAllowed(Exception): pass
+
+class Order:
+    def __init__(self, cart, now, listeners=()): self.lines, self.state, self.since, self.history, self.listeners = tuple(receipt(cart)), S.PLACED, now, [(now, 'place', 'customer', S.PLACED)], list(listeners)
+    def do(self, action, who, now):
+        step = STEPS.get((self.state, action))
+        if not step: raise NotAllowed(f'{action} while {self.state.name}')
+        if who != step[1]: raise NotAllowed(f'{who} may not {action}')
+        self.state, self.since = step[0], now; self.history.append((now, action, who, self.state))
+        for tell in self.listeners: tell(self, action)      <span class="c"># the order doesn't know who's listening</span>
+    def tick(self, now):                                   <span class="c"># no state in which somebody waits lasts for ever</span>
+        if self.state in LIMITS and now - self.since &gt; LIMITS[self.state]: self.do('timeout', 'clock', now)
+    def refund(self): return total(self.lines) if self.state is S.CANCELLED else 0
+
+if __name__ == '__main__':
+    P = lambda n, c, *x: Item(f'Pizza {n}', c, x)
+    c = Cart('Da Mario', km=3.5, coupon='HELLO20', first_order=True); c.add('Da Mario', P('Margherita', 790)); c.add('Da Mario', P('Salami', 890, ('olives', 100))); c.add('Da Mario', P('Funghi', 950))
+    for l in receipt(c): print(f'  {l.text:32s}{l.cents / 100:7.2f}')
+    print(f'  {"total":32s}{total(receipt(c)) / 100:7.2f}')
+    try: c.add('Sushi Yu', Item('Maki', 600))
+    except ValueError as e: print('second restaurant: ', e)
+    t = datetime(2026, 5, 4, 19, 30); told = []; o = Order(c, t, [lambda o, a: told.append(o.state.name)])
+    for m, action, who in ((1, 'cancel', 'rider'), (2, 'accept', 'kitchen'), (3, 'hand_over', 'rider'), (4, 'cook', 'kitchen'), (6, 'cancel', 'customer'), (18, 'ready', 'kitchen'), (22, 'pick_up', 'rider'), (35, 'hand_over', 'rider')):
+        try: o.do(action, who, t + timedelta(minutes=m)); r = o.state.name
+        except NotAllowed as e: r = f'refused: {e}'
+        print(f'  {19 + (30 + m) // 60}:{(30 + m) % 60:02d}  {who:9s}{action:10s}{r}')
+    print('listeners heard:', ' '.join(told)); q = Order(c, t); q.tick(t + timedelta(minutes=6)); print('nobody accepts for 6 minutes:', q.state.name, f'-&gt; {q.refund() / 100:.2f} back')
+
+<span class="c"># Output:</span>
+<span class="c">#   Pizza Margherita                   7.90</span>
+<span class="c">#   Pizza Salami + olives              9.90</span>
+<span class="c">#   Pizza Funghi                       9.50</span>
+<span class="c">#   3 for 2                           -7.90</span>
+<span class="c">#   20% off, at most 6.00             -3.88</span>
+<span class="c">#   delivery 3.5 km                    2.89</span>
+<span class="c">#   evening                            1.00</span>
+<span class="c">#   total                             19.41</span>
+<span class="c"># second restaurant:  one order, one kitchen: Da Mario</span>
+<span class="c">#   19:31  rider    cancel    refused: rider may not cancel</span>
+<span class="c">#   19:32  kitchen  accept    ACCEPTED</span>
+<span class="c">#   19:33  rider    hand_over refused: hand_over while ACCEPTED</span>
+<span class="c">#   19:34  kitchen  cook      COOKING</span>
+<span class="c">#   19:36  customer cancel    refused: cancel while COOKING</span>
+<span class="c">#   19:48  kitchen  ready     READY</span>
+<span class="c">#   19:52  rider    pick_up   ON_THE_WAY</span>
+<span class="c">#   20:05  rider    hand_over DELIVERED</span>
+<span class="c"># listeners heard: ACCEPTED COOKING READY ON_THE_WAY DELIVERED</span>
+<span class="c"># nobody accepts for 6 minutes: CANCELLED -&gt; 19.41 back</span></code></pre></details>
+  <details class="code"><summary>Python: order of the rules, 20,000 carts</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: does the order of the price rules matter? 20,000 random carts through all orders, and a test that looks for prices that make no sense.</span>
+import itertools, random
+from datetime import datetime
+from l15a import RULES, Cart, Item, Line, coupon, delivery, food, menu_deal, receipt, rush, small_order, total
+r = random.Random(4); MENU = [Item('Pizza ' + n, c) for n, c in (('Margherita', 790), ('Salami', 890), ('Funghi', 950))] + [Item('Cola', 250), Item('Salad', 480), Item('Bread', 150)]
+def cart(): return Cart('Da Mario', [r.choice(MENU) for _ in range(r.randrange(1, 8))], r.uniform(.5, 8), r.choice([None, 'HELLO20', 'FIVE']), r.random() &lt; .5, datetime(2026, 5, 4, r.randrange(11, 23)))
+carts = [cart() for _ in range(20_000)]
+differ = most = 0; worst = None; others = [p for p in itertools.permutations([menu_deal, coupon, small_order, delivery])]
+for c in carts[:4000]:
+    t = {total(receipt(c, [food, *p, rush])) for p in others}
+    if len(t) &gt; 1: differ += 1
+    if max(t) - min(t) &gt; most: most, worst = max(t) - min(t), c
+print(f'4,000 carts, 24 orders of the rules: {differ / 40:.0f}% have a different price depending on the order, up to {most / 100:.2f} euros')
+c = Cart('Da Mario', [MENU[0]] * 3, 2, 'FIVE', False, datetime(2026, 5, 4, 12))
+for name, rules in (('deal, then coupon', [food, menu_deal, coupon, small_order, delivery]), ('coupon, then deal', [food, coupon, menu_deal, small_order, delivery])): print(f'  3 Margherita, 5.00 off from 20.00:  {name:20s}{total(receipt(c, rules)) / 100:6.2f}')
+
+def percent_twice(c, so_far): return [Line('loyal customers 10%', -total(so_far) // 10)]
+def free_bread(c, so_far): return [Line('a bread for 0.00', -sum(i.cents for i in c.items if i.name == 'Bread'))]
+def ok(c, rules):
+    lines = receipt(c, rules); f = total(food(c, ())); return total(lines) &gt;= 0 and total(l for l in lines if l.cents &lt; 0) &gt;= -f * .5 and total(lines) &lt;= f + 1800
+bad = [c for c in carts if not ok(c, RULES)]
+print(f'\nrules of today: {len(bad)} of 20,000 carts break “never below 0, never more than half off”')
+new = [food, menu_deal, free_bread, coupon, percent_twice, small_order, delivery, rush]; bad = [c for c in carts if not ok(c, new)]
+print(f'marketing adds two discounts: {len(bad)} carts break it, for example', sorted(i.name for i in min(bad, key=lambda c: len(c.items)).items), '-&gt;', [f'{l.text} {l.cents / 100:.2f}' for l in receipt(min(bad, key=lambda c: len(c.items)), new) if l.cents &lt; 0])
+
+<span class="c"># Output:</span>
+<span class="c"># 4,000 carts, 24 orders of the rules: 53% have a different price depending on the order, up to 7.91 euros</span>
+<span class="c">#   3 Margherita, 5.00 off from 20.00:  deal, then coupon    17.79</span>
+<span class="c">#   3 Margherita, 5.00 off from 20.00:  coupon, then deal    13.99</span>
+<span class="c"># </span>
+<span class="c"># rules of today: 0 of 20,000 carts break “never below 0, never more than half off”</span>
+<span class="c"># marketing adds two discounts: 1169 carts break it, for example ['Bread'] -&gt; ['a bread for 0.00 -1.50']</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>“Cancel!” – “Accepted!” – at the same moment</h2>
+  <p class="lede">You’re closing the front door while somebody outside is pressing the bell. Did he still get in? With a door you can see it. In the database you need a rule.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Two right checks, both <b>win</b>: 294 of 300.</li><li><code>WHERE state = 'PLACED'</code>: 0.</li><li>0 rows = somebody was quicker.</li><li>The time limit uses the same condition.</li><li>Tell the loser in words.</li></ul></div>
+  <details class="code"><summary>PostgreSQL: cancel against accept</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the customer cancels while the kitchen accepts. Shows orders that are both, and the one condition that prevents it.</span>
+import psycopg, threading, time
+DB = 'host=/tmp port=5499 user=postgres'
+db = psycopg.connect(DB, autocommit=True)
+def rush(guarded, n=300):
+    db.execute('DROP TABLE IF EXISTS food_event, food_order'); db.execute("CREATE TABLE food_order (id int PRIMARY KEY, state text, version int DEFAULT 0)")
+    db.execute('CREATE TABLE food_event (order_id int, what text)'); db.execute("INSERT INTO food_order SELECT i, 'PLACED' FROM generate_series(1, %s) i" % n)
+    go = threading.Barrier(2)
+    def side(new, what):
+        with psycopg.connect(DB, autocommit=True) as c:
+            for i in range(1, n + 1):
+                go.wait()
+                if guarded:                                <span class="c"># the old state is part of the condition: 0 rows means somebody was quicker</span>
+                    ok = c.execute("UPDATE food_order SET state = %s, version = version + 1 WHERE id = %s AND state = 'PLACED'", (new, i)).rowcount == 1
+                else:
+                    ok = c.execute('SELECT state FROM food_order WHERE id = %s', (i,)).fetchone()[0] == 'PLACED'
+                    if ok: c.execute('UPDATE food_order SET state = %s WHERE id = %s', (new, i))
+                if ok: c.execute('INSERT INTO food_event VALUES (%s, %s)', (i, what))
+    ts = [threading.Thread(target=side, args=a) for a in (('CANCELLED', 'money back'), ('ACCEPTED', 'start cooking'))]; t = time.perf_counter(); [x.start() for x in ts]; [x.join() for x in ts]
+    both = db.execute('SELECT count(*) FROM (SELECT order_id FROM food_event GROUP BY 1 HAVING count(*) &gt; 1) x').fetchone()[0]
+    who = dict(db.execute('SELECT what, count(*) FROM food_event GROUP BY 1').fetchall()); return both, who
+print('300 orders, “cancel” and “accept” in the same moment')
+for name, g in (('look, then change', False), ("UPDATE … WHERE state = 'PLACED'", True)):
+    both, who = rush(g); print(f'  {name:34s}{both:4d} × money back AND cooked   ({who.get("money back", 0)} money back, {who.get("start cooking", 0)} cooked)')
+
+<span class="c"># Output:</span>
+<span class="c"># 300 orders, “cancel” and “accept” in the same moment</span>
+<span class="c">#   look, then change                  294 × money back AND cooked   (299 money back, 295 cooked)</span>
+<span class="c">#   UPDATE … WHERE state = 'PLACED'      0 × money back AND cooked   (193 money back, 107 cooked)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Extension: something’s missing</h2>
+  <p class="lede">The pizza comes without olives. The customer would like his euro back. Not the whole order, not next week. Now.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Give back what was <b>paid</b> for it: 5.40, not 9.50.</li><li>Store the share of discounts per item.</li><li>New discount: a function and a place.</li><li>Yesterday’s orders don’t change.</li><li>Never calculate the price again when paying.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a food ordering system.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>discounts, cancel until when, who?</span></div><div><b>2. Model</b><span>cart, rules, order, table</span></div><div><b>3. Code</b><span>receipt lines, do(action, who)</span></div><div><b>4. Harden</b><span>both at once, refund, new rule</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d ask three things first: how do discounts work together, until when may you cancel, and does an order belong to exactly one restaurant? Finding a rider and paying I’ll leave out, they’re behind interfaces. I see two parts. The price is a list of rules. Each one is a small function that sees the cart and the lines so far and adds new lines: food, three for two, coupon, minimum, delivery. The total is the sum, and the customer sees each line. The order in this list is important: in my test more than half of the random carts had a different price depending on the order, so the business decides that, and it’s in exactly one place. A new discount is a function and a place. The second part is the order itself. It’s a contract: it takes the lines as they were shown and never calculates them again. Its path is in a table: from which state, with which action, to which state, and who may do it. The customer may cancel until it’s being cooked, only the rider may hand it over. Every state in which somebody waits has a time limit. After each step listeners are told, app, mail, search for a rider. The interesting case is when the customer cancels while the kitchen’s accepting. If you read first and then write, it’s nearly always both: money back and cooked. So the old state goes into the condition of the UPDATE. If one row’s been changed, I was first, if it’s none, somebody else was, and I tell the customer kindly. For a partial refund he gets back what he paid for this item, including its share of the discounts.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>In which order do discounts apply?</li><li>What if the customer cancels while the kitchen accepts?</li><li>How do you add a new discount?</li><li>Why does the order store the price?</li><li>How much do you refund if one item’s missing?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>A price has a time limit</th><td>Shown at 17:55, paid at 18:02, the evening surcharge starts at 18:00. The offer’s valid for 10 minutes, with a number. When paying, the number’s sent along, not the sum.</td></tr><tr><th>Several currencies of trust</th><td>What the client sends is never the price. It sends items and the offer’s number. The server knows what it costs.</td></tr><tr><th>Rules with a version</th><td>“Which rules applied on 4 May?” The version’s written on the order. Tax inspectors ask that after six years.</td></tr><tr><th>Tax</th><td>Food 7%, delivery 19% (in Germany). Discounts are shared out over both. So a line needs its tax rate from the beginning.</td></tr><tr><th>Kitchen on paper</th><td>The tablet’s empty, the Wi-Fi’s gone. If nobody accepts for 5 minutes, ring up. After that cancel and close the restaurant in the app, otherwise the next ones go the same way.</td></tr><tr><th>Numbers that count</th><td>Time per state (P50, P95), share cancelled by whom, share of “too late to cancel”. If the last one’s high, the button’s unclear.</td></tr><tr><th>Pausing instead of cancelling</th><td>Item sold out: ask the customer (replace, leave out, cancel), with a time limit of 5 minutes. That’s one more state, and it saves many orders.</td></tr><tr><th>What isn’t worth it</th><td>A rules engine with its own language for seven discounts. A list of functions, reviewed and tested, is quicker to change and to understand.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What do discounts really cost?</h2>
+  <p class="lede">Basket, discounts, commission → what’s left per order, and what one wrong order of rules costs.</p>
+  <div class="calc">
+   <div>
+    <label for="a">Average food value (euros)<input id="a" type="number" inputmode="decimal" min="1" step="any" value="24"></label>
+    <label for="d">Discount on average (%)<input id="d" type="number" inputmode="decimal" min="0" step="any" value="12"></label>
+    <label for="c">Commission from the restaurant (%)<input id="c" type="number" inputmode="decimal" min="0" step="any" value="25"></label>
+    <label for="r">Rider per order (euros)<input id="r" type="number" inputmode="decimal" min="0" step="any" value="5.5"></label>
+    <label for="f">Delivery fee (euros)<input id="f" type="number" inputmode="decimal" min="0" step="any" value="2.5"></label>
+    <label for="n">Orders per day<input id="n" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="24,12,25,5.5,2.5,100000">Normal day</button><button class="chip" type="button" data-p="24,30,25,5.5,0,160000">Discount campaign</button><button class="chip" type="button" data-p="34,8,22,5,0,100000">Subscription, larger baskets</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Lines</b><span>Price = sum of its lines</span></div><div><b>A list of rules</b><span>Each one a small function</span></div><div><b>53%</b><span>Of carts depend on the order</span></div><div><b>17.79 / 13.99</b><span>Deal first, or coupon first</span></div><div><b>Never > 50% off</b><span>Checked with 20,000 carts</span></div><div><b>Cart ≠ order</b><span>One changes, one’s a contract</span></div><div><b>State + who</b><span>Both are in the table</span></div><div><b>5 minutes</b><span>Then a timer cancels</span></div><div><b>294 → 0</b><span>Both cancelled and cooked</span></div><div><b>WHERE state =</b><span>The question’s in the change</span></div><div><b>5.40, not 9.50</b><span>Give back what was paid</span></div><div><b>Never again</b><span>Calculate the price when paying</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L15 in System Design, Volume 4. Next: L16, ordering a taxi: who comes, what does it cost, and what if two passengers get the same driver?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Order of discount rules","objects":[{"id":"a","type":"box","x":92,"y":107.6,"w":1.4,"d":1.4,"h":2.6,"t":"lime","name":"deal first"},{"id":"b","type":"box","x":212,"y":107.6,"w":1.4,"d":1.4,"h":2.05,"t":"red","name":"coupon first"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Cancel vs accept race","objects":[{"id":"u","type":"crowd","x":56,"y":94.3,"size":1.5,"n":1,"name":"customer"},{"id":"k","type":"box","x":246,"y":98.3,"w":1.3,"d":1.3,"h":1,"t":"amber","name":"kitchen"},{"id":"o","type":"box","x":150,"y":98.3,"w":1.2,"d":1.2,"h":0.8,"t":"red","name":"order"}],"steps":[{"o":{},"f":[{"p":["u","o"],"t":"blue","r":4},{"p":["k","o"],"t":"amber","r":4}]}]},"rq":{"vb":[420,186],"label":"Scoping food ordering","mean":{"blue":"Customer","amber":"Kitchen","lime":"Rider","purple":"Order"},"objects":[{"id":"u","type":"crowd","x":34,"y":102.7,"size":1.5,"n":1,"name":"customer"},{"id":"o","type":"box","x":104,"y":106.7,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"order"},{"id":"k","type":"box","x":176,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"kitchen"},{"id":"r","type":"box","x":176,"y":146.7,"w":1.1,"d":1.1,"h":0.6,"t":"lime","name":"rider"},{"id":"k1","type":"card","x":216,"y":18.7,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":164.7,"name":""}],"steps":[{"title":"Three people, one order","m":[["Customer","orders, cancels"],["Kitchen","accepts, cooks"],["Rider","picks up, hands over"],["Each","only his own steps"]],"o":{"k1":{"t":"blue","rows":["a rider can’t cancel","a customer can’t say “ready”","the kitchen can’t deliver","so: who may do what?"],"hl":{"3":"amber"}},"m":{"p":"=rights belong in the table","pt":"teal"}},"f":[{"p":["u","o"],"t":"blue","r":3},{"p":["k","o"],"t":"amber","r":3},{"p":["r","o"],"t":"lime","r":3}],"what":"The most important question is seldom asked: <b>who<\/b> may do which step? The state alone isn’t enough. Between “ready” and “on the way” only the rider may press, not the customer who’s impatient.","say":"Model who may trigger each transition, not just which transitions exist.","ask":["And support?","May do more, but it’s written down with a name. In the table that’s a fourth role, not a back door."]},{"title":"What’s in the price?","m":[["Food + extras","per item"],["Discounts","3 for 2, coupon"],["Surcharges","minimum, distance"],["Order","ask about it!"]],"o":{"k1":{"t":"amber","nm":"ask","rows":["coupon before 3 for 2?","two coupons at once?","minimum before the discount?","one restaurant per order?"],"hl":{"0":"red","1":"amber"}},"m":{"p":"=ask about the order","pt":"amber"}},"f":[],"what":"Any rule taken alone is easy. The question is how they <b>work together<\/b>: is the coupon taken off before or after “3 for 2”? Does the minimum order value apply before or after the discount? The answers are worth money, and they aren’t technical.","say":"Ask how discounts stack; ordering is a business rule with money attached.","ask":["One restaurant per order?","Usually yes, because it’s one kitchen and one rider. Two restaurants are two orders with one payment."]},{"title":"What’s left out","m":[["In","cart, price, states"],["Out","find a rider (C18)"],["Out","paying (C23)"],["Later","refunds, new rules"]],"o":{"k1":{"t":"gray","nm":"said aloud","rows":["✓ cart  ✓ price  ✓ states","– finding a rider","– card payment: interface","→ a new discount: at the end"],"hl":{"0":"lime","3":"blue"}},"m":{"p":"=the new discount will come","pt":"teal"}},"f":[],"what":"You can be certain that in minute 35 it’ll be: “And now marketing wants …”. So the price is built from the start in such a way that a <b>rule can be added<\/b> without touching the old ones.","say":"Expect a new pricing rule as the follow-up; design the seam now.","ask":["Isn’t that guessing the future?","No, a discount every month is experience. An interface is worth it exactly there."]}],"own":1},"cl":{"vb":[420,216],"label":"Cart, rules, receipt and order","mean":{"blue":"Data","lime":"Rules, in order","purple":"Order with its path","amber":"Listens"},"objects":[{"id":"c","type":"box","x":46,"y":51.9,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":"Cart"},{"id":"r0","type":"box","x":112,"y":51.9,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"food"},{"id":"r1","type":"box","x":162,"y":51.9,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"deal"},{"id":"r2","type":"box","x":212,"y":51.9,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"code"},{"id":"r3","type":"box","x":262,"y":51.9,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"min"},{"id":"r4","type":"box","x":312,"y":51.9,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"km"},{"id":"l","type":"box","x":372,"y":51.9,"w":1,"d":1,"h":0.5,"t":"blue","name":"Lines"},{"id":"o","type":"box","x":290,"y":155.9,"w":1.6,"d":1.6,"h":0.9,"t":"purple","name":"Order"},{"id":"s","type":"box","x":150,"y":155.9,"w":1.2,"d":1.2,"h":0.35,"t":"blue","name":"STEPS"},{"id":"a","type":"box","x":384,"y":193.9,"w":1,"d":1,"h":0.4,"t":"amber","name":"mail, app"}],"steps":[{"title":"Rules in a row","m":[["rule(cart, so far)","→ new lines"],["“So far”","for percentages"],["New rule","function + its place"],["Total","the sum, only that"]],"o":{"o":{"g":1},"s":{"g":1},"a":{"g":1}},"f":[{"p":["c","r0"],"t":"blue","r":3},{"p":["r0","r1"],"t":"lime","r":3},{"p":["r1","r2"],"t":"lime","r":3},{"p":["r2","r3"],"t":"lime","r":3},{"p":["r3","r4"],"t":"lime","r":3},{"p":["r4","l"],"t":"lime","r":3}],"what":"Each rule is a small function: it sees the cart and the <b>lines so far<\/b>, and gives back new lines, for example “3 for 2: −7.90”. The total is only a sum. A new discount is a new function and a place in the list. And the customer sees each line.","say":"A pipeline of pricing rules emits receipt lines; the total is just their sum.","ask":["Isn’t that the decorator pattern?","You could also wrap each price in the next. But then the lines are invisible, and the order’s hidden in the brackets. A list is easier to read."]},{"title":"Order: state and history","m":[["STEPS","(state, action) → …"],["do(action, who)","the only door"],["history","who, what, when"],["lines","frozen as shown"]],"o":{"o":{"g":0},"s":{"g":0}},"f":[{"p":["l","o"],"t":"blue","r":3},{"p":["s","o"],"t":"blue","r":2}],"what":"The <b>order<\/b> takes the lines with it and never calculates them again: what was shown is what’s paid, even if the menu changes tomorrow. Each step goes through <code>do(action, who)<\/code>, and the table decides about state <i>and<\/i> person. The history is written along with it.","say":"Order snapshots its lines and moves only through a guarded transition table.","ask":["Why isn’t the cart simply the order?","The cart changes all the time and may be wrong. An order is a contract. Two lives, two classes."]},{"title":"Listeners","m":[["After each step","tell everyone"],["Mail, app, search","listen"],["The order","doesn’t know them"],["In reality","through an outbox"]],"o":{"a":{"g":0}},"f":[{"p":["o","a"],"t":"amber","r":4}],"what":"When it’s “ready”, a rider is needed, the app buzzes, a mail goes out. The order knows <b>nothing about it<\/b>. It tells everyone who’s signed up (observer). In real life it writes the event into the database in the same transaction, and others fetch it (topic 94).","say":"Observers react to transitions; in production emit via transactional outbox.","ask":["What if a listener fails?","Then the order mustn’t fail with it. In the test catch it, in real life it’s a queue anyway."]}],"own":1},"co":{"vb":[420,170],"label":"Pricing pipeline order effects","mean":{"blue":"Food","lime":"Discount","amber":"Surcharge","red":"Wrong order"},"objects":[{"id":"f","type":"box","x":34,"y":127,"w":1.1,"d":1.1,"h":2.4,"t":"blue","name":"23.70"},{"id":"d","type":"box","x":84,"y":127,"w":1.1,"d":1.1,"h":0.8,"t":"lime","name":"−7.90"},{"id":"c","type":"box","x":134,"y":127,"w":1.1,"d":1.1,"h":0.1,"t":"lime","name":"0"},{"id":"t","type":"box","x":184,"y":127,"w":1.1,"d":1.1,"h":1.8,"t":"amber","name":"17.79"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"3 Margherita, FIVE","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"First the deal, then the coupon","m":[["3 × 7.90","23.70"],["3 for 2","−7.90 = 15.80"],["5 off from 20.00","not reached"],["Total","17.79"]],"o":{"k":{"t":"lime","rows":["food               23.70","3 for 2            −7.90","5.00 off from 20   –","delivery 1.99  →   17.79"],"hl":{"1":"lime"}},"m":{"p":"=deal, then coupon","pt":"teal"}},"f":[{"p":["f","d"],"t":"lime","r":2},{"p":["d","c"],"t":"lime","r":2},{"p":["c","t"],"t":"amber","r":2}],"what":"After “3 for 2” 15.80 are left, so the coupon “from 20 euros” <b>doesn’t apply<\/b> any more. The customer pays 17.79. That’s probably how it was meant: not both.","say":"Applying the deal first drops the cart below the coupon threshold.","ask":["And if the customer complains?","Then the receipt shows why: “5.00 off from 20.00, missing 4.20”. A line with 0 euros is better than silence."]},{"title":"The other way round","m":[["Coupon first","23.70 ≥ 20 → −5.00"],["Then 3 for 2","−7.90"],["Total","!13.99"],["Different price","53% of the carts"]],"o":{"c":{"t":"red","p":"=−5","h":0.5},"t":{"t":"red","p":"=13.99","h":1.4},"k":{"t":"red","nm":"coupon, then deal","rows":["food               23.70","5.00 off from 20   −5.00","3 for 2            −7.90","delivery 1.99  →   13.99"],"hl":{"1":"red","3":"red"}},"m":{"p":"=3.80 less, for the same","pt":"red"}},"f":[{"p":["f","c"],"t":"red","r":2},{"p":["c","d"],"t":"red","r":2},{"p":["d","t"],"t":"red","r":2}],"what":"The same cart, the same rules, 3.80 euros less. Of 4,000 random carts more than <b>half<\/b> cost something different depending on the order, up to 7.91 euros. So it mustn’t come about by chance, for example through the order in which somebody has written the ifs.","say":"Rule order changed the price for over half of random carts.","ask":["Who decides on the order?","The business. You ask, write the answer next to the list, and have a test for it."]},{"title":"A test that looks for nonsense","m":[["Never below 0","and never > 50% off"],["Today’s rules","0 of 20,000 carts"],["+ 2 discounts","!1,169 carts"],["Found","before a customer"]],"o":{"c":{"t":"lime","p":"=ok","h":0.4},"t":{"t":"red","p":"=1,169","h":1.1},"k":{"t":"purple","nm":"20,000 random carts","rows":["today              0 broken","+ free bread, 10%  1,169","e.g. 1 bread:  1.50 − 1.50","→ a cart for 0.00"],"hl":{"0":"lime","1":"red","3":"red"}},"m":{"p":"=chance orders for you","pt":"teal"}},"f":[],"what":"You can’t test every combination of discounts by hand. But you can say what must <b>never<\/b> happen: below zero, more than half off. Then chance puts 20,000 carts together. With two new discounts 1,169 broke the rule. Better in the test than on social media.","say":"Property tests over random carts catch discount combinations nobody imagined.","ask":["What do you do about it?","A last rule: “at most 50% off in total”. And it’s in the list as well, right at the end of the discounts."]}],"own":1},"cc":{"vb":[420,194],"label":"Conditional update resolves the race","mean":{"blue":"Customer","amber":"Kitchen","red":"Both","lime":"Exactly one"},"objects":[{"id":"u","type":"crowd","x":30,"y":66.8,"size":1.5,"n":1,"name":"customer"},{"id":"k","type":"box","x":30,"y":154.8,"w":1,"d":1,"h":0.8,"t":"amber","name":"kitchen"},{"id":"d","type":"cyl","x":108,"y":114.8,"r":0.95,"h":1.2,"t":"teal","name":"orders"},{"id":"x","type":"box","x":182,"y":70.8,"w":0.9,"d":0.9,"h":0.5,"t":"red","name":"money"},{"id":"y","type":"box","x":182,"y":150.8,"w":0.9,"d":0.9,"h":0.5,"t":"red","name":"cook"},{"id":"k1","type":"card","x":216,"y":26.8,"w":196,"name":"300 orders","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":172.8,"name":""}],"steps":[{"title":"Look, then change","m":[["Both read","PLACED"],["Both write","each its own"],["Money back","and cooked"],["Result","!294 of 300"]],"o":{"k1":{"t":"red","rows":["customer: PLACED? yes","kitchen:  PLACED? yes","→ CANCELLED, money back","→ ACCEPTED, start cooking"],"hl":{"2":"red","3":"red"}},"m":{"p":"=the pizza’s paid by us","pt":"red"}},"f":[{"p":["u","d"],"t":"blue","r":4},{"p":["k","d"],"t":"amber","r":4},{"p":["d","x"],"t":"red","r":3},{"p":["d","y"],"t":"red","r":3}],"what":"Both look, both see “placed”, both are allowed. In the test 294 of 300 orders were <b>both<\/b>: the customer got his money back, and the kitchen cooked. The table from before doesn’t help, because it was asked by both at the same time.","say":"Two valid transitions from the same stale state both win.","ask":["Isn’t that very rare?","For a single order yes. But people cancel exactly when they’ve been waiting for a while, and that’s exactly when the kitchen accepts. With 100,000 orders a day it happens daily."]},{"title":"The old state in the condition","m":[["UPDATE …","WHERE state = PLACED"],["1 row","you were first"],["0 rows","somebody was quicker"],["Both","0 of 300"]],"o":{"x":{"t":"lime"},"y":{"t":"gray","g":1},"k1":{"t":"lime","nm":"one step","rows":["UPDATE food_order","  SET state = CANCELLED","WHERE id = 7","  AND state = PLACED  → 1? 0?"],"hl":{"3":"lime"}},"m":{"p":"=the question is in the change","pt":"teal"}},"f":[{"p":["u","d"],"t":"blue","r":4},{"p":["k","d"],"t":"amber","r":4,"x":1},{"p":["d","x"],"t":"lime","r":3}],"what":"Put the question <b>into<\/b> the change: “set it to cancelled, if it’s still placed”. The database does that in one step. 1 row changed: done. 0 rows: somebody was quicker, so load it again and tell the user. No lock, no version, one condition.","say":"A conditional UPDATE is compare-and-swap on the state column.","ask":["And then refund and cook?","Only after this row says 1. And both as an event in the same transaction, so that it isn’t lost if the program crashes in between."]},{"title":"What does the loser see?","m":[["Customer too late","“is being cooked”"],["Not","“error 409”"],["Kitchen too late","the slip disappears"],["Time limit","third in the race"]],"o":{"x":{"t":"gray","g":1},"y":{"t":"lime","g":0},"k1":{"t":"amber","nm":"0 rows, and now?","rows":["load the current state","customer: “sorry, it’s in","          the oven already”","timeout: the same condition"],"hl":{"0":"amber","2":"lime"}},"m":{"p":"=friendly, not an error code","pt":"teal"}},"f":[{"p":["k","d"],"t":"amber","r":3},{"p":["d","y"],"t":"lime","r":3}],"what":"“Too late” isn’t an error but an <b>answer<\/b>. Load the state and say in words what’s happened. And don’t forget the third: the time limit that cancels after 5 minutes uses the same condition. Otherwise it cancels what’s been accepted in the last second.","say":"Losers reload and explain; timers must use the same guarded transition.","ask":["May the customer still cancel when it’s being cooked?","Ask. Perhaps yes, but without money back. Then that’s another action with another consequence, one more row in the table."]}],"own":1},"ex":{"vb":[420,173],"label":"Partial refunds and new rules","mean":{"blue":"As ordered","red":"Missing","lime":"Money back","purple":"New rule"},"objects":[{"id":"a","type":"box","x":40,"y":125.3,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"7.90"},{"id":"b","type":"box","x":94,"y":125.3,"w":1.1,"d":1.1,"h":1.4,"t":"blue","name":"9.90"},{"id":"c","type":"box","x":148,"y":125.3,"w":1.1,"d":1.1,"h":1.3,"t":"blue","name":"9.50"},{"id":"r","type":"box","x":194,"y":49.3,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":"back","off":1},{"id":"k","type":"card","x":216,"y":13.3,"w":196,"name":"19.41 paid","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":151.3,"name":""}],"steps":[{"title":"What’s one pizza worth?","m":[["Paid","19.41, not 27.30"],["Funghi missing","9.50 back? no"],["Its share","of the discounts too"],["So","share it out exactly"]],"o":{"c":{"t":"red"},"r":{"off":0},"k":{"t":"amber","rows":["food        27.30","discounts  −11.78","Funghi’s share: 9.50/27.30","→ 9.50 − 4.10 = 5.40 back"],"hl":{"1":"amber","3":"lime"}},"m":{"p":"=share_out from L13","pt":"teal"}},"f":[{"p":["c","r"],"t":"lime","r":3}],"what":"He paid 15.52 for the food instead of 27.30. If the Funghi’s missing, he gets back what <b>he paid for it<\/b>: 9.50 minus its share of the discounts, 5.40. Shared out to the cent as with Splitwise. Do that when ordering and store it with each item, then nobody argues later.","say":"Allocate discounts per item at order time so partial refunds are exact.","ask":["And the delivery?","Stays, because it came. If the whole order’s wrong, that comes back too."]},{"title":"The new discount","m":[["New","1 function, 1 place"],["Old rules","0 lines"],["Before that","20,000 random carts"],["Limit","at most 50% off"]],"o":{"c":{"t":"blue"},"r":false,"k":{"t":"purple","nm":"“10% on Tuesdays”","rows":["def tuesday(cart, so_far)","RULES.insert(3, tuesday)","test: 20,000 carts","receipts of yesterday: same"],"hl":{"0":"purple","2":"lime","3":"lime"}},"m":{"p":"=0 old lines changed","pt":"teal"}},"f":[],"what":"A function, a place in the list, the random test, done. And the orders of <b>yesterday<\/b> don’t change, because their lines are stored. If you want to know which rules applied then, the version of the list is written on the order.","say":"Add a rule and its position; persisted lines keep history intact.","ask":["When do rules belong in the database?","When marketing changes them daily itself. Then with limits: at most 50%, an end date, and a preview with a thousand old carts."]},{"title":"How it’s rated","m":[["Good","cart, price, states"],["Senior","order of rules, race"],["Lead","contract, refund"],["Weak","if … else, 90 lines"]],"o":{"k":{"t":"purple","nm":"what remains","rows":["junior: total is right","senior: “coupon before or","        after the deal?”","lead:   “who may do what?”"],"hl":{"1":"lime","3":"blue"}},"m":{"p":"=ask about money, always","pt":"teal"}},"f":[],"what":"Whoever asks “in which order do the discounts apply?” has shown in one sentence that he’s built something with prices before. The second sentence is the condition in the UPDATE. The third is <b>who may do what<\/b>. These three points separate good from very good.","say":"Ask about stacking, guard transitions in the write, and model roles.","ask":["Which mistake’s the most frequent?","Calculating the price again when paying. In between the evening surcharge has begun, and the customer sees a different number."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"How discounts work together, until when you can cancel, one restaurant per order, who may do which step."},{"g":"Requirements","q":"Why one restaurant per order?","a":"One kitchen, one rider, one state. Two restaurants are two orders with one payment."},{"g":"Classes","q":"Why are cart and order two classes?","a":"The cart changes and may be incomplete. The order’s a contract with a fixed price and a state."},{"g":"Classes","q":"How’s the price built?","a":"A list of functions. Each sees the cart and the lines so far and adds lines. The total is the sum."},{"g":"Classes","q":"Who may change the state?","a":"Only do(action, who). The table says from where to where, and who’s allowed to."},{"g":"Classes","q":"How do the app and mail find out?","a":"They’re listeners. The order tells everyone and doesn’t know them. In real life through an outbox."},{"g":"Price","q":"Does the order of the rules matter?","a":"Yes. For 53% of random carts the price depends on it, by up to 7.91 euros."},{"g":"Price","q":"Who decides on the order?","a":"The business. It’s in one place in the code, with a test for it."},{"g":"Price","q":"How do you test discounts?","a":"Say what must never happen (below 0, more than half off), and check it with 20,000 random carts."},{"g":"Price","q":"Why does the order store its lines?","a":"Because what was shown has to be paid. Menu and rules may change tomorrow."},{"g":"Both at once","q":"What if customer and kitchen press at the same time?","a":"If you read first and then write, both win: 294 of 300 orders had money back and were cooked."},{"g":"Both at once","q":"How do you prevent that?","a":"UPDATE … WHERE state = 'PLACED'. One row: I was first. None: somebody else was."},{"g":"Both at once","q":"What does the one who was too late see?","a":"The current state in words: “It’s in the oven already”. Not an error code."},{"g":"Both at once","q":"What if nobody accepts?","a":"After 5 minutes a timer cancels, with the same condition, and the money goes back."},{"g":"Extension","q":"How do you refund a missing item?","a":"What was paid for it: its price minus its share of the discounts, shared out to the cent. Best stored when ordering."},{"g":"Extension","q":"How do you add a new discount?","a":"A function and a place in the list. Then the random test. Old rules and old orders don’t change."},{"g":"Leading","q":"Marketing wants to set up discounts itself, without waiting for the developers. How do you make that possible without it going wrong?","a":"I’m in favour, because otherwise we’d be the bottleneck for something we don’t need to decide. But not a free field for rules, that’s programming without tests. I’d offer three or four building blocks that cover 90% of what they’ve wanted in the last year: percent off, amount off from a minimum value, x for the price of y, free delivery. Each with a period, a group of customers, and a budget. Then limits they can’t remove: at most 50% off per order, never below zero, at most two discounts together, and an end date is compulsory. When the budget’s used up, it stops by itself. What I consider most important is a preview: before it’s switched on, the system calculates the last 10,000 real orders with the new rule and shows what it would have cost and who’d have got the most. That usually ends discussions, because people see for themselves that a cart for 0 euros comes out. Then it starts at 5% of customers, and the actual costs are next to the forecast. Whoever plans something for more than, say, 20,000 euros needs a second person who agrees, that isn’t mistrust but the same as with bank transfers. For special wishes outside the building blocks they still come to us, and if the same one comes three times, it becomes a building block. I’d expect it to take six weeks, and after that discounts go live on the same day instead of in two weeks."},{"g":"Leading","q":"Because of a mistake in the discount, 4,000 orders were 100% free last night. What do you do in the first two hours, and what in the first two weeks?","a":"In the first minutes switch the discount off, not repair it. There should be a switch for that without a deployment. Then find out how much is still open: orders that haven’t been cooked could still be stopped, but I wouldn’t do that without the business, because a customer whose pizza’s cancelled is worse than a free one. My recommendation would be to honour all of them, unless there are obvious abuses such as 40 orders from one account. The restaurants definitely get their money, they can’t help it, and they should hear that from us before they ask. Within two hours the management has three numbers: how many, how much money, how many from the same people. And customer service has one sentence it may say. In the two weeks it’s about how this could happen. I wouldn’t ask who, but why nothing held it up. There should have been a limit “at most 50% off”, a test with random carts, a rollout to 5% first, and an alarm “orders for 0 euros”. If all four were missing, that’s not one person’s mistake. I’d put the limit in the first week, as the last rule in the list, that’s ten lines. Then the alarm. Then the preview with real orders. And I’d go through where else we can give away money automatically: credits, refunds, referral bonuses. Usually exactly the same limit is missing there. The report goes to everyone, including the sum, because it’s the best argument for the next time somebody asks whether we really need the test."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["a","d","c","r","f","n"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(a,d,c,r,fe,n,f)=>{const dis=a*d/100,com=a*c/100,pay=.35+a*.012,left=com+fe-dis-r-pay;const need=(r+pay-fe)/((c-d)/100||.0001);return [(left<0?'−':'')+f(Math.abs(left))+' €',left<0?'loss on every order':'left per order','Income: '+f(com)+' commission + '+f(fe)+' delivery. Costs: '+f(dis)+' discount, '+f(r)+' rider, '+f(pay)+' payment.','A day: <b>'+(left<0?'−':'')+f(Math.abs(left*n))+' €</b>.',c>d?'An order is worth it from about <b>'+f(Math.max(need,0))+' €</b> food value. That’s where the minimum order comes from.':'<b>The discount is higher than the commission.</b> No basket is large enough for that.','If a wrong order of rules gives away 3.80 € in 5% of orders: '+f(n*.05*3.8)+' € a day.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
