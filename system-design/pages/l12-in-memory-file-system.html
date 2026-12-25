@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>In-memory file system</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l12">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L12</p>
+  <h1>In-memory file system</h1>
+  <p class="sub"><code>mkdir</code>, <code>cd</code>, <code>ls *.jpg</code>. A tree in which each folder can again contain folders. The nice thing: a question like “how big is that?” is answered by a file and by a folder in the same way. The nasty thing: <code>mv</code>.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>0.03 ms, or 69</h3><p>Move a folder with 200,000 files. In a tree one entry changes.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>A whole branch, gone</h3><p>mv /a /b and mv /b /a at the same time: 300 out of 300 times.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The standard question for the composite pattern and for walking through trees. Complete in Python with <code>..</code>, wildcards and a shell, measured with 200,000 files, plus two people who move folders into each other.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes</a><a href="#co">3 Core and code</a><a href="#cc">4 Two at once</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Structure</th><td>a tree: folder → name → node</td><td>moving: 0.03 instead of 69 ms</td></tr><tr><th>File and folder</th><td>a common class, <code>size()</code>, <code>walk()</code></td><td>composite: nobody has to ask what it is</td></tr><tr><th>Paths</th><td>exactly one method understands them</td><td><code>..</code>, <code>.</code>, <code>//</code> in one place</td></tr><tr><th>Where am I?</th><td>the shell holds the folder, not its name</td><td>if it’s moved, I go with it</td></tr><tr><th>Wildcards</th><td>level by level through the tree</td><td>0.24 instead of 18 ms</td></tr><tr><th>Size of a folder</th><td>add up, or remember</td><td>depends on what’s asked more often</td></tr><tr><th>Two moves</th><td>one lock for the tree</td><td>otherwise 300 of 300 branches gone</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A folder is a dictionary from name to node.</li><li>File and folder answer the same questions.</li><li>One single method takes paths apart.</li><li>Moving changes one entry, not 200,000.</li><li>Before moving, look up: is the target below me?</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–5</b><span>which commands, how big?</span></div><div><b>2. 5–12</b><span>Node, File, Folder</span></div><div><b>3. 12–30</b><span>paths, mkdir, ls, mv, rm</span></div><div><b>4. 30–45</b><span>wildcards, size, two at once</span></div></div>
+  <p class="trap"><b>Common trap:</b> A flat dictionary <code>{"/home/anna/a.txt": …}</code>. Reading is wonderfully quick. Then come <code>ls</code>, <code>mv</code> and <code>rm -r</code>, and each one has to go through <b>all</b> the paths. (S3 is built like that, and exactly this is why “moving a folder” is expensive there.)</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: which commands?</h2>
+  <p class="lede">A chest of drawers. In each drawer there may be things, and also smaller chests of drawers. How deep does it go? As deep as you like. That’s the whole difficulty.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Ask for the <b>commands</b> and their order.</li><li>Paths in a single method.</li><li>Above / there’s only /.</li><li>Without links it’s a tree.</li><li>rm without -r: only empty folders.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: a file is a very small folder</h2>
+  <p class="lede">You ask a team how many people it is. The leader asks his groups, they ask theirs, and at the very bottom somebody says “one”. Nobody needs to know how many levels there are.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The classes on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Task</th><th>Knows</th><th>Can</th></tr></thead><tbody><tr><th><code>Node</code></th><td>what both have in common</td><td>name, parent</td><td>path, size, walk</td></tr><tr><th><code>File</code></th><td>leaf</td><td>data</td><td>size = length</td></tr><tr><th><code>Folder</code></th><td>branch</td><td>children: name → node</td><td>attach, detach, size = sum</td></tr><tr><th><code>FileSystem</code></th><td>the commands</td><td>the root</td><td>mkdir, write, read, mv, rm, glob</td></tr><tr><th><code>Shell</code></th><td>one person</td><td>where he is</td><td>cd, ls</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>File and folder: <b>the same questions</b>.</li><li>A folder is a dictionary.</li><li>attach and detach set both sides.</li><li>“Here” belongs to the person.</li><li>Hold on to the folder, not to its name.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The core: finding, moving, wildcards</h2>
+  <p class="lede">You’re moving house. Do you send all your friends a new address for every single book on your shelf? No. One address changes, and the books come along.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First clean text, then <b>name by name</b>.</li><li>Store name and parent, not the path.</li><li>Moving: 1 entry instead of 200,000.</li><li>Target below myself? Refuse.</li><li>Wildcards: one piece per level.</li></ul></div>
+  <details class="code"><summary>Python: the complete file system</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete file system in memory: a tree of folders and files, paths with .. and wildcards, moving and deleting.</span>
+import fnmatch
+
+class FsError(Exception): pass
+
+class Node:                                                <span class="c"># what files and folders have in common: that's the composite</span>
+    def __init__(self, name): self.name, self.parent = name, None
+    def path(self):
+        parts, n = [], self
+        while n.parent: parts.append(n.name); n = n.parent
+        return '/' + '/'.join(reversed(parts))
+class File(Node):
+    def __init__(self, name): super().__init__(name); self.data = ''
+    def size(self): return len(self.data)
+    def walk(self): yield self
+class Folder(Node):
+    def __init__(self, name): super().__init__(name); self.children = {}
+    def size(self): return sum(c.size() for c in self.children.values())       <span class="c"># the same question to everyone below</span>
+    def walk(self):
+        yield self
+        for name in sorted(self.children): yield from self.children[name].walk()
+    def attach(self, node, name=None): node.name = name or node.name; self.children[node.name] = node; node.parent = self
+    def detach(self, node): del self.children[node.name]; node.parent = None
+
+class FileSystem:
+    def __init__(self): self.root = Folder('')
+    <span class="c"># ---- one place that understands paths. Everybody else uses it</span>
+    def _parts(self, path, cwd):
+        out = [] if path.startswith('/') else [p for p in cwd.split('/') if p]
+        for p in path.split('/'):
+            if p == '..': out and out.pop()                <span class="c"># above the root there's only the root</span>
+            elif p not in ('', '.'): out.append(p)
+        return out
+    def _find(self, parts):
+        n = self.root
+        for p in parts:
+            if not isinstance(n, Folder): raise FsError(f'{n.path()} isn’t a folder')
+            if p not in n.children: raise FsError(f'{n.path().rstrip("/")}/{p} doesn’t exist')
+            n = n.children[p]
+        return n
+    def get(self, path, cwd='/'): return self._find(self._parts(path, cwd))
+    def _place(self, path, cwd):                           <span class="c"># the folder it's supposed to go into, and the new name</span>
+        parts = self._parts(path, cwd)
+        if not parts: raise FsError('that’s the root')
+        f = self._find(parts[:-1])
+        if not isinstance(f, Folder): raise FsError(f'{f.path()} isn’t a folder')
+        return f, parts[-1]
+
+    def mkdir(self, path, cwd='/', parents=False):
+        n = self.root; parts = self._parts(path, cwd)
+        for i, p in enumerate(parts):
+            last = i == len(parts) - 1; c = n.children.get(p)
+            if c is None:
+                if not last and not parents: raise FsError(f'/{"/".join(parts[:i + 1])} doesn’t exist')
+                c = Folder(p); n.attach(c)
+            elif last and not parents or not isinstance(c, Folder): raise FsError(f'{c.path()} exists already')
+            n = c
+        return n
+    def write(self, path, text, cwd='/', append=False):
+        f, name = self._place(path, cwd); n = f.children.get(name)
+        if n is None: n = File(name); f.attach(n)
+        if not isinstance(n, File): raise FsError(f'{n.path()} is a folder')
+        n.data = n.data + text if append else text
+    def read(self, path, cwd='/'):
+        n = self.get(path, cwd)
+        if not isinstance(n, File): raise FsError(f'{n.path()} is a folder')
+        return n.data
+    def rm(self, path, cwd='/', recursive=False):
+        n = self.get(path, cwd)
+        if n is self.root: raise FsError('not the root')
+        if isinstance(n, Folder) and n.children and not recursive: raise FsError(f'{n.path()} isn’t empty')
+        n.parent.detach(n)                                 <span class="c"># only one entry goes, everything below goes with it</span>
+    def mv(self, a, b, cwd='/'):
+        n = self.get(a, cwd)
+        try: target = self.get(b, cwd); into, name = (target, n.name) if isinstance(target, Folder) else (None, None)
+        except FsError: into, name = self._place(b, cwd)
+        if into is None or name in into.children: raise FsError('there’s already something there')
+        up = into
+        while up:                                          <span class="c"># a folder can't be put into itself</span>
+            if up is n: raise FsError(f'{n.path()} can’t go into itself')
+            up = up.parent
+        n.parent.detach(n); into.attach(n, name)           <span class="c"># nobody below it has to be touched</span>
+    def glob(self, pattern, cwd='/'):                      <span class="c"># * and ? within a name, ** over any number of folders</span>
+        def go(n, parts):
+            if not parts: yield n; return
+            if not isinstance(n, Folder): return
+            if parts[0] == '**':
+                yield from go(n, parts[1:])
+                for c in n.children.values():
+                    if isinstance(c, Folder): yield from go(c, parts)
+            elif any(z in parts[0] for z in '*?['):
+                for name in sorted(n.children):
+                    if fnmatch.fnmatchcase(name, parts[0]): yield from go(n.children[name], parts[1:])
+            elif parts[0] in n.children: yield from go(n.children[parts[0]], parts[1:])        <span class="c"># no wildcard: go there directly</span>
+        return list({id(x): x for x in go(self.root, self._parts(pattern, cwd))}.values())
+
+class Shell:                                               <span class="c"># a person at the keyboard: knows where he is, and prints</span>
+    def __init__(self, fs): self.fs, self.at = fs, fs.root
+    @property
+    def cwd(self): return self.at.path()                   <span class="c"># he holds on to the folder, not to its name: if it's moved, he goes with it</span>
+    def cd(self, p='/'):
+        n = self.fs.get(p, self.cwd)
+        if not isinstance(n, Folder): raise FsError(f'{n.path()} isn’t a folder')
+        self.at = n
+    def ls(self, p='.'):
+        if any(z in p for z in '*?['): return [x.path() for x in self.fs.glob(p, self.cwd)]
+        n = self.fs.get(p, self.cwd); return [k + '/' * isinstance(c, Folder) for k, c in sorted(n.children.items())] if isinstance(n, Folder) else [n.name]
+
+if __name__ == '__main__':
+    fs = FileSystem(); sh = Shell(fs)
+    fs.mkdir('/home/anna/photos/2025', parents=True); fs.mkdir('/tmp')
+    for p, n in (('photos/a.jpg', 900), ('photos/b.png', 300), ('photos/2025/c.jpg', 2000), ('todo.txt', 12)): fs.write(p, 'x' * n, '/home/anna')
+    def do(line, f, *a, **k):
+        here = sh.cwd
+        try: r = f(*a, **k)
+        except FsError as e: r = f'no: {e}'
+        print(f'{here:20s}$ {line:28s}{"" if r is None else r}')
+    do('cd home/anna/photos', sh.cd, 'home/anna/photos'); do('ls', sh.ls); do('ls ../../../..', sh.ls, '../../../..'); do('ls *.jpg', sh.ls, '*.jpg'); do('ls /home/**/*.jpg', sh.ls, '/home/**/*.jpg')
+    do('du .', lambda: fs.get('.', sh.cwd).size()); do('cd b.png', sh.cd, 'b.png'); do('mkdir x/y', fs.mkdir, 'x/y', sh.cwd); do('mv . 2025', fs.mv, '.', '2025', sh.cwd)
+    do('mv /home/anna /tmp/anna2', fs.mv, '/home/anna', '/tmp/anna2'); do('rm /tmp/anna2', fs.rm, '/tmp/anna2'); do('cd /', sh.cd, '/'); do('ls /tmp/**/*.jpg', sh.ls, '/tmp/**/*.jpg')
+
+<span class="c"># Output:</span>
+<span class="c"># /                   $ cd home/anna/photos</span>
+<span class="c"># /home/anna/photos   $ ls                          ['2025/', 'a.jpg', 'b.png']</span>
+<span class="c"># /home/anna/photos   $ ls ../../../..              ['home/', 'tmp/']</span>
+<span class="c"># /home/anna/photos   $ ls *.jpg                    ['/home/anna/photos/a.jpg']</span>
+<span class="c"># /home/anna/photos   $ ls /home/**/*.jpg           ['/home/anna/photos/a.jpg', '/home/anna/photos/2025/c.jpg']</span>
+<span class="c"># /home/anna/photos   $ du .                        3200</span>
+<span class="c"># /home/anna/photos   $ cd b.png                    no: /home/anna/photos/b.png isn’t a folder</span>
+<span class="c"># /home/anna/photos   $ mkdir x/y                   no: /home/anna/photos/x doesn’t exist</span>
+<span class="c"># /home/anna/photos   $ mv . 2025                   no: /home/anna/photos can’t go into itself</span>
+<span class="c"># /home/anna/photos   $ mv /home/anna /tmp/anna2</span>
+<span class="c"># /tmp/anna2/photos   $ rm /tmp/anna2               no: /tmp/anna2 isn’t empty</span>
+<span class="c"># /tmp/anna2/photos   $ cd /</span>
+<span class="c"># /                   $ ls /tmp/**/*.jpg            ['/tmp/anna2/photos/a.jpg', '/tmp/anna2/photos/2025/c.jpg']</span></code></pre></details>
+  <details class="code"><summary>Python: tree against flat paths</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the tree against a flat dictionary “path → content”, wildcards, and whether to remember the size of folders.</span>
+import fnmatch, re, time
+from l12a import File, FileSystem, Folder
+
+ms = lambda f, n=1: (lambda t: ([f() for _ in range(n)], (time.perf_counter() - t) / n * 1000)[1])(time.perf_counter())
+show = lambda x: f'{x:8.2f} ms' if x &gt;= .01 else f'{x * 1000:8.2f} µs'
+fs, flat = FileSystem(), {}
+for u in range(200):                                       <span class="c"># 200 people × 20 folders × 50 files = 200,000 files</span>
+    for d in range(20):
+        fs.mkdir(f'/home/u{u}/d{d}', parents=True); f = fs.get(f'/home/u{u}/d{d}')
+        for i in range(50): n = File(f'f{i}.{"jpg" if i % 5 == 0 else "txt"}'); n.data = 'x' * i; f.attach(n); flat[f'/home/u{u}/d{d}/{n.name}'] = n.data
+print('200,000 files                                  tree     flat dictionary')
+def flat_ls(p): p = p + '/'; return {k[len(p):].split('/')[0] for k in flat if k.startswith(p)}
+def flat_mv(a, b):
+    for k in [k for k in flat if k.startswith(a + '/')]: flat[b + k[len(a):]] = flat.pop(k)
+rows = [('read one file', lambda: fs.read('/home/u7/d3/f9.txt'), lambda: flat['/home/u7/d3/f9.txt'], 2000),
+        ('ls /home/u7', lambda: list(fs.get('/home/u7').children), lambda: flat_ls('/home/u7'), 5)]
+for name, a, b, n in rows: print(f'  {name:38s}{show(ms(a, max(n, 500)))}{show(ms(b, n)):&gt;16s}')
+print(f'  {"mv /home /people (all 200,000)":38s}{show(ms(lambda: fs.mv("/home", "/people")))}{show(ms(lambda: flat_mv("/home", "/people"))):&gt;16s}')
+pat = re.compile(fnmatch.translate('/people/u7/*/f1*.jpg'))
+print(f'  {"ls /people/u7/*/f1*.jpg":38s}{show(ms(lambda: fs.glob("/people/u7/*/f1*.jpg"), 20))}{show(ms(lambda: [k for k in flat if pat.match(k)], 3)):&gt;16s}')
+print(f'  {"ls /people/**/f10.jpg":38s}{show(ms(lambda: fs.glob("/people/**/f10.jpg"), 3))}   (goes through all 4,201 folders)')
+
+class Counted(Folder):                                     <span class="c"># remembers its size, and tells everyone above about a change</span>
+    def __init__(self, name): super().__init__(name); self.total = 0
+    def size(self): return self.total
+    def _up(self, by):
+        n = self
+        while n: n.total += by; n = n.parent
+    def attach(self, node, name=None): super().attach(node, name); self._up(node.size())
+    def detach(self, node): self._up(-node.size()); super().detach(node)
+root = Counted('')
+for u in range(200):
+    a = Counted(f'u{u}'); root.attach(a)
+    for d in range(20):
+        b = Counted(f'd{d}'); a.attach(b)
+        for i in range(50): n = File(f'f{i}'); n.data = 'x' * i; b.attach(n)
+top = fs.get('/people'); assert top.size() == root.size()
+deep = root.children['u7'].children['d3']; x = File('new'); x.data = 'abc'
+def in_out(folder): folder.attach(x); folder.detach(x)
+plain = fs.get('/people/u7/d3')
+print(f'\nsize of everything\n  added up each time    asking {show(ms(top.size, 5))}    one file in and out {ms(lambda: in_out(plain), 5000) * 1000:5.2f} µs')
+print(f'  remembered            asking {show(ms(root.size, 5000))}    one file in and out {ms(lambda: in_out(deep), 5000) * 1000:5.2f} µs')
+
+<span class="c"># Output:</span>
+<span class="c"># 200,000 files                                  tree     flat dictionary</span>
+<span class="c">#   read one file                             0.67 µs         0.04 µs</span>
+<span class="c">#   ls /home/u7                               0.53 µs         3.81 ms</span>
+<span class="c">#   mv /home /people (all 200,000)            0.03 ms        69.32 ms</span>
+<span class="c">#   ls /people/u7/*/f1*.jpg                   0.24 ms        17.79 ms</span>
+<span class="c">#   ls /people/**/f10.jpg                    10.70 ms   (goes through all 4,201 folders)</span>
+<span class="c"># </span>
+<span class="c"># size of everything</span>
+<span class="c">#   added up each time    asking    11.17 ms    one file in and out  0.13 µs</span>
+<span class="c">#   remembered            asking     0.03 µs    one file in and out  0.49 µs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Two at once: a branch that hangs on nothing</h2>
+  <p class="lede">Two people each hold a rope the other one is supposed to be hanging on. Both let go of the wall and hold on to each other. Neither has done anything wrong. Both fall.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Two right checks, one <b>wrong</b> result.</li><li>One lock for changes, reading together.</li><li>Two locks: always in the same order.</li><li>A read lock is fine if reading changes nothing.</li><li>Swapping the root gives you snapshots.</li></ul></div>
+  <details class="code"><summary>Python: two moves at the same time</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: two people move folders into each other at the same moment. Shows how a whole branch disappears, and three ways of locking.</span>
+import threading, time
+from l12a import FileSystem, Folder, FsError
+
+class Slow(FileSystem):                                    <span class="c"># between looking and moving there's a tiny pause, as in every real system</span>
+    def mv(self, a, b, cwd='/'):
+        n, into = self.get(a), self.get(b); up = into
+        while up:
+            if up is n: raise FsError('can’t go into itself')
+            up = up.parent
+        time.sleep(.0003); n.parent.detach(n); into.attach(n)
+
+class OneLock(Slow):                                       <span class="c"># a lock for the whole tree</span>
+    def __init__(self): super().__init__(); self.lock = threading.Lock()
+    def mv(self, a, b, cwd='/'):
+        with self.lock: super().mv(a, b)
+
+class PerFolder(Slow):                                     <span class="c"># a lock per folder: quick, but in which order?</span>
+    def __init__(self, sort): super().__init__(); self.sort, self.locks, self.gave_up = sort, {}, 0
+    def mv(self, a, b, cwd='/'):
+        names = sorted((a, b)) if self.sort else (a, b); ls = [self.locks.setdefault(x, threading.Lock()) for x in names]
+        with ls[0]:
+            time.sleep(.0001)
+            if not ls[1].acquire(timeout=.05): self.gave_up += 1; raise FsError('gave up waiting')
+            try: super().mv(a, b)
+            finally: ls[1].release()
+
+def race(make, rounds=300):
+    lost = hung = 0
+    for _ in range(rounds):
+        fs = make(); [fs.mkdir(p, parents=True) for p in ('/a/x', '/b/y')]; go = threading.Barrier(2)
+        def move(p, q):
+            go.wait()
+            try: fs.mv(p, q)
+            except FsError: pass
+        ts = [threading.Thread(target=move, args=z) for z in (('/a', '/b'), ('/b', '/a'))]; [t.start() for t in ts]; [t.join() for t in ts]
+        lost += sum(1 for _ in fs.root.walk()) &lt; 5; hung += getattr(fs, 'gave_up', 0) &gt; 0
+    return lost, hung
+print('mv /a /b and mv /b /a at the same time, 300 ×     branch gone   waited for each other')
+for name, make in (('no lock', Slow), ('one lock for the tree', OneLock), ('a lock per folder, order as typed', lambda: PerFolder(False)), ('a lock per folder, always sorted', lambda: PerFolder(True))):
+    l, h = race(make); print(f'  {name:46s}{l:11d}{h:18d}')
+
+<span class="c"># Output:</span>
+<span class="c"># mv /a /b and mv /b /a at the same time, 300 ×     branch gone   waited for each other</span>
+<span class="c">#   no lock                                               300                 0</span>
+<span class="c">#   one lock for the tree                                   0                 0</span>
+<span class="c">#   a lock per folder, order as typed                       0               300</span>
+<span class="c">#   a lock per folder, always sorted                        0                 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Extension: sizes, limits, history</h2>
+  <p class="lede">“How many people work here?” If someone asks once a year, you go round and count. If someone asks every minute, you keep a list at the entrance.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Asked often: <b>remember</b> the size.</li><li>Every change goes up to the root.</li><li>Check limits before writing.</li><li>Flat is right for object storage.</li><li>No “if it’s a file” in walk and size.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design an in-memory file system.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>commands, links, how big?</span></div><div><b>2. Model</b><span>Node, File, Folder, Shell</span></div><div><b>3. Code</b><span>one place for paths, mv, *</span></div><div><b>4. Harden</b><span>into itself, two at once</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d ask first which commands are needed and whether there are links. Without links it’s a tree. My classes: Node with a name, a parent and the common questions size, walk and path. File is a leaf with contents, Folder has a dictionary from name to node. A folder answers size by asking its children, so nobody has to check what it is, that’s the composite pattern. The FileSystem has the commands, and the Shell belongs to one person and knows where he is. It holds on to the folder itself, not to the text, because then it’s still right after moving. There’s exactly one method that understands paths: absolute, relative, dot, two dots, double slashes. It turns them into a list of names, and then you go down name by name. When moving, only one entry changes, because I store the name and the parent, never the full path. With 200,000 files below it that was 0.03 instead of 69 milliseconds for a flat dictionary. Before that I check, going up from the target, whether I’d be moving the folder into itself. Wildcards I split at the slashes and go one piece per level, so whole branches are never looked at. With parallel access there’s a nice trap: a is moved into b and b into a at the same time. Both checks are right, and afterwards both hang on each other and not on the root any more. So one lock for all changes, reading can be done together. If the size of folders is asked for often, I remember it and report changes upwards.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s the composite pattern here?</li><li>Why don’t you store the full path?</li><li>How do wildcards work?</li><li>What can go wrong when moving?</li><li>How would you make du quick?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Depth and recursion</th><td>Python stops at about 1,000 levels. Whoever allows any depth writes walk with a stack of its own. Or limits the depth to 255 and says so.</td></tr><tr><th>Deleting large trees</th><td><code>rm -r</code> removes one entry, that’s immediate. The memory of millions of nodes is released afterwards, and that can take a second. In the background, if it matters.</td></tr><tr><th>Files being written</th><td>Write to a new name, then move over the old one. Moving is one step, so nobody ever sees half a file. That works on real disks too, and that’s how to write configuration safely.</td></tr><tr><th>Upper and lower case, umlauts</th><td>Is <code>Photo.jpg</code> the same as <code>photo.jpg</code>? On a Mac yes, on Linux no. And “é” can be written in two ways. Decide on one form when creating names (NFC).</td></tr><tr><th>Paths from outside</th><td><code>../../etc/passwd</code> in the name of an uploaded file. Resolve first, then check whether the result is still below the permitted folder. Never the other way round.</td></tr><tr><th>History and snapshots</th><td>Never change nodes but build the path from the root anew (copy-on-write). A snapshot is then only a pointer to an old root. That’s how ZFS, Btrfs and Git work.</td></tr><tr><th>Many readers</th><td>With copy-on-write readers need no lock at all: take the current root, read calmly, and nobody changes anything under your hands.</td></tr><tr><th>What isn’t worth it</th><td>Visitor pattern for size and search, as long as there are two kinds of nodes. An iterator <code>walk()</code> and a loop do the same in one line.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Tree or flat paths?</h2>
+  <p class="lede">Files, depth and what’s done how often → time per second for both.</p>
+  <div class="calc">
+   <div>
+    <label for="n">Files<input id="n" type="number" inputmode="decimal" min="10" step="any" value="200000"></label>
+    <label for="d">Average depth<input id="d" type="number" inputmode="decimal" min="1" step="any" value="4"></label>
+    <label for="r">Reading per second<input id="r" type="number" inputmode="decimal" min="0" step="any" value="5000"></label>
+    <label for="l">ls per second<input id="l" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <label for="m">Moving a folder, per hour<input id="m" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="s">Files in a moved folder<input id="s" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200000,4,5000,200,10,5000">Normal disk</button><button class="chip" type="button" data-p="100000000,4,50000,5,0,0">Object storage</button><button class="chip" type="button" data-p="500000,8,20000,3000,100,20000">Build server</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Folder</b><span>A dictionary: name → node</span></div><div><b>Composite</b><span>File and folder answer alike</span></div><div><b>One method</b><span>Understands paths, nobody else</span></div><div><b>/..</b><span>Is still the root</span></div><div><b>0.03 ms</b><span>Moving 200,000 files</span></div><div><b>Name + parent</b><span>Never store the full path</span></div><div><b>Into itself?</b><span>Go up from the target</span></div><div><b>One piece per level</b><span>For wildcards</span></div><div><b>300 of 300</b><span>Branches gone with two moves</span></div><div><b>Read lock</b><span>Fine here: reading changes nothing</span></div><div><b>Remember sizes</b><span>Report changes upwards</span></div><div><b>../</b><span>Resolve first, then check</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L12 in System Design, Volume 4. Next: L13, Splitwise: who owes whom how much, and how do you manage with the fewest payments?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Rename: tree vs flat paths","objects":[{"id":"a","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":0.1,"t":"lime","name":"tree"},{"id":"b","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"flat"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Concurrent moves create a cycle","objects":[{"id":"r","type":"box","x":62,"y":65,"w":1,"d":1,"h":0.5,"t":"blue","name":"/"},{"id":"a","type":"box","x":170,"y":113,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"a"},{"id":"b","type":"box","x":240,"y":73,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"b"}],"steps":[{"o":{},"f":[{"p":["a","b"],"t":"red","r":4},{"p":["b","a"],"t":"red","r":4}]}]},"rq":{"vb":[420,198],"label":"Scoping the file system","mean":{"blue":"Folder","lime":"File","amber":"I’m here"},"objects":[{"id":"r","type":"box","x":104,"y":51,"w":1,"d":1,"h":0.5,"t":"blue","name":"/"},{"id":"h","type":"box","x":56,"y":101,"w":1,"d":1,"h":0.5,"t":"blue","name":"home"},{"id":"t","type":"box","x":152,"y":101,"w":1,"d":1,"h":0.5,"t":"blue","name":"tmp"},{"id":"a","type":"box","x":34,"y":155,"w":1,"d":1,"h":0.5,"t":"amber","name":"anna"},{"id":"f","type":"box","x":92,"y":155,"w":0.8,"d":0.8,"h":0.7,"t":"lime","name":"a.txt"},{"id":"k","type":"card","x":216,"y":31,"w":196,"name":"commands","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":177,"name":""}],"steps":[{"title":"Seven commands","m":[["mkdir, rm","create, delete"],["read, write","contents"],["cd, ls","where, what’s there?"],["mv","move and rename"]],"o":{"k":{"t":"blue","rows":["mkdir -p a/b/c","ls, ls *.jpg, ls /x/**/*.py","cd .., cd /","mv, rm -r, du"],"hl":{"1":"amber","3":"amber"}},"m":{"p":"=which of them? ask","pt":"teal"}},"f":[],"what":"Usually it begins with <code>mkdir<\/code>, <code>ls<\/code>, <code>write<\/code>, <code>read<\/code>. The interesting ones come later: <code>mv<\/code>, <code>rm -r<\/code> and wildcards. Ask which ones are wanted, and in which <b>order<\/b>.","say":"Agree on the command set and semantics such as mkdir -p and rm -r.","ask":["And cp?","Copying a folder means copying the whole tree below it. With walk() that’s five lines. Leave it to the end."]},{"title":"Small print about paths","m":[["Absolute","begins with /"],["Relative","from here"],["..","up, never above /"],["a//b, a/./b","is the same as a/b"]],"o":{"k":{"t":"amber","nm":"all the same place","rows":["/home/anna/a.txt","../anna/./a.txt","~ from  /home/anna:","a.txt"],"hl":{"0":"lime","1":"lime","3":"lime"}},"m":{"p":"=one method for all of it","pt":"teal"}},"f":[],"what":"There are many ways of writing the same place. If every command splits paths itself, you’ve got the same five special cases <b>seven times<\/b>. So a single method turns text into a list of names, and nobody else touches a slash.","say":"Normalise paths in exactly one resolver: absolute, relative, dot, dot-dot.","ask":["What’s /../..?","The root. Above the root there’s only the root. A frequent test."]},{"title":"What’s left out","m":[["In","tree, paths, *"],["Out","rights, owner"],["Out","disk, blocks"],["Later","links, history"]],"o":{"k":{"t":"gray","nm":"said aloud","rows":["✓ folders, files, paths","✓ wildcards * ? **","– rights, owner","– links → circles possible"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=no links: so it’s a tree","pt":"teal"}},"f":[],"what":"“No links” is an important sentence. Without links it’s a <b>tree<\/b>: each node has exactly one place, and walking through always ends. With symbolic links there can be circles, and then every walk needs a memory.","say":"Excluding links guarantees a tree, so traversal always terminates.","ask":["And how are bytes really on the disk?","Blocks, inodes, journal: that’s topic 78 and C30. Here it’s only about the tree in memory."]}],"own":1},"cl":{"vb":[420,230],"label":"Composite: File and Folder","mean":{"purple":"What both can do","blue":"Folder: has children","lime":"File: has contents","amber":"Uses only the door"},"objects":[{"id":"n","type":"box","x":210,"y":53.6,"w":1.5,"d":1.5,"h":0.4,"t":"purple","name":"Node"},{"id":"d","type":"box","x":128,"y":125.6,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":"Folder"},{"id":"f","type":"box","x":292,"y":125.6,"w":1.4,"d":1.4,"h":0.6,"t":"lime","name":"File"},{"id":"s","type":"box","x":56,"y":205.6,"w":1.3,"d":1.3,"h":0.7,"t":"amber","name":"FileSystem"},{"id":"c1","type":"box","x":188,"y":205.6,"w":0.9,"d":0.9,"h":0.4,"t":"blue","name":"Folder","off":1},{"id":"c2","type":"box","x":252,"y":205.6,"w":0.9,"d":0.9,"h":0.4,"t":"lime","name":"File","off":1},{"id":"h","type":"box","x":372,"y":205.6,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"Shell"}],"steps":[{"title":"Node: the same questions","m":[["size()","how big?"],["walk()","who’s below you?"],["path()","where are you?"],["name, parent","both have them"]],"o":{"s":{"g":1},"h":{"g":1}},"f":[{"p":["d","n"],"t":"purple","r":2},{"p":["f","n"],"t":"purple","r":2}],"what":"File and folder have a common parent class <b>Node<\/b> with a name, a place, and the same questions. A file answers <code>size()<\/code> with its own size. A folder asks all its children and adds up. Whoever asks doesn’t need to know <b>which it is<\/b>.","say":"Composite: File is a leaf, Folder aggregates children behind one interface.","ask":["And read(), write()?","Only files. Don’t put them into Node with an error in Folder. Whoever wants to read asks for a file."]},{"title":"Folder: name → node","m":[["children","a dictionary"],["Find","O(1) per level"],["attach, detach","the only changes"],["parent","for .. and path()"]],"o":{"c1":{"off":0},"c2":{"off":0}},"f":[{"p":["d","c1"],"t":"blue","r":3},{"p":["d","c2"],"t":"blue","r":3}],"what":"The folder holds a <b>dictionary<\/b> from name to node. With it, finding /home/anna/a.txt is three look-ups, no matter how many files there are. Children know their parent, that makes <code>..<\/code> and the path easy. Only <code>attach<\/code> and <code>detach<\/code> set both sides, otherwise they contradict each other.","say":"Children map gives O(1) per level; attach/detach keep both directions in sync.","ask":["Is that a trie?","Yes: a tree in which each edge is a piece of the key, here a folder’s name instead of a letter."]},{"title":"FileSystem and Shell","m":[["FileSystem","commands, errors"],["Knows no person","no “here”"],["Shell","cd, printing"],["Holds","the folder itself"]],"o":{"s":{"g":0},"h":{"g":0}},"f":[{"p":["h","s"],"t":"amber","r":3},{"p":["s","d"],"t":"amber","r":3}],"what":"Two people can work on the same file system, each in a different place. So “where am I?” belongs in the <b>Shell<\/b>, not in the file system. And it holds the <b>folder<\/b>, not its name: if someone moves it, you’re still in it. Linux does exactly the same.","say":"Keep the current directory per session, as a node reference rather than a string.","ask":["Do I need the command pattern?","If “undo” is wanted: yes, each command as an object with the way back (topic 106). Otherwise not."]}],"own":1},"co":{"vb":[420,192],"label":"Path resolution and move","mean":{"blue":"Folder","amber":"Is being looked at","lime":"Moved","gray":"Not touched"},"objects":[{"id":"r","type":"box","x":104,"y":48.4,"w":0.9,"d":0.9,"h":0.4,"t":"blue","name":"/"},{"id":"h","type":"box","x":50,"y":96.4,"w":0.9,"d":0.9,"h":0.4,"t":"blue","name":"home"},{"id":"t","type":"box","x":160,"y":96.4,"w":0.9,"d":0.9,"h":0.4,"t":"blue","name":"tmp"},{"id":"f0","type":"box","x":24,"y":148.5,"w":0.55,"d":0.55,"h":0.4,"t":"blue","name":""},{"id":"f1","type":"box","x":44,"y":148.5,"w":0.55,"d":0.55,"h":0.4,"t":"blue","name":""},{"id":"f2","type":"box","x":64,"y":148.5,"w":0.55,"d":0.55,"h":0.4,"t":"blue","name":""},{"id":"f3","type":"box","x":84,"y":148.5,"w":0.55,"d":0.55,"h":0.4,"t":"blue","name":""},{"id":"f4","type":"box","x":104,"y":148.5,"w":0.55,"d":0.55,"h":0.4,"t":"blue","name":""},{"id":"k","type":"card","x":216,"y":32.4,"w":196,"name":"/home/anna/a.txt","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":170.5,"name":""}],"steps":[{"title":"Finding: name by name","m":[["Text → list","home, anna, a.txt"],["Then","3 look-ups"],["Read","0.67 µs"],["Flat","0.04 µs"]],"o":{"h":{"t":"amber"},"f1":{"t":"amber"},"k":{"t":"amber","rows":["“../anna//a.txt”","→ [home, anna, a.txt]","root → home → anna → a","error says WHERE it broke"],"hl":{"1":"amber","3":"lime"}},"m":{"p":"=first text, then tree","pt":"teal"}},"f":[{"p":["r","h"],"t":"amber","r":3},{"p":["h","f1"],"t":"amber","r":3}],"what":"Two steps: the text becomes a clean list of names, then you go through the tree <b>name by name<\/b>. 0.67 µs with 200,000 files. A flat dictionary is quicker at this, 0.04 µs, but that’s its only advantage. And the error says where it ended: “/home/ana doesn’t exist”.","say":"Normalise, then descend level by level; report the first missing component.","ask":["What about a / in the name?","Forbidden, like the empty name. Checked where names are created."]},{"title":"Moving: one entry","m":[["Tree","0.03 ms"],["Flat","!69 ms"],["Files","200,000"],["Changed","1 entry"]],"o":{"h":{"t":"lime"},"f1":{"t":"gray"},"f0":{"t":"gray"},"f2":{"t":"gray"},"f3":{"t":"gray"},"f4":{"t":"gray"},"k":{"t":"lime","nm":"mv /home /people","rows":["parent.detach(node)","target.attach(node, name)","200,000 files: untouched","flat: 200,000 new keys"],"hl":{"0":"lime","1":"lime","3":"red"}},"m":{"p":"=the path is calculated","pt":"teal"}},"f":[{"p":["r","h"],"t":"lime","r":3}],"what":"Because no node stores its full path, only its name and its parent, <b>one<\/b> entry changes when moving. The 200,000 files below don’t notice, and their paths are right immediately. Whoever stores the path in the node has to correct it 200,000 times.","say":"Store only name and parent; derive the path, so moves are O(1).","ask":["What do you have to check beforehand?","That the target isn’t <i>below<\/i> the folder. Go up from the target to the root: if you meet yourself on the way, refuse."]},{"title":"Wildcards: only where it fits","m":[["*.jpg","within a name"],["**","over any folders"],["u7/*/f1*.jpg","0.24 ms"],["All paths","!18 ms"]],"o":{"h":{"t":"amber"},"f0":{"t":"amber"},"f2":{"t":"amber"},"k":{"t":"purple","nm":"go(node, pieces)","rows":["fixed name → straight there","*  → children that match","** → here, and all below","nothing left → a hit"],"hl":{"0":"lime","1":"amber","2":"amber"}},"m":{"p":"=one level, one piece","pt":"teal"}},"f":[{"p":["r","h"],"t":"amber","r":3},{"p":["h","f0"],"t":"amber","r":2},{"p":["h","f2"],"t":"amber","r":2}],"what":"Split the pattern at the slashes and go down <b>one piece per level<\/b>. A fixed name: go directly there. A star: only the children that match. So with <code>/people/u7/*/f1*.jpg<\/code> 199 people are never looked at. Only <code>**<\/code> has to go everywhere: 11 ms.","say":"Match pattern segments level by level, pruning on literal segments.","ask":["How do you write **?","Two possibilities: ** stands for nothing (go on with the rest), or for one more folder (stay at ** and go down). Then remove duplicates."]}],"own":1},"cc":{"vb":[420,200],"label":"Cycle from concurrent renames","mean":{"blue":"On the tree","red":"Gone","amber":"Lock"},"objects":[{"id":"r","type":"box","x":104,"y":51,"w":1,"d":1,"h":0.5,"t":"blue","name":"/"},{"id":"a","type":"box","x":50,"y":127,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"a"},{"id":"b","type":"box","x":160,"y":127,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"b"},{"id":"l","type":"box","x":104,"y":179,"w":0.9,"d":0.9,"h":0.4,"t":"amber","name":"lock","off":1},{"id":"k","type":"card","x":216,"y":27,"w":196,"name":"at the same time","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":173,"name":""}],"steps":[{"title":"Each check is right","m":[["mv /a /b","b below a? no ✓"],["mv /b /a","a below b? no ✓"],["Then","a hangs on b, b on a"],["Lost","!300 of 300 times"]],"o":{"a":{"t":"red"},"b":{"t":"red"},"k":{"t":"red","rows":["1: is /b below /a? no","2: is /a below /b? no","1: take a off /, onto b","2: take b off /, onto a"],"hl":{"2":"red","3":"red"}},"m":{"p":"=both gone, no error","pt":"red"}},"f":[{"p":["a","b"],"t":"red","r":4},{"p":["b","a"],"t":"red","r":4}],"what":"Both check whether the target’s below, and both checks are <b>right<\/b>. Then both move. Now a hangs on b and b on a, and neither hangs on the root any more. Everything below is gone, without an error, the memory’s still occupied. In the test 300 out of 300 times.","say":"Two individually valid renames can form a detached cycle.","ask":["Does that happen in real file systems?","Linux has a special lock for exactly this case (s_vfs_rename_mutex): only one move between folders at a time per file system."]},{"title":"One lock for the tree","m":[["Look + move","one step"],["Result","0 of 300"],["Reading","a read lock is fine"],["Enough","for memory: µs"]],"o":{"a":{"t":"blue"},"b":{"t":"blue"},"l":{"off":0},"k":{"t":"lime","nm":"with self.lock:","rows":["find both","target below? → refuse","detach, attach","held: a few µs"],"hl":{"0":"amber","1":"amber","2":"lime"}},"m":{"p":"=simple and right","pt":"teal"}},"f":[{"p":["r","a"],"t":"blue","r":2},{"p":["r","b"],"t":"blue","r":2}],"what":"One lock around everything that <b>changes the tree<\/b>. In memory it’s held for microseconds. And unlike with the LRU cache a read/write lock is right here: <code>ls<\/code> and <code>read<\/code> really don’t change anything, so many may do it at the same time.","say":"A tree-wide write lock with shared reads is simple and sufficient in memory.","ask":["Read lock here yes, with the cache no?","Exactly. The question’s always: does reading change something in the structure?"]},{"title":"A lock per folder: the order","m":[["Order as typed","!300 × stuck"],["Always sorted","0"],["And above","nobody may move them"],["Worth it?","only if people wait"]],"o":{"k":{"t":"amber","nm":"two locks","rows":["1: holds a, wants b","2: holds b, wants a","→ both wait for ever","sorted: both begin with a"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=always the same order","pt":"amber"}},"f":[{"p":["r","a"],"t":"amber","r":2},{"p":["r","b"],"t":"amber","r":2}],"what":"Finer locks need an <b>order<\/b>, otherwise both wait for each other: 300 of 300 times. With a fixed order (by name, by number) never. But even that isn’t enough for a tree: someone could move a folder further up in the meantime. Real systems need a lot of effort for that. Say so, and stay with one lock.","say":"Fine-grained tree locking needs a global order plus ancestor stability.","ask":["Is there a third way?","Never change anything: build a new path from the root and swap the root (copy-on-write). Then every reader has a consistent picture, and snapshots are free."]}],"own":1},"ex":{"vb":[420,202],"label":"Cached aggregates and quotas","mean":{"blue":"Folder","lime":"Knows its size","amber":"Change goes upwards"},"objects":[{"id":"r","type":"box","x":104,"y":51,"w":1,"d":1,"h":0.5,"t":"blue","name":"/"},{"id":"h","type":"box","x":104,"y":103,"w":1,"d":1,"h":0.5,"t":"blue","name":"home"},{"id":"u","type":"box","x":104,"y":155,"w":1,"d":1,"h":0.5,"t":"blue","name":"u7"},{"id":"f","type":"box","x":176,"y":183,"w":0.7,"d":0.7,"h":0.5,"t":"lime","name":"new"},{"id":"k","type":"card","x":216,"y":35,"w":196,"name":"du /","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":173,"name":""}],"steps":[{"title":"Remember the size?","m":[["Added up when asked","!11.2 ms"],["Remembered","< 0.001 ms"],["But each file","0.13 → 0.49 µs"],["Depends on","what’s more frequent"]],"o":{"r":{"t":"lime"},"h":{"t":"lime"},"u":{"t":"lime"},"k":{"t":"lime","rows":["asked: 11.2 ms → nothing","written: 0.13 → 0.49 µs","each change goes up to /","path 4 deep = 4 additions"],"hl":{"0":"lime","1":"amber"}},"m":{"p":"=reading or writing cheaper?","pt":"teal"}},"f":[{"p":["f","u"],"t":"amber","r":4},{"p":["u","h"],"t":"amber","r":4},{"p":["h","r"],"t":"amber","r":4}],"what":"<code>size()<\/code> goes through everything below: 11.2 ms for 200,000 files. If it’s often asked, each folder remembers its size, and every change is <b>reported upwards<\/b>. Asking then costs nothing, writing a little more. The same decision as with the hit counter’s total.","say":"Cache subtree sizes and propagate deltas up the ancestor chain.","ask":["Where does this go wrong?","If one place changes something and forgets to report it. So only attach, detach and write may do that. And compare once a day."]},{"title":"A limit: 10 GB per person","m":[["Checked","before writing"],["On the way up","each folder’s limit"],["Two at once","under the same lock"],["Error","“/home/u7: full”"]],"o":{"u":{"t":"amber"},"k":{"t":"amber","nm":"write 3 GB","rows":["u7:   8 of 10 GB → no","home: no limit","/:    400 of 500 GB","checked before, not after"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=remembered sizes pay off","pt":"teal"}},"f":[{"p":["f","u"],"t":"red","r":3,"x":1}],"what":"With sizes that are remembered a <b>limit<\/b> is easy: when writing go up and ask each folder that has one. First all of them, then write. Without the remembered size you’d have to add up everything on every write.","say":"Check quotas along the ancestor path before applying the write.","ask":["Which class does the limit belong to?","A field on the folder, usually empty. No “LimitedFolder” as a subclass, because a limit is set and removed."]},{"title":"How it’s rated","m":[["Good","tree, mkdir, ls"],["Senior","paths once, mv, race"],["Lead","when flat is better"],["Weak","if type == \"file\""]],"o":{"k":{"t":"purple","nm":"what remains","rows":["junior: tree, one level","senior: “into itself?”","lead:   “S3 is flat, because","        nobody moves there”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=composite without the word","pt":"teal"}},"f":[],"what":"You recognise the composite by <b>what isn’t there<\/b>: no <code>if isinstance(…)<\/code> in <code>size<\/code> and <code>walk<\/code>. The second sign is one single place for paths. The third is the question “can I move it into itself?” before the interviewer asks it.","say":"Polymorphic traversal, one resolver, and the self-move check signal seniority.","ask":["When’s the flat version better?","When nobody moves and lists, but billions are read and written: object storage. A flat key can be spread over any number of servers."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"Which commands, whether there are links, wildcards, how many files, one or several users."},{"g":"Requirements","q":"Why is “no links” important?","a":"Then it’s a tree: every node has exactly one place, there are no circles, and walking through always ends."},{"g":"Classes","q":"Which classes are there?","a":"Node with File and Folder, FileSystem with the commands, Shell for one person."},{"g":"Classes","q":"What’s the composite pattern here?","a":"File and folder have the same methods. The folder passes the question to its children and puts the answers together."},{"g":"Classes","q":"Where’s the current folder stored?","a":"In the shell, because each person has his own. As a reference to the folder, not as text."},{"g":"Core","q":"How do you find /home/anna/a.txt?","a":"Text into a list of names, then from the root name by name through the dictionaries. O(depth)."},{"g":"Core","q":"Why do you have only one method for paths?","a":"Because of ., .., // and relative paths. Otherwise every command has the same special cases, and one forgets something."},{"g":"Core","q":"Why don’t you store the full path in the node?","a":"When moving a folder you’d have to change it in everything below. Name and parent are enough, the path is calculated."},{"g":"Core","q":"What do you check before moving?","a":"Is there already something there, and is the target below the folder itself? For the second go up from the target to the root."},{"g":"Core","q":"How do wildcards work?","a":"One piece of the pattern per level. Fixed name: straight there. *: the children that match. **: here, and in all folders below."},{"g":"Core","q":"What’s wrong with a flat dictionary from path to file?","a":"ls, mv and rm -r have to go through all paths: 69 instead of 0.03 ms for moving."},{"g":"Two at once","q":"What happens with mv /a /b and mv /b /a at the same time?","a":"Both checks are right, afterwards they hang on each other and no longer on the root. The branch is gone."},{"g":"Two at once","q":"How do you prevent that?","a":"One lock around checking and moving. For reading a shared read lock is enough, because reading changes nothing."},{"g":"Two at once","q":"What do you have to watch out for with a lock per folder?","a":"Always take them in the same order, otherwise both wait for each other. And nobody may move a folder higher up in the meantime."},{"g":"Extension","q":"How do you make du quick?","a":"Each folder remembers its size, and every change is passed up to the root."},{"g":"Extension","q":"How do you build a limit per person?","a":"A field on the folder. Before writing go up and check every folder that has a limit."},{"g":"Leading","q":"A team wants to store 2 billion files in S3 and “rename folders” now and then. How do you advise them?","a":"I’d first explain that there are no folders in S3, even if the console draws some. There’s one long list of names, and a slash is a letter like any other. “Renaming a folder” means copying every object and deleting the old one. With a folder of 10 million files that’s 20 million requests, about 50 to 100 euros and a few hours, in which half of it’s here and half of it’s there. Then I’d ask what they really want to achieve with it. Usually it’s one of three things. They want to publish something at once: then the data goes under a name that never changes, and a small pointer, a file or a row in the database, says which version is valid. Changing the pointer is one step. Or a customer changes his name: then the name doesn’t belong in the path but a number, and the name is in the database. Or they want to sort old things out: there are lifecycle rules for that, by age or tag, without moving anything. In my experience after this conversation the wish to rename is gone in nine of ten cases. If it’s really needed all the time, S3 is the wrong tool, and we’d put a catalogue in front of it: a database that knows which name belongs to which object. That’s how the table formats for data lakes do it, and I’d rather take one of those than write it ourselves. The rule I’d leave with them: paths are addresses, not descriptions. Whatever might change doesn’t belong in there."},{"g":"Leading","q":"In code review you see: 14 places that split paths with split(\"/\") themselves, and last week customer data could be read by “../”. What do you do?","a":"First the gap, today: the place through which it was possible is closed, by resolving the path first and then checking whether it’s still below the customer’s folder. And I’d have the logs searched for “..” and its encoded forms, because we have to know whether anyone used it, and if so, data protection and the customers have to be informed. That comes before all the refactoring. Then the 14 places. I’d build one class for it, a path that can only be created via a check, and whose constructor refuses anything that leads out. The important thing is that the functions that read files only accept this type, no text any more. Then the compiler or the type check shows us all the places that still do it themselves, and nobody can forget it in future. I’d have the 14 places changed in one go by two people, that’s a day or two, with tests using a list of nasty paths: with .., encoded twice, with a backslash, with a null character. Then a rule in the pipeline that reports split(\"/\") outside this one file. For the team it isn’t about guilt. Nobody did anything unusual, all of us have written split(\"/\") before. I’d show it in the next team meeting with the real example, 15 minutes, because this will stick more than any training. And I’d ask the more general question: where else do we have text that’s really something else? E-mail addresses, amounts, customer numbers. That’s probably where the next gap is."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["n","d","r","l","m","s"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,d,r,l,m,s,f)=>{const tr=r*(.15*d)+l*(.15*d+1)+m/3600*40,fl=r*.2+l*n*.0193+m/3600*(n*.0193+s*.36);const t=x=>x<1000?f(x)+' µs':x<1e6?f(x/1000)+' ms':f(x/1e6)+' s';return [tr<fl?'tree':'flat',tr<fl?'is '+f(fl/tr)+' × cheaper here':'is '+f(tr/fl)+' × cheaper here','Tree: <b>'+t(tr)+'</b> of work per second. Flat dictionary: <b>'+t(fl)+'</b>.','One ls: tree about '+t(.15*d+1)+', flat '+t(n*.0193)+' (goes through all '+f(n)+' paths).','Moving a folder: tree 40 µs, flat '+t(n*.0193+s*.36)+'.',fl>1e6?'<b>Flat isn’t possible in memory</b>: more than a second of work per second. With sorted keys (as in S3) ls gets quick, moving stays expensive.':'Reading alone is quicker flat: one look-up instead of '+f(d)+'.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

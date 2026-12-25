@@ -1127,6 +1127,7 @@
   "L8": "pages/l8-logging-framework.html",
   "L9": "pages/l9-hit-counter.html",
   "L10": "pages/l10-meeting-room-reservation.html",
-  "L11": "pages/l11-train-platform-management.html"
+  "L11": "pages/l11-train-platform-management.html",
+  "L12": "pages/l12-in-memory-file-system.html"
  }
 };
