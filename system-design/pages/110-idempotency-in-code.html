@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Idempotency in code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-110">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.7 Object-oriented design / Topic 110</p>
+  <h1>Idempotency in code</h1>
+  <p class="sub">50 identical payments arrive at the same moment, one is charged, and all 50 get the same answer. It takes a dozen lines around the actual work. And then we crash the program on purpose, at every possible place, and count how often Anna pays.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>50 × the same, 1 × charged</h3><p>The primary key decides who was first. The other 49 wait and get the same answer.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Crash at every place</h3><p>If you only test the good way, you’ll find the double payment in the bill.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topic 16 explains why everything happens twice and what a key is. Here is the finished building block to copy, with real PostgreSQL: key, work and answer in one transaction, crashes at every step, consumers with an inbox, and clearing up two gigabytes of keys a day.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#bl">1 The building block</a><a href="#ed">2 The edge cases</a><a href="#cr">3 Crash at every step</a><a href="#na">4 Without a key table</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Situation</th><th>Tool</th><th>Tested</th></tr></thead><tbody><tr><th>The same request several times</th><td>key + work + answer in one transaction</td><td>50 at once → 1 charge</td></tr><tr><th>Same key, other content</th><td>fingerprint of the content</td><td>409</td></tr><tr><th>Foreign system (bank)</th><td>save the intention, pass a key on</td><td>crash at 3 places → 1 ×</td></tr><tr><th>Message delivered twice</th><td>inbox in the same transaction</td><td>2,300 → exactly right</td></tr><tr><th>The business already has a key</th><td>UNIQUE, WHERE state = …</td><td>3 × → 1 row</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>INSERT … ON CONFLICT DO NOTHING first. That line decides.</li><li>Key, work and answer in the same transaction. Otherwise there’s a gap.</li><li>A “no” from the business is stored too, a crash isn’t.</li><li>Foreign systems get a key we’ve saved beforehand.</li><li>Test it by crashing on purpose at every step.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The building block in four lines</h3>
+  <div class="frame"><div><b>1. 1. Claim</b><span>INSERT the key, ON CONFLICT</span></div><div><b>2. 2. Second one?</b><span>give the stored answer</span></div><div><b>3. 3. Work</b><span>in the same transaction</span></div><div><b>4. 4. Remember</b><span>status + answer, COMMIT</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>if not exists(key): do_work(); save(key)</code>. It looks like idempotency, passes every test, and with two requests at the same moment both see “not there”. Just as popular: the key in <b>Redis</b> and the work in Postgres. Between the two there’s always a moment in which a crash leaves one without the other.</p>
+ </div>
+</section>
+
+<section class="band topic" id="bl">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>The building block: a dozen lines around any work</h2>
+  <p class="lede">At the cloakroom you get a number. If you come back with the same number, you don’t get a second coat, you get the same one. And nobody can come with your number if he isn’t you.</p>
+  <div class="scene" data-scene="bl"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First <b>INSERT</b>, then think.</li><li>(user, key) as the primary key.</li><li>Same connection, same transaction.</li><li>Same status, same answer.</li><li>No calls to others inside.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: the building block and its tests</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: idempotency as a reusable building block. A dozen lines around any piece of work: the key, the work and the answer in one database transaction. Real PostgreSQL, 50 identical requests at once.</span>
+import hashlib, json, threading
+from concurrent.futures import ThreadPoolExecutor
+import psycopg
+from psycopg_pool import ConnectionPool
+
+SCHEMA = """
+DROP TABLE IF EXISTS idempotency, charge;
+CREATE TABLE idempotency(
+    user_id  text NOT NULL,          -- the key belongs to a user: otherwise Ben could fetch Anna's answer
+    key      text NOT NULL,
+    request  bytea NOT NULL,         -- fingerprint of the content
+    status   int,                    -- NULL = still running
+    answer   jsonb,
+    created  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, key));     -- this line decides who was first
+CREATE TABLE charge(id bigserial PRIMARY KEY, user_id text, cents int);"""
+
+class Conflict(Exception): ...
+class Declined(Exception): ...       <span class="c"># a “no” from the business: also an answer, and it's remembered</span>
+
+def idempotent(pool, user, key, body, work):
+    """Runs work(connection) at most once per (user, key). Everyone else gets the same answer."""
+    print_ = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).digest()
+    with pool.connection() as c, c.transaction():
+        first = c.execute("INSERT INTO idempotency(user_id, key, request) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (user, key, print_)).rowcount      <span class="c"># the second one WAITS here until the first has finished</span>
+        if not first:
+            request, status, answer = c.execute("SELECT request, status, answer FROM idempotency WHERE user_id = %s AND key = %s", (user, key)).fetchone()
+            if bytes(request) != print_: raise Conflict("same key, different content")
+            return status, answer, "replayed"
+        try:
+            with c.transaction(): status, answer = 201, work(c)   <span class="c"># inner bracket: if the business says no, only the work is undone</span>
+        except Declined as e: status, answer = 402, {"error": str(e)}
+        c.execute("UPDATE idempotency SET status = %s, answer = %s WHERE user_id = %s AND key = %s", (status, json.dumps(answer), user, key))
+        return status, answer, "done"                             <span class="c"># COMMIT: key + work + answer together. Any other error: everything is gone, and a retry is allowed</span>
+
+if __name__ == "__main__":
+    pool = ConnectionPool("host=/tmp port=5499 user=postgres", min_size=20, max_size=20); pool.wait()
+    with pool.connection() as c: c.execute(SCHEMA)
+    ran = []
+    def pay(body):
+        def work(c):
+            ran.append(1)
+            if body["cents"] &gt; 100_000: raise Declined("limit exceeded")
+            if body.get("bug") and len(ran) % 2: raise RuntimeError("bug or crash in the middle")
+            return {"charge": c.execute("INSERT INTO charge(user_id, cents) VALUES (%s, %s) RETURNING id", (body["user"], body["cents"])).fetchone()[0]}
+        return work
+    def send(user, key, **body):
+        body["user"] = user
+        try: return idempotent(pool, user, key, body, pay(body))
+        except (Conflict, RuntimeError) as e: return 409 if isinstance(e, Conflict) else 500, {"error": str(e)}, "–"
+    count = lambda: pool.connection().__enter__().execute("SELECT count(*) FROM charge").fetchone()[0]
+    with ThreadPoolExecutor(50) as ex: r = list(ex.map(lambda _: send("anna", "k1", cents=1990), range(50)))
+    print(f"50 identical requests at once: {sum(x[2] == 'done' for x in r)} × done, {sum(x[2] == 'replayed' for x in r)} × replayed, different answers: {len({json.dumps(x[1]) for x in r})}, charges: {count()}")
+    print("later again:            ", send("anna", "k1", cents=1990)); print("same key, other amount: ", send("anna", "k1", cents=5000)); print("Ben has the same key:   ", send("ben", "k1", cents=700))
+    print("business says no:       ", send("anna", "k2", cents=200_000), "\n  … and again:          ", send("anna", "k2", cents=200_000))
+    ran.clear(); print("crash in the middle:    ", send("anna", "k3", cents=100, bug=True), "\n  … the retry may:      ", send("anna", "k3", cents=100, bug=True)); print("charges in the table:   ", count(), "(Anna 1990, Ben 700, Anna 100)")
+    pool.close()
+
+<span class="c"># Output:</span>
+<span class="c"># 50 identical requests at once: 1 × done, 49 × replayed, different answers: 1, charges: 1</span>
+<span class="c"># later again:             (201, {'charge': 1}, 'replayed')</span>
+<span class="c"># same key, other amount:  (409, {'error': 'same key, different content'}, '–')</span>
+<span class="c"># Ben has the same key:    (201, {'charge': 2}, 'done')</span>
+<span class="c"># business says no:        (402, {'error': 'limit exceeded'}, 'done') </span>
+<span class="c">#   … and again:           (402, {'error': 'limit exceeded'}, 'replayed')</span>
+<span class="c"># crash in the middle:     (500, {'error': 'bug or crash in the middle'}, '–') </span>
+<span class="c">#   … the retry may:       (201, {'charge': 3}, 'done')</span>
+<span class="c"># charges in the table:    3 (Anna 1990, Ben 700, Anna 100)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ed">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>The edge cases: what interviewers ask about</h2>
+  <p class="lede">The cloakroom works well until somebody comes with a number and wants a different coat. Or until there’s a fire and nobody knows whether his coat was already hung up.</p>
+  <div class="scene" data-scene="ed"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Fingerprint → <b>409</b> with other content.</li><li>Store final decisions, not crashes.</li><li>Key per intention, not per attempt.</li><li>Two equal purchases are two keys.</li><li>User or client in the key.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cr">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>With a foreign bank: crash at every step</h2>
+  <p class="lede">You ring the bank, and the line breaks. Did they do it? If you’d noted down a reference before calling, you could ask. Without it you can only hope.</p>
+  <div class="scene" data-scene="cr"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Save the <b>intention</b> before every outside call.</li><li>Pass on a key you’ve saved.</li><li>A crash after the bank: 2 × → 1 ×.</li><li>A job for everything that’s “started” for too long.</li><li>Test: crash at every step in a loop.</li></ul></div>
+  <details class="code"><summary>Python: three ways, a crash at every place</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the bank isn't in our transaction. So we crash the program on purpose at every possible place, retry, and count how often Anna really paid.</span>
+import uuid, psycopg
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True)
+class Crash(BaseException): ...
+class Bank:                                                       <span class="c"># foreign system. With a key it recognizes repeats, without one it doesn't</span>
+    def __init__(self): self.booked, self.seen = [], {}
+    def charge(self, cents, key=None):
+        if key and key in self.seen: return self.seen[key]
+        self.booked.append(cents); ref = f"tx{len(self.booked)}"
+        if key: self.seen[key] = ref
+        return ref
+    def lookup(self, key): return self.seen.get(key)
+def naive(bank, step, order):                                     <span class="c"># call, then save</span>
+    step(1); ref = bank.charge(1990)
+    step(2); db.execute("INSERT INTO payment VALUES (%s, 'done', NULL, %s) ON CONFLICT DO NOTHING", (order, ref)); step(3)
+def saved_first(bank, step, order):                               <span class="c"># write down the intention, but call without a key</span>
+    db.execute("INSERT INTO payment VALUES (%s, 'started', NULL, NULL) ON CONFLICT DO NOTHING", (order,)); step(1)
+    if db.execute("SELECT state FROM payment WHERE id = %s", (order,)).fetchone()[0] == "done": return
+    ref = bank.charge(1990); step(2)
+    db.execute("UPDATE payment SET state = 'done', ref = %s WHERE id = %s", (ref, order)); step(3)
+def with_key(bank, step, order):                                  <span class="c"># intention with a key that WE have made up and saved before calling</span>
+    db.execute("INSERT INTO payment VALUES (%s, 'started', %s, NULL) ON CONFLICT DO NOTHING", (order, uuid.uuid4().hex)); step(1)
+    state, key = db.execute("SELECT state, bank_key FROM payment WHERE id = %s", (order,)).fetchone()
+    if state == "done": return
+    ref = bank.charge(1990, key); step(2)
+    db.execute("UPDATE payment SET state = 'done', ref = %s WHERE id = %s AND state = 'started'", (ref, order)); step(3)
+def trial(f, crash_at, retry=True):
+    db.execute("DROP TABLE IF EXISTS payment"); db.execute("CREATE TABLE payment(id text PRIMARY KEY, state text, bank_key text, ref text)"); bank = Bank()
+    def step(n):
+        if n == crash_at and not step.over: step.over = True; raise Crash
+    step.over = False
+    try: f(bank, step, "o1")
+    except Crash:
+        if retry: f(bank, step, "o1")
+    row = db.execute("SELECT state FROM payment").fetchone(); return bank, row and row[0]
+print(f"{'crash …':34}{'call, then save':&gt;18}{'saved first':&gt;16}{'saved first + key':&gt;20}")
+for at, name in ((0, "none"), (1, "before the call to the bank"), (2, "after the bank, before saving"), (3, "after saving, answer lost")):
+    print(f"{name:34}" + "".join(f"{(lambda b: f'paid {len(b.booked)} ×')(trial(f, at)[0]):&gt;{w}}" for f, w in ((naive, 18), (saved_first, 16), (with_key, 20))))
+<span class="c"># and if the customer never comes back? A job looks at everything that has been “started” for too long</span>
+bank, state = trial(with_key, 2, retry=False); print(f"\ncrash and nobody retries: bank booked {len(bank.booked)} ×, we think: {state!r}")
+for id, key in db.execute("SELECT id, bank_key FROM payment WHERE state = 'started'").fetchall():
+    ref = bank.lookup(key); db.execute("UPDATE payment SET state = %s, ref = %s WHERE id = %s", ("done" if ref else "failed", ref, id))
+print("after the clean-up job:  ", db.execute("SELECT state, ref FROM payment").fetchone())
+
+<span class="c"># Output:</span>
+<span class="c"># crash …                              call, then save     saved first   saved first + key</span>
+<span class="c"># none                                        paid 1 ×        paid 1 ×            paid 1 ×</span>
+<span class="c"># before the call to the bank                 paid 1 ×        paid 1 ×            paid 1 ×</span>
+<span class="c"># after the bank, before saving               paid 2 ×        paid 2 ×            paid 1 ×</span>
+<span class="c"># after saving, answer lost                   paid 2 ×        paid 1 ×            paid 1 ×</span>
+<span class="c"># </span>
+<span class="c"># crash and nobody retries: bank booked 1 ×, we think: 'started'</span>
+<span class="c"># after the clean-up job:   ('done', 'tx1')</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="na">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Often the business already has the key</h2>
+  <p class="lede">There’s exactly one birth certificate per person. You don’t need a cloakroom number to notice that somebody’s applying for a second one.</p>
+  <div class="scene" data-scene="na"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First look for a <b>natural</b> key: UNIQUE, WHERE state = …</li><li>Consumer: inbox + effect in one transaction.</li><li>Keep keys longer than the longest retry.</li><li>Partition per day, day out of the key.</li><li>Two equal purchases need a real key.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: rules as keys, an inbox, clearing up</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: often you don't need a key at all, because the business already has one. Then: a consumer that gets messages twice. And what the table of keys costs, and how you get rid of old ones.</span>
+import random, time, psycopg
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); q = lambda s, p=None: db.execute(s, p)
+q("DROP TABLE IF EXISTS invoice, ord, stock, inbox, keys CASCADE")
+<span class="c"># (1) the rule itself is the key: one invoice per customer and month, sent only from “paid”</span>
+q("CREATE TABLE invoice(customer int, month text, cents int, UNIQUE (customer, month))"); q("CREATE TABLE ord(id int PRIMARY KEY, state text)"); q("INSERT INTO ord VALUES (1, 'paid')")
+print("invoice for May, job runs three times: ", [q("INSERT INTO invoice VALUES (7, '2026-05', 4900) ON CONFLICT DO NOTHING").rowcount for _ in range(3)], "new rows"); print("ship order 1, clicked three times:     ", [q("UPDATE ord SET state = 'shipped' WHERE id = 1 AND state = 'paid'").rowcount for _ in range(3)], "rows changed → parcel only at the 1")
+<span class="c"># (2) consumer: every message at least once, some twice, in a random order</span>
+q("CREATE TABLE stock(sku text PRIMARY KEY, n int)"); q("CREATE TABLE inbox(consumer text, message bigint, PRIMARY KEY (consumer, message))"); r = random.Random(5)
+msgs = [(i, r.randrange(1, 5)) for i in range(2000)]; stream = msgs + r.sample(msgs, 300); r.shuffle(stream); right = sum(n for _, n in msgs)
+def consume(once):
+    q("TRUNCATE inbox"); q("DELETE FROM stock"); q("INSERT INTO stock VALUES ('pen', 0)"); t = time.perf_counter()
+    for id, n in stream:
+        with db.transaction():
+            if once and not q("INSERT INTO inbox VALUES ('stock', %s) ON CONFLICT DO NOTHING", (id,)).rowcount: continue
+            q("UPDATE stock SET n = n + %s WHERE sku = 'pen'", (n,))
+    return q("SELECT n FROM stock").fetchone()[0], (time.perf_counter() - t) / len(stream) * 1e3
+a, ta = consume(False); b, tb = consume(True); print(f"\n2,000 messages, 300 delivered twice: without an inbox {a:,} pieces (wrong by {a - right}), with {b:,} (right: {right:,}).  {ta:.2f} → {tb:.2f} ms per message")
+<span class="c"># (3) the table of keys: size, and clearing up</span>
+q("CREATE TABLE keys(user_id text, key uuid, request bytea, status int, answer jsonb, day date NOT NULL, PRIMARY KEY (user_id, key, day)) PARTITION BY RANGE (day)")      <span class="c"># the day comes out of the key itself (UUIDv7), not from now(): otherwise the same key would count twice around midnight</span>
+for d in (1, 2): q(f"CREATE TABLE keys_{d} PARTITION OF keys FOR VALUES FROM ('2026-05-0{d}') TO ('2026-05-0{d + 1}')"); q(f"INSERT INTO keys SELECT 'u' || i % 10000, gen_random_uuid(), sha256(i::text::bytea), 201, jsonb_build_object('charge', i), '2026-05-0{d}' FROM generate_series(1, 400000) i")
+size = q("SELECT pg_total_relation_size('keys_1')").fetchone()[0]; print(f"\nkeys: {size / 400_000:.0f} bytes each with index; 10 million a day = {size / 400_000 * 1e7 / 1e9:.1f} GB per day")
+t = time.perf_counter(); q("DELETE FROM keys_1"); d = time.perf_counter() - t; left = q("SELECT pg_total_relation_size('keys_1')").fetchone()[0]; t = time.perf_counter(); q("DROP TABLE keys_2"); p = time.perf_counter() - t; print(f"clear up one day (400,000 keys): DELETE {d * 1e3:.0f} ms and still {left / 1e6:.0f} MB on the disk, DROP PARTITION {p * 1e3:.0f} ms and gone")
+
+<span class="c"># Output:</span>
+<span class="c"># invoice for May, job runs three times:  [1, 0, 0] new rows</span>
+<span class="c"># ship order 1, clicked three times:      [1, 0, 0] rows changed → parcel only at the 1</span>
+<span class="c"># </span>
+<span class="c"># 2,000 messages, 300 delivered twice: without an inbox 5,781 pieces (wrong by 758), with 5,023 (right: 5,023).  0.26 → 0.29 ms per message</span>
+<span class="c"># </span>
+<span class="c"># keys: 197 bytes each with index; 10 million a day = 2.0 GB per day</span>
+<span class="c"># clear up one day (400,000 keys): DELETE 112 ms and still 79 MB on the disk, DROP PARTITION 11 ms and gone</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “implement an endpoint for payments that never charges twice. In code.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Claim</b><span>INSERT ON CONFLICT</span></div><div><b>2. Together</b><span>key, work, answer: one transaction</span></div><div><b>3. Outside</b><span>save the intention, pass on a key</span></div><div><b>4. Clear up</b><span>job for open ones, partitions</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I begin with the table: user, key, fingerprint of the content, status, answer. The primary key is user plus key. The first line of the code is an insert with on conflict do nothing. So the database decides who was first, and the others wait at exactly this line. The first one does the work on the same connection, writes status and answer, and then everything is committed together. The others read the stored answer. In a test 50 identical requests at once gave one charge and 50 equal answers. If the content is different under the same key, there’s a 409. A “no” from the business is stored, a crash isn’t: then the transaction is gone and the retry may do it properly. It gets more difficult when the money is with a bank, because that isn’t in my transaction. So first I save “started” together with a key I’ve made up for the bank, then I call with it, then I save “done”. I crashed the program on purpose at every place: call first and then save gave two payments in two of three places, with the saved key it was always one. And a job looks for payments that have been “started” for more than five minutes and asks the bank. If the business already has a key, for example one invoice per customer and month, I take a unique constraint and need no key table at all. I keep the keys for a few days, in partitions by day, because two gigabytes come together every day.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why isn’t a key in Redis enough?</li><li>What do the waiting ones do if the first one crashes?</li><li>Who generates the key?</li><li>What do you do if the bank knows no keys?</li><li>How long do you keep the keys?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>As a building block for everyone</th><td>One library or middleware for all services, not each team its own. With a required header for POST on money, and a test helper that calls every endpoint twice.</td></tr><tr><th>Crash tests in the pipeline</th><td>step(n) between the lines, a loop over all n, at the end check invariants: charged ≤ 1, nothing “started”. Finds in seconds what costs real money in operation.</td></tr><tr><th>Waiting or 409?</th><td>Waiting is nice for quick work. If it takes over a second, it holds connections: then status “running” and 409 with Retry-After, or a job with a status address (202).</td></tr><tr><th>Isolation level</th><td>Works with READ COMMITTED, because after the waiting the SELECT gets a new view. With REPEATABLE READ you don’t see the other’s row and get an error: repeat the transaction.</td></tr><tr><th>Several regions</th><td>A key only protects where it’s stored. With two active regions the same user has to go to the same region (home region, topic 98), otherwise there are two firsts.</td></tr><tr><th>Numbers worth watching</th><td>Share of replays (a sudden rise = the network or a client bug), number of 409 (a client reuses keys), oldest “started”. The last one gets an alarm.</td></tr><tr><th>Refunds, too</th><td>Each compensation is itself an outside call and needs its own key. Otherwise the customer gets the money back twice, and nobody complains.</td></tr><tr><th>The contract</th><td>Write in the API docs: how long keys are kept, what 409 means, which errors one may repeat. Stripe’s documentation is a good model.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Table of keys: size and risk</h2>
+  <p class="lede">Requests, retries, retention → storage, duplicates avoided.</p>
+  <div class="calc">
+   <div>
+    <label for="uN">Payments per day<input id="uN" type="number" inputmode="decimal" min="1" step="any" value="200000"></label>
+    <label for="uR">Retries (%)<input id="uR" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="uD">Keep for (days)<input id="uD" type="number" inputmode="decimal" min="1" step="any" value="7"></label>
+    <label for="uB">Bytes per key<input id="uB" type="number" inputmode="decimal" min="50" step="any" value="197"></label>
+    <label for="uE">Average amount (€)<input id="uE" type="number" inputmode="decimal" min="0.1" step="any" value="35"></label>
+    <label for="uC">Crashes between bank and saving (per million)<input id="uC" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200000,2,7,197,35,20">Shop</button><button class="chip" type="button" data-p="20000000,3,3,400,40,20">Large provider</button><button class="chip" type="button" data-p="2000,5,30,197,60,20">Small</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>INSERT first</b><span>Then think</span></div><div><b>50 → 1</b><span>Identical requests, charges</span></div><div><b>(user, key)</b><span>Primary key</span></div><div><b>1 transaction</b><span>Key, work, answer</span></div><div><b>409</b><span>Other content</span></div><div><b>402 yes, 500 no</b><span>What is stored</span></div><div><b>step(n)</b><span>Crash at every place</span></div><div><b>2 × → 1 ×</b><span>With a saved bank key</span></div><div><b>“started”</b><span>A job clears up</span></div><div><b>UNIQUE</b><span>The rule is the key</span></div><div><b>0.03 ms</b><span>Price of an inbox</span></div><div><b>DROP PARTITION</b><span>Clearing up in 11 ms</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 110 in System Design, Volume 2. That was Volume 2. Next: Volume 3, the high-level design case studies, beginning with C1, the URL shortener.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Unique key admits one","objects":[{"id":"r1","type":"server","x":66.3,"y":47,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r2","type":"server","x":50.8,"y":55.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r3","type":"server","x":35.4,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r4","type":"server","x":19.9,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r5","type":"server","x":81.7,"y":55.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r6","type":"server","x":66.3,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r7","type":"server","x":50.8,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r8","type":"server","x":35.4,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r9","type":"server","x":97.2,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r10","type":"server","x":81.7,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r11","type":"server","x":66.3,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r12","type":"server","x":50.8,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r13","type":"server","x":112.6,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r14","type":"server","x":97.2,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r15","type":"server","x":81.7,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r16","type":"server","x":66.3,"y":100.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r17","type":"server","x":128.1,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r18","type":"server","x":112.6,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r19","type":"server","x":97.2,"y":100.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r20","type":"server","x":81.7,"y":109.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"k","type":"box","x":176,"y":90.2,"w":1,"d":1,"h":0.8,"t":"purple","name":"key"},{"id":"d","type":"cyl","x":256,"y":90.2,"r":0.95,"h":1.2,"t":"teal","name":"charge"}],"steps":[{"o":{"r8":{"t":"lime","h":0.8}},"f":[{"p":["r8","k"],"t":"lime","r":2},{"p":["k","d"],"t":"lime","r":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Crash injection","objects":[{"id":"s0","type":"box","x":50,"y":91.3,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"save"},{"id":"s1","type":"box","x":116,"y":91.3,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"bank"},{"id":"s2","type":"box","x":182,"y":91.3,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"save"},{"id":"s3","type":"box","x":248,"y":91.3,"w":1.1,"d":1.1,"h":0.7,"t":"lime","name":"answer"}],"steps":[{"o":{},"f":[{"p":["s0","s1"],"t":"cream","r":2},{"p":["s1","s2"],"t":"red","r":2,"x":1},{"p":["s2","s3"],"t":"cream","r":1}]}]},"bl":{"vb":[420,178],"label":"Idempotency table and transaction","mean":{"gray":"Waits","lime":"First","purple":"Key table","teal":"Work"},"objects":[{"id":"r1","type":"server","x":62,"y":65.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r2","type":"server","x":48,"y":73.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r3","type":"server","x":34,"y":81.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r4","type":"server","x":20,"y":89.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r5","type":"server","x":76,"y":73.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r6","type":"server","x":62,"y":81.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r7","type":"server","x":48,"y":89.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r8","type":"server","x":34,"y":97.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r9","type":"server","x":90,"y":81.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r10","type":"server","x":76,"y":89.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r11","type":"server","x":62,"y":97.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r12","type":"server","x":48,"y":105.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r13","type":"server","x":104,"y":89.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r14","type":"server","x":90,"y":97.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r15","type":"server","x":76,"y":105.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r16","type":"server","x":62,"y":113.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r17","type":"server","x":118,"y":97.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r18","type":"server","x":104,"y":105.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r19","type":"server","x":90,"y":113.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"r20","type":"server","x":76,"y":121.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"k","type":"box","x":146,"y":53.6,"w":1.1,"d":1.1,"h":0.6,"t":"purple","name":"key"},{"id":"d","type":"cyl","x":160,"y":153.6,"r":0.95,"h":0.9,"t":"teal","name":"charge","w":1.2,"d":1.2},{"id":"k0","type":"card","x":212,"y":13.6,"w":200,"name":"INSERT … ON CONFLICT","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":151.6,"name":""}],"steps":[{"title":"Claim: who was first?","m":[["50 requests","the same key"],["INSERT","1 succeeds"],["The other 49","wait at this line"],["Decides","the primary key"]],"o":{"r8":{"t":"lime","h":0.8},"k0":{"t":"purple","rows":["INSERT INTO idempotency","  (user_id, key, request)","ON CONFLICT DO NOTHING","rowcount: 1 or 0"],"hl":{"3":"lime"}},"m":{"p":"=the database decides","pt":"purple"}},"f":[{"p":["r8","k"],"t":"lime","r":2},{"p":["r11","k"],"t":"cream","r":4,"x":0.8}],"what":"Not look first, but <b>write<\/b> straight away. The primary key only lets one through. The others wait at this line until the first has finished: we get that for free from the database.","say":"Insert first; the unique constraint elects one winner and blocks the rest.","ask":["Why is the user part of the key?","Otherwise Ben could fetch Anna’s stored answer with her key, by chance or on purpose. In the test Ben has the same “k1” and gets his own payment."]},{"title":"Work and answer in one bracket","m":[["work(c)","the same connection"],["UPDATE","status + answer"],["COMMIT","all three together"],["Crash before","nothing has happened"]],"o":{"k0":{"t":"teal","nm":"one transaction","rows":["1 INSERT key","2 INSERT charge","3 UPDATE status, answer","COMMIT"],"hl":{"3":"lime"}},"m":{"p":"=all or nothing","pt":"teal"}},"f":[{"p":["r8","k"],"t":"lime","r":1},{"p":["k","d"],"t":"lime","r":2}],"what":"The actual work gets the <b>same connection<\/b>. So key, charge and answer are written together, or none of them. If the program crashes in the middle, the key is gone, too, and a retry may do it again. In the test exactly that happened.","say":"Key, effect and response commit atomically, so a crash leaves no trace.","ask":["What mustn’t happen in there?","Anything that takes long or can’t be undone: calls to others, mails. They’d hold the lock and couldn’t be rolled back. That’s what the next section is about."]},{"title":"All 50 get the same answer","m":[["done","1"],["replayed","49"],["Different answers","1"],["Charges","1"]],"o":{"r1":{"t":"lime"},"r2":{"t":"lime"},"r3":{"t":"lime"},"r4":{"t":"lime"},"r5":{"t":"lime"},"r6":{"t":"lime"},"r7":{"t":"lime"},"r8":{"t":"lime"},"r9":{"t":"lime"},"r10":{"t":"lime"},"r11":{"t":"lime"},"r12":{"t":"lime"},"r13":{"t":"lime"},"r14":{"t":"lime"},"r15":{"t":"lime"},"r16":{"t":"lime"},"r17":{"t":"lime"},"r18":{"t":"lime"},"r19":{"t":"lime"},"r20":{"t":"lime"},"k0":{"t":"lime","nm":"50 at once","rows":[" 1 × done","49 × replayed","201 {\"charge\": 1}","1 row in charge"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=indistinguishable","pt":"teal"}},"f":[{"p":["k","r8"],"t":"lime","r":3},{"p":["k","r11"],"t":"lime","r":3}],"what":"The other 49 read what the first has stored, and get <b>exactly<\/b> the same answer, with the same status. For the caller it makes no difference whether he was the first. That’s the definition of idempotent.","say":"Replays return the stored status and body verbatim.","ask":["Should you mark a replay?","A header such as Idempotent-Replayed: true helps in debugging. The answer itself must stay the same."]}]},"ed":{"vb":[420,180],"label":"Edge cases of idempotency keys","mean":{"purple":"Key table","lime":"All right","red":"Refused","amber":"Remembered “no”"},"objects":[{"id":"a","type":"box","x":30,"y":56.1,"w":1,"d":1,"h":0.8,"t":"lime","name":"1990"},{"id":"b","type":"box","x":30,"y":156.1,"w":1,"d":1,"h":0.8,"t":"red","name":"5000"},{"id":"k","type":"box","x":112,"y":108.1,"w":1.3,"d":1.3,"h":0.7,"t":"purple","name":"k1"},{"id":"d","type":"cyl","x":180,"y":108.1,"r":0.95,"h":0.9,"t":"teal","name":"charge","w":1.1,"d":1.1},{"id":"c","type":"card","x":214,"y":20.1,"w":198,"name":"same key, 5000","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":158.1,"name":""}],"steps":[{"title":"Same key, different content","m":[["First time","1990 cents"],["Then","5000, same key"],["Compared by","SHA-256"],["Answer","!409"]],"o":{"c":{"t":"red","rows":["stored:  hash(1990)","arrives: hash(5000)","→ 409 “same key,","   different content”"],"hl":{"2":"red"}},"m":{"p":"=a bug at the caller","pt":"red"}},"f":[{"p":["b","k"],"t":"red","r":2,"x":1}],"what":"If somebody uses the key again for a <b>different<\/b> payment, he mustn’t simply get the old answer: he’d believe that 5,000 was paid. So a fingerprint of the content is stored along with it, and if it doesn’t fit, there’s an error.","say":"Store a request hash; reject reuse of a key with a different body.","ask":["What goes into the fingerprint?","Everything that determines the effect, sorted. No timestamps or trace IDs, otherwise a genuine repeat looks different."]},{"title":"“No” is an answer, too","m":[["Limit exceeded","402, is stored"],["Repeated","402 again"],["A bug","!500, isn’t stored"],["Repeated","may try again"]],"o":{"a":{"t":"amber","p":"=200000"},"b":{"t":"red","p":"=crash"},"c":{"t":"amber","nm":"what is remembered?","rows":["201 created      yes","402 declined     yes","422 nonsense     yes","500, crash       no !"],"hl":{"1":"amber","3":"red"}},"m":{"p":"=final or not?","pt":"amber"}},"f":[{"p":["a","k"],"t":"amber","r":2},{"p":["b","k"],"t":"red","r":2,"x":1}],"what":"A <b>decision<\/b> of the business (“limit exceeded”) is final and is stored. A crash decides nothing: the transaction is gone, and the retry may do it properly. For this there’s an inner bracket: only the work is undone, the “no” stays.","say":"Persist final outcomes, including business rejections; never persist transient failures.","ask":["And 429 or 503?","Not stored. The client comes again with the same key, and that’s right."]},{"title":"A key per intention","m":[["Button pressed","makes the key"],["Every retry","the same"],["New purchase","a new one"],["Made on the server","!useless"]],"o":{"a":{"t":"lime","p":"=tap 1"},"b":{"t":"lime","p":"=retry"},"c":{"t":"blue","nm":"who makes the key?","rows":["client, when opening the","checkout, not per call","UUIDv7 in the header","Idempotency-Key: …"],"hl":{"0":"blue","1":"blue"}},"m":{"p":"=before the first attempt","pt":"teal"}},"f":[{"p":["a","k"],"t":"lime","r":2},{"p":["b","k"],"t":"lime","r":2}],"what":"The key arises where the <b>intention<\/b> arises: when the checkout page is opened, not when sending. If the app generates a new one for every attempt, the whole thing was for nothing, and that’s the most frequent mistake in real life.","say":"Generate the key per user intent, before the first attempt, and reuse it on retries.","ask":["What if the client can’t do it?","Then something from the business: cart ID + version. Never a hash of the content alone: two equal coffees one after another are two purchases."]}]},"cr":{"vb":[420,195],"label":"Crash injection with an external provider","mean":{"blue":"Our database","amber":"Foreign bank","red":"Crash","lime":"Right"},"objects":[{"id":"s1","type":"box","x":30,"y":99,"w":1,"d":1,"h":0.6,"t":"blue","name":"started"},{"id":"b","type":"box","x":98,"y":99,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"bank"},{"id":"s2","type":"box","x":164,"y":99,"w":1,"d":1,"h":0.6,"t":"blue","name":"done"},{"id":"j","type":"box","x":98,"y":173,"w":1,"d":1,"h":0.4,"t":"lime","name":"job","off":1},{"id":"c","type":"card","x":212,"y":11,"w":200,"name":"call, then save","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":163,"name":""}],"steps":[{"title":"Call, then save","m":[["Crash after the bank","!paid 2 ×"],["Crash after saving","!paid 2 ×"],["Bank","sees two payments"],["Rollback","!doesn’t work there"]],"o":{"s1":{"g":1},"s2":{"t":"red"},"c":{"t":"red","rows":["before the call     1 ×","after the bank      2 × !","after saving        2 × !"],"hl":{"1":"red","2":"red"}},"m":{"p":"=no common transaction","pt":"red"}},"f":[{"p":["b","s2"],"t":"red","r":2,"x":1}],"what":"The bank isn’t in our transaction. If the program crashes between “booked” and “saved”, <b>nobody<\/b> here knows anything about it. The retry books again. In the test Anna paid twice in two of three places.","say":"An external call cannot join your transaction, so a crash in between double-charges.","ask":["How do you test that?","A step(n) between the lines that throws an error at the desired place. Then a loop over all places. That’s 10 lines, and finds what no normal test finds."]},{"title":"First the intention, with a key","m":[["1. Save","started, key = 9f3c…"],["2. Call","with this key"],["3. Save","done, ref"],["All 4 cases","1 ×"]],"o":{"s1":{"g":0,"t":"blue"},"s2":{"t":"blue"},"c":{"t":"lime","nm":"saved first + key","rows":["before the call     1 ×","after the bank      1 ×","after saving        1 ×"],"hl":{"0":"lime","1":"lime","2":"lime"}},"m":{"p":"=our key, passed on","pt":"teal"}},"f":[{"p":["s1","b"],"t":"lime","r":2},{"p":["b","s2"],"t":"lime","r":2}],"what":"First we make up a key for the bank and <b>save<\/b> it. Only then do we call. After a crash the retry finds the same key, and the bank recognizes it. Only saving, without passing the key on, still gave a double payment in one case.","say":"Persist a provider key before calling, so every retry carries the same one.","ask":["And if the bank has no keys?","Then ask first (“is there a payment with reference o1?”), and only then repeat. If that isn’t possible either: stop and let a person look at it. Better late than twice."]},{"title":"A job clears up","m":[["Started for","over 5 minutes"],["Asks the bank","lookup(key)"],["Found","→ done"],["Unknown","→ failed"]],"o":{"j":{"t":"lime"},"c":{"t":"purple","nm":"crash, nobody retries","rows":["bank: booked 1 ×","we:   “started” ?","job:  lookup(key) → tx1","we:   “done”, tx1"],"hl":{"1":"amber","3":"lime"}},"m":{"p":"=no payment stays open","pt":"teal"}},"f":[{"p":["j","b"],"t":"lime","r":2},{"p":["j","s2"],"t":"lime","r":1}],"what":"And if the customer closes the browser? Then “started” stays there for ever, although the money’s gone. A <b>job<\/b> looks for old ones every minute, asks the bank and finishes them. Without this job the design is incomplete.","say":"A reconciler resolves stuck “started” rows by querying the provider.","ask":["Why wait 5 minutes?","Because the first attempt could still be running. Longer than the longest timeout, otherwise the job and the request get in each other’s way. UPDATE … WHERE state = 'started' protects in addition."]}]},"na":{"vb":[420,170],"label":"Natural idempotency and inbox","mean":{"amber":"Message or job","teal":"Table with a rule","purple":"Inbox","lime":"Takes effect once"},"objects":[{"id":"m0","type":"box","x":26,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"amber","name":""},{"id":"m1","type":"box","x":58,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"amber","name":""},{"id":"m2","type":"box","x":90,"y":99,"w":0.8,"d":0.8,"h":0.6,"t":"amber","name":""},{"id":"i","type":"box","x":128,"y":51,"w":1.1,"d":1.1,"h":0.4,"t":"purple","name":"inbox","off":1},{"id":"d","type":"cyl","x":176,"y":107,"r":0.95,"h":1,"t":"teal","name":"invoice","w":1.3,"d":1.3},{"id":"c","type":"card","x":214,"y":11,"w":198,"name":"UNIQUE(customer, month)","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"The rule is the key","m":[["One invoice","per customer + month"],["Job runs 3 ×","1, 0, 0 new rows"],["Order paid → shipped","1, 0, 0"],["Key table","not needed"]],"o":{"c":{"t":"teal","rows":["ON CONFLICT DO NOTHING","→ 1, 0, 0","UPDATE … SET shipped","WHERE state='paid' → 1,0,0"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=look for it first","pt":"teal"}},"f":[{"p":["m2","d"],"t":"lime","r":2}],"what":"“One invoice per customer and month” is a rule of the <b>business<\/b>. As a UNIQUE it protects against every repeat, for ever, and also against two different jobs. The same with states: only from “paid” can one ship, and only once.","say":"Encode the business rule as a constraint or guarded update; no key table required.","ask":["When is that not enough?","If two equal actions are allowed (two coffees), or if the caller has to get the same answer back. Then a key."]},{"title":"A consumer with an inbox","m":[["Messages","2,000, 300 twice"],["Without an inbox","!758 too many"],["With","exactly 5,023"],["Costs","0.03 ms more"]],"o":{"i":{"t":"purple"},"d":{"t":"teal","p":"=stock"},"c":{"t":"purple","nm":"one transaction","rows":["INSERT inbox(consumer, id)","  0 rows? → skip","UPDATE stock SET n = n+…","COMMIT, then ack"],"hl":{"1":"amber"}},"m":{"p":"=topic 89, in code","pt":"purple"}},"f":[{"p":["m2","i"],"t":"amber","r":3},{"p":["i","d"],"t":"lime","r":2}],"what":"“Add 3 pieces” can’t be repeated. The consumer first writes the message ID into its <b>inbox<\/b>, in the same transaction as the stock. If it’s already there, it’s skipped. 0.26 became 0.29 milliseconds per message.","say":"An inbox row committed with the effect deduplicates at-least-once delivery.","ask":["Why the consumer’s name in the key?","Because stock and mail both get the same message, and each may process it once."]},{"title":"Two gigabytes a day","m":[["Per key","197 bytes"],["10 million a day","2.0 GB"],["DELETE","!112 ms, 79 MB stay"],["DROP PARTITION","11 ms, all gone"]],"o":{"i":{"t":"gray"},"d":{"t":"amber","p":"=keys"},"c":{"t":"amber","nm":"clearing up","rows":["1 partition per day","day from the key (UUIDv7),","  not from now() !","DROP TABLE keys_monday"],"hl":{"1":"amber","2":"red"}},"m":{"p":"=keep for 1 to 7 days","pt":"amber"}},"f":[],"what":"Keys are only needed as long as somebody retries: 24 hours, for payments a week. One <b>partition per day<\/b>, and clearing up means dropping one. The day has to come out of the key itself. From <code>now()<\/code> the same key would exist twice around midnight.","say":"Partition keys by day derived from the key itself, and drop old partitions.","ask":["What if somebody comes after the time has run out?","Then it counts as new. So the retention has to be longer than any retry, including those from queues and people who open the laptop again on Monday."]}]}};
+const QA=[{"g":"The building block","q":"How do you implement an idempotency key?","a":"Table with (user, key) as the primary key. INSERT ON CONFLICT DO NOTHING first, then the work and storing the answer in the same transaction."},{"g":"The building block","q":"Why insert first and not look first?","a":"Two at the same time would both see “not there”. The unique constraint only lets one through."},{"g":"The building block","q":"What do simultaneous requests do?","a":"They wait at the INSERT until the first one has committed, and then read its answer."},{"g":"The building block","q":"What if the first one crashes?","a":"Its transaction is undone, the key disappears, and one of the waiting ones becomes the first."},{"g":"The building block","q":"Why not the key in Redis?","a":"Key and work then aren’t in the same transaction. A crash in between leaves one without the other."},{"g":"Edge cases","q":"Same key, different content?","a":"409. Compare a fingerprint of the content, otherwise the caller believes something wrong was done."},{"g":"Edge cases","q":"Which answers do you store?","a":"Final ones: success and refusals by the business. Not 500, 503, 429."},{"g":"Edge cases","q":"Who generates the key and when?","a":"The client, once per intention, before the first attempt. The same for every retry."},{"g":"Edge cases","q":"Why not a hash of the content as the key?","a":"Two equal purchases one after another are allowed. The hash would swallow the second one."},{"g":"Outside calls","q":"Why isn’t a transaction enough for a payment provider?","a":"The provider isn’t part of it. A crash after its booking and before our saving is invisible."},{"g":"Outside calls","q":"How do you solve it?","a":"Save the intention with a key beforehand, pass the key on, then save the result. Plus a job for open ones."},{"g":"Outside calls","q":"What if the provider doesn’t know any keys?","a":"Ask first whether there’s already something under our reference. If that isn’t possible: hand it to a person instead of repeating."},{"g":"Outside calls","q":"How do you test it?","a":"Throw an error on purpose at every place between the steps, repeat, and count the bookings."},{"g":"Without a key","q":"When don’t you need a key table?","a":"If the business has a unique rule: one invoice per month, a change of state only from the right state."},{"g":"Without a key","q":"How does a consumer become idempotent?","a":"Message ID into an inbox table, in the same transaction as the effect. Already there → skip."},{"g":"Without a key","q":"How do you get rid of old keys?","a":"Partitions by day, dropped after the retention time. The day has to come out of the key, not from now()."},{"g":"Leading","q":"Last night 1,300 customers were charged twice. You’re in charge. What do you do?","a":"First stop it: which way is causing it? Usually a retry in a client or a queue after a timeout. Switch off retries or the queue, not the whole checkout. Then the extent, from the provider’s data and not from ours, because ours are what’s wrong: all bookings with the same customer, same amount, within an hour. Refund at once and without waiting for complaints, with a script that itself works with keys, tested on five cases first. In parallel an honest mail to those affected, and tell support beforehand. The next day the cause: at which place did a crash or a timeout lead to a second call? I’d expect the call to the bank without a saved key. Then the repair with a crash test at every step, a daily comparison between the provider’s bookings and ours, and an alarm if there’s a difference. That comparison would have shown it after the first ten instead of after 1,300."},{"g":"Leading","q":"How do you bring idempotency into 40 existing services?","a":"Not everywhere at once and not equally strictly. First I sort: which endpoints and consumers do harm if they run twice? Money, stock, mails to customers, and usually that’s 30 of 400. For those there’s a library from the platform team with the table, the transaction and the test helper, so that it’s a matter of an hour per endpoint. The API gateway shows which clients don’t send a key, first as a warning, after two months as an error for money endpoints. For consumers the inbox is part of the standard template. As evidence I introduce a repeat test: in the staging environment 1% of all requests and messages are deliberately delivered twice, all the time. Whoever isn’t idempotent notices it there. That’s more convincing than any guideline. And once a month we look at the comparison with the provider, because in the end only that counts."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uR","uD","uB","uE","uC"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,r,d,b,e,c,f)=>{const gb=n*d*b/1e9,dup=n*r/100,cr=n*c/1e6;return [f(gb)+' GB of keys','kept for '+f(d)+' days','Without a key up to <b>'+f(dup)+'</b> payments a day would be made twice, that’s '+f(Math.round(dup*e))+' €.','Crashes exactly between bank and saving: about '+f(cr)+' a day'+(cr<1?' (one every '+f(1/cr)+' days: that’s why nobody finds it in tests)':'')+'. The job clears them up.',d<1?'<b>Too short: retries from queues can come after a day.</b>':'Clear up: drop one partition of '+f(n*b/1e9)+' GB per day.','Checks per second on average: '+f(n*(1+r/100)/86400)+'. PostgreSQL manages thousands of them.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
