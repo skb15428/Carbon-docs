@@ -1059,6 +1059,7 @@
   "83": "pages/83-cap-pacelc-consistency.html",
   "84": "pages/84-time-and-ordering.html",
   "85": "pages/85-consensus.html",
-  "86": "pages/86-membership-failure-detection.html"
+  "86": "pages/86-membership-failure-detection.html",
+  "87": "pages/87-distributed-locks.html"
  }
 };
