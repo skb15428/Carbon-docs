@@ -1086,6 +1086,7 @@
   "110": "pages/110-idempotency-in-code.html",
   "C1": "pages/c1-url-shortener.html",
   "C2": "pages/c2-pastebin.html",
-  "C3": "pages/c3-unique-id-generator.html"
+  "C3": "pages/c3-unique-id-generator.html",
+  "C4": "pages/c4-distributed-rate-limiter.html"
  }
 };

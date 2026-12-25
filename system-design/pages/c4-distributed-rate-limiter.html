@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed rate limiter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c4">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C4</p>
+  <h1>Distributed rate limiter</h1>
+  <p class="sub">100 requests per second per customer, on 200 servers at the same time. The algorithm is in every book. What isn’t: if the servers’ clocks differ by two seconds, your correct Lua script lets everything through, 80,412 instead of 400. And what happens if the limiter itself fails?</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>80,412 instead of 400</h3><p>The script was atomic. Only the clocks didn’t agree.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>A handful of tokens in advance</h3><p>1,179 trips to Redis instead of 47,352. The limit still holds.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topic 24 explains the algorithms (window, token bucket). Here you design the service for a million requests per second: rules, atomic counting with real Redis, tokens in advance, and the behaviour in a failure. All of it measured or simulated.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#ru">2 Rules and answer</a><a href="#bp">3 The big picture</a><a href="#at">4 Deep dive: atomic and clocks</a><a href="#ba">5 Deep dive: a million per second</a><a href="#fa">6 Failure, regions, start</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Algorithm</th><td>token bucket</td><td>bursts allowed, 2 numbers per customer</td></tr><tr><th>Where it counts</th><td>Redis, one script</td><td>4.9 × the limit without it</td></tr><tr><th>Which clock</th><td>that of Redis</td><td>201 × the limit with different ones</td></tr><tr><th>1 M requests/s</th><td>tokens in advance, 100 at a time</td><td>40 × fewer trips</td></tr><tr><th>Redis fails</th><td>each server counts for itself</td><td>0% instead of 25% refused</td></tr><tr><th>Introducing it</th><td>first only measure</td><td>otherwise you hit your best customers</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Four questions: whom, how much, where, and what if it fails?</li><li>Read, calculate, write back in three steps lets five times too many through.</li><li>Time has to come from one place. Or “at” must never go back.</li><li>Fetch tokens in advance: 40 times fewer trips, and the limit holds.</li><li>If the limiter fails, the service mustn’t fail. But it mustn’t be unprotected either.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>whom, how much, how exactly?</span></div><div><b>2. 8–18</b><span>rules, answer 429, big picture</span></div><div><b>3. 18–35</b><span>atomic, clocks, 1 M/s</span></div><div><b>4. 35–45</b><span>failure, regions, introduction</span></div></div>
+  <p class="trap"><b>Common trap:</b> Spending twenty minutes on the difference between sliding window log and sliding window counter. That’s ten seconds: “Token bucket, because it allows bursts and only needs two numbers.” The word <b>distributed</b> in the task means: one limit, many servers. That’s where the points are.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements: whom are we protecting from what?</h2>
+  <p class="lede">A bouncer, a turnstile and a “max. 4 people” sign in the lift all limit something. But one checks who you are, one how quickly, and one how heavy it gets.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Whom, how much, how exactly, <b>what if it fails</b>.</li><li>1 GB for 10 M customers.</li><li>1 M checks/s is the hard part.</li><li>Key: customer. IP only in addition.</li><li>±5% is nearly always enough.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ru">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Rules and answer: how do you say no?</h2>
+  <p class="lede">“Closed” on the door without opening hours annoys people. “Back in 5 minutes” doesn’t.</p>
+  <div class="scene" data-scene="ru"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Rules = data, kept in memory.</li><li>429 + <b>Retry-After</b> + which rule.</li><li>Scatter the waiting time.</li><li>Edge, gateway, service.</li><li>Long tasks: number at the same time.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>The big picture: a library in the gateway, Redis behind it</h2>
+  <p class="lede">In the office block every entrance has a porter, and all of them look at the same list. So nobody can get in twice by choosing another door.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Library in the gateway, <b>no extra hop</b>.</li><li>One customer = one Redis.</li><li>{customer} in the key.</li><li>Rules in the background, every 10 s.</li><li>Dashboard: who’s being refused, and why?</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="at">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 1: atomic isn’t enough, the clock has to be right</h2>
+  <p class="lede">Two cashiers, one till with a note “20 left”. Both read, both write “19”. And if one of the two has a watch that’s two hours fast, he also believes it’s been refilled in the meantime.</p>
+  <div class="scene" data-scene="at"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Three steps: <b>4.9 ×</b> too many.</li><li>Lua alone: 1.2 ×. With crooked clocks: 201 ×.</li><li>TIME from Redis: exactly 400.</li><li>Or: at = max(at, now).</li><li>EXPIRE, so that inactive customers disappear.</li></ul></div>
+  <details class="code"><summary>Python + Lua + Redis: 8 processes, crooked clocks</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a token bucket in Redis, used by 8 real processes at once. Limit: 100 per second, burst 100. Who lets too many through? And what if the servers’ clocks don't agree?</span>
+import multiprocessing as mp, random, time, redis
+RATE, BURST, SEC = 100, 100, 3.0
+LUA_CLIENT_TIME = """
+local b = redis.call('HMGET', KEYS[1], 't', 'at'); local now = tonumber(ARGV[3]); local t = tonumber(b[1]) or tonumber(ARGV[2]); local at = tonumber(b[2]) or now
+t = math.min(tonumber(ARGV[2]), t + math.max(0, now - at) * ARGV[1]); local ok = t &gt;= 1 and 1 or 0; if ok == 1 then t = t - 1 end
+redis.call('HSET', KEYS[1], 't', t, 'at', now); redis.call('PEXPIRE', KEYS[1], math.ceil(2000 * ARGV[2] / ARGV[1])); return ok"""
+LUA_NEVER_BACK = LUA_CLIENT_TIME.replace("'at', now)", "'at', math.max(at, now))")
+LUA_REDIS_TIME = LUA_CLIENT_TIME.replace("tonumber(ARGV[3])", "(function() local c = redis.call('TIME'); return c[1] + c[2] / 1e6 end)()")
+def read_then_write(R, key, now):                                 <span class="c"># three separate steps: others get in between</span>
+    b = R.hmget(key, "t", "at"); t, at = float(b[0] or BURST), float(b[1] or now); t = min(BURST, t + max(0, now - at) * RATE)
+    if t &lt; 1: return 0
+    R.hset(key, mapping={"t": t - 1, "at": now}); return 1
+def worker(kind, skew, go, out):
+    R = redis.Redis(port=6399, decode_responses=True); script = {k: R.register_script(v) for k, v in (("client", LUA_CLIENT_TIME), ("max", LUA_NEVER_BACK), ("redis", LUA_REDIS_TIME))}; n = ok = 0; go.wait(); end = time.time() + SEC
+    while time.time() &lt; end:
+        now = time.time() + skew; n += 1
+        ok += read_then_write(R, "rl", now) if kind == "steps" else script[kind](keys=["rl"], args=[RATE, BURST, now])
+    out.put((n, ok))
+def run(kind, skews):
+    redis.Redis(port=6399).delete("rl"); go, out = mp.Barrier(8), mp.Queue(); ps = [mp.Process(target=worker, args=(kind, s, go, out)) for s in skews]; [p.start() for p in ps]; r = [out.get() for _ in ps]; [p.join() for p in ps]; return sum(a for a, _ in r), sum(b for _, b in r)
+if __name__ == "__main__":
+    right = int(BURST + RATE * SEC); r = random.Random(2); same, off = [0] * 8, [r.uniform(-2, 2) for _ in range(8)]; print(f"8 processes, 3 seconds, limit 100/s with a burst of 100 → right would be about {right}\n")
+    for name, kind, skews in (("read, calculate, write back", "steps", same), ("Lua script, time from the server", "client", same), ("  … and their clocks are up to 2 s apart", "client", off), ("  … but “at” never goes back: max(at, now)", "max", off), ("Lua script, time from Redis (TIME)", "redis", off)): n, ok = run(kind, skews); print(f"  {name:42}{n:8,} asked{ok:8,} let through   {'right' if abs(ok - right) &lt;= 8 else f'{ok / right:.1f} × the limit'}")
+    R = redis.Redis(port=6399); [R.hset(f"u:{i}", mapping={"t": 99.5, "at": 1767225600.123456}) for i in range(1000)]; print(f"\n  memory per customer: {sum(R.memory_usage(f'u:{i}') for i in range(1000)) / 1000:.0f} bytes → 10 million active ones {sum(R.memory_usage(f'u:{i}') for i in range(1000)) / 1000 * 1e7 / 1e9:.1f} GB"); [R.delete(f"u:{i}") for i in range(1000)]
+
+<span class="c"># Output:</span>
+<span class="c"># 8 processes, 3 seconds, limit 100/s with a burst of 100 → right would be about 400</span>
+<span class="c"># </span>
+<span class="c">#   read, calculate, write back                 82,425 asked   1,976 let through   4.9 × the limit</span>
+<span class="c">#   Lua script, time from the server            79,354 asked     466 let through   1.2 × the limit</span>
+<span class="c">#     … and their clocks are up to 2 s apart    80,412 asked  80,412 let through   201.0 × the limit</span>
+<span class="c">#     … but “at” never goes back: max(at, now)  78,014 asked     405 let through   right</span>
+<span class="c">#   Lua script, time from Redis (TIME)          73,609 asked     400 let through   right</span>
+<span class="c"># </span>
+<span class="c">#   memory per customer: 96 bytes → 10 million active ones 1.0 GB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ba">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 2: a million per second, without asking every time</h2>
+  <p class="lede">A waiter doesn’t go to the cellar for every single bottle. He takes a crate up. If the crate’s empty, he goes again. The number of bottles in the house stays the same.</p>
+  <div class="scene" data-scene="ba"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 trip per request: exact, but Redis is full.</li><li><b>100 at a time</b>: 40 × fewer, limit holds.</li><li>Batch ≈ 1% of the limit, unused ones expire.</li><li>Remember “no” for 10 ms.</li><li>Small customers: singly.</li></ul></div>
+  <details class="code"><summary>Go + Lua + Redis: singly and in batches</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: 1 million decisions per second. Ask Redis for every request, or let each server fetch a handful of tokens at once? 4 servers, one large customer with a limit of 10,000 per second.</span>
+package main
+
+import ("bufio"; "fmt"; "net"; "sort"; "strconv"; "strings"; "sync"; "sync/atomic"; "time")
+
+<span class="c">// takes up to ARGV[3] tokens at once and says how many it got</span>
+const lua = `local c = redis.call('TIME'); local now = c[1] + c[2] / 1e6; local b = redis.call('HMGET', KEYS[1], 't', 'at')
+local t = math.min(tonumber(ARGV[2]), (tonumber(b[1]) or tonumber(ARGV[2])) + (now - (tonumber(b[2]) or now)) * ARGV[1]); local n = math.min(math.floor(t), tonumber(ARGV[3]))
+redis.call('HSET', KEYS[1], 't', t - n, 'at', string.format('%.6f', now)); redis.call('PEXPIRE', KEYS[1], 5000); return n`
+
+type conn struct { c net.Conn; r *bufio.Reader }
+func dial() *conn { c, e := net.Dial("tcp", "127.0.0.1:6399"); if e != nil { panic(e) }; return &amp;conn{c, bufio.NewReader(c)} }
+func (c *conn) do(args ...string) string {
+	var b strings.Builder; fmt.Fprintf(&amp;b, "*%d\r\n", len(args)); for _, a := range args { fmt.Fprintf(&amp;b, "$%d\r\n%s\r\n", len(a), a) }
+	c.c.Write([]byte(b.String())); l, _ := c.r.ReadString('\n'); if l[0] == '$' { l, _ = c.r.ReadString('\n') }; return strings.TrimSpace(strings.TrimLeft(l, ":+"))
+}
+
+type server struct { mu sync.Mutex; c *conn; have int; until, empty time.Time; trips int64; sha string; batch, rate int }
+func (s *server) allow() bool {
+	s.mu.Lock(); defer s.mu.Unlock()
+	if s.batch &gt; 1 &amp;&amp; time.Now().Before(s.empty) { return false }         <span class="c">// Redis has just said no: remember that for a few milliseconds, too</span>
+	if s.have == 0 || time.Now().After(s.until) {                         <span class="c">// nothing left in stock: ask Redis</span>
+		n, _ := strconv.Atoi(s.c.do("EVALSHA", s.sha, "1", "big", strconv.Itoa(s.rate), strconv.Itoa(s.rate/10), strconv.Itoa(s.batch))); s.trips++
+		s.have, s.until = n, time.Now().Add(200*time.Millisecond)     <span class="c">// unused ones expire: they'd be missing elsewhere</span>
+		if n == 0 { s.empty = time.Now().Add(time.Duration(s.batch*1e6/s.rate) * time.Microsecond); return false }
+	}
+	s.have--; return true
+}
+
+func main() {
+	const rate, sec = 10000, 3
+	run := func(name string, batch int, share []int) {
+		dial().do("DEL", "big"); ss := make([]*server, 4); for i := range ss { c := dial(); ss[i] = &amp;server{c: c, sha: c.do("SCRIPT", "LOAD", lua), batch: batch, rate: rate} }
+		var ok, all int64; var wg sync.WaitGroup; end := time.Now().Add(sec * time.Second); var mu sync.Mutex; var lat []float64
+		for i, s := range ss { for k := 0; k &lt; share[i]; k++ { wg.Add(1); go func() { defer wg.Done(); var mine []float64
+			for j := 0; time.Now().Before(end); j++ { t := time.Now(); a := s.allow(); if j%16 == 0 { mine = append(mine, float64(time.Since(t).Nanoseconds())/1e3) }; atomic.AddInt64(&amp;all, 1); if a { atomic.AddInt64(&amp;ok, 1) }; time.Sleep(700 * time.Microsecond) }
+			mu.Lock(); lat = append(lat, mine...); mu.Unlock() }() } }
+		wg.Wait(); sort.Float64s(lat); var trips int64; for _, s := range ss { trips += s.trips }
+		fmt.Printf("  %-34s %7d asked/s %7d let through/s (limit %d) %7d trips to Redis/s   P50 %5.0f µs  P99 %5.0f µs\n", name, all/sec, ok/sec, rate, trips/sec, lat[len(lat)/2], lat[len(lat)*99/100])
+	}
+	even, skewed := []int{12, 12, 12, 12}, []int{45, 1, 1, 1}
+	fmt.Println("traffic spread evenly over 4 servers:"); run("ask for every request", 1, even); run("10 tokens at a time", 10, even); run("100 tokens at a time", 100, even)
+	fmt.Println("one server gets almost everything:"); run("ask for every request", 1, skewed); run("100 tokens at a time", 100, skewed)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// traffic spread evenly over 4 servers:</span>
+<span class="c">//   ask for every request                47352 asked/s   10333 let through/s (limit 10000)   47352 trips to Redis/s   P50   147 µs  P99   936 µs</span>
+<span class="c">//   10 tokens at a time                  34656 asked/s   10333 let through/s (limit 10000)    5245 trips to Redis/s   P50   122 µs  P99   392 µs</span>
+<span class="c">//   100 tokens at a time                 37775 asked/s   10315 let through/s (limit 10000)    1179 trips to Redis/s   P50     0 µs  P99   192 µs</span>
+<span class="c">// one server gets almost everything:</span>
+<span class="c">//   ask for every request                22938 asked/s   10340 let through/s (limit 10000)   22938 trips to Redis/s   P50  1491 µs  P99  2754 µs</span>
+<span class="c">//   100 tokens at a time                 40599 asked/s   10286 let through/s (limit 10000)     492 trips to Redis/s   P50     0 µs  P99   475 µs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fa">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Deep dive 3: the limiter fails, and other bad days</h2>
+  <p class="lede">If the traffic lights fail, neither do all cars drive at once nor do all stop. There’s a sign beneath them: give way to the right. Not perfect, but it goes on.</p>
+  <div class="scene" data-scene="fa"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Failure: each server <b>counts for itself</b>.</li><li>0% instead of 25% wrongly refused.</li><li>Regions: shares, adjusted every few seconds.</li><li>First shadow mode, then sharp.</li><li>A switch per rule.</li></ul></div>
+  <details class="code"><summary>Python: Redis down, three ways of reacting</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: Redis is gone for 10 seconds. Let everybody through, block everybody, or let each server count for itself? Simulated: 20 servers, 1,000 normal customers and one who goes wild.</span>
+import random
+LIMIT, SERVERS, SEC, DOWN = 100, 20, 40, range(15, 25); BACKEND = 40_000              <span class="c"># the service behind it manages 40,000 per second</span>
+def run(rule):
+    r = random.Random(1); hurt = normal = through_wild = 0; peak = overload = 0
+    for s in range(SEC):
+        demand = {c: r.randrange(5, 40) for c in range(1000)} | {"wild": 60_000}; load = 0
+        for c, n in demand.items():
+            if s not in DOWN: ok = min(n, LIMIT)
+            elif rule == "let everybody through": ok = n
+            elif rule == "block everybody": ok = 0
+            else:                                                                      <span class="c"># local bucket: limit ÷ servers × 2 as a margin</span>
+                per = [0] * SERVERS
+                if n &gt; 5_000: per = [n // SERVERS] * SERVERS
+                else:
+                    for _ in range(n): per[r.randrange(SERVERS)] += 1
+                ok = sum(min(x, LIMIT * 2 // SERVERS) for x in per)
+            load += ok
+            if c == "wild": through_wild = max(through_wild, ok)
+            else: normal += n; hurt += n - ok
+        if load &gt; BACKEND: overload += 1; lost = 1 - BACKEND / load; hurt += int(sum(v for k, v in demand.items() if k != "wild") * lost)
+        peak = max(peak, load)
+    return peak, overload, 100 * hurt / normal, through_wild
+print(f"{'Redis down for 10 s':28}{'peak at the service':&gt;20}{'overloaded':&gt;13}{'normal customers refused':&gt;27}{'wild one gets':&gt;16}")
+for rule in ("let everybody through", "block everybody", "each server counts itself"): p, o, h, w = run(rule); print(f"{rule:28}{p:18,}/s{o:11} s{h:26.1f}%{w:14,}/s")
+
+<span class="c"># Output:</span>
+<span class="c"># Redis down for 10 s          peak at the service   overloaded   normal customers refused   wild one gets</span>
+<span class="c"># let everybody through                   82,583/s         10 s                      12.8%        60,000/s</span>
+<span class="c"># block everybody                         22,675/s          0 s                      25.0%           100/s</span>
+<span class="c"># each server counts itself               22,783/s          0 s                       0.0%           200/s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design a rate limiter for an API with a million requests per second.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>customer, limit, exactness, failure</span></div><div><b>2. Build</b><span>library in the gateway, Redis by key</span></div><div><b>3. Exactly</b><span>one script, one clock</span></div><div><b>4. Large</b><span>tokens in advance, local if it fails</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First four questions: by whom do we count, how much, how exactly, and what should happen if the limiter fails? I assume: per API key, 100 per second with a burst, plus or minus a few percent, and the service mustn’t fail with it. The algorithm is a token bucket: it allows bursts and needs two numbers per customer, so a gigabyte for 10 million. I build the limiter as a library into the gateway, so that there’s no extra hop. The numbers are in Redis, split by customer, so that each one is counted in exactly one place. Reading, calculating and writing back would be three steps, and in my test with eight processes that let through five times the limit. So a Lua script. And it’s important where the time comes from: if the servers pass it along and their clocks differ by two seconds, the script fills the bucket again and again, and everything gets through, 80,000 instead of 400. I take the time from Redis itself. For a million per second I don’t ask every time: a server fetches 100 tokens at once and uses them from memory. The limit still holds, because Redis never gives out too many, and there were 40 times fewer trips. A “no” I remember for 10 milliseconds, too, because refused requests are the bulk in an attack. If Redis fails, I neither open nor close everything: each server counts for itself with its share of the limit. And I’d introduce it in shadow mode, first only noting down who would be hit.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why token bucket?</li><li>Why isn’t the Lua script enough on its own?</li><li>How do you deal with one very large customer?</li><li>What happens if Redis fails?</li><li>How does it work across several regions?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Rate limit isn’t load shedding</th><td>The limiter protects against single customers. If all together are too many, you need a second thing: throw away by priority as soon as the service itself notices that it’s full (topic 97). Mention both.</td></tr><tr><th>By cost instead of number</th><td>One search costs 1,000 times as much as a status query. Charge tokens by cost: 1 for simple ones, 50 for a search. For AI by input and output tokens, estimated beforehand and corrected afterwards.</td></tr><tr><th>Buy or build</th><td>Envoy, Kong, Cloudflare, AWS WAF can do 90%. Building it yourself is worth it if limits hang on your own plans and products. Even then rather a plugin than a whole system.</td></tr><tr><th>Fairness inside a customer</th><td>One customer, 200 employees: one script eats up everything. Two levels: customer 1,000/s, in it per user at most 200/s. Both in one script.</td></tr><tr><th>Which numbers count</th><td>Share of refused requests per plan, duration of the check at P99, share of decisions from the emergency mode, difference between shadow and reality. Alarm on the second and third.</td></tr><tr><th>Limits as part of the contract</th><td>In the docs, in the plan, with 30 days’ notice before a reduction. A limit nobody knows about is a bug from the customer’s point of view.</td></tr><tr><th>Attack on the limiter itself</th><td>A million invented API keys → a million new entries in Redis. So check the key first, or limit the unknown by IP before. And EXPIRE on every entry.</td></tr><tr><th>The exact path only where needed</th><td>Payment, SMS, one-time codes: singly and exactly. The rest in batches. Per rule a field “exact: true”, then nobody argues about it any more.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Work it out for your API</h2>
+  <p class="lede">Load, limit, servers → Redis, batches, emergency mode.</p>
+  <div class="calc">
+   <div>
+    <label for="uR">Requests per second<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="1000000"></label>
+    <label for="uC">Active customers<input id="uC" type="number" inputmode="decimal" min="1" step="any" value="10000000"></label>
+    <label for="uL">Limit per customer (per second)<input id="uL" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <label for="uG">Gateways<input id="uG" type="number" inputmode="decimal" min="1" step="any" value="50"></label>
+    <label for="uB">Tokens per trip<input id="uB" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="uS">Largest customer (requests/s)<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="50000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000000,10000000,100,50,1,50000">Ask every time</button><button class="chip" type="button" data-p="1000000,10000000,10000,50,100,50000">In batches</button><button class="chip" type="button" data-p="2000,5000,50,3,1,500">Small API</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>1 M/s</b><span>Checks. The hard part</span></div><div><b>1 GB</b><span>For 10 M customers</span></div><div><b>4.9 ×</b><span>Three steps</span></div><div><b>201 ×</b><span>Lua with crooked clocks</span></div><div><b>400 of 400</b><span>TIME from Redis</span></div><div><b>max(at, now)</b><span>Never back</span></div><div><b>47,352 → 1,179</b><span>Trips per second</span></div><div><b>1% of the limit</b><span>Size of a batch</span></div><div><b>10 ms</b><span>Remember the “no”</span></div><div><b>limit ÷ n × 2</b><span>If Redis fails</span></div><div><b>25% → 0%</b><span>Wrongly refused</span></div><div><b>Shadow mode</b><span>Watch first</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C4 in System Design, Volume 3. Next: C5, a notification system: push, SMS and e-mail through foreign providers, without sending twice.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Clock skew breaks the limiter","objects":[{"id":"a","type":"box","x":60,"y":97.1,"w":1.3,"d":1.3,"h":0.15,"t":"lime","name":"right","pb":1},{"id":"b","type":"box","x":150,"y":97.1,"w":1.3,"d":1.3,"h":0.5,"t":"amber","name":"steps","pb":1},{"id":"c","type":"box","x":240,"y":97.1,"w":1.3,"d":1.3,"h":4,"t":"red","name":"clocks","pb":1}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Token leases","objects":[{"id":"s","type":"server","x":60,"y":94.4,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"server"},{"id":"q","type":"queue","x":112,"y":98.4,"dx":9,"dy":0,"t":"lime","n":0},{"id":"r","type":"box","x":252,"y":94.4,"w":1.2,"d":1.2,"h":0.9,"t":"coral","name":"Redis"}],"steps":[{"o":{"q":{"n":9}},"f":[{"p":["r","s"],"t":"lime","r":1}]}]},"rq":{"vb":[420,170],"label":"Requirements for the limiter","mean":{"lime":"Normal customers","red":"One goes wild","amber":"Limiter","blue":"Service behind it"},"objects":[{"id":"c0","type":"box","x":26,"y":35,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":""},{"id":"c1","type":"box","x":26,"y":77,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":""},{"id":"c2","type":"box","x":26,"y":119,"w":0.8,"d":0.8,"h":1,"t":"red","name":""},{"id":"l","type":"box","x":98,"y":91,"w":1.3,"d":1.3,"h":0.7,"t":"amber","name":"limiter"},{"id":"s","type":"server","x":176,"y":91,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"service"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"four questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Four questions","m":[["Whom?","customer, not IP"],["How much?","100/s, burst 100"],["How exactly?","± a few percent"],["How quickly?","under 1 ms"]],"o":{"k":{"t":"blue","rows":["whom: key, user, IP, route","how much: per plan","how exactly: billing? ±5%?","if it fails: open or shut?"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=the last one is forgotten","pt":"amber"}},"f":[{"p":["c0","l"],"t":"lime","r":2},{"p":["c1","l"],"t":"lime","r":2},{"p":["c2","l"],"t":"red","r":7,"x":0.8},{"p":["l","s"],"t":"lime","r":4}],"what":"By <b>whom<\/b> do we count: API key, user, address, route? Usually several at once. How exact does it have to be? For protection ±5% is enough, and that saves a great deal. And ask yourself what should happen if the limiter fails.","say":"Clarify identity, limits per plan, tolerated error and failure behaviour.","ask":["Why not simply by IP address?","A whole company or mobile network hides behind one address, and a botnet has thousands. IP only as an additional, coarse limit for people who aren’t signed in."]},{"title":"How much?","m":[["Requests","1 M per second"],["Customers","10 M active"],["Extra time","< 1 ms at P99"],["Memory","96 B × 10 M = 1 GB"]],"o":{"k":{"t":"amber","nm":"numbers","rows":["1,000,000 checks/s","96 bytes per customer","× 10 M = 1.0 GB","one Redis: ~100,000/s"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=memory easy, checks hard","pt":"amber"}},"f":[{"p":["c0","l"],"t":"lime","r":4},{"p":["c1","l"],"t":"lime","r":4},{"p":["l","s"],"t":"lime","r":7}],"what":"Memory is harmless: two numbers per customer, one gigabyte for 10 million. The <b>checks<\/b> are the problem: one Redis manages about 100,000 scripts per second, we need ten times as many, and each may cost less than a millisecond.","say":"State is about 1 GB; a million checks per second is the real constraint.","ask":["Is 96 bytes measured?","Yes, with MEMORY USAGE for a hash with two fields. In addition the key name, so in practice rather 150."]},{"title":"What it mustn’t do","m":[["Fail with it","!service stays up"],["Block normal ones","!0% wrongly"],["Slow down","not noticeable"],["Hide","who’s been limited?"]],"o":{"c2":{"t":"red"},"k":{"t":"red","nm":"requirements for itself","rows":["failure ≠ service down","no false alarms","≤ 1 ms, or fewer trips","every no is explained"],"hl":{"0":"red","1":"red"}},"m":{"p":"=a guard, not a wall","pt":"red"}},"f":[{"p":["c2","l"],"t":"red","r":7,"x":0.9},{"p":["l","s"],"t":"lime","r":4}],"what":"A limiter is a <b>helper<\/b>. If it takes the shop down with it when it fails, or keeps out paying customers, it does more damage than any attacker. So these four sentences belong on the board before you draw the first box.","say":"The limiter must degrade gracefully and never become the outage itself.","ask":["Isn’t that obvious?","You’d think so. A good part of the big public outages began in the protection system: limiter, firewall, configuration."]}],"own":1},"ru":{"vb":[420,190],"label":"Rules and 429 response","mean":{"purple":"Rules","amber":"Limiter","red":"Refused","lime":"Allowed"},"objects":[{"id":"r","type":"box","x":98,"y":52.7,"w":1.2,"d":1.2,"h":0.5,"t":"purple","name":"rules"},{"id":"l","type":"box","x":98,"y":138.7,"w":1.3,"d":1.3,"h":0.7,"t":"amber","name":"limiter"},{"id":"c","type":"box","x":26,"y":138.7,"w":1,"d":1,"h":0.7,"t":"lime","name":"client"},{"id":"s","type":"server","x":176,"y":138.7,"w":1,"d":1,"h":1,"t":"lime","name":"service"},{"id":"k","type":"card","x":212,"y":30.7,"w":200,"name":"a rule","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":168.7,"name":""}],"steps":[{"title":"Rules are data","m":[["Who","plan and route"],["How much","10/s, burst 20"],["Several","all have to fit"],["Change","without a deployment"]],"o":{"k":{"t":"purple","rows":["match: {plan: free,","        route: /search}","limit: 10/s  burst: 20","also:  1,000 / hour"],"hl":{"2":"purple"}},"m":{"p":"=in memory, renewed each 10 s","pt":"purple"}},"f":[{"p":["r","l"],"t":"purple","r":1},{"p":["c","l"],"t":"lime","r":3},{"p":["l","s"],"t":"lime","r":3}],"what":"Limits change all the time: a new plan, a large customer, an attack. So they’re <b>data<\/b> in a table, and each limiter keeps them in memory and fetches changes every few seconds. If this table fails, the old ones still apply.","say":"Store rules as config, cache locally, refresh in the background.","ask":["How does the limiter know a customer’s plan?","From the token (a field in it) or from a small cache. Never a database query per request, otherwise the limiter is slower than the service."]},{"title":"A no that helps","m":[["Status","429"],["Retry-After","2 seconds"],["Header","limit, left, reset"],["Text","which rule it was"]],"o":{"l":{"t":"red"},"k":{"t":"red","nm":"HTTP/1.1 429","rows":["Retry-After: 2","RateLimit-Limit: 10","RateLimit-Remaining: 0","{\"rule\": \"search-free\"}"],"hl":{"0":"lime"}},"m":{"p":"=when may I come again?","pt":"teal"}},"f":[{"p":["c","l"],"t":"red","r":4,"x":1},{"p":["l","c"],"t":"cream","r":2}],"what":"429 and <b>when<\/b> it’s worth trying again. Without this, programs try again at once, and the refusals become the load. The header with what’s left also comes with every allowed answer, so that good clients slow down by themselves.","say":"Return 429 with Retry-After and remaining quota so clients can self-throttle.","ask":["Should everyone get the same Retry-After?","No, scatter it a bit, otherwise all of them are at the door again in the same second (topic 41)."]},{"title":"Three limits, one behind the other","m":[["Edge","per IP, coarse"],["Gateway","per customer"],["Service","expensive things"],["Cheap first","IP before customer"]],"o":{"l":{"t":"amber"},"k":{"t":"lime","nm":"three places","rows":["CDN      1,000/s per IP","gateway  100/s per key","service  5 exports at once"],"hl":{"1":"amber"}},"m":{"p":"=not everything in one place","pt":"teal"}},"f":[{"p":["c","l"],"t":"lime","r":4},{"p":["l","s"],"t":"lime","r":4}],"what":"At the edge a coarse limit per address, which keeps out floods. In the gateway the real one per customer. In the service itself one for <b>expensive<\/b> things, where it’s not about per second but about how many at the same time.","say":"Layer limits: coarse at the edge, per customer at the gateway, concurrency in the service.","ask":["Rate or number at the same time?","Rate for short requests. For long ones (export, AI answer) count those running at once, otherwise 100 of them start in the first second."]}],"own":1},"bp":{"vb":[420,221],"label":"Rate limiter architecture","mean":{"lime":"Allowed","amber":"Gateway with the limiter","coral":"Redis, by customer","blue":"Service","purple":"Rules","red":"Refused"},"objects":[{"id":"u","type":"crowd","x":30,"y":128.7,"size":1.5,"n":4,"name":"customers"},{"id":"g0","type":"server","x":136,"y":58.7,"w":1,"d":1,"h":0.8,"t":"amber","name":"gateways"},{"id":"g1","type":"server","x":136,"y":120.7,"w":1,"d":1,"h":0.8,"t":"amber","name":""},{"id":"g2","type":"server","x":136,"y":182.7,"w":1,"d":1,"h":0.8,"t":"amber","name":""},{"id":"r0","type":"box","x":264,"y":52.7,"w":1,"d":1,"h":0.6,"t":"coral","name":"Redis A"},{"id":"r1","type":"box","x":264,"y":110.7,"w":1,"d":1,"h":0.6,"t":"coral","name":"Redis B"},{"id":"r2","type":"box","x":264,"y":168.7,"w":1,"d":1,"h":0.6,"t":"coral","name":"Redis C"},{"id":"s","type":"server","x":378,"y":92.7,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":"service"},{"id":"p","type":"box","x":378,"y":198.7,"w":1,"d":1,"h":0.5,"t":"purple","name":"rules"}],"steps":[{"title":"Built into the gateway","m":[["Not its own service","saves one hop"],["Asks","one Redis, once"],["Then","on, or 429"],["Time","0.2 to 1 ms"]],"o":{},"f":[{"p":["u","g0"],"t":"lime","r":4},{"p":["u","g1"],"t":"lime","r":4},{"p":["u","g2"],"t":"red","r":4,"x":0.8},{"p":["g0","r0"],"t":"coral","r":2},{"p":["g1","r1"],"t":"coral","r":2},{"p":["g0","s"],"t":"lime","r":2},{"p":["g1","s"],"t":"lime","r":2}],"what":"The limiter is a <b>library<\/b> in the gateway and not a service of its own: that would be one more hop and one more thing that can fail. The gateway asks Redis once and then lets it through or refuses. Behind it nobody notices anything.","say":"Embed the limiter in the gateway; one Redis round trip per decision.","ask":["And if there’s no gateway?","Then as middleware in every service, with the same Redis. Or as a sidecar (Envoy has a ready-made one with a rate limit service)."]},{"title":"Split by customer","m":[["Key","rl:{customer}:{rule}"],["Always","the same Redis"],["10 parts","1 M per second"],["One is large","see deep dive 2"]],"o":{},"f":[{"p":["g0","r0"],"t":"coral","r":4},{"p":["g1","r1"],"t":"coral","r":4},{"p":["g2","r2"],"t":"coral","r":4},{"p":["g0","r1"],"t":"coral","r":1},{"p":["g2","r0"],"t":"coral","r":1}],"what":"One customer always lands on the <b>same<\/b> Redis (hash of the key), because only there can it be counted exactly. Ten machines manage a million per second. It gets difficult if one customer alone is too large for one.","say":"Shard by customer key so each counter lives on exactly one node.","ask":["Why the curly brackets in the key?","In Redis Cluster only the part in {} decides on the place. So several rules of the same customer are on the same machine and can be checked in one script."]},{"title":"Rules and numbers aside","m":[["Rules","fetched every 10 s"],["Refusals","counted per rule"],["Dashboard","who’s being limited?"],["Not on the way","nobody waits for it"]],"o":{},"f":[{"p":["p","g0"],"t":"purple","r":1},{"p":["p","g1"],"t":"purple","r":1},{"p":["p","g2"],"t":"purple","r":1}],"what":"Rules arrive in the background, and the counts of refusals go out in the background. Neither is in the request’s <b>way<\/b>. The most important diagram shows: which customers are being refused, by which rule? You need that before a customer phones.","say":"Distribute rules and collect rejection metrics out of band.","ask":["Whom do you alert?","If more than 1% of paying customers are refused, or a rule suddenly refuses ten times as much: usually it’s the rule and not the customers."]}],"own":1},"at":{"vb":[420,175],"label":"Race and clock skew results","mean":{"red":"Far too many","amber":"Slightly too many","lime":"Right"},"objects":[{"id":"a","type":"box","x":26,"y":131,"w":0.9,"d":0.9,"h":1.5,"t":"red","name":"steps","pb":1},{"id":"b","type":"box","x":76,"y":131,"w":0.9,"d":0.9,"h":0.5,"t":"amber","name":"Lua","pb":1},{"id":"c","type":"box","x":120.5,"y":131,"w":0.9,"d":0.9,"h":4,"t":"red","name":"±2 s","pb":1},{"id":"d","type":"box","x":167,"y":131,"w":0.9,"d":0.9,"h":0.42,"t":"lime","name":"TIME","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"three steps","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Three steps: 4.9 × the limit","m":[["HMGET","how many are left?"],["Calculate","in the program"],["HSET","write back"],["Let through","!1,976, not 400"]],"o":{"b":{"g":1},"c":{"g":1},"d":{"g":1},"k":{"t":"red","rows":["A reads 5    B reads 5","A writes 4   B writes 4","2 through, 1 counted","1,976 instead of 400"],"hl":{"2":"red","3":"red"}},"m":{"p":"=a race, topic 30","pt":"red"}},"f":[],"what":"Eight processes read the same number, and each writes back his own result. So five times as many get through as allowed. With real load it’s worse, because more read at the same time. That’s the <b>first<\/b> thing interviewers want to hear.","say":"Read-modify-write from many clients loses updates; limits leak.","ask":["Isn’t INCR enough?","For a window of a minute yes: INCR + EXPIRE is atomic by itself. The token bucket needs two numbers, therefore a script."]},{"title":"A Lua script, and still wrong","m":[["One step","nobody in between"],["Let through","!466 instead of 400"],["Clocks ±2 s","!80,412: everything"],["Reason","“at” jumps back"]],"o":{"b":{"g":0,"t":"amber"},"c":{"g":0,"t":"red"},"k":{"t":"red","nm":"time comes from the server","rows":["A (+2 s): at = 12:00:02","B (−2 s): at = 11:59:58","A again: 4 s passed!","→ bucket full every time"],"hl":{"2":"red","3":"red"}},"m":{"p":"=201 × the limit","pt":"red"}},"f":[],"what":"In many solutions the <b>server<\/b> passes the time to the script. If the clocks differ, “at” jumps back and forth, and with every change the script believes that seconds have gone by, and fills the bucket. Even with the same clock it was 16% too many, because requests arrive in a different order.","say":"With client-supplied time, skewed or reordered timestamps refill the bucket repeatedly.","ask":["Are clocks really two seconds out?","Rarely, usually it’s milliseconds. But one single server with a broken time service is enough, and the limit no longer exists for anybody."]},{"title":"One clock for all","m":[["redis.call(\"TIME\")","one place knows it"],["Let through","400: exact"],["Or","at = max(at, now)"],["Then","405, also right"]],"o":{"d":{"g":0,"t":"lime"},"k":{"t":"lime","nm":"in the script","rows":["local c = redis.call(\"TIME\")","→ 400 of 400 ✓","or: at = max(at, now)","→ 405 of 400 ✓"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=time from where it’s counted","pt":"teal"}},"f":[],"what":"The time comes from <b>where it’s counted<\/b>: Redis itself. Then there’s only one clock, and the result is exact to the last one. If you have to pass the time along, “at” must never go back. That one max() decides between right and useless.","say":"Use Redis TIME inside the script, or clamp the timestamp to be monotonic.","ask":["Is TIME allowed in a script?","Since Redis 5 yes, because the effects are copied and not the script. Before that you got an error if you wrote afterwards."]}],"own":1},"ba":{"vb":[420,174],"label":"Token leasing","mean":{"amber":"Server with a stock","coral":"Redis","lime":"Tokens in stock","red":"Asks every time"},"objects":[{"id":"s","type":"server","x":34,"y":99,"w":1.1,"d":1.1,"h":1,"t":"amber","name":"server"},{"id":"q","type":"queue","x":28,"y":159,"dx":8,"dy":0,"t":"lime","n":0},{"id":"r","type":"box","x":168,"y":99,"w":1.3,"d":1.3,"h":0.9,"t":"coral","name":"Redis"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"every request asks","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Ask every time","m":[["47,352 requests","47,352 trips"],["P50 / P99","147 / 936 µs"],["One server alone","!P99 2.8 ms"],["Limit","exact"]],"o":{"s":{"t":"red"},"k":{"t":"red","nm":"measured, 4 servers","rows":["47,352 trips per second","P50 147 µs  P99 936 µs","limit exact: 10,333 *","* 10,000 + burst"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=Redis is the bottleneck","pt":"red"}},"f":[{"p":["s","r"],"t":"red","r":9}],"what":"One trip per request: exact, but every request waits for it, and Redis becomes the <b>bottleneck<\/b>. If one server has almost all the traffic, its connection is full, and P99 rises to 2.8 milliseconds. Most of these trips only get the answer “no” anyway.","say":"Per-request checks make Redis both the latency floor and the bottleneck.","ask":["Don’t several connections help?","A little. But one customer is on one Redis, and a Redis only works on one core. A million per second for one customer doesn’t work like that."]},{"title":"100 tokens in advance","m":[["Trips","47,352 → 1,179"],["P50","0 µs, from memory"],["Limit","10,315: holds"],["Costs","unused tokens"]],"o":{"s":{"t":"amber"},"q":{"n":9},"k":{"t":"lime","nm":"give me 100 at once","rows":["1,179 trips per second","P50 0 µs   P99 192 µs","let through: 10,315","→ limit holds"],"hl":{"0":"lime","2":"lime"}},"m":{"p":"=40 × fewer trips","pt":"teal"}},"f":[{"p":["r","s"],"t":"lime","r":1}],"what":"The server fetches <b>100 tokens<\/b> at a time and uses them up from memory. The limit still holds, because Redis never gives out more than there are. What can happen is that a server doesn’t use its tokens up. So they expire after 200 ms, and small customers fetch singly.","say":"Lease tokens in batches: the global cap holds, trips drop 40x.","ask":["How large should the batch be?","About 1% of the limit per second, and at least 1. At a limit of 10 per second you fetch singly, otherwise one server has everything in its pocket."]},{"title":"Remember the no as well","m":[["Redis says no","for 10 ms"],["In this time","refuse yourself"],["Attacker","1 trip per 10 ms"],["Before","!1 trip per request"]],"o":{"q":{"n":0},"k":{"t":"amber","nm":"the trap in the first try","rows":["bucket empty → every","request asks again !","remember “empty” 10 ms","47,049 → 1,179 trips"],"hl":{"1":"red","2":"lime","3":"lime"}},"m":{"p":"=the attacker is the load","pt":"amber"}},"f":[{"p":["r","s"],"t":"cream","r":1}],"what":"My first version hardly saved a single trip: as soon as the bucket was empty, <b>every<\/b> refused request asked again. And refused ones are exactly what an attacker produces. So remember the “no” for a few milliseconds. Only then did it fall from 47,049 to 1,179.","say":"Cache negative decisions briefly; rejected traffic is what overloads the limiter.","ask":["What does 10 ms cost in exactness?","At most a request comes 10 ms later than it would have been allowed to. Nobody notices."]}],"own":1},"fa":{"vb":[420,177],"label":"Redis outage strategies","mean":{"red":"Overload","amber":"All refused","lime":"Goes on","coral":"Redis"},"objects":[{"id":"r","type":"box","x":36,"y":55.3,"w":1.1,"d":1.1,"h":0.7,"t":"coral","name":"Redis"},{"id":"a","type":"box","x":36,"y":155.3,"w":1,"d":1,"h":2.2,"t":"red","name":"open"},{"id":"b","type":"box","x":100,"y":155.3,"w":1,"d":1,"h":0.15,"t":"amber","name":"shut"},{"id":"c","type":"box","x":164,"y":155.3,"w":1,"d":1,"h":0.7,"t":"lime","name":"local"},{"id":"k","type":"card","x":212,"y":15.3,"w":200,"name":"Redis down for 10 s","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":153.3,"name":""}],"steps":[{"title":"Open, shut, or something else?","m":[["Everybody through","!82,583/s: too much"],["Everybody blocked","!25% refused"],["Counts itself","0% refused"],["Wild one gets","200, not 60,000/s"]],"o":{"r":{"dead":1,"t":"red"},"k":{"t":"lime","nm":"normal customers refused","rows":["let everybody   12.8% !","block everybody 25.0% !","each for itself  0.0% ✓"],"hl":{"0":"red","1":"red","2":"lime"}},"m":{"p":"=limit ÷ servers × 2","pt":"teal"}},"f":[],"what":"The textbook answer is “open or closed”. Both hurt: open, and the wild customer overloads the service; closed, and nobody gets in. Better a <b>third<\/b> way: each server counts in its own memory, with its share of the limit and twice that as a margin.","say":"Fail to a local limiter with limit divided by servers, plus slack.","ask":["How does the server know how many there are?","From the registration (topic 86) or simply from the configuration, roughly. Exactness doesn’t matter for those few minutes."]},{"title":"Several regions","m":[["A counter for all","!150 ms per request"],["Per region","limit divided"],["Balanced","every few seconds"],["Must be exact?","home region"]],"o":{"r":{"dead":0,"t":"coral"},"a":{"t":"coral","h":0.7},"b":{"t":"coral","h":0.7},"c":{"t":"coral","h":0.7},"k":{"t":"coral","nm":"100/s worldwide","rows":["EU 40 · US 40 · Asia 20","compare every 5 s","shift the shares","briefly up to 2 × possible"],"hl":{"0":"coral","3":"amber"}},"m":{"p":"=roughly right, but quick","pt":"amber"}},"f":[],"what":"Asking across the ocean for every request costs 150 ms. So each region gets a <b>share<\/b> and counts on its own, and every few seconds the shares are adjusted to the real traffic. For a moment more than 100% may be possible. For protection that’s fine.","say":"Give each region a share and rebalance periodically; avoid cross-region checks.","ask":["And if it’s about money?","Then it’s not a rate limit but a quota: count events, settle in the background, and only the last 5% before the limit exactly in one place."]},{"title":"Switch it on without hurting anyone","m":[["1. Only watch","“would refuse”"],["2. Look","who would be hit?"],["3. 1% → 100%","step by step"],["Switch","off in seconds"]],"o":{"a":{"t":"lime","h":0.4},"b":{"t":"lime","h":0.7},"c":{"t":"lime","h":1.1},"k":{"t":"lime","nm":"shadow mode","rows":["week 1  only count","week 2  phone the top 10","week 3  1%, 10%, 100%","always  switch per rule"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=first watch, then act","pt":"teal"}},"f":[],"what":"A new limit almost always hits somebody important whom nobody thought of: the nightly import of the largest customer. So let it run along for a week and only <b>note down<\/b> whom it would refuse. Then talk to these people. And a switch for every rule.","say":"Roll out in shadow mode, contact affected customers, then enforce gradually.","ask":["What do you do with a large customer over the limit?","Not refuse but talk: a higher limit, a different endpoint (bulk), or webhooks instead of asking every second."]}],"own":1}};
+const QA=[{"g":"Basics","q":"Which algorithm do you choose?","a":"Token bucket: allows short bursts, holds the average, needs only two numbers per customer."},{"g":"Basics","q":"By what do you count?","a":"By API key or user. By IP only in addition, because companies share one address and botnets have thousands."},{"g":"Basics","q":"Where does the limiter belong?","a":"As a library in the gateway. A service of its own costs a hop and can fail. Coarse limits already at the edge."},{"g":"Basics","q":"What does a good refusal contain?","a":"429, Retry-After, limit and remaining as headers, and which rule applied."},{"g":"Counting","q":"Why isn’t GET, calculate, SET enough?","a":"Several read the same number at once. In the test 4.9 times the limit got through."},{"g":"Counting","q":"Why isn’t a Lua script enough either?","a":"If the time comes from the servers, crooked clocks or a changed order refill the bucket. Up to 201 times the limit."},{"g":"Counting","q":"Where does the time come from, then?","a":"From Redis (TIME in the script). Or the stored time must never go back: max(at, now)."},{"g":"Counting","q":"How do you split Redis?","a":"By customer. The same customer always on the same machine, {customer} in the key."},{"g":"Scaling","q":"How do you manage a million per second?","a":"Fetch tokens in advance: 100 per trip, use them from memory. And split over about ten machines."},{"g":"Scaling","q":"Does the limit still hold with batches?","a":"Yes, never more than allowed, because Redis only gives out what’s there. But some may remain unused."},{"g":"Scaling","q":"Why remember refusals?","a":"Otherwise every refused request asks Redis again, and in an attack those are the bulk."},{"g":"Scaling","q":"What do you do with one gigantic customer?","a":"Batches of 1% of the limit, or divide the bucket into several parts on several machines."},{"g":"Failure","q":"Redis is gone: fail open or fail closed?","a":"Neither: each server counts locally with limit ÷ servers × 2. For logins and payments rather closed."},{"g":"Failure","q":"How does it work in several regions?","a":"A share per region, adjusted every few seconds. Don’t ask across the ocean."},{"g":"Failure","q":"How do you introduce a new limit?","a":"Shadow mode: only note down who’d be hit. Talk to them, then 1%, 10%, 100%, with a switch."},{"g":"Failure","q":"What’s the difference from load shedding?","a":"Rate limit: against single ones who take too much. Load shedding: the whole is too much, throw away by importance."},{"g":"Leading","q":"Your largest customer runs into the limit every night, and sales says: “Switch it off for them.” What do you do?","a":"I don’t switch it off, I look. What are they doing at night? Usually an import that fetches 2 million records one by one, because there’s no better way. For tonight I raise the limit for this customer to a value I’ve checked against what the service can take, with an expiry date in two weeks, so that it doesn’t stay for ever. At the same time I offer a real solution: an endpoint for 1,000 records at a time, or an export as a file. That’s quicker for them and a thousand times cheaper for us. To sales I explain it in one sentence: without a limit this customer brings down the others at 2 a.m., and those are customers as well. And we take a look at the plans: if a large customer pays more, a higher limit should be part of the contract and not a favour."},{"g":"Leading","q":"After a configuration change your limiter refused 30% of all requests for eight minutes. What do you change?","a":"First what happened: rules are data and go live everywhere within ten seconds, without any test. That was meant to be an advantage, and it was the cause. So rules get the same care as code: a check of the format and of nonsense (limit 0, limit reduced by more than half), a run in shadow mode against the last hour of real traffic, and a rollout in steps, one region first. And an automatic brake: if the share of refused requests rises by a factor of three after a change, the old version comes back by itself. Eight minutes were also too long: the switch per rule has to be in the runbook, on the first page, and practised once a quarter. What I wouldn’t introduce is a committee for approvals. Attacks need quick changes, so the quick way has to be safe and not slow."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uR","uC","uL","uG","uB","uS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,c,l,g,b,s,f)=>{const trips=r/b,red=Math.max(1,Math.ceil(trips/80000)),mem=c*150/1e9,loc=l/g*2,big=s/b;return [f(red)+' Redis machine(s)','for '+f(trips)+' trips per second at 80,000 each','Memory: '+f(mem)+' GB for '+f(c)+' customers.','Largest customer: '+f(big)+' trips/s to a single machine'+(big>80000?' – <b>too many, fetch in batches</b>':': fine')+'.',b>1&&b>l*.05?'<b>Batch too large: '+f(b)+' of '+f(l)+' per second. A few servers would hold everything. At most about '+f(Math.max(1,Math.floor(l*.01)))+'.</b>':'Batch size fits the limit.','If Redis fails, each gateway lets through '+f(loc)+' per second and customer'+(loc<1?' – <b>less than 1: use longer windows locally</b>':'')+'.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
