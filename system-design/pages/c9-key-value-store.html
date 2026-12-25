@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key-value store (like DynamoDB)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c9">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C9</p>
+  <h1>Key-value store (like DynamoDB)</h1>
+  <p class="sub">Two commands, put and get. But a node may burn down, a data centre may be cut off from the others, and nothing may get lost. How many copies have to confirm? One, and 1.68% of the answers are out of date. All three, and a quarter of the writes fail as soon as one node is missing. Two is the answer, and this page shows why.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Two of three are enough</h3><p>Whoever writes to two and reads from two always meets somebody who knows it.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>185 kB instead of 12 MB</h3><p>A tree of fingerprints finds the 394 differences among a million.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">C8 was allowed to lose something, this one isn’t. The page puts the parts of topics 69 (LSM), 74 (consistent hashing), 83 (CAP) and 86 (failure detection) together into one system. Quorums, repair and conflicts were simulated and counted.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 Ring and big picture</a><a href="#qu">3 Deep dive: quorum</a><a href="#re">4 Deep dive: repair</a><a href="#cf">5 Deep dive: conflicts</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Splitting</th><td>ring with virtual nodes</td><td>a new one takes a little from everybody</td></tr><tr><th>Copies</th><td>N = 3, in three zones</td><td>one zone may be gone</td></tr><tr><th>Quorum</th><td>R = 2, W = 2</td><td>0% out of date, 0% failed, 6.8 ms</td></tr><tr><th>Node was gone</th><td>hints, then a hash tree</td><td>19,410 + 394 repaired with 185 kB</td></tr><tr><th>Two versions</th><td>version vector, merge</td><td>“later wins” ruins 1/3 of the baskets</td></tr><tr><th>On the disk</th><td>LSM tree</td><td>writing quickly, one after another</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Every node can do everything. No boss, so nothing that has to be chosen first.</li><li>R + W > N: reader and writer have at least one node in common.</li><li>A missing node is normal. Hints catch up most of it, a hash tree the rest.</li><li>If both sides go on writing, two versions arise. Somebody has to decide.</li><li>“The later one wins” means: one of the two is thrown away silently.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>lose nothing, always writable, by key</span></div><div><b>2. 8–18</b><span>ring, three copies, coordinator</span></div><div><b>3. 18–35</b><span>quorum, repair, conflicts</span></div><div><b>4. 35–45</b><span>hot keys, growing, consistency on demand</span></div></div>
+  <p class="trap"><b>Common trap:</b> Reciting the terms (gossip, vector clocks, Merkle trees, sloppy quorum) one after another. They’re all from the Dynamo paper, and everyone knows them. They only count together with the <b>problem</b>: “If a node was gone for ten minutes, it’s missing 20,000 changes. How does it find out which?” Then the tree is an answer and not a vocabulary word.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: a shopping basket always takes something</h2>
+  <p class="lede">A letterbox accepts letters even on Sundays and when the postman is ill. That’s its promise. When they’re delivered is another question.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Value</th><th>Follows from it</th></tr></thead><tbody><tr><th>Data</th><td>100 TB × 3</td><td>150 nodes of 2 TB</td></tr><tr><th>Requests</th><td>2 M/s</td><td>27,000 per node</td></tr><tr><th>Failures</th><td>one node a week</td><td>repair without people</td></tr><tr><th>Copying a node</th><td>2 TB from many</td><td>about an hour</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>Always writable, never lost.</b></li><li>Only by key.</li><li>Nodes fail weekly.</li><li>Small nodes recover faster.</li><li>Up to a few TB: Postgres.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: everyone can do everything</h2>
+  <p class="lede">A round table with 150 people. For every question it’s clear which three sit next to each other and know the answer. And no matter whom you ask, he knows whom to send you to.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Hash → ring → the next three, in <b>three zones</b>.</li><li>No master, so no election.</li><li>Any node coordinates.</li><li>Gossip spreads the ring.</li><li>Inside: log + LSM.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="qu">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: R + W > N</h2>
+  <p class="lede">Three colleagues. You tell two of them the new password. Whoever later asks two of the three always meets at least one who knows it. If he only asks one, he may be unlucky.</p>
+  <div class="scene" data-scene="qu"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Which setting for what?</h3><div class="scroll"><table class="stack"><thead><tr><th>R / W</th><th>Good for</th><th>Price</th></tr></thead><tbody><tr><th>1 / 1</th><td>likes, logs, sensor values</td><td>sometimes out of date</td></tr><tr><th>2 / 2</th><td>the normal case</td><td>twice the time</td></tr><tr><th>1 / 3</th><td>rarely written, read a lot</td><td>one failure blocks writing</td></tr><tr><th>1 per region</th><td>quick worldwide</td><td>regions differ for seconds</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>R + W > N: one is <b>in both groups</b>.</li><li>1/1: 3.3 ms, 1.68% old.</li><li>2/2: 6.8 ms, 0% old, 0% failed.</li><li>3: one failure is enough.</li><li>Choose per request, not per system.</li></ul></div>
+  <details class="code"><summary>Python: four settings, one node is slow, one is gone</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 3 copies of everything. How many have to confirm when writing (W), how many are asked when reading (R)? One node is slow now and then, and one is gone for a quarter of the time. Simulated, 200,000 operations each.</span>
+import random
+def run(R, W, N=3, ops=200_000):
+    r = random.Random(4); ver = [0] * N; latest = 0; when = [0.0] * N; stale = failed_w = failed_r = reads = writes = 0; rl, wl = [], []; pend = []; t = 0.0
+    for i in range(ops):
+        t += 5; down = (t // 10_000) % 4 == 3                    <span class="c"># node 2 is gone for 10 s out of every 40</span>
+        up = [k for k in range(N) if not (down and k == 2)]; lat = lambda k: r.lognormvariate(.7, .5) + (60 if r.random() &lt; .01 else 0)                  <span class="c"># about 2 ms, in 1% of cases 60 ms more</span>
+        for at, k, v in [p for p in pend if p[0] &lt;= t]: ver[k] = max(ver[k], v)
+        pend = [p for p in pend if p[0] &gt; t]
+        if r.random() &lt; .2:
+            writes += 1
+            if len(up) &lt; W: failed_w += 1; continue
+            l = sorted((lat(k), k) for k in up); latest += 1; wl.append(l[W - 1][0]); pend += [(t + a, k, latest) for a, k in l]
+            for a, k in l[:W]: ver[k] = max(ver[k], latest)       <span class="c"># these have confirmed it before we go on</span>
+        else:
+            reads += 1
+            if len(up) &lt; R: failed_r += 1; continue
+            l = sorted((lat(k), k) for k in up)[:R]; rl.append(l[-1][0]); stale += max(ver[k] for _, k in l) &lt; latest
+    p = lambda v, q: sorted(v)[int(len(v) * q)]; return p(rl, .99), p(wl, .99), 100 * stale / reads, 100 * failed_r / reads, 100 * failed_w / writes
+print(f"{'N = 3':34}{'reading P99':&gt;12}{'writing P99':&gt;13}{'out of date':&gt;13}{'can’t read':&gt;12}{'can’t write':&gt;13}")
+for R, W, n in ((1, 1, "quick, eventually right"), (2, 2, "R + W &gt; N"), (1, 3, "all have to confirm"), (3, 1, "all are asked")): a, b, s, fr, fw = run(R, W); print(f"R = {R}, W = {W}  {n:21}{a:9.1f} ms{b:10.1f} ms{s:12.2f}%{fr:11.1f}%{fw:12.1f}%")
+
+<span class="c"># Output:</span>
+<span class="c"># N = 3                              reading P99  writing P99  out of date  can’t read  can’t write</span>
+<span class="c"># R = 1, W = 1  quick, eventually right      3.3 ms       3.3 ms        1.68%        0.0%         0.0%</span>
+<span class="c"># R = 2, W = 2  R + W &gt; N                  6.7 ms       6.8 ms        0.00%        0.0%         0.0%</span>
+<span class="c"># R = 1, W = 3  all have to confirm        3.3 ms      62.6 ms        0.00%        0.0%        25.3%</span>
+<span class="c"># R = 3, W = 1  all are asked             62.5 ms       3.3 ms        0.00%       24.9%         0.0%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="re">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: a node comes back after ten minutes</h2>
+  <p class="lede">You were ill for two weeks. A colleague has collected your post: that’s most of it. For the rest you compare the filing cabinet, but not page by page: first the drawers, and only where something’s different do you look closer.</p>
+  <div class="scene" data-scene="re"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Hints: 19,410 of 19,804 by themselves.</li><li>Reading repairs what’s read.</li><li>The rest: <b>hash tree</b>, 185 kB instead of 12 MB.</li><li>Run it regularly, otherwise three copies are two.</li><li>Deleted things need a marker (tombstone), otherwise they come back.</li></ul></div>
+  <details class="code"><summary>Python: a million keys, notes and a hash tree</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a node was gone for 10 minutes. How does it catch up with what it missed? Hints, comparing everything, or a hash tree (Merkle). 1 million keys, 20,000 changes meanwhile.</span>
+import hashlib, random
+r = random.Random(2); N = 1_000_000; A = {i: 1 for i in range(N)}; B = dict(A); changed = {r.randrange(N) for _ in range(20_000)}; [A.__setitem__(k, 2) for k in changed]
+hints = [k for k in changed if r.random() &gt; .02]                  <span class="c"># the neighbour noted down what was meant for B. But 2% got lost: it had to restart itself</span>
+for k in hints: B[k] = A[k]
+print(f"changed while B was gone: {len(changed):,}\nhints delivered: {len(hints):,}, still different: {sum(A[k] != B[k] for k in changed)}  ← nobody notices these by themselves")
+h = lambda b: hashlib.blake2b(b, digest_size=8).digest(); LEAVES = 1 &lt;&lt; 15
+def tree(d):                                                      <span class="c"># 32,768 leaves, each for about 30 keys; every node above is the hash of its two children</span>
+    leaf = [hashlib.blake2b(digest_size=8) for _ in range(LEAVES)]; [leaf[k * LEAVES // N].update(k.to_bytes(4, "big") + bytes([v])) for k, v in d.items()]; t = [None] * LEAVES + [x.digest() for x in leaf]
+    for i in range(LEAVES - 1, 0, -1): t[i] = h(t[2 * i] + t[2 * i + 1])
+    return t
+ta, tb = tree(A), tree(B); sent, todo, bad = 0, [1], []
+while todo:                                                       <span class="c"># start at the top; only go down where the hashes differ</span>
+    i = todo.pop(); sent += 8
+    if ta[i] == tb[i]: continue
+    if i &gt;= LEAVES: bad.append(i - LEAVES)
+    else: todo += [2 * i, 2 * i + 1]
+keys = [k for l in bad for k in range(-(-l * N // LEAVES), -(-(l + 1) * N // LEAVES))]; sent += len(keys) * 12
+for k in keys: B[k] = A[k]
+print(f"hash tree: {len(bad)} of {LEAVES:,} leaves differ, {sent / 1e3:.0f} kB sent, still different: {sum(A[k] != B[k] for k in changed)}\ncomparing everything (key + version): {N * 12 / 1e6:.0f} MB sent")
+
+<span class="c"># Output:</span>
+<span class="c"># changed while B was gone: 19,804</span>
+<span class="c"># hints delivered: 19,410, still different: 394  ← nobody notices these by themselves</span>
+<span class="c"># hash tree: 393 of 32,768 leaves differ, 185 kB sent, still different: 0</span>
+<span class="c"># comparing everything (key + version): 12 MB sent</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cf">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: two versions of the same basket</h2>
+  <p class="lede">You and your partner have the same shopping list, both offline. You add milk, he deletes the eggs and adds bread. In the evening there are two lists. Throw away the older one?</p>
+  <div class="scene" data-scene="cf"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>“Later wins” = <b>lost silently</b>. A third of the baskets.</li><li>Vector: newer, older, or at the same time.</li><li>Uniting brings deleted things back.</li><li>Store actions: always mergeable.</li><li>Money: conditional write instead of merging.</li></ul></div>
+  <details class="code"><summary>Python: 10,000 baskets during an interruption</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the network between two data centres is interrupted, and both go on taking orders. Afterwards there are two versions of a shopping basket. The later one wins, version vectors, or a set that can be merged?</span>
+import random
+r = random.Random(3)
+def lww(a, b): return a if a["t"] &gt; b["t"] else b
+def baskets(n=10_000):
+    lost_lww = conflict = lost_vec = back = 0
+    for _ in range(n):
+        base = {f"i{r.randrange(50)}" for _ in range(3)}; A = {"items": set(base), "t": 0, "v": [1, 0], "add": {(x, 0) for x in base}, "rem": set()}; B = {"items": set(base), "t": 0, "v": [1, 0], "add": {(x, 0) for x in base}, "rem": set()}; meant_add, meant_rem = set(), set()
+        for t in range(1, r.choice([2, 3, 4])):
+            side, n_ = (A, 0) if r.random() &lt; .5 else (B, 1); side["t"] = t; side["v"] = list(side["v"]); side["v"][n_] += 1
+            if r.random() &lt; .75 or not side["items"]: x = f"n{t}"; side["items"].add(x); side["add"].add((x, t)); meant_add.add(x)
+            else: x = sorted(side["items"])[0]; side["items"].discard(x); side["rem"] |= {p for p in side["add"] if p[0] == x}; meant_rem.add(x); meant_add.discard(x)
+        want = (base | meant_add) - meant_rem; w = lww(A, B)["items"]; lost_lww += bool(want - w)
+        newer = lambda p, q: all(i &gt;= j for i, j in zip(p, q)); c = not newer(A["v"], B["v"]) and not newer(B["v"], A["v"]); conflict += c              <span class="c"># neither knows the other: a real conflict</span>
+        m = A["items"] | B["items"] if c else (A if newer(A["v"], B["v"]) else B)["items"]; lost_vec += bool(want - m); back += bool(m - want)
+        s = {p[0] for p in (A["add"] | B["add"]) - (A["rem"] | B["rem"])}; assert s == want
+    return lost_lww, conflict, lost_vec, back
+a, c, l, b = baskets(); print(f"10,000 baskets, 1 to 3 changes on either side during the interruption\n  the later one wins:                        {a:5,} baskets have lost something\n  version vectors: conflict recognized in    {c:5,}, unite both → lost {l}, but in {b:,} something deleted is back\n  set that notes adding and removing (CRDT):     0 lost, 0 back")
+
+<span class="c"># Output:</span>
+<span class="c"># 10,000 baskets, 1 to 3 changes on either side during the interruption</span>
+<span class="c">#   the later one wins:                        3,274 baskets have lost something</span>
+<span class="c">#   version vectors: conflict recognized in    4,169, unite both → lost 0, but in 1,811 something deleted is back</span>
+<span class="c">#   set that notes adding and removing (CRDT):     0 lost, 0 back</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a distributed key-value store that is always available.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>by key, never lose, always writable</span></div><div><b>2. Build</b><span>ring, 3 copies, no master</span></div><div><b>3. Decide</b><span>R + W > N, per request</span></div><div><b>4. Repair</b><span>hints, hash tree, conflicts</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Access only by key, nothing gets lost, and writing always has to work, like a shopping basket. A hundred terabytes with three copies, so about 150 nodes, and then one fails every week. Failure is everyday life, repair has to work without people. I split with consistent hashing: a key is a point on a ring, and the next three nodes in three different zones have the copies. There’s no master. Any node can accept a request, asks all three and waits for some of them. How many is the central decision. I simulated it with one slow node and one that’s gone for a quarter of the time. One confirmation and one answer: 3 milliseconds, but 1.7 percent of the reads were out of date. All three have to confirm: always up to date, but 25 percent of the writes failed. Two and two: nothing out of date, nothing failed, 7 milliseconds, because the two groups always overlap. That’s the default, and per request you can choose less. If a node comes back, it gets the changes the neighbours have noted down for it. What got lost in the process is found by comparing hash trees, in my example 185 kilobytes instead of 12 megabytes. And then conflicts: if two data centres are separated and both go on accepting, two versions arise. “The later one wins” lost something in a third of the baskets. Better to store actions that can be merged. Where that isn’t possible, for example with money, I use a conditional write. Inside every node there’s an LSM tree with a log.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why R = 2 and W = 2?</li><li>What happens if two of the three nodes are gone?</li><li>How does a node find out what it missed?</li><li>What’s wrong with “last write wins”?</li><li>How does DynamoDB differ from the Dynamo paper?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>With or without a leader?</th><td>Without: always writable, conflicts possible. With a leader per part (Raft): no conflicts, a short pause on failure. DynamoDB, CockroachDB and TiKV take the leader, Cassandra and Riak don’t. Say which one you choose, and why.</td></tr><tr><th>Deleting is difficult</th><td>A deletion is a marker that has to live longer than the longest repair takes. If it’s cleared away too soon, the old node brings the value back to life (“zombie”).</td></tr><tr><th>Hot keys</th><td>One key = three nodes, no matter how large the cluster is. Split counters (key#0 … #9), a cache in front (DAX), and alarms on throttling per partition.</td></tr><tr><th>Conditional writes</th><td>“Only if version = 7” needs an order for this one key, so consensus or a leader. More expensive (4 messages instead of 2), so only for the few keys that need it.</td></tr><tr><th>Zones and regions</th><td>Quorum within a region (1–2 ms), to others asynchronously. Then after a region fails, seconds may be missing. Whoever can’t stand that pays 60 ms per write.</td></tr><tr><th>Growing without noticing it</th><td>Add one node at a time, limit the copying to 20% of the line. Double by adding an equal number: every old one gives away half.</td></tr><tr><th>Test it for real</th><td>Kill nodes, cut the network, put clocks wrong, and check afterwards whether all confirmed writes are there (Jepsen). Almost every system had bugs the first time.</td></tr><tr><th>Buy or build</th><td>Building a database takes years. The normal answer is DynamoDB, Cassandra or ScyllaDB. What you need from this page is how to choose R, W and the keys.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Quorum and size for your data</h2>
+  <p class="lede">Copies, R, W, availability of a node → risk, nodes.</p>
+  <div class="calc">
+   <div>
+    <label for="uN">Copies (N)<input id="uN" type="number" inputmode="decimal" min="1" step="any" value="3"></label>
+    <label for="uR">Read from (R)<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="uW">Written to (W)<input id="uW" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="uA">Availability of one node (%)<input id="uA" type="number" inputmode="decimal" min="50" step="any" value="99.5"></label>
+    <label for="uD">Data without copies (TB)<input id="uD" type="number" inputmode="decimal" min="0.001" step="any" value="100"></label>
+    <label for="uG">TB per node<input id="uG" type="number" inputmode="decimal" min="0.1" step="any" value="2"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="3,2,2,99.5,100,2">Usual</button><button class="chip" type="button" data-p="3,1,1,99.5,100,2">Quick</button><button class="chip" type="button" data-p="5,3,3,99.5,20,2">Five copies</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>N = 3</b><span>In three zones</span></div><div><b>1 a week</b><span>Nodes that fail</span></div><div><b>1.68%</b><span>Out of date with 1/1</span></div><div><b>25.3%</b><span>Can’t write with W = 3</span></div><div><b>2 + 2 > 3</b><span>They overlap</span></div><div><b>19,410</b><span>Repaired by hints</span></div><div><b>394</b><span>Nobody would notice</span></div><div><b>185 kB</b><span>Hash tree, instead of 12 MB</span></div><div><b>1 in 3</b><span>Baskets ruined by “later wins”</span></div><div><b>1,811</b><span>Deleted things come back</span></div><div><b>+ / −</b><span>Store actions</span></div><div><b>version = 7</b><span>Conditional: for money</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C9 in System Design, Volume 3. Next: C10, a distributed queue like Kafka: a log, split up, copied, and read at one’s own pace.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Quorum overlap","objects":[{"id":"a","type":"server","x":60,"y":109.5,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"A"},{"id":"b","type":"server","x":150,"y":109.5,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"B"},{"id":"c","type":"server","x":240,"y":109.5,"w":1.2,"d":1.2,"h":1.1,"t":"gray","name":"C"},{"id":"t","type":"tag","x":150,"y":37.5,"name":"written: A B · read: B C"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Merkle tree","objects":[{"id":"r","type":"box","x":150,"y":37,"w":1,"d":1,"h":0.5,"t":"amber","name":""},{"id":"m0","type":"box","x":96,"y":79,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":""},{"id":"m1","type":"box","x":204,"y":79,"w":0.9,"d":0.9,"h":0.45,"t":"amber","name":""},{"id":"l0","type":"box","x":66,"y":123,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":""},{"id":"l1","type":"box","x":122,"y":123,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":""},{"id":"l2","type":"box","x":178,"y":123,"w":0.8,"d":0.8,"h":0.4,"t":"red","name":""},{"id":"l3","type":"box","x":234,"y":123,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":""}],"steps":[{"o":{},"f":[{"p":["r","m1"],"t":"amber","r":2},{"p":["m1","l2"],"t":"red","r":2}]}]},"rq":{"vb":[420,170],"label":"Requirements for the store","mean":{"lime":"Promised","amber":"Adjustable","gray":"Left out"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":3,"t":"lime","name":"durable"},{"id":"b","type":"box","x":108,"y":131,"w":1.1,"d":1.1,"h":2.6,"t":"lime","name":"writable"},{"id":"c","type":"box","x":174,"y":131,"w":1.1,"d":1.1,"h":1.4,"t":"amber","name":"fresh"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What for?","m":[["Example","shopping basket"],["Access","always by key"],["Lose something?","never"],["Can’t write?","never, either"]],"o":{"k":{"t":"blue","rows":["access only by key? yes","value: up to 400 kB","must a write always work?","fresh, or a moment old?"],"hl":{"2":"lime","3":"amber"}},"m":{"p":"=always on","pt":"teal"}},"f":[],"what":"The original (Amazon, 2007) came from an annoying question: why can’t customers put anything into the basket if <b>one<\/b> server is broken? So: always writable, nothing is lost, access only by key. In return a value may be out of date for a moment.","say":"Always writable, durable, key access only; freshness is negotiable per request.","ask":["What’s the difference from C8?","There the original was somewhere else, and loss was allowed. Here we are the original. That’s why there are three copies and writing to the disk before “OK”."]},{"title":"How much?","m":[["Data","100 TB, 3 × = 300 TB"],["Per node","2 TB → 150 nodes"],["Requests","2 M per second"],["Time","P99 under 10 ms"]],"o":{"k":{"t":"amber","nm":"numbers","rows":["100 TB × 3 copies = 300","÷ 2 TB per node = 150","2 M/s × 2 ÷ 150 = 27 k/s","broken: ~1 node a week"],"hl":{"1":"amber","3":"red"}},"m":{"p":"=something’s always broken","pt":"red"}},"f":[],"what":"With 150 machines <b>one fails every week<\/b>, on average. So failure isn’t an exception for which there’s an emergency plan but everyday life. A design in which somebody has to get up at night for each one isn’t one.","say":"At 150 nodes a failure happens weekly, so recovery must be automatic.","ask":["Why only 2 TB per node?","If one dies, 2 TB have to be copied anew. Spread over many that takes about an hour, with 20 TB half a day, and in that time you’re one failure away from trouble."]},{"title":"What’s left out","m":[["Joins, search","no"],["Transactions","a few keys at most"],["Order","only within one key"],["In return","grows endlessly"]],"o":{"k":{"t":"gray","nm":"the exchange","rows":["no JOIN, no WHERE name=","→ any size, always 5 ms","think of the queries first","   (topic 75)"],"hl":{"1":"lime"}},"m":{"p":"=simple, but without end","pt":"teal"}},"f":[],"what":"You give up everything that concerns several machines. In return it’s as quick with 100 TB as with 1 GB. That means you have to know the <b>questions<\/b> before you store anything, because later there’s no “just quickly select everything where …”.","say":"Give up cross-key features to get latency independent of size.","ask":["When would you rather take Postgres?","Almost always up to a few TB. This here pays off if you have to write without interruption, or are growing without end."]}],"own":1},"bp":{"vb":[420,205],"label":"Ring with replicas and coordinator","mean":{"blue":"Node on the ring","lime":"Has a copy","amber":"Coordinator: takes the request","coral":"New node"},"objects":[{"id":"u","type":"crowd","x":34,"y":107.1,"size":1.5,"n":1,"name":"client"},{"id":"n0","type":"server","x":250,"y":35.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n1","type":"server","x":329.19595949289334,"y":56.8,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n2","type":"server","x":362,"y":109.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n3","type":"server","x":329.19595949289334,"y":161.4,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n4","type":"server","x":250,"y":183.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n5","type":"server","x":170.8040405071067,"y":161.4,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n6","type":"server","x":138,"y":109.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"n7","type":"server","x":170.80404050710666,"y":56.8,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"m","type":"tag","x":250,"y":109.1,"name":""}],"steps":[{"title":"Key → place on the ring","m":[["hash(key)","a point on the ring"],["The next three","have the copies"],["In three zones","never the same one"],["Virtual nodes","each has 256 places"]],"o":{"n1":{"t":"lime"},"n2":{"t":"lime"},"n3":{"t":"lime"},"m":{"p":"=hash(\"basket:7\")","pt":"teal"}},"f":[{"p":["u","n1"],"t":"cream","r":3}],"what":"The key’s hash is a point on the <b>ring<\/b>. The next three nodes clockwise have it, and they have to be in different zones. Every machine stands on the ring in many places, so that a new one takes a little from everyone (topic 74).","say":"Consistent hashing with virtual nodes; the next N distinct zones hold replicas.","ask":["Where do they know the ring from?","Gossip: everyone tells some others every second what he knows (topic 86). After a few seconds everybody has the same picture."]},{"title":"Anyone may accept it","m":[["Client","asks any node"],["That one","is the coordinator"],["Asks 3","waits for 2"],["No boss","nothing to choose"]],"o":{"n6":{"t":"amber"},"m":{"p":"=coordinator, no master","pt":"amber"}},"f":[{"p":["u","n6"],"t":"cream","r":3},{"p":["n6","n1"],"t":"amber","r":2},{"p":["n6","n2"],"t":"amber","r":2},{"p":["n6","n3"],"t":"amber","r":2}],"what":"Whichever node gets the request coordinates it: sends to all three and <b>waits for two<\/b>. There’s no master for a key. So no election is needed when one fails, and no 3.6 seconds’ pause as in C8.","say":"Any node coordinates; leaderless replication needs no failover.","ask":["Does DynamoDB do it like that?","The paper from 2007 yes. Today’s DynamoDB has a leader per part with consensus (topic 85), because strong reads are easier that way. Cassandra is still without a leader. Knowing that is a plus."]},{"title":"On the disk","m":[["Writing","log + memory"],["Later","sorted files (LSM)"],["Reading","memory, Bloom, file"],["Growing","a new node joins"]],"o":{"n6":{"t":"blue"},"n5":{"t":"coral"},"m":{"p":"=LSM tree, topic 69","pt":"purple"}},"f":[{"p":["n4","n5"],"t":"coral","r":2},{"p":["n6","n5"],"t":"coral","r":2}],"what":"Inside every node is an <b>LSM tree<\/b>: first write to the log, then into memory, later as a sorted file. That makes writing quick. If a new node arrives, it fetches its parts from the neighbours, and takes part when it has them.","say":"Each node runs a log-structured engine; new nodes stream their ranges in.","ask":["What’s in the log?","Every write before the OK. After a crash the memory is rebuilt from it."]}],"own":1},"qu":{"vb":[420,170],"label":"Quorum configurations compared","mean":{"lime":"Knows the new value","gray":"Old value","red":"Is gone","amber":"Is slow"},"objects":[{"id":"a","type":"server","x":36,"y":99,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"A"},{"id":"b","type":"server","x":104,"y":99,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"B"},{"id":"c","type":"server","x":172,"y":99,"w":1.1,"d":1.1,"h":1,"t":"gray","name":"C"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"R = 1, W = 1","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"One is enough: quick, but old","m":[["Writing","one confirms"],["Reading","one answers"],["P99","3.3 ms"],["Out of date","!1.68%"]],"o":{"b":{"t":"gray"},"k":{"t":"amber","rows":["write → A ✓  OK","read  → C: old value !","P99     3.3 ms","1.68% out of date"],"hl":{"0":"lime","1":"red"}},"m":{"p":"=R + W = 2, not > 3","pt":"amber"}},"f":[],"what":"One confirmation, one answer: the quickest variant, and nothing ever fails. But if you write to A and read from C before it has arrived there, you get the <b>old<\/b> value. For likes that’s fine, for “has he paid?” it isn’t.","say":"R=W=1 is fastest and always available, but reads may miss recent writes.","ask":["Does the value get there at all?","Yes, all three get it in any case. It’s only about how many you wait for."]},{"title":"All three: exact, but fragile","m":[["W = 3","the slowest counts"],["P99","!62.6 ms"],["C is gone","!25.3% can’t write"],["R = 3","the same, reading"]],"o":{"b":{"t":"lime"},"c":{"t":"red","dead":1},"k":{"t":"red","nm":"R = 1, W = 3","rows":["A ✓  B ✓  C –","→ no OK","P99 writing 62.6 ms","25.3% can’t write"],"hl":{"1":"red","3":"red"}},"m":{"p":"=one is enough to block","pt":"red"}},"f":[],"what":"If all have to confirm, everything is always up to date. But the slowest determines the <b>time<\/b>, and if one is missing, nobody can write. In the test one was gone for a quarter of the time, so a quarter of the writes failed.","say":"W=N gives fresh single reads but any one failure blocks writes.","ask":["Is that ever right?","If you write rarely and read all the time, such as settings. Even then two are usually better."]},{"title":"Two of three: they always overlap","m":[["2 written, 2 read","2 + 2 > 3"],["Out of date","0%"],["Failed","0%, with one gone"],["P99","6.7 / 6.8 ms"]],"o":{"b":{"t":"lime"},"c":{"t":"gray","dead":0},"k":{"t":"lime","nm":"R = 2, W = 2","rows":["written: A B","read:    B C → B knows it","0.00% old, 0.0% failed","P99 6.7 ms / 6.8 ms"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=the slowest doesn’t count","pt":"teal"}},"f":[],"what":"Writing to two, reading from two: one is always in <b>both<\/b> groups, and by the version you can see who’s right. One may be missing or slow, and nobody notices. That’s why N = 3 with 2 and 2 is the usual setting.","say":"Overlapping quorums (2+2>3) give fresh reads while tolerating one failure.","ask":["Is it then exactly like one single copy (linearizable)?","Not quite: with two writing at the same time or a write that was interrupted there are exceptions. If you need it to be certain (a counter, a lock), use consensus (topic 85) or a conditional write with Paxos."]}],"own":1},"re":{"vb":[420,204],"label":"Hinted handoff and Merkle repair","mean":{"lime":"Up to date","red":"Different","amber":"Looks closer here","gray":"The same: skipped"},"objects":[{"id":"r","type":"box","x":104,"y":51,"w":1,"d":1,"h":0.5,"t":"amber","name":"root","off":1},{"id":"m0","type":"box","x":58,"y":111,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"","off":1},{"id":"m1","type":"box","x":150,"y":111,"w":0.9,"d":0.9,"h":0.45,"t":"amber","name":"","off":1},{"id":"l0","type":"box","x":34,"y":171,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":"","off":1},{"id":"l1","type":"box","x":80,"y":171,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":"","off":1},{"id":"l2","type":"box","x":126,"y":171,"w":0.8,"d":0.8,"h":0.4,"t":"red","name":"","off":1},{"id":"l3","type":"box","x":172,"y":171,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":"","off":1},{"id":"a","type":"server","x":40,"y":107,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"neighbour"},{"id":"b","type":"server","x":168,"y":107,"w":1.1,"d":1.1,"h":1,"t":"red","name":"B"},{"id":"k","type":"card","x":212,"y":31,"w":200,"name":"hints","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":183,"name":""}],"steps":[{"title":"The neighbour has noted it down","m":[["B gone for","10 minutes"],["Changed","19,804 keys"],["Neighbour","keeps notes for B"],["B is back","gets 19,410 of them"]],"o":{"k":{"t":"lime","nm":"hinted handoff","rows":["for B: basket:7 = …","for B: basket:9 = …","B back → deliver","19,410 of 19,804"],"hl":{"3":"lime"}},"m":{"p":"=post is collected","pt":"teal"}},"f":[{"p":["a","b"],"t":"lime","r":6}],"what":"If B is missing, another node takes the write and <b>notes<\/b>: “this belongs to B”. As soon as B is back, it gets everything. So the third copy arises even during a failure. Usually this repairs almost everything within a minute.","say":"Hinted handoff stores missed writes on a neighbour and replays them later.","ask":["For how long does the neighbour keep the notes?","A few hours. If the node is gone for longer, it’s cheaper to refill it completely."]},{"title":"394 are missing, and nobody knows","m":[["2% of the notes","lost in a restart"],["Still different","!394 keys"],["Reading them","repairs them"],["Rarely read","!stays wrong"]],"o":{"b":{"t":"amber"},"k":{"t":"red","nm":"silently wrong","rows":["394 keys on B are old","read repair: only if","  somebody reads them","an archive? nobody does"],"hl":{"0":"red","3":"red"}},"m":{"p":"=the dangerous rest","pt":"red"}},"f":[{"p":["a","b"],"t":"cream","r":1}],"what":"A few notes got lost. When <b>reading<\/b> it’s noticed that B has an older version, and it’s corrected at once. But what nobody reads stays wrong. And if the other two copies break in the meantime, the old value is the only one.","say":"Read repair fixes hot keys; cold keys can diverge forever without anti-entropy.","ask":["How bad is that really?","With two of three quorum you don’t notice anything for a long time. That’s exactly what’s dangerous: you believe you have three copies and have two."]},{"title":"The tree of fingerprints","m":[["Root different?","go down"],["Same?","skip this half"],["Found","393 of 32,768 leaves"],["Sent","185 kB, not 12 MB"]],"o":{"a":false,"b":false,"r":{"t":"amber"},"m0":{"t":"gray"},"m1":{"t":"amber"},"l0":{"t":"gray"},"l1":{"t":"gray"},"l2":{"t":"red"},"l3":{"t":"gray"},"k":{"t":"amber","nm":"Merkle tree","rows":["hash of the hashes …","root different → children","same → done with this half","1 M keys: 185 kB, 0 left"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=only where it differs","pt":"teal"}},"f":[{"p":["r","m1"],"t":"amber","r":2},{"p":["m1","l2"],"t":"red","r":2}],"what":"Over blocks of keys <b>hashes<\/b> are calculated, over these hashes again, up to a single one. If the top one is the same, everything is the same. If not, you go down only where it differs. A million keys were compared with 185 kB, and the 394 were found.","say":"Merkle trees locate divergent ranges by exchanging hashes top-down.","ask":["How often does it run?","Once a week or so per area, in the background. In Cassandra it’s called repair, and forgetting it is one of the most frequent mistakes in operation."]}],"own":1},"cf":{"vb":[420,178],"label":"Resolving divergent versions","mean":{"amber":"Two versions side by side","blue":"Data centre 1","coral":"Data centre 2","red":"Lost","lime":"Merged"},"objects":[{"id":"a","type":"box","x":40,"y":57.8,"w":1.2,"d":1.2,"h":0.8,"t":"blue","name":"+ milk"},{"id":"b","type":"box","x":156,"y":57.8,"w":1.2,"d":1.2,"h":0.8,"t":"coral","name":"+ bread"},{"id":"m","type":"box","x":98,"y":153.8,"w":1.3,"d":1.3,"h":0.8,"t":"lime","name":"together","off":1},{"id":"k","type":"card","x":212,"y":17.8,"w":200,"name":"the later one wins","rows":["…"],"t":"gray"},{"id":"t","type":"tag","x":312,"y":155.8,"name":""}],"steps":[{"title":"The later one wins","m":[["Rule","highest time"],["Simple","nobody has to think"],["Lost something","!3,274 of 10,000"],["Error message","!none"]],"o":{"m":{"t":"red","p":"=only bread"},"k":{"t":"red","rows":["14:02  basket + milk","14:03  basket + bread","→ 14:03 wins, milk gone","3,274 of 10,000 baskets"],"hl":{"2":"red","3":"red"}},"t":{"p":"=thrown away silently","pt":"red"}},"f":[{"p":["b","m"],"t":"cream","r":2},{"p":["a","m"],"t":"red","r":2,"x":1}],"what":"The simplest rule: the highest time stamp wins. But then <b>everything<\/b> from the other side is gone, silently. In a third of the baskets something was missing. And “later” depends on clocks that don’t run exactly the same (topic 84).","say":"Last-write-wins silently discards concurrent updates, and relies on clocks.","ask":["When is it all right?","If the value is replaced as a whole and only one person writes: a profile picture, the last position. DynamoDB and Cassandra do it by default."]},{"title":"Recognize that it’s a conflict","m":[["Version vector","[DC1: 2, DC2: 1]"],["Neither is newer","a real conflict"],["Recognized","4,169"],["Uniting","!1,811 ghosts"]],"o":{"m":{"t":"amber","p":"=both"},"k":{"t":"amber","nm":"version vectors","rows":["A [2,0]   B [1,1]","neither ≥ the other","→ hand out both","unite: eggs are back !"],"hl":{"2":"amber","3":"red"}},"t":{"p":"=nothing lost, but ghosts","pt":"amber"}},"f":[{"p":["a","m"],"t":"lime","r":2},{"p":["b","m"],"t":"lime","r":2}],"what":"A <b>version vector<\/b> counts per side. If one is larger everywhere, it’s simply newer. If neither is, both have written, and the store hands out both. The program unites them. Nothing is lost, but deleted things reappear, because nobody can see whether something was deleted or never there.","say":"Version vectors detect concurrency; naive union resurrects deletions.","ask":["Isn’t the clock enough for that?","No. A clock always gives an order, even if there wasn’t one. The vector can say “at the same time”."]},{"title":"Store what happened, not the result","m":[["Store","added, deleted"],["Merging","always clear"],["Lost / back","0 and 0"],["Name","CRDT (topic 98)"]],"o":{"m":{"t":"lime","p":"=all right"},"k":{"t":"lime","nm":"add / remove, with IDs","rows":["+ milk#1  + bread#2","− eggs#0","together, any order","0 lost, 0 back"],"hl":{"2":"lime","3":"lime"}},"t":{"p":"=the better data model","pt":"teal"}},"f":[{"p":["a","m"],"t":"lime","r":2},{"p":["b","m"],"t":"lime","r":2}],"what":"If you store the <b>actions<\/b> instead of the result (this one added, that one deleted), two lists can always be put together, in any order. That’s a CRDT. For the basket: one entry per article with its own key, then most conflicts don’t arise at all.","say":"Model data as mergeable operations (CRDTs) so conflicts resolve deterministically.","ask":["And if it’s money?","Don’t merge but prevent: a conditional write (“only if version = 7”) or a leader for this key. An account isn’t a basket."]}],"own":1}};
+const QA=[{"g":"Basics","q":"What’s special about this store?","a":"Access only by key, three copies in three zones, no master, always writable."},{"g":"Basics","q":"Which nodes have a key?","a":"hash(key) is a point on the ring. The next N nodes clockwise, in different zones."},{"g":"Basics","q":"What are virtual nodes for?","a":"Every machine stands on the ring in many places. So the load is even, and a new one takes over a little from everyone."},{"g":"Basics","q":"What does the coordinator do?","a":"He accepts the request, asks all the copies and answers as soon as R or W have reported."},{"g":"Quorum","q":"What does R + W > N mean?","a":"The group written to and the group read from overlap by at least one node, and that one knows the latest value."},{"g":"Quorum","q":"Why not W = 3?","a":"The slowest determines the time, and one failure is enough to block writing: in the test 25% failed."},{"g":"Quorum","q":"When do you take R = 1, W = 1?","a":"For likes, logs, measurements: quick and always possible, now and then out of date."},{"g":"Quorum","q":"What happens if two of three are gone?","a":"With R = W = 2 this key is blocked. Either you accept that, or you lower the level to 1 with a possible conflict."},{"g":"Repair","q":"What is a hinted handoff?","a":"A neighbour takes writes for a missing node and hands them over when it’s back."},{"g":"Repair","q":"What’s a Merkle tree for?","a":"Comparing two copies with little data: only go down where the hashes differ. 185 kB instead of 12 MB."},{"g":"Repair","q":"What is read repair?","a":"When reading, an older copy is noticed and corrected at once. Only helps for what’s read."},{"g":"Repair","q":"Why do you need tombstones?","a":"Otherwise an old copy would bring something deleted back. The marker has to live longer than the repair takes."},{"g":"Conflicts","q":"How do conflicts arise?","a":"Two write the same key without knowing of each other, for example when the network is interrupted."},{"g":"Conflicts","q":"What’s wrong with last write wins?","a":"The other change is lost without a message, and the order depends on inexact clocks."},{"g":"Conflicts","q":"What does a version vector show?","a":"Whether one version is newer than the other or both arose at the same time."},{"g":"Conflicts","q":"How do you avoid conflicts altogether?","a":"Smaller keys (one per article), mergeable types (CRDT), or conditional writes for things like money."},{"g":"Leading","q":"A team wants to leave Postgres for Cassandra, “because we’re growing”. What do you ask?","a":"First: how large, and how fast? Up to two or three terabytes and 20,000 writes per second Postgres stays simpler, and that’s most companies. Second: which queries? I have them write down the ten most frequent. If there are joins or “all those that …” among them, each becomes a table of its own in Cassandra, and you have to keep them in step yourself. Third: who runs it? A cluster needs repair, compaction, and somebody who understands it at night. Fourth: what really hurts today? Often it’s one table, say events, that makes up 90%. Then only this one goes out, into DynamoDB or a time-series store, and the rest stays. If after these four questions it’s still the right way, I’d do it with double writing: first write both, compare for weeks, then move reading, and keep the way back open until the end."},{"g":"Leading","q":"After a network fault two regions have different account balances. What do you do?","a":"First don’t merge automatically, because every rule could make it worse. Stop writing on the affected accounts, that’s a list from the version vectors or from comparing the logs. Then don’t look at the balances but at the bookings: every one has an ID, so the union of both lists is the truth, and the balance is recalculated. If accounts are below zero because of it, that’s a business question: usually the bank accepts it and talks to the customer. After that the real lesson: a balance was stored as a value that two sides could overwrite. For money that has to be impossible: one leader per account, or only append bookings. And next time the smaller side stops taking bookings during an interruption, because for money it’s better not to be available than to be wrong. I’d write that down with the department, so that nobody has to decide it at night."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uR","uW","uA","uD","uG"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,rr,w,a,d,g,f)=>{n=Math.round(n);const p=a/100,C=(x,y)=>{let r=1;for(let i=0;i<y;i++)r=r*(x-i)/(i+1);return r},av=q=>{let s=0;for(let k=q;k<=n;k++)s+=C(n,k)*Math.pow(p,k)*Math.pow(1-p,n-k);return s};const fresh=rr+w>n,m=x=>(1-x)*525600;const nodes=Math.max(n,Math.ceil(d*n/g/.7));return [fresh?'R + W > N: always fresh':'may be out of date',f(rr)+' + '+f(w)+(fresh?' > ':' ≤ ')+f(n),'Reading possible: '+(100*av(rr)).toFixed(5)+'% ('+f(m(av(rr)))+' minutes a year not).','Writing possible: '+(100*av(w)).toFixed(5)+'% ('+f(m(av(w)))+' minutes a year not).',(w>n||rr>n)?'<b>More than there are copies: that never works.</b>':'Tolerates '+f(n-w)+' failure(s) when writing, '+f(n-rr)+' when reading.','Nodes: <b>'+f(nodes)+'</b> at 70% filling. With 1 failure per node every 3 years one breaks every '+f(1095/nodes)+' days.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
