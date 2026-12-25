@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BookMyShow</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l17">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L17</p>
+  <h1>BookMyShow</h1>
+  <p class="sub">200 seats, two next to each other, and 60 people tapping at the same time. The question that’s behind it is always the same: do you lock first and look afterwards, or look first and check when writing? Both are right. But not in the same place.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Held for 8 minutes</h3><p>Too short: people haven’t finished paying. Too long: seats lie idle.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>1.5 seconds in the queue</h3><p>20 people, one lock, and somebody’s paying. (With 0.3 s instead of 3 minutes.)</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">C16 was about tickets for a stadium and a waiting room for a million people. Here it’s about the class and the lock: a hall, holding seats, paying, pessimistic against optimistic. In Python and PostgreSQL, plus 400 simulated evenings.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes</a><a href="#co">3 Hold and pay</a><a href="#cc">4 Lock or version?</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Seat</th><td>a map per showing: seat → booking</td><td>a hall’s empty for one film, full for another</td></tr><tr><th>Several seats</th><td>look at all, then take all</td><td>never half a booking</td></tr><tr><th>Hold</th><td>8 minutes, checked when looking</td><td>sold out after 313 minutes, the shortest</td></tr><tr><th>Many want the same</th><td>pessimistic: lock, look, take</td><td>one wins, nobody repeats anything</td></tr><tr><th>Everyone somewhere else</th><td>optimistic: version when writing</td><td>no lock, few losers</td></tr><tr><th>While paying</th><td><b>never</b> a lock in the database</td><td>the hold is an entry, not a lock</td></tr><tr><th>Locking two seats</th><td>always sorted by number</td><td>20 → 0 deadlocks</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Hold ≠ lock. A hold is an entry with an end time.</li><li>All seats or none.</li><li>Lots of people on the same seat: lock. Otherwise: version.</li><li>Never wait for a person while holding a lock.</li><li>Paid too late: check whether the seat’s still his.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–6</b><span>hold how long, how many, single seats?</span></div><div><b>2. 6–14</b><span>Show, Booking, BoxOffice</span></div><div><b>3. 14–30</b><span>hold, pay, expire</span></div><div><b>4. 30–45</b><span>two ways of locking, deadlock</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>SELECT … FOR UPDATE</code>, then show the payment page, and <code>COMMIT</code> at the end. Correct, and a disaster: for three minutes a database connection and a lock wait for a person who’s looking for his credit card. After 100 such people the database accepts nobody any more.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: when does a seat belong to somebody?</h2>
+  <p class="lede">In a café you put your jacket on the chair and go to order. For five minutes everybody respects that. After an hour somebody moves it.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Held</b> is the state in between.</li><li>All seats or none.</li><li>Ask about single seats.</li><li>A film isn’t a showing.</li><li>paid() comes twice and late.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: the seat isn’t sold, the seat this evening is</h2>
+  <p class="lede">Seat B4 is made of wood and velvet, it’s been standing there for twenty years. What you buy isn’t the seat. You buy B4, today, 8 p.m.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The classes on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Task</th><th>Knows</th><th>Can</th></tr></thead><tbody><tr><th><code>Show</code></th><td>a showing</td><td>film, hall, time, prices per row</td><td>nothing</td></tr><tr><th><code>Booking</code></th><td>several seats for one person</td><td>seats, until, amount, state</td><td>nothing by itself</td></tr><tr><th><code>BoxOffice</code></th><td>the only door</td><td>seat → booking per show, locks, clock</td><td>plan, hold, paid, cancel</td></tr><tr><th><code>St</code></th><td>HELD, PAID, EXPIRED, CANCELLED</td><td>–</td><td>–</td></tr><tr><th><code>SeatsTaken</code></th><td>says which ones</td><td>names of the seats</td><td>be caught</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Sold is a seat <b>in one showing</b>.</li><li>A booking has one end for all its seats.</li><li>Free = none, or run out.</li><li>One lock per showing.</li><li>No timer, no clearing up.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The core: all or none, and an end</h2>
+  <p class="lede">You want to sit next to your friend. The usher says: “I’ve got one seat here and one back there.” No, thank you.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Two loops</b>: look at all, take all.</li><li>Say which seats are gone.</li><li>8 minutes: neither too short nor too long.</li><li>Late payment: is the seat still his?</li><li>“Paid” twice: the same answer.</li></ul></div>
+  <details class="code"><summary>Python: the complete seat booking</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete seat booking in memory: hold several seats all or none, pay within a time limit, give expired ones back.</span>
+import itertools, threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from enum import Enum
+
+class St(Enum): HELD = 1; PAID = 2; EXPIRED = 3; CANCELLED = 4
+class SeatsTaken(Exception): pass
+class NotPossible(Exception): pass
+
+@dataclass(frozen=True)
+class Show: id: str; film: str; hall: str; at: datetime; prices: dict = field(hash=False)               <span class="c"># row -&gt; cents</span>
+@dataclass
+class Booking: id: int; show: str; who: str; seats: tuple; until: datetime; cents: int; state: St = St.HELD
+
+class BoxOffice:
+    HOLD, MAX = timedelta(minutes=8), 6
+    def __init__(self, shows, rows, per_row, clock=datetime.now):
+        self.shows = {s.id: s for s in shows}; self.seats = {s.id: {f'{r}{n}': None for r in rows for n in range(1, per_row + 1)} for s in shows}       <span class="c"># seat -&gt; booking that has it</span>
+        self.locks = {s.id: threading.Lock() for s in shows}; self.bookings, self.ids, self.clock = {}, itertools.count(1), clock     <span class="c"># a lock per showing: two films don't wait for each other</span>
+
+    def _free(self, show, seat):                           <span class="c"># held, but the time's up? Then it's free, nobody has to clear up</span>
+        b = self.seats[show][seat]
+        return b is None or b.state in (St.EXPIRED, St.CANCELLED) or (b.state is St.HELD and self.clock() &gt; b.until)
+
+    def plan(self, show):
+        with self.locks[show]: return ''.join(('\n' if s[1:] == '1' and i else '') + ('·' if self._free(show, s) else 'h' if self.seats[show][s].state is St.HELD else 'X') for i, s in enumerate(self.seats[show]))
+
+    def hold(self, show, who, *seats):
+        if not 0 &lt; len(seats) &lt;= self.MAX or len(set(seats)) != len(seats): raise NotPossible(f'1 to {self.MAX} different seats')
+        with self.locks[show]:                             <span class="c"># first look at ALL of them, then take all of them</span>
+            if bad := [s for s in seats if s not in self.seats[show]]: raise NotPossible(f'no seat {", ".join(bad)}')
+            if gone := [s for s in seats if not self._free(show, s)]: raise SeatsTaken(', '.join(gone))
+            if alone := self._leaves_single(show, seats): raise NotPossible(f'{alone} would stay alone')
+            b = Booking(next(self.ids), show, who, tuple(seats), self.clock() + self.HOLD, sum(self.shows[show].prices[s[0]] for s in seats))
+            for s in seats:
+                if old := self.seats[show][s]: old.state = St.EXPIRED if old.state is St.HELD else old.state
+                self.seats[show][s] = b
+            self.bookings[b.id] = b; return b
+
+    def _leaves_single(self, show, seats):                 <span class="c"># nobody buys a single free seat between two taken ones</span>
+        for s in seats:
+            for step in (-1, 1):
+                n, m = (f'{s[0]}{int(s[1:]) + k * step}' for k in (1, 2))
+                taken = lambda x: x not in self.seats[show] or x in seats or not self._free(show, x)
+                if n in self.seats[show] and not taken(n) and taken(m): return n
+
+    def paid(self, id):                                    <span class="c"># reported by the payment service, perhaps twice, perhaps too late</span>
+        b = self.bookings[id]
+        with self.locks[b.show]:
+            if b.state is St.PAID: return 'already paid'
+            if b.state is not St.HELD or any(self.seats[b.show][s] is not b for s in b.seats): b.state = St.EXPIRED; return 'too late: money back'
+            b.state = St.PAID; return 'tickets ' + ' '.join(b.seats)          <span class="c"># expired, but nobody else has taken them: then they're his after all</span>
+    def cancel(self, id):
+        b = self.bookings[id]
+        with self.locks[b.show]:
+            if b.state is not St.HELD: raise NotPossible(f'{b.state.name}')
+            b.state = St.CANCELLED
+
+if __name__ == '__main__':
+    now = [datetime(2026, 5, 4, 18, 0)]; o = BoxOffice([Show('s1', 'Dune', '1', datetime(2026, 5, 4, 20), {'A': 900, 'B': 1200, 'C': 1200})], 'ABC', 8, clock=lambda: now[0])
+    def show(text, f, *a):
+        try: r = f(*a); r = f'no. {r.id}, {r.cents / 100:.2f} euros, until {r.until:%H:%M}' if isinstance(r, Booking) else r or 'ok'
+        except (SeatsTaken, NotPossible) as e: r = f'{type(e).__name__}: {e}'
+        print(f'{now[0]:%H:%M}  {text:35s}{r}')
+    show('Anna holds B4 B5', o.hold, 's1', 'Anna', 'B4', 'B5'); show('Ben wants B5 B6 B7', o.hold, 's1', 'Ben', 'B5', 'B6', 'B7'); show('Ben wants B7 B8', o.hold, 's1', 'Ben', 'B7', 'B8'); show('Ben wants B6 B7', o.hold, 's1', 'Ben', 'B6', 'B7'); show('Ben takes B6 B7 B8', o.hold, 's1', 'Ben', 'B6', 'B7', 'B8')
+    show('Ben has paid', o.paid, 2); show('… and reported once more', o.paid, 2); print(o.plan('s1')); now[0] += timedelta(minutes=9); show('Cem takes B4 B5, Anna’s time’s up', o.hold, 's1', 'Cem', 'B4', 'B5'); show('Anna has paid after all', o.paid, 1)
+
+<span class="c"># Output:</span>
+<span class="c"># 18:00  Anna holds B4 B5                   no. 1, 24.00 euros, until 18:08</span>
+<span class="c"># 18:00  Ben wants B5 B6 B7                 SeatsTaken: B5</span>
+<span class="c"># 18:00  Ben wants B7 B8                    NotPossible: B6 would stay alone</span>
+<span class="c"># 18:00  Ben wants B6 B7                    NotPossible: B8 would stay alone</span>
+<span class="c"># 18:00  Ben takes B6 B7 B8                 no. 2, 36.00 euros, until 18:08</span>
+<span class="c"># 18:00  Ben has paid                       tickets B6 B7 B8</span>
+<span class="c"># 18:00  … and reported once more           already paid</span>
+<span class="c"># ········</span>
+<span class="c"># ···hhXXX</span>
+<span class="c"># ········</span>
+<span class="c"># 18:09  Cem takes B4 B5, Anna’s time’s up  no. 3, 24.00 euros, until 18:17</span>
+<span class="c"># 18:09  Anna has paid after all            too late: money back</span></code></pre></details>
+  <details class="code"><summary>Python: how long to hold, and holding in one command</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how long should a seat be held? A popular showing with 200 seats, 40% of the people give up while paying. And holding in the table, in one command.</span>
+import heapq, psycopg, random
+def evening(hold, r, seats=200, rate=1.2):                 <span class="c"># people per minute. Whoever sees “all taken” goes away and doesn't come back</span>
+    free, t, ev, sold, sent, late, sold_out = seats, 0.0, [], 0, 0, 0, None
+    while t &lt; 480 and sold &lt; seats:
+        t += r.expovariate(rate if t &lt; 420 else rate / 3)
+        while ev and ev[0][0] &lt;= t:
+            when, kind = heapq.heappop(ev)
+            if kind == 'back': free += 1
+            else: sold += 1; sold_out = when if sold == seats else sold_out
+        if free == 0: sent += 1; continue
+        free -= 1; pay = r.lognormvariate(1.1, .6)         <span class="c"># 3 minutes typically, some need 10</span>
+        if r.random() &lt; .4: heapq.heappush(ev, (t + hold, 'back'))
+        elif pay &gt; hold: late += 1; heapq.heappush(ev, (t + hold, 'back'))
+        else: heapq.heappush(ev, (t + pay, 'sold'))
+    return sold_out or t, sent, late
+print('hold for      sold out after    sent away although not sold out    paid too late   (average of 400 evenings)')
+for hold in (2, 5, 8, 15, 30):
+    x = [evening(hold, random.Random(i)) for i in range(400)]; m = lambda k: sum(a[k] for a in x) / len(x)
+    print(f'  {hold:2d} minutes{m(0):14.0f} min{m(1):25.0f} people{m(2):20.0f}')
+
+db = psycopg.connect('host=/tmp port=5499 user=postgres', autocommit=True)
+db.execute('DROP TABLE IF EXISTS held'); db.execute('CREATE TABLE held (show int, seat text, booking int, until timestamptz, paid boolean DEFAULT false, PRIMARY KEY (show, seat))')
+HOLD = """INSERT INTO held VALUES (1, 'B4', %s, now() + %s::interval)
+          ON CONFLICT (show, seat) DO UPDATE SET booking = EXCLUDED.booking, until = EXCLUDED.until
+          WHERE NOT held.paid AND held.until &lt; now() RETURNING booking"""           <span class="c"># free, or run out: in one command</span>
+take = lambda b, s: 'has it' if db.execute(HOLD, (b, s)).fetchone() else 'taken'
+print('\nAnna:', take(1, '200 ms'), '| Ben straight after:', take(2, '8 min'), end=''); import time; time.sleep(.25)
+print(' | Ben, her time’s up:', take(2, '8 min')); n = db.execute("UPDATE held SET paid = true WHERE show = 1 AND seat = 'B4' AND booking = 1").rowcount
+print(f'Anna’s payment arrives now: {n} rows -&gt; {"ticket" if n else "money back"}')
+
+<span class="c"># Output:</span>
+<span class="c"># hold for      sold out after    sent away although not sold out    paid too late   (average of 400 evenings)</span>
+<span class="c">#    2 minutes           482 min                        0 people                 240</span>
+<span class="c">#    5 minutes           360 min                       19 people                  49</span>
+<span class="c">#    8 minutes           313 min                       26 people                  11</span>
+<span class="c">#   15 minutes           316 min                       49 people                   1</span>
+<span class="c">#   30 minutes           376 min                      117 people                   0</span>
+<span class="c"># </span>
+<span class="c"># Anna: has it | Ben straight after: taken | Ben, her time’s up: has it</span>
+<span class="c"># Anna’s payment arrives now: 0 rows -&gt; money back</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Pessimistic or optimistic?</h2>
+  <p class="lede">A toilet on a train: you lock the door, whoever comes waits. A shared document: everyone types, and only when saving does it say “somebody else has changed this”. Nobody would do it the other way round.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Which one when?</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Pessimistic</th><th>Optimistic</th></tr></thead><tbody><tr><th>How</th><td>lock, look, write</td><td>look, write if unchanged</td></tr><tr><th>Whoever’s second</th><td>waits</td><td>has worked for nothing</td></tr><tr><th>Good when</th><td>many want the same: seats, stock, accounts</td><td>conflicts are rare: profiles, settings, documents</td></tr><tr><th>Bad when</th><td>someone’s thinking or paying in between</td><td>everybody wants the same row</td></tr><tr><th>Over several services</th><td>hardly possible</td><td>yes, the version travels along</td></tr><tr><th>In code</th><td><code>SELECT … FOR UPDATE</code>, <code>with lock:</code></td><td><code>UPDATE … WHERE version = 7</code></td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Lots of quarrel: <b>lock</b>. Little: <b>version</b>.</li><li>Pessimistic waits, optimistic repeats.</li><li>Never a lock while somebody’s paying.</li><li>Several locks: always sorted.</li><li>A hold is an entry, not a lock.</li></ul></div>
+  <details class="code"><summary>PostgreSQL: both ways, and two mistakes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: pessimistic against optimistic locking, with few and with many people wanting the same seats, and what happens if the lock is held while paying.</span>
+import psycopg, random, threading, time
+from psycopg import errors
+DB = 'host=/tmp port=5499 user=postgres'
+db = psycopg.connect(DB, autocommit=True)
+def setup(): db.execute('DROP TABLE IF EXISTS seat'); db.execute('CREATE TABLE seat (id int PRIMARY KEY, who int, version int DEFAULT 0)'); db.execute('INSERT INTO seat (id) SELECT generate_series(1, 1000)')
+
+def pessimistic(c, ids, who, think):                       <span class="c"># lock first, then look: whoever comes second waits</span>
+    with c.transaction():
+        rows = c.execute('SELECT id, who FROM seat WHERE id = ANY(%s) ORDER BY id FOR UPDATE', (ids,)).fetchall(); time.sleep(think)
+        if any(w is not None for _, w in rows): return False
+        c.execute('UPDATE seat SET who = %s WHERE id = ANY(%s)', (who, ids)); return True
+def optimistic(c, ids, who, think):                        <span class="c"># look without a lock, and only write if nothing has changed since</span>
+    rows = c.execute('SELECT id, who, version FROM seat WHERE id = ANY(%s)', (ids,)).fetchall(); time.sleep(think)
+    if any(w is not None for _, w, _ in rows): return False
+    with c.transaction():
+        n = c.execute('UPDATE seat s SET who = %s, version = s.version + 1 FROM unnest(%s::int[], %s::int[]) v(id, version) WHERE s.id = v.id AND s.version = v.version',
+                      (who, [r[0] for r in rows], [r[2] for r in rows])).rowcount
+        if n &lt; len(ids): raise psycopg.Rollback()          <span class="c"># only one of the two seats: then rather none</span>
+        return True
+    return None                                            <span class="c"># somebody was quicker</span>
+def run(f, seats, think=.002, people=60, each=5):
+    setup(); ok, no, lost, waits, lock, go = [0], [0], [0], [], threading.Lock(), threading.Barrier(people)
+    def one(k):
+        r = random.Random(k)
+        with psycopg.connect(DB, autocommit=True) as c:
+            go.wait()
+            for i in range(each):
+                a = r.randrange(1, seats); t = time.perf_counter(); x = f(c, [a, a + 1], k * 100 + i, think); ms = (time.perf_counter() - t) * 1000
+                with lock: waits.append(ms); (ok if x else lost if x is None else no)[0] += 1
+    ts = [threading.Thread(target=one, args=(k,)) for k in range(people)]; t = time.perf_counter(); [x.start() for x in ts]; [x.join() for x in ts]
+    halves = db.execute('SELECT count(*) FROM (SELECT who FROM seat WHERE who IS NOT NULL GROUP BY who HAVING count(*) &lt;&gt; 2) x').fetchone()[0]; waits.sort()
+    return ok[0], no[0], lost[0], waits[len(waits) // 2], waits[int(len(waits) * .99)], halves
+print('60 people, 5 tries each, always two seats side by side')
+print('                                        booked   taken   lost the race    P50      P99   half bookings')
+for title, seats in (('1,000 seats: everyone somewhere else', 999), ('20 seats: everyone in the middle', 19)):
+    print(' ', title)
+    for name, f in (('pessimistic (FOR UPDATE)', pessimistic), ('optimistic (version)', optimistic)):
+        a, b, c, p50, p99, h = run(f, seats); print(f'    {name:34s}{a:7d}{b:8d}{c:16d}{p50:7.0f} ms{p99:6.0f} ms{h:12d}')
+a, b, c, p50, p99, h = run(pessimistic, 19, think=.3, people=20, each=1); print(f'  the lock is held while paying (0.3 s instead of 3 minutes), 20 people: P50 {p50:,.0f} ms, P99 {p99:,.0f} ms')
+
+def deadlock(sort):
+    setup(); dead = [0]; go = threading.Barrier(2)
+    def one(ids):
+        with psycopg.connect(DB, autocommit=True) as c:
+            for _ in range(20):
+                go.wait()
+                try:
+                    with c.transaction():
+                        for s in (sorted(ids) if sort else ids): c.execute('SELECT 1 FROM seat WHERE id = %s FOR UPDATE', (s,)); time.sleep(.003)
+                except errors.DeadlockDetected: dead[0] += 1
+    db.execute("ALTER SYSTEM SET deadlock_timeout = '50ms'"); db.execute('SELECT pg_reload_conf()')
+    ts = [threading.Thread(target=one, args=(x,)) for x in ([5, 6], [6, 5])]; [t.start() for t in ts]; [t.join() for t in ts]
+    db.execute('ALTER SYSTEM RESET deadlock_timeout'); db.execute('SELECT pg_reload_conf()'); return dead[0]
+print(f'  seats 5, 6 and 6, 5 locked one by one, 20 ×: {deadlock(False)} × stuck in each other’s way, sorted by number: {deadlock(True)}')
+
+<span class="c"># Output:</span>
+<span class="c"># 60 people, 5 tries each, always two seats side by side</span>
+<span class="c">#                                         booked   taken   lost the race    P50      P99   half bookings</span>
+<span class="c">#   1,000 seats: everyone somewhere else</span>
+<span class="c">#     pessimistic (FOR UPDATE)              203      97               0     30 ms    72 ms           0</span>
+<span class="c">#     optimistic (version)                  205      67              28     29 ms    77 ms           0</span>
+<span class="c">#   20 seats: everyone in the middle</span>
+<span class="c">#     pessimistic (FOR UPDATE)                9     291               0      8 ms   290 ms           0</span>
+<span class="c">#     optimistic (version)                    8     222              70     11 ms    96 ms           0</span>
+<span class="c">#   the lock is held while paying (0.3 s instead of 3 minutes), 20 people: P50 608 ms, P99 1,514 ms</span>
+<span class="c">#   seats 5, 6 and 6, 5 locked one by one, 20 ×: 20 × stuck in each other’s way, sorted by number: 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Extension: the best two seats, please</h2>
+  <p class="lede">“Two together, not at the front, not at the edge.” An usher does that at a glance. In the program it’s a small contest among all pairs.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Suggesting seats: a <b>strategy</b> with points.</li><li>Different suggestions: fewer clashes.</li><li>A waiting list is a hold for somebody else.</li><li>“It depends on how many want the same.”</li><li>Primary key (show, seat).</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design BookMyShow.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>hold how long, all or none?</span></div><div><b>2. Model</b><span>show, booking, box office</span></div><div><b>3. Code</b><span>two loops, end time, paid()</span></div><div><b>4. Harden</b><span>lock or version, deadlock</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First: is it about a cinema or about a stadium with a million people at the same second? For the classes I’ll take the cinema. What’s sold isn’t the seat but the seat in one showing. So each showing has its own map from seat to booking. Between choosing and paying there are minutes, so there’s a state in between: held, with an end time. A booking has several seats, a price as it was shown, and one end for all. In hold I first look at all the seats wanted and only then enter all of them, so there’s never half a booking. A seat’s free if there’s no booking or the hold has run out. That’s checked when somebody asks, so I need no timer. Eight minutes is a good value: I simulated 400 evenings, with two minutes 240 people paid too late, with thirty 117 were sent away although it wasn’t sold out. If the payment comes too late, it’s not the clock that decides but whether the seat still belongs to this booking. Now the locks. In memory one lock per showing, it’s held for microseconds. In the database there are two ways. Pessimistic: lock the rows, look, write. That’s right when many want the same, because whoever’s second simply waits and nobody works for nothing. Optimistic: read with a version and only write if it’s unchanged. That’s right when conflicts are rare. For popular seats I’d lock. What’s important is never to keep a lock while somebody’s paying: the hold is an entry, not a lock. And if I lock several seats, always sorted, otherwise there are deadlocks.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Pessimistic or optimistic, and when?</li><li>What happens if the payment comes too late?</li><li>How do you book several seats at once?</li><li>Why not keep the lock while paying?</li><li>How long do you hold a seat?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>The rule in the table</th><td>Primary key (show, seat). No matter how many programs write to it, a seat can’t be in there twice. Everything in the code is comfort, that’s the safety net.</td></tr><tr><th>Money and seat</th><td>Enter “refund” in the same transaction as “expired”, a job carries it out and repeats until it works. Nobody should have to ring up for his money.</td></tr><tr><th>Bots</th><td>Hold 6 seats, let them run out, hold them again: a competitor blocks the hall free of charge. At most two holds per account and hour, after that only with payment.</td></tr><tr><th>How full is it?</th><td>The overview may be 10 seconds old and come from the cache. Only the hall itself has to be right, and even there hold decides.</td></tr><tr><th>Different sellers</th><td>Three platforms sell the same hall. Either one’s in charge and all the others ask it, or each gets its own seats. Synchronising doesn’t work.</td></tr><tr><th>The film’s cancelled</th><td>Everyone gets his money back: 200 refunds, one job, can be repeated. The showing stays in the database with a state, otherwise the bookings point to nothing.</td></tr><tr><th>Test it properly</th><td>60 threads, random seats, and at the end three questions: seat sold twice? Half bookings? Sum of money = sum of paid seats?</td></tr><tr><th>What isn’t worth it</th><td>A distributed lock (Redis, ZooKeeper) for a cinema. The database that stores the seats already has a lock for every row.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Lock or version?</h2>
+  <p class="lede">People, seats and time in between → how often they get in each other’s way, and what that costs.</p>
+  <div class="calc">
+   <div>
+    <label for="p">People at the same time<input id="p" type="number" inputmode="decimal" min="2" step="any" value="60"></label>
+    <label for="s">Things they want (seats, rows)<input id="s" type="number" inputmode="decimal" min="1" step="any" value="20"></label>
+    <label for="t">Time between reading and writing (ms)<input id="t" type="number" inputmode="decimal" min="0.1" step="any" value="2"></label>
+    <label for="g">Thinks how long until he taps again (s)<input id="g" type="number" inputmode="decimal" min="0.01" step="any" value="1"></label>
+    <label for="k">Cost of a repeat (ms)<input id="k" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="60,20,2,0.01,10">Popular hall</button><button class="chip" type="button" data-p="60,1000,2,0.01,10">Everyone somewhere else</button><button class="chip" type="button" data-p="5000,1000000,20,10,30">User profiles</button><button class="chip" type="button" data-p="60,200,180000,30,10">Lock while paying</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>(show, seat)</b><span>That’s what’s sold</span></div><div><b>HELD</b><span>An entry with an end time</span></div><div><b>Two loops</b><span>Look at all, then take all</span></div><div><b>8 minutes</b><span>2: too late. 30: idle</span></div><div><b>No timer</b><span>Run out is noticed when asked</span></div><div><b>Still his?</b><span>Not the clock decides</span></div><div><b>Lock</b><span>When many want the same</span></div><div><b>Version</b><span>When conflicts are rare</span></div><div><b>70 of 300</b><span>For nothing, with versions</span></div><div><b>Never while paying</b><span>A lock waits for no person</span></div><div><b>Sorted</b><span>20 → 0 deadlocks</span></div><div><b>Single seats</b><span>Ask about them</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L17 in System Design, Volume 4. Next: L18, a live auction: “Going once, going twice …”, and somebody bids in the last second.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Hold duration trade-off","objects":[{"id":"b0","type":"box","x":54,"y":114.2,"w":1.05,"d":1.05,"h":3.4,"t":"red","name":"2"},{"id":"b1","type":"box","x":100,"y":114.2,"w":1.05,"d":1.05,"h":2.1,"t":"amber","name":"5"},{"id":"b2","type":"box","x":146,"y":114.2,"w":1.05,"d":1.05,"h":1.5,"t":"lime","name":"8"},{"id":"b3","type":"box","x":192,"y":114.2,"w":1.05,"d":1.05,"h":1.53,"t":"amber","name":"15"},{"id":"b4","type":"box","x":238,"y":114.2,"w":1.05,"d":1.05,"h":2.3,"t":"red","name":"30"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Holding a lock during payment","objects":[{"id":"u0","type":"box","x":46,"y":88.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"u1","type":"box","x":74,"y":102.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"u2","type":"box","x":102,"y":88.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"u3","type":"box","x":130,"y":102.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"u4","type":"box","x":158,"y":88.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"u5","type":"box","x":186,"y":102.6,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"l","type":"box","x":244,"y":88.6,"w":1.3,"d":1.3,"h":1,"t":"red","name":"lock"}],"steps":[{"o":{},"f":[{"p":["u5","l"],"t":"red","r":3,"x":1}]}]},"rq":{"vb":[420,178],"label":"Scoping seat booking","mean":{"lime":"Free","amber":"Held","blue":"Paid","red":"Would stay alone"},"objects":[{"id":"s1","type":"server","x":106.8,"y":51.8,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s2","type":"server","x":93.2,"y":59.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s3","type":"server","x":79.7,"y":67.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s4","type":"server","x":66.1,"y":75.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s5","type":"server","x":52.6,"y":83.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s6","type":"server","x":39.1,"y":90.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s7","type":"server","x":120.3,"y":59.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s8","type":"server","x":106.8,"y":67.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s9","type":"server","x":93.2,"y":75.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s10","type":"server","x":79.7,"y":83.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s11","type":"server","x":66.1,"y":90.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s12","type":"server","x":52.6,"y":98.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s13","type":"server","x":133.9,"y":67.5,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s14","type":"server","x":120.3,"y":75.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s15","type":"server","x":106.8,"y":83.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s16","type":"server","x":93.2,"y":90.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s17","type":"server","x":79.7,"y":98.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s18","type":"server","x":66.1,"y":106.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s19","type":"server","x":147.4,"y":75.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s20","type":"server","x":133.9,"y":83.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s21","type":"server","x":120.3,"y":90.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s22","type":"server","x":106.8,"y":98.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s23","type":"server","x":93.2,"y":106.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s24","type":"server","x":79.7,"y":114.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s25","type":"server","x":160.9,"y":83.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s26","type":"server","x":147.4,"y":90.9,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s27","type":"server","x":133.9,"y":98.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s28","type":"server","x":120.3,"y":106.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s29","type":"server","x":106.8,"y":114.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s30","type":"server","x":93.2,"y":122.2,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Three states of a seat","m":[["Free","anyone can have it"],["Held","8 minutes, for one"],["Paid","for good"],["Hold run out","free again"]],"o":{"s8":{"t":"amber","h":0.6},"s9":{"t":"amber","h":0.6},"s13":{"t":"blue","h":0.6},"s14":{"t":"blue","h":0.6},"k":{"t":"amber","rows":["hold how long?  8 minutes","how many at once?  up to 6","one or none? all or none","film ≠ showing"],"hl":{"0":"amber","2":"amber"}},"m":{"p":"=like the jacket on the chair","pt":"teal"}},"f":[],"what":"Between choosing and paying there are minutes. In this time the seat belongs to somebody but isn’t sold. This <b>held<\/b> is the core of the question. Whoever leaves it out either sells twice or lets people choose seats that are gone when they pay.","say":"Introduce a time-bound hold between selection and payment.","ask":["And without holding, only at the end “sorry, gone”?","That’s possible, and right for things that are all the same (100 tickets for standing). For seats people choose it’s annoying."]},{"title":"Rules around it","m":[["Two side by side","or neither"],["At most","6 per person"],["No single seat","left between"],["Prices","per row"]],"o":{"s15":{"t":"red","h":0.4},"k":{"t":"blue","nm":"ask","rows":["B4 B5 gone, B7 B8 wanted","→ B6 stays alone  ✗","nobody buys a single seat","cinemas really want this"],"hl":{"1":"red"}},"m":{"p":"=a rule about the neighbours","pt":"amber"}},"f":[],"what":"A nice question that shows experience: may somebody choose in such a way that a <b>single seat<\/b> is left? Cinemas don’t like that, because it isn’t sold. The rule looks at the neighbours, and belongs under the same lock as the seats themselves.","say":"Ask about orphan seats; the rule needs a consistent view of neighbours.","ask":["Isn’t that annoying for people who want just one seat?","Yes, that’s why it doesn’t apply when hardly anything’s left. Every rule needs its exception, ask."]},{"title":"What’s left out","m":[["In","hold, pay, expire"],["Out","searching for films"],["Out","card payment"],["Later","waiting list, snacks"]],"o":{"k":{"t":"gray","nm":"said aloud","rows":["✓ hall  ✓ hold  ✓ pay","– search, reviews","– card: “paid(id)” comes in","– a million at once: C16"],"hl":{"0":"lime"}},"m":{"p":"=paid() may come twice","pt":"teal"}},"f":[],"what":"The payment’s a different system that <b>calls us<\/b>: “no. 2 has been paid”. That can come twice, late, or after the hold has run out. All three belong to the task, even if paying itself doesn’t.","say":"Payment is external and calls back late, twice, or after expiry.","ask":["What’s the difference from C16?","There hundreds of thousands come at the same second, and it needs a waiting room. Here it’s one hall, and the question is which lock."]}],"own":1},"cl":{"vb":[420,230],"label":"Class diagram of the box office","mean":{"blue":"Fixed: film, hall, prices","purple":"Showing","amber":"Booking with an end","lime":"The only door"},"objects":[{"id":"f","type":"box","x":50,"y":53.6,"w":1.2,"d":1.2,"h":0.4,"t":"blue","name":"film, hall"},{"id":"s","type":"box","x":50,"y":143.6,"w":1.3,"d":1.3,"h":0.6,"t":"purple","name":"Show"},{"id":"o","type":"box","x":200,"y":105.6,"w":1.8,"d":1.8,"h":0.9,"t":"lime","name":"BoxOffice"},{"id":"m","type":"box","x":356,"y":53.6,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"seat → booking"},{"id":"b","type":"box","x":356,"y":169.6,"w":1.3,"d":1.3,"h":0.5,"t":"amber","name":"Booking"},{"id":"l","type":"box","x":200,"y":207.6,"w":1.1,"d":1.1,"h":0.35,"t":"lime","name":"lock per show"}],"steps":[{"title":"Hall and showing","m":[["Hall","rows, seats: fixed"],["Show","film, hall, time"],["Per show","its own map of seats"],["Seat","only a name: B4"]],"o":{"o":{"g":1},"m":{"g":1},"b":{"g":1},"l":{"g":1}},"f":[{"p":["f","s"],"t":"blue","r":3}],"what":"As with the title and the copy in the library: the <b>hall<\/b> has seats, but what’s sold is a seat <b>in one showing<\/b>. So each showing has its own map from seat to booking. A class Seat with <code>booked = true<\/code> would be sold out for ever after the first evening.","say":"Availability belongs to (show, seat), never to the physical seat.","ask":["Do I need a class Seat?","Only if it can do something: wheelchair place, extra width, price class. Here the name’s enough, the row determines the price."]},{"title":"Booking: with an end","m":[["Seats","several together"],["until","8 minutes from now"],["State","held, paid, expired"],["Price","as shown"]],"o":{"m":{"g":0},"b":{"g":0}},"f":[{"p":["m","b"],"t":"amber","r":3}],"what":"A <b>booking<\/b> holds several seats and has one end for all of them. The seat points to the booking, not the other way round only: so “is B4 free?” is one look. Free means: no booking, or one that’s run out. Nobody has to <b>clear up<\/b> for that.","say":"Seats point to a booking with a deadline; expiry is evaluated on read.","ask":["Why not a timer per booking?","With 10,000 holds you’d have 10,000 timers, and after a restart none. Evaluated when somebody asks, it’s always right."]},{"title":"One lock per showing","m":[["BoxOffice","hold, paid, cancel"],["Lock","per show"],["Two films","no waiting"],["Held for","microseconds"]],"o":{"o":{"g":0},"l":{"g":0}},"f":[{"p":["s","o"],"t":"purple","r":3},{"p":["o","m"],"t":"lime","r":3},{"p":["l","o"],"t":"lime","r":2}],"what":"What belongs together? The seats <b>of one showing<\/b>. So one lock per showing: not one for the whole cinema, and not one per seat. For “no single seat left” you have to look at the neighbours, and with a lock per seat that would no longer be possible.","say":"Lock at the show level: it matches the invariant’s scope.","ask":["Is that enough for 200 people?","Yes, <code>hold<\/code> takes a few microseconds. 200 people are finished before the first one blinks."]}],"own":1},"co":{"vb":[420,178],"label":"Hold, pay, expire","mean":{"lime":"Free","amber":"Anna holds","blue":"Ben’s paid","purple":"Cem"},"objects":[{"id":"b1","type":"box","x":22,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"1","pb":1},{"id":"b2","type":"box","x":46,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"2","pb":1},{"id":"b3","type":"box","x":70,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"3","pb":1},{"id":"b4","type":"box","x":94,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"4","pb":1},{"id":"b5","type":"box","x":118,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"5","pb":1},{"id":"b6","type":"box","x":142,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"6","pb":1},{"id":"b7","type":"box","x":166,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"7","pb":1},{"id":"b8","type":"box","x":190,"y":117,"w":0.75,"d":0.75,"h":0.5,"t":"lime","name":"8","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"row B","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"First all, then take","m":[["Look","at every seat wanted"],["One gone","none is taken"],["All free","enter all"],["The order","look, look, take"]],"o":{"b4":{"t":"amber"},"b5":{"t":"amber"},"k":{"t":"amber","rows":["Anna: B4 B5       → held","Ben:  B5 B6 B7    → “B5”","Ben:  B7 B8 → B6 alone ✗","Ben:  B6 B7 B8    → held"],"hl":{"0":"lime","1":"red","2":"red","3":"lime"}},"m":{"p":"=the message says WHICH","pt":"teal"}},"f":[],"what":"The loop that checks and enters <b>seat by seat<\/b> is the most frequent mistake: B6 is his already, and with B7 it turns out that it’s gone. Then B6 has to be given back, and in between somebody else has seen it as “taken”. So two loops: first look at all, then take all.","say":"Two phases under one lock: validate every seat, then assign.","ask":["And in the error message?","Name the seats that are gone. “Not available” sends people back to the beginning."]},{"title":"How long to hold?","m":[["2 minutes","!240 paid too late"],["8 minutes","full after 313 min"],["30 minutes","!117 sent away"],["400 evenings","40% give up"]],"o":{"b6":{"t":"blue"},"b7":{"t":"blue"},"b8":{"t":"blue"},"k":{"t":"purple","nm":"200 seats, 400 evenings","rows":["hold  sold out  away  late","2     482 min     0   240","8     313 min    26    11","30    376 min   117     0"],"hl":{"1":"red","2":"lime","3":"red"}},"m":{"p":"=measure instead of guessing","pt":"teal"}},"f":[],"what":"Too short, and people pay <b>after<\/b> the time’s up: 240 disappointed people. Too long, and seats lie idle in the hands of those who gave up long ago: 117 were sent away although it wasn’t sold out. In the middle, at 8 minutes, the hall was full quickest.","say":"Hold time trades late payers against idle seats; simulate to pick it.","ask":["Can you do better than one number?","Yes: extend when somebody’s on the payment page. And give it back at once if he leaves the page."]},{"title":"Paid, but too late","m":[["Anna’s time","18:08"],["Cem takes them","18:09"],["Anna pays","18:09 → money back"],["Nobody took them","hers after all"]],"o":{"b4":{"t":"purple"},"b5":{"t":"purple"},"k":{"t":"red","nm":"paid(1)","rows":["seats still my booking?","no  → money back at once","yes, though run out → fine!","twice → “already paid”"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=not the clock decides","pt":"teal"}},"f":[],"what":"The payment comes a minute after the end. It isn’t the clock that decides but the question: <b>does the seat still belong to this booking?<\/b> If nobody’s taken it, all’s well, why send someone away? If somebody has, his money goes back, automatically and at once.","say":"On late payment check ownership, not time; refund only if seats moved on.","ask":["And if “paid” is reported twice?","The state says PAID already, so answer the same again, and nothing happens (topic 110)."]}],"own":1},"cc":{"vb":[420,178],"label":"Pessimistic vs optimistic locking","mean":{"blue":"Person","amber":"Lock","lime":"Booked","red":"Lost, or waits"},"objects":[{"id":"u0","type":"box","x":28,"y":39,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"u1","type":"box","x":56,"y":71,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"u2","type":"box","x":28,"y":103,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"u3","type":"box","x":56,"y":135,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"l","type":"box","x":112,"y":87,"w":1,"d":1,"h":0.9,"t":"amber","name":"lock"},{"id":"s","type":"box","x":178,"y":63,"w":0.9,"d":0.9,"h":0.4,"t":"lime","name":"B4"},{"id":"t","type":"box","x":178,"y":127,"w":0.9,"d":0.9,"h":0.4,"t":"lime","name":"B5"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"60 people, 5 tries each","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Pessimistic: lock first","m":[["FOR UPDATE","the second waits"],["Then look","nobody can interfere"],["Losers","0, they see “taken”"],["The crowd","P99 290 ms"]],"o":{"k":{"t":"amber","rows":["everyone on 20 seats","           P50   P99  lost","lock       8 ms  290    0","version   11 ms   96   70"],"hl":{"2":"amber"}},"m":{"p":"=certain, but a queue","pt":"amber"}},"f":[{"p":["u0","l"],"t":"blue","r":3},{"p":["u1","l"],"t":"blue","r":3},{"p":["u2","l"],"t":"blue","r":3},{"p":["l","s"],"t":"lime","r":2}],"what":"Lock the rows, look, write, let go. Whoever comes second <b>waits<\/b> and then sees “taken”. Nobody does anything for nothing. The price is the queue: with everybody on 20 seats one in a hundred waits for 290 ms. Right when many people want the same thing.","say":"Pessimistic locking serialises contenders: no wasted work, but queues.","ask":["What does NOWAIT do?","Doesn’t wait but says “locked” at once. Good for seats: “somebody’s just choosing this one” is a fair answer."]},{"title":"Optimistic: check when writing","m":[["Read","a version, no lock"],["Write","only if unchanged"],["0 rows","somebody was quicker"],["Everyone elsewhere","28 of 300 lose"]],"o":{"l":{"t":"lime","p":"=v 7?"},"u3":{"t":"red"},"k":{"t":"lime","nm":"1,000 seats","rows":["           P50   P99  lost","lock       30 ms  72    0","version    29 ms  77   28","UPDATE … AND version = 7"],"hl":{"2":"lime","3":"amber"}},"m":{"p":"=no lock, but losers","pt":"teal"}},"f":[{"p":["u0","s"],"t":"lime","r":3},{"p":["u1","t"],"t":"lime","r":3},{"p":["u3","l"],"t":"red","r":2,"x":1}],"what":"Read, think, and when writing add “<b>only if nothing’s changed<\/b>”. No lock in between, so nobody waits for anybody. If everyone wants something else, that’s perfect. If all want the same, most of them lose after having done the work: 70 of 300.","say":"Optimistic control detects conflicts at write time; ideal under low contention.","ask":["What do the losers do?","Look again and try again, or tell the person. With seats it’s better to tell him, because he chose <i>this<\/i> one."]},{"title":"Two mistakes with locks","m":[["Paying with a lock","!P99 1,514 ms"],["Better","enter a hold, let go"],["5, 6 and 6, 5","!20 × deadlock"],["Sorted","0"]],"o":{"l":{"t":"red","p":"=paying"},"u3":{"t":"blue"},"k":{"t":"red","nm":"never like this","rows":["FOR UPDATE … card … COMMIT","→ all wait for one person","A: 5 then 6   B: 6 then 5","→ sort by number, always"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=never wait for a person","pt":"red"}},"f":[{"p":["u0","l"],"t":"red","r":2,"x":1},{"p":["u1","l"],"t":"red","r":2,"x":1}],"what":"First mistake: keep the lock while somebody’s <b>paying<\/b>. Even with 0.3 seconds instead of 3 minutes 20 people waited up to 1.5 seconds. So a hold is an <i>entry<\/i> with an end time, and the lock’s gone after a millisecond. Second: lock two seats in the order in which they were tapped. Sort them.","say":"Never span user think time with a lock; acquire locks in a global order.","ask":["And in one command?","INSERT … ON CONFLICT DO UPDATE … WHERE until < now(). That’s holding, checking and replacing an expired one in a single step, without any lock of your own."]}],"own":1},"ex":{"vb":[420,178],"label":"Best adjacent seats","mean":{"lime":"Free","blue":"Taken","amber":"Best pair","gray":"Worse"},"objects":[{"id":"s1","type":"server","x":113.2,"y":48.8,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s2","type":"server","x":100,"y":56.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s3","type":"server","x":86.8,"y":64.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s4","type":"server","x":73.5,"y":71.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s5","type":"server","x":60.3,"y":79.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s6","type":"server","x":47,"y":87,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s7","type":"server","x":33.8,"y":94.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s8","type":"server","x":126.5,"y":56.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s9","type":"server","x":113.2,"y":64.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s10","type":"server","x":100,"y":71.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s11","type":"server","x":86.8,"y":79.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s12","type":"server","x":73.5,"y":87,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s13","type":"server","x":60.3,"y":94.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s14","type":"server","x":47,"y":102.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s15","type":"server","x":139.7,"y":64.1,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s16","type":"server","x":126.5,"y":71.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s17","type":"server","x":113.2,"y":79.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s18","type":"server","x":100,"y":87,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s19","type":"server","x":86.8,"y":94.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s20","type":"server","x":73.5,"y":102.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s21","type":"server","x":60.3,"y":110,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s22","type":"server","x":153,"y":71.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s23","type":"server","x":139.7,"y":79.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s24","type":"server","x":126.5,"y":87,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s25","type":"server","x":113.2,"y":94.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s26","type":"server","x":100,"y":102.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s27","type":"server","x":86.8,"y":110,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s28","type":"server","x":73.5,"y":117.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s29","type":"server","x":166.2,"y":79.4,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s30","type":"server","x":153,"y":87,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s31","type":"server","x":139.7,"y":94.7,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s32","type":"server","x":126.5,"y":102.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s33","type":"server","x":113.2,"y":110,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s34","type":"server","x":100,"y":117.6,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"s35","type":"server","x":86.8,"y":125.3,"w":0.85,"d":0.85,"h":0.25,"name":"","t":"lime"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"two together","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Suggest seats","m":[["For each row","gaps of ≥ 2"],["Points","the middle is best"],["The best one","held at once"],["Fewer clashes","people spread out"]],"o":{"s11":{"t":"blue","h":0.5},"s12":{"t":"blue","h":0.5},"s18":{"t":"amber","h":0.6},"s19":{"t":"amber","h":0.6},"k":{"t":"amber","rows":["points = distance from the","         middle, − if edge","row C 4 5  → 1.2  best","row E 1 2  → 5.8"],"hl":{"2":"lime"}},"m":{"p":"=choosing is a strategy","pt":"teal"}},"f":[],"what":"Go through each row for gaps that are large enough, give points, take the best. As a function that can be exchanged. A side effect that hardly anyone names: if the system suggests <b>different<\/b> pairs to different people, they get in each other’s way less often.","say":"Rank adjacent gaps by score; randomising near-ties reduces contention.","ask":["And for five people?","First five in a row, then 3 + 2 directly behind each other. After that ask whether separate seats are all right."]},{"title":"Someone gives seats back","m":[["CANCELLED","seats free at once"],["Paid, cancelled","money, then free"],["Waiting list","10 min for the first"],["It’s a hold","for somebody else"]],"o":{"s18":{"t":"lime","h":0.25},"s19":{"t":"lime","h":0.25},"k":{"t":"blue","nm":"waiting list","rows":["Anna cancels B4 B5","→ Dia is first in line","→ hold for Dia, 10 minutes","not taken → the next one"],"hl":{"2":"lime"}},"m":{"p":"=the library again (L6)","pt":"teal"}},"f":[],"what":"A waiting list is nothing new: a returned seat is <b>held for the first<\/b> in the queue, with a longer time limit and a message. That’s the same as the book that’s put aside. If your model’s good, an extension is made of parts that are already there.","say":"A waitlist offer is just a hold created on someone else’s behalf.","ask":["In which order: money or seat first?","First enter the refund (safely, in the same transaction), then free the seat. Otherwise two people have paid for one seat for a moment."]},{"title":"How it’s rated","m":[["Good","hold, pay, expire"],["Senior","lock or version, why"],["Lead","how long, and why"],["Weak","FOR UPDATE + paying"]],"o":{"k":{"t":"purple","nm":"what remains","rows":["junior: held, paid, free","senior: “here a lock, because","        all want the same”","lead:   “8 min, measured”"],"hl":{"1":"lime","3":"blue"}},"m":{"p":"=say when which one","pt":"teal"}},"f":[],"what":"It’s about one question: “Pessimistic or optimistic?” The weak answer is a definition. The good one is <b>“it depends on how many want the same”<\/b>, with an example for each. The very good one adds: “and neither of them while somebody’s paying”.","say":"State the contention level, then the lock choice, then the think-time rule.","ask":["What’s the shortest right solution?","A table with (show, seat) as the primary key, and one INSERT … ON CONFLICT. Everything else is comfort."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s the most important state?","a":"Held: the seat belongs to somebody for some minutes but isn’t sold yet."},{"g":"Requirements","q":"Which rules do you ask about?","a":"How long held, how many seats at most, all or none, single seats left over, prices per row."},{"g":"Requirements","q":"What’s different from C16?","a":"There a million people come at the same second, it needs a waiting room. Here it’s about classes and the right lock."},{"g":"Classes","q":"Why isn’t “booked” in the class Seat?","a":"A seat’s sold per showing. In the next one it’s free again. So the map seat → booking belongs to the showing."},{"g":"Classes","q":"How large is the lock in memory?","a":"One per showing. That’s exactly what belongs together, and two films don’t wait for each other."},{"g":"Classes","q":"Who clears up holds that have run out?","a":"Nobody. Whoever asks whether the seat’s free sees that the time’s over."},{"g":"Hold and pay","q":"How do you book several seats?","a":"Two loops under the same lock: first look at all of them, then enter all of them. If one’s gone, none."},{"g":"Hold and pay","q":"How long do you hold a seat?","a":"About 8 minutes. With 2 minutes 240 paid too late, with 30 minutes 117 were sent away although there was room."},{"g":"Hold and pay","q":"What if the payment comes too late?","a":"Check whether the seats still belong to the booking. If so, fine. If not, money back straight away."},{"g":"Hold and pay","q":"What if “paid” is reported twice?","a":"The state is PAID already. The same answer again, nothing else happens."},{"g":"Locks","q":"What does pessimistic mean?","a":"Lock first, then look and write. Whoever comes second waits. Good when many want the same."},{"g":"Locks","q":"What does optimistic mean?","a":"Read without a lock and only write if the version hasn’t changed. Good when conflicts are rare."},{"g":"Locks","q":"Which one for popular seats?","a":"Pessimistic. With versions 70 of 300 attempts were for nothing."},{"g":"Locks","q":"Why no lock while paying?","a":"A person needs minutes, and everyone else waits, plus a database connection. Enter a hold with an end time instead."},{"g":"Locks","q":"How do deadlocks come about here?","a":"One locks 5 then 6, the other 6 then 5. Always sorted by number: 20 → 0."},{"g":"Locks","q":"What’s the shortest solution in the database?","a":"Primary key (show, seat) and INSERT … ON CONFLICT DO UPDATE … WHERE until < now()."},{"g":"Leading","q":"In code review you see SELECT FOR UPDATE, then a call to the payment provider, then COMMIT. The author says: “But it’s correct.” What do you answer?","a":"I’d say: “You’re right, it’s correct. Let’s look at what happens on Friday evening.” Because the point isn’t whether it’s right but what it costs. We do the calculation together: a payment takes 2 seconds on average, sometimes 30. For this time a row is locked, but above all a connection to the database is occupied. We’ve got 100 connections. So at 50 payments a second we’re at the limit, and then nothing works any more, not even the pages that have nothing to do with paying. And if the payment provider has a bad day, his problem becomes our outage. That usually convinces, because it’s a number and not a rule. Then I’d show the way out: in the first short transaction enter “being paid, until 18:08” and commit. Then call the provider, without a lock. Then in a second short one “paid”, if it’s still ours. That’s three steps instead of one, and in between it can crash. So we also need a job that asks the provider about everything that’s been hanging for ten minutes. I’d say openly that this makes the code longer. For the team I’d take a rule from it that’s short enough to remember: never wait for the network or for a person inside a transaction. And I’d look for a tool that finds it, for example an alarm for transactions longer than one second. In my experience there are three or four other places like that, and we’ll find them this way without having to blame anyone."},{"g":"Leading","q":"Three cinema chains want to sell through your platform but also through their own tills. How do you prevent double sales, and who has to give way?","a":"Technically there’s only one honest answer: for each seat there has to be exactly one place that says yes. The question is whose. I’d put three options on the table for the chains. One: we’re in charge, their tills ask us. Best for customers, but if our line’s gone the till can’t sell anything, and no cinema manager will accept that. Two: they’re in charge, we ask them for each hold. Fair to them, but we depend on three different systems, and their slowest one determines our speed. Three: divide it up. 60% of the seats belong to us, 40% to them, and an hour before the beginning everything that’s left goes to the till. Nobody has to ask anybody. I’d probably begin with the third, because it can be done in four weeks and works even without a network, and because at the beginning trust is missing on both sides. Its disadvantage: seats may be unsold with us while the till’s sold out. We can measure that, and it’s the argument for the next step. In the long run I’d go for two, with a clear interface, hold, confirm, release, and with a rule for the case that they don’t answer: then we don’t sell for this showing. Who gives way? Whoever isn’t in charge, always, and that’s in the contract, together with who pays the refund if it does go wrong. I’d discuss this with the chains before we talk about technology. If they don’t want to agree on that, no architecture will help."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["p","s","t","g","k"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(p,s,t,g,k,f)=>{const each=t/(t+g*1000),act=p*each,hit=1-Math.pow(1-1/s,Math.max(act-1,0)),rho=Math.min((p/s)*each,.99),wait=t*rho/(1-rho)/2;const exp=hit/(1-Math.min(hit,.95))*(t+k);const lock=wait<exp;return [t>1000?'neither':lock?'lock':'version',t>1000?'nobody may hold a lock for '+f(t/1000)+' s. Enter a hold with an end time':lock?'(pessimistic) is better here':'(optimistic) is better here','At the same moment about '+f(act)+' people are between reading and writing.','Probability that somebody else is at the same one: <b>'+f(hit*100)+'%</b>.','With a lock: '+f(wait)+' ms of waiting on average. With a version: '+f(exp)+' ms for repeats.',hit<.02?'Under 2% conflicts: take the version, without thinking for long.':hit>.3?'More than 30% conflicts: with versions people work for nothing all the time.':'In between: both work. Take what your team knows.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
