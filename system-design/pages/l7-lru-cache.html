@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LRU cache</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l7">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L7</p>
+  <h1>LRU cache</h1>
+  <p class="sub">“Keep the last 1,000, throw out what hasn’t been used for longest, and everything in O(1).” A dictionary finds quickly but knows no order. A list knows the order but doesn’t find. Tied together they can do both.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>266 µs, or 0.4</h3><p>100,000 entries: search the list, or go there directly.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>99% hits. Great?</h3><p>A read lock broke the list. The cache never forgot anything again.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Probably the most frequently asked coding question of all. C8 was about a cache on many servers, here it’s about the class: 40 lines, without a mistake, then expiry, several threads, and LFU. Checked with 200,000 random steps, the threads in Java.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 The two structures</a><a href="#co">3 The code</a><a href="#cc">4 Several threads</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Find</th><td>dictionary: key → <b>node</b></td><td>O(1), straight to the place</td></tr><tr><th>Order</th><td>doubly linked list</td><td>take out and put in front: O(1)</td></tr><tr><th>Edges</th><td>two guards that never leave</td><td>no special case for empty</td></tr><tr><th>The node knows</th><td>its key too</td><td>otherwise it can’t be thrown out</td></tr><tr><th>Several threads</th><td>one lock, <b>also for reading</b></td><td>get() changes the order</td></tr><tr><th>Faster</th><td>16 parts, each with a lock</td><td>8.1 instead of 2.9 M/s</td></tr><tr><th>Missing value</th><td>the second one waits for the first</td><td>50 → 1 fetches</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The dictionary points to the node, not to the value.</li><li>Reading is writing: it changes the order.</li><li>Two guard nodes save every special case.</li><li>The node carries its key so it can be thrown out.</li><li>A read lock breaks the list, silently.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–4</b><span>O(1)? several threads? expiry?</span></div><div><b>2. 4–10</b><span>draw the two structures</span></div><div><b>3. 10–25</b><span>40 lines, then try it out</span></div><div><b>4. 25–45</b><span>locks, expiry, LFU</span></div></div>
+  <p class="trap"><b>Common trap:</b> Python’s <code>OrderedDict</code> or Java’s <code>LinkedHashMap</code> and finished in three lines. In real life that’s <b>right</b>. In the interview say it, and then ask: “Shall I build it by hand?” The answer’s nearly always yes, because they want to see the pointers.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: what does O(1) mean here?</h2>
+  <p class="lede">Your desk has room for ten things. Whatever you touch goes to the top of the pile. If an eleventh comes, the bottom one flies out. Without rummaging.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>get, put, delete in <b>O(1)</b>.</li><li>Reading makes it the newest.</li><li>Overwriting throws nothing out.</li><li>Define what “not there” is.</li><li>Entries or bytes? Ask.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The idea: a dictionary that points into a list</h2>
+  <p class="lede">A chain of people holding hands. If you want to take one out, his two neighbours simply join hands. That takes a second, no matter how long the chain is. But you have to know where he’s standing.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Who can do what in constant time?</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Find</th><th>Move to the front</th><th>Find the oldest</th></tr></thead><tbody><tr><th>Dictionary</th><td>O(1)</td><td>–</td><td>O(n)</td></tr><tr><th>Normal list</th><td>O(n)</td><td>O(n)</td><td>O(1)</td></tr><tr><th>Dictionary + time stamp</th><td>O(1)</td><td>O(1)</td><td>O(n)</td></tr><tr><th>Dictionary + heap</th><td>O(1)</td><td>O(log n)</td><td>O(log n)</td></tr><tr><th>Dictionary + linked list</th><td>O(1)</td><td>O(1)</td><td>O(1)</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>The dictionary points to the <b>node</b>.</li><li>Doubly linked, or you’d have to search for the one before.</li><li>Guards remove the special cases.</li><li>The node knows its key.</li><li>Draw it before you write it.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The code: three small helpers, then it’s easy</h2>
+  <p class="lede">Whoever moves furniture carefully has three movements: lift, carry, put down. With those you can furnish any room. Whoever pushes breaks something.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First the <b>three helpers</b>, then the rest.</li><li>Existing key: throw nothing out.</li><li>Own pointers first, then the neighbours’.</li><li>Expiry when reading, no cleaner.</li><li>Compare with a known one by random steps.</li></ul></div>
+  <details class="code"><summary>Python: the complete LRU cache</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete LRU cache by hand: a dictionary finds, a linked list keeps the order. With expiry, and compared with a plain list.</span>
+import time, random
+
+class Node:
+    __slots__ = 'key', 'value', 'until', 'prev', 'next'
+    def __init__(self, key=None, value=None, until=None): self.key, self.value, self.until, self.prev, self.next = key, value, until, None, None
+
+class LRU:
+    def __init__(self, capacity, ttl=None, clock=time.monotonic):
+        if capacity &lt; 1: raise ValueError('capacity at least 1')
+        self.capacity, self.ttl, self.clock, self.map = capacity, ttl, clock, {}
+        self.head, self.tail = Node(), Node()              <span class="c"># two guards that never leave: no special case for “empty” or “at the edge”</span>
+        self.head.next, self.tail.prev = self.tail, self.head
+        self.hits = self.misses = self.thrown_out = 0
+
+    def get(self, key, default=None):
+        n = self.map.get(key)
+        if n and n.until is not None and self.clock() &gt;= n.until: self._remove(n); n = None    <span class="c"># expired is the same as not there</span>
+        if not n: self.misses += 1; return default
+        self.hits += 1
+        self._unlink(n); self._to_front(n)                 <span class="c"># reading changes the order</span>
+        return n.value
+
+    def put(self, key, value):
+        until = self.clock() + self.ttl if self.ttl else None
+        if n := self.map.get(key):
+            n.value, n.until = value, until; self._unlink(n)
+        else:
+            if len(self.map) &gt;= self.capacity: self._remove(self.tail.prev); self.thrown_out += 1       <span class="c"># the last one goes</span>
+            n = self.map[key] = Node(key, value, until)
+        self._to_front(n)
+
+    def delete(self, key):
+        if n := self.map.get(key): self._remove(n)
+
+    def _unlink(self, n): n.prev.next, n.next.prev = n.next, n.prev
+    def _to_front(self, n):
+        n.prev, n.next = self.head, self.head.next
+        self.head.next.prev = n; self.head.next = n
+    def _remove(self, n): self._unlink(n); del self.map[n.key]                                          <span class="c"># that's why the node knows its key</span>
+    def __len__(self): return len(self.map)
+    def keys(self):
+        n = self.head.next
+        while n is not self.tail: yield n.key; n = n.next
+
+class WithList:                                            <span class="c"># the usual first attempt: a dictionary and a normal list for the order</span>
+    def __init__(self, capacity): self.capacity, self.d, self.order = capacity, {}, []
+    def get(self, k):
+        if k not in self.d: return None
+        self.order.remove(k); self.order.append(k); return self.d[k]              <span class="c"># remove() searches through the whole list</span>
+    def put(self, k, v):
+        if k in self.d: self.order.remove(k)
+        elif len(self.d) &gt;= self.capacity: del self.d[self.order.pop(0)]
+        self.d[k] = v; self.order.append(k)
+
+if __name__ == '__main__':
+    c = LRU(3); [c.put(k, k.upper()) for k in 'abc']
+    print('a b c in, order:      ', *c.keys()); c.get('a'); print('read a:               ', *c.keys())
+    c.put('d', 'D'); print('d in, b had to go:    ', *c.keys(), '| b is', c.get('b')); c.put('c', 'C2'); print('c changed:            ', *c.keys())
+    now = [0]; t = LRU(2, ttl=10, clock=lambda: now[0]); t.put('x', 1); now[0] = 9; print('after 9 s:  x =', t.get('x'), end='   '); now[0] = 10; print('after 10 s: x =', t.get('x'), 'and it holds', len(t))
+    r = random.Random(1); from collections import OrderedDict; good = OrderedDict(); c = LRU(50)       <span class="c"># 200,000 random steps against one that's known to be right</span>
+    for i in range(200_000):
+        k = r.randrange(80)
+        if r.random() &lt; .5:
+            want = good.get(k); want is not None and good.move_to_end(k); assert c.get(k) == want
+        else:
+            good[k] = i; good.move_to_end(k); c.put(k, i); len(good) &gt; 50 and good.popitem(last=False)
+    assert list(c.keys()) == list(reversed(good)); print('200,000 random steps: same answers and same order as OrderedDict')
+    print('\nentries      dictionary + list    dictionary + linked list')
+    for n in (100, 10_000, 100_000):
+        res = []
+        for C in (WithList, LRU):
+            c = C(n); [c.put(i, i) for i in range(n)]; ks = [r.randrange(n) for _ in range(300 if n &gt; 10_000 and C is WithList else 20_000 if C is LRU else 2000)]
+            t0 = time.perf_counter(); [c.get(k) for k in ks]; res.append((time.perf_counter() - t0) / len(ks) * 1e6)
+        print(f'{n:7,d}{res[0]:20,.1f} µs{res[1]:20,.1f} µs')
+
+<span class="c"># Output:</span>
+<span class="c"># a b c in, order:       c b a</span>
+<span class="c"># read a:                a c b</span>
+<span class="c"># d in, b had to go:     d a c | b is None</span>
+<span class="c"># c changed:             c d a</span>
+<span class="c"># after 9 s:  x = 1   after 10 s: x = None and it holds 0</span>
+<span class="c"># 200,000 random steps: same answers and same order as OrderedDict</span>
+<span class="c"># </span>
+<span class="c"># entries      dictionary + list    dictionary + linked list</span>
+<span class="c">#     100                 0.3 µs                 0.2 µs</span>
+<span class="c">#  10,000                25.9 µs                 0.2 µs</span>
+<span class="c"># 100,000               266.3 µs                 0.4 µs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Several threads: the read lock that breaks everything</h2>
+  <p class="lede">“I’m only looking!” – and in doing so he puts the book back at the top of the pile. Two people “only look” at the same moment, and the pile collapses.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Reading changes the list: <b>no read lock</b>.</li><li>39,999 instead of 10,000 entries, without an error.</li><li>One lock: 2.9 M/s, usually enough.</li><li>16 parts: 8.1 M/s, same hit rate.</li><li>Never load under the lock.</li></ul></div>
+  <details class="code"><summary>Java: one lock, sixteen, and the broken read lock</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: four threads on one LRU cache in Java. Shows why a read lock breaks it, and what several small caches side by side bring.</span>
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+public class L7b {
+    interface Cache { Integer get(int k); void put(int k, int v); }
+
+    static class Lru extends LinkedHashMap&lt;Integer, Integer&gt; {           <span class="c">// Java brings dictionary + linked list along</span>
+        final int cap;
+        Lru(int cap) { super(16, .75f, true); this.cap = cap; }          <span class="c">// true = order by last use, not by insertion</span>
+        @Override protected boolean removeEldestEntry(Map.Entry&lt;Integer, Integer&gt; e) { return size() &gt; cap; }
+    }
+    static class OneLock implements Cache {
+        final Lru m; OneLock(int cap) { m = new Lru(cap); }
+        public synchronized Integer get(int k) { return m.get(k); }
+        public synchronized void put(int k, int v) { m.put(k, v); }
+    }
+    static class ReadLock implements Cache {                             <span class="c">// looks clever: many may read at the same time</span>
+        final Lru m; final ReadWriteLock l = new ReentrantReadWriteLock(); ReadLock(int cap) { m = new Lru(cap); }
+        public Integer get(int k) { l.readLock().lock(); try { return m.get(k); } finally { l.readLock().unlock(); } }   <span class="c">// but get() moves the entry!</span>
+        public void put(int k, int v) { l.writeLock().lock(); try { m.put(k, v); } finally { l.writeLock().unlock(); } }
+    }
+    static class Parts implements Cache {                                <span class="c">// 16 small caches, each with a lock of its own</span>
+        final OneLock[] p = new OneLock[16];
+        Parts(int cap) { for (int i = 0; i &lt; 16; i++) p[i] = new OneLock(cap / 16); }
+        OneLock of(int k) { return p[(k * 0x9E3779B9) &gt;&gt;&gt; 28]; }
+        public Integer get(int k) { return of(k).get(k); }
+        public void put(int k, int v) { of(k).put(k, v); }
+    }
+    static final int KEYS = 40_000, CAP = 10_000, OPS = 1_500_000, THREADS = 4;
+
+    static String run(Cache c, Lru inside) throws Exception {
+        for (int i = 0; i &lt; CAP; i++) c.put(i, i);
+        var wrong = new AtomicInteger(); var hits = new LongAdder(); var ts = new ArrayList&lt;Thread&gt;(); long t = System.nanoTime();
+        for (int n = 0; n &lt; THREADS; n++) { int seed = n; var th = new Thread(() -&gt; {
+            var r = new SplittableRandom(seed); int h = 0;
+            try { for (int i = 0; i &lt; OPS; i++) {
+                int k = (int) (KEYS * Math.pow(r.nextDouble(), 3));      <span class="c">// small numbers much more often</span>
+                Integer v = c.get(k);
+                if (v == null) c.put(k, k); else { h++; if (v != k) wrong.incrementAndGet(); }
+            } } catch (Throwable e) { wrong.incrementAndGet(); }
+            hits.add(h); }); th.setDaemon(true); th.start(); ts.add(th); }
+        long end = System.currentTimeMillis() + 20_000; boolean stuck = false;
+        for (var th : ts) { th.join(Math.max(1, end - System.currentTimeMillis())); stuck |= th.isAlive(); }
+        double sec = (System.nanoTime() - t) / 1e9;
+        String s = stuck ? "hangs for ever" : String.format("%5.1f M/s   hits %4.1f%%", THREADS * OPS / sec / 1e6, 100.0 * hits.sum() / (THREADS * (long) OPS));
+        if (inside != null &amp;&amp; !stuck) {                                  <span class="c">// is the list still whole? walk along it and count</span>
+            int n = 0; try { for (var k : inside.keySet()) if (++n &gt; 10 * CAP) break; } catch (Throwable e) { n = -1; }
+            s += n == inside.size() &amp;&amp; n &lt;= CAP ? "   list whole" : String.format("   BROKEN: %,d in the map, %s along the list (allowed %,d)", inside.size(), n &gt; 10 * CAP ? "endless" : String.format("%,d", n), CAP);
+        }
+        return s + (wrong.get() &gt; 0 ? "   errors " + wrong.get() : "");
+    }
+    public static void main(String[] a) throws Exception {
+        for (int round = 0; round &lt; 2; round++) {
+            var one = new OneLock(CAP); var rd = new ReadLock(CAP);
+            String x = run(one, one.m), y = run(new Parts(CAP), null), z = run(rd, rd.m);
+            if (round == 1) { System.out.println("4 threads, 6 million reads, 10,000 entries"); System.out.println("  one lock             " + x); System.out.println("  16 parts, 16 locks   " + y); System.out.println("  read lock for get()  " + z); }
+        }
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 4 threads, 6 million reads, 10,000 entries</span>
+<span class="c">//   one lock               2.9 M/s   hits 51.3%   list whole</span>
+<span class="c">//   16 parts, 16 locks     8.1 M/s   hits 51.3%</span>
+<span class="c">//   read lock for get()    5.0 M/s   hits 99.0%   BROKEN: 39,999 in the map, 1 along the list (allowed 10,000)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Extension: fetch once, and LFU</h2>
+  <p class="lede">Fifty people are standing in front of the closed bakery. If each one rings the bell, the baker goes mad. One rings, the others wait.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>50 → 1: whoever comes second <b>waits</b>.</li><li>Pass errors on, take the note away.</li><li>LFU: groups, and the smallest one rises by one.</li><li>LFU wins when popular things stay popular.</li><li>LRU wins when they change.</li></ul></div>
+  <details class="code"><summary>Python: fetch once, LFU, and hit rates</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: two extensions: fetch a missing value only once for 50 threads, and LFU, which also needs O(1). With hit rates for three kinds of use.</span>
+import random, threading, time
+from collections import OrderedDict, defaultdict
+from l7a import LRU
+
+class Loading:                                             <span class="c"># wraps any cache: whoever comes second waits for the first</span>
+    def __init__(self, cache, load): self.cache, self.load, self.lock, self.running = cache, load, threading.Lock(), {}
+    def get(self, key):
+        with self.lock:
+            v = self.cache.get(key)
+            if v is not None: return v
+            job = self.running.get(key)
+            first = job is None
+            if first: job = self.running[key] = {'done': threading.Event()}
+        if first:
+            try: job['value'] = self.load(key)             <span class="c"># slow, and therefore outside the lock</span>
+            except Exception as e: job['error'] = e
+            with self.lock:
+                if 'value' in job: self.cache.put(key, job['value'])
+                del self.running[key]
+            job['done'].set()
+        else: job['done'].wait()
+        if 'error' in job: raise job['error']
+        return job['value']
+
+class LFU:                                                 <span class="c"># throws out what was used least often, and among those the oldest</span>
+    def __init__(self, capacity): self.capacity, self.d, self.groups, self.least = capacity, {}, defaultdict(OrderedDict), 0
+    def get(self, k):
+        if k not in self.d: return None
+        v, n = self.d[k]; self._move(k, v, n); return v
+    def _move(self, k, v, n):
+        del self.groups[n][k]
+        if not self.groups[n]:
+            del self.groups[n]
+            if self.least == n: self.least = n + 1         <span class="c"># it can only have gone up by one: no searching</span>
+        self.d[k] = (v, n + 1); self.groups[n + 1][k] = None
+    def put(self, k, v):
+        if k in self.d: self._move(k, v, self.d[k][1]); return
+        if len(self.d) &gt;= self.capacity:
+            old, _ = self.groups[self.least].popitem(last=False); del self.d[old]
+            if not self.groups[self.least]: del self.groups[self.least]
+        self.d[k] = (v, 1); self.groups[1][k] = None; self.least = 1
+
+calls = []
+def slow(key): calls.append(key); time.sleep(.05); return f'value of {key}'
+for name, get in (('without', None), ('with', Loading(LRU(10), slow).get)):
+    calls.clear(); c = LRU(10)
+    def simple(k):
+        v = c.get(k)
+        if v is None: v = slow(k); c.put(k, v)
+        return v
+    ts = [threading.Thread(target=get or simple, args=('A',)) for _ in range(50)]; [t.start() for t in ts]; [t.join() for t in ts]
+    print(f'50 threads want the same missing value, {name:8s}waiting for the first one: {len(calls)} × fetched')
+
+def use(kind, n=300_000):
+    r = random.Random(2)
+    for i in range(n):
+        if kind == 'some always popular': yield int(5000 * r.random() ** 4)
+        elif kind == 'and a report reads everything': yield 10_000 + i if i % 3 == 0 else int(5000 * r.random() ** 4)
+        else: yield int(5000 * r.random() ** 4) + 5000 * (i // 60_000)        <span class="c"># popular things change</span>
+print('\nhit rate with 500 entries          LRU      LFU')
+for kind in ('some always popular', 'and a report reads everything', 'what’s popular changes'):
+    out = []
+    for C in (LRU, LFU):
+        c, hit = C(500), 0
+        for k in use(kind):
+            if c.get(k) is None: c.put(k, k + 1)
+            else: hit += 1
+        out.append(hit / 3000)
+    print(f'  {kind:32s}{out[0]:5.1f}%  {out[1]:6.1f}%')
+
+<span class="c"># Output:</span>
+<span class="c"># 50 threads want the same missing value, without waiting for the first one: 50 × fetched</span>
+<span class="c"># 50 threads want the same missing value, with    waiting for the first one: 1 × fetched</span>
+<span class="c"># </span>
+<span class="c"># hit rate with 500 entries          LRU      LFU</span>
+<span class="c">#   some always popular              43.3%    51.1%</span>
+<span class="c">#   and a report reads everything    24.0%    33.8%</span>
+<span class="c">#   what’s popular changes           43.2%    19.1%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “implement an LRU cache.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>O(1), threads, expiry?</span></div><div><b>2. Draw</b><span>dictionary → node ⇄ list</span></div><div><b>3. Write</b><span>three helpers, get, put</span></div><div><b>4. Harden</b><span>lock, parts, fetch once</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I need two things in constant time: finding by key, and knowing what hasn’t been used for longest. A dictionary can do the first, a linked list the second. So the dictionary doesn’t point to the value but to the node in a doubly linked list. When reading I go directly to the node, take it out, neighbours join hands, and put it in front. If the cache is full, the last one goes. The node also has to know its key, because when throwing out I come from the list and have to delete it in the dictionary. At both ends I put a guard node that never leaves, that saves me the special cases for empty and only one. I write three small helpers first, unlink, to front, remove, and then get and put only use those. With put I first check whether the key’s already there: then only the value changes, and nothing’s thrown out. In real code I’d take OrderedDict or LinkedHashMap. With several threads there’s a trap: a read lock seems obvious, but get changes the order, so it’s a write. In a Java test with a read lock there were 40,000 instead of 10,000 entries afterwards, without a single error message, and the hit rate even looked better. So one lock for everything, that manages about 3 million accesses a second. If that’s not enough, 16 parts by hash, each with its own lock, that was nearly three times as quick with the same hit rate. And I’d never fetch missing values under the lock, and only once: whoever comes second waits for the first.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why a doubly linked list?</li><li>Why does the node store its key?</li><li>Is a read lock allowed for get?</li><li>How would you make it faster with many threads?</li><li>How does LFU work in O(1)?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Don’t build it yourself</th><td>Caffeine (Java), Ristretto (Go), <code>functools.lru_cache</code>, cachetools. Better hit rate, tested for years. Your own only for the interview or if you can explain what’s missing in the others.</td></tr><tr><th>Size in bytes</th><td>A limit on entries is no protection for the memory. Each entry gets a weight, and it’s thrown out until it fits. A single value larger than, say, 1% of the cache isn’t stored at all.</td></tr><tr><th>What you hand out</th><td>If the cache gives out an object and someone changes it, it’s changed for everybody. Hand out unchangeable things or copies. This error is found after days, not after hours.</td></tr><tr><th>Several servers</th><td>Each has its own cache, and after a change some show old values. Short expiry, or a message to all (topic 81). First clarify how old a value may be.</td></tr><tr><th>Four numbers</th><td>Hit rate, thrown out per second, number of entries, time for fetching. The hit rate alone lies, as the broken read lock with 99% shows.</td></tr><tr><th>Is it worth it?</th><td>Without: 5 ms. With 80% hits: 1 ms on average, but P99 stays at 5. Whoever wants to improve P99 has to speed up fetching.</td></tr><tr><th>After the restart</th><td>The cache is empty, and the database gets five times the load. Switch on servers one after another, or load the 1,000 most frequent ones beforehand.</td></tr><tr><th>When LRU is wrong</th><td>Reports that read everything, web crawlers, backups: they flush out everything useful. Either such readers go past the cache, or take a method with an entrance test (TinyLFU).</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does the cache bring?</h2>
+  <p class="lede">Hit rate, times and load → average, memory, and whether one lock is enough.</p>
+  <div class="calc">
+   <div>
+    <label for="r">Accesses per second<input id="r" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="h">Hit rate (%)<input id="h" type="number" inputmode="decimal" min="0" step="any" value="85"></label>
+    <label for="c">From the cache (µs)<input id="c" type="number" inputmode="decimal" min="0.1" step="any" value="1"></label>
+    <label for="m">Fetching (ms)<input id="m" type="number" inputmode="decimal" min="0.1" step="any" value="5"></label>
+    <label for="n">Entries<input id="n" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="b">Bytes per value<input id="b" type="number" inputmode="decimal" min="1" step="any" value="500"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100000,85,1,5,100000,500">Web server</button><button class="chip" type="button" data-p="100000,95,1,5,100000,500">Hit rate 95%</button><button class="chip" type="button" data-p="5000000,90,1,2,1000000,200">Too much for one lock</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Dictionary → node</b><span>Not to the value</span></div><div><b>Doubly linked</b><span>Out and to the front in O(1)</span></div><div><b>2 guards</b><span>No special cases</span></div><div><b>Key in the node</b><span>Needed for throwing out</span></div><div><b>266 → 0.4 µs</b><span>With 100,000 entries</span></div><div><b>Reading = writing</b><span>No read lock for get</span></div><div><b>39,999</b><span>Entries instead of 10,000, no error</span></div><div><b>2.9 M/s</b><span>One lock, usually enough</span></div><div><b>8.1 M/s</b><span>16 parts, same hit rate</span></div><div><b>50 → 1</b><span>Only the first one fetches</span></div><div><b>LFU 51 : 43</b><span>When popular things stay popular</span></div><div><b>LRU 43 : 19</b><span>When they change</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L7 in System Design, Volume 4. Next: L8, a logging framework: who’s responsible, and why nobody may wait for the disk.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"List vs linked list with map","objects":[{"id":"a","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"list"},{"id":"b","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":0.1,"t":"lime","name":"node"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Broken LRU under a read lock","objects":[{"id":"b1","type":"server","x":104,"y":42.2,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b2","type":"server","x":91.3,"y":49.5,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b3","type":"server","x":78.7,"y":56.8,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b4","type":"server","x":66,"y":64.1,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b5","type":"server","x":53.4,"y":71.4,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b6","type":"server","x":40.7,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b7","type":"server","x":116.7,"y":49.5,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b8","type":"server","x":104,"y":56.8,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b9","type":"server","x":91.3,"y":64.1,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b10","type":"server","x":78.7,"y":71.4,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b11","type":"server","x":66,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b12","type":"server","x":53.4,"y":86,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b13","type":"server","x":129.3,"y":56.8,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b14","type":"server","x":116.7,"y":64.1,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b15","type":"server","x":104,"y":71.4,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b16","type":"server","x":91.3,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b17","type":"server","x":78.7,"y":86,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b18","type":"server","x":66,"y":93.3,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b19","type":"server","x":142,"y":64.1,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b20","type":"server","x":129.3,"y":71.4,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b21","type":"server","x":116.7,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b22","type":"server","x":104,"y":86,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b23","type":"server","x":91.3,"y":93.3,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b24","type":"server","x":78.7,"y":100.6,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b25","type":"server","x":154.6,"y":71.4,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b26","type":"server","x":142,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b27","type":"server","x":129.3,"y":86,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b28","type":"server","x":116.7,"y":93.3,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b29","type":"server","x":104,"y":100.6,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b30","type":"server","x":91.3,"y":107.9,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b31","type":"server","x":167.3,"y":78.7,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b32","type":"server","x":154.6,"y":86,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b33","type":"server","x":142,"y":93.3,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b34","type":"server","x":129.3,"y":100.6,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b35","type":"server","x":116.7,"y":107.9,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"b36","type":"server","x":104,"y":115.3,"w":0.85,"d":0.85,"h":0.5,"name":"","t":"red"},{"id":"l","type":"box","x":246,"y":98.7,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"allowed"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,170],"label":"Behaviour of an LRU cache","mean":{"lime":"Just used","blue":"In the cache","red":"Is thrown out"},"objects":[{"id":"a","type":"box","x":44,"y":115,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"a"},{"id":"b","type":"box","x":104,"y":115,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"b"},{"id":"c","type":"box","x":164,"y":115,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"c"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"capacity 3","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Two methods, one rule","m":[["get(key)","value, or nothing"],["put(key, value)","store it"],["Full","the oldest goes"],["Oldest","= not used longest"]],"o":{"c":{"t":"lime"},"a":{"t":"red"},"k":{"t":"blue","rows":["put a, put b, put c","newest: c   oldest: a","","all in O(1)"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=left the oldest, right the newest","pt":"teal"}},"f":[],"what":"<code>get<\/code> and <code>put<\/code>, a fixed size, and if it’s full, whatever <b>hasn’t been used for longest<\/b> goes. And both in constant time. That last word is the whole task: without it a list would do.","say":"get and put in O(1) with least-recently-used eviction at fixed capacity.","ask":["Is the size in entries or in bytes?","Ask. In the interview entries. In reality bytes, because one value may have 100 bytes and the next 10 MB."]},{"title":"Reading counts as using","m":[["get(a)","a is now the newest"],["put(d)","now b goes, not a"],["That’s","not a queue (FIFO)"],["So","get changes order"]],"o":{"a":{"t":"lime"},"b":{"t":"red"},"c":{"t":"blue"},"k":{"t":"lime","nm":"get(a), then put(d)","rows":["read a:   a c b","put d:    d a c","b had to go, not a","reading CHANGES the order"],"hl":{"2":"red","3":"amber"}},"m":{"p":"=remember this for the threads","pt":"amber"}},"f":[],"what":"If someone reads a, a becomes the newest. When d comes, <b>b<\/b> has to go. If you only went by when it was put in, that would be a queue (FIFO). Keep one sentence in mind: <b>reading changes something<\/b>. It’ll be important in a moment.","say":"A read is a mutation of recency; that drives the concurrency design.","ask":["Does putting in an existing key count too?","Yes. New value, and it’s the newest. And nothing’s thrown out for it, even if the cache is full. That’s the most frequent mistake."]},{"title":"Clarify the small things","m":[["Capacity 0","refuse"],["Not there","None, or an error?"],["Threads","one or several?"],["Expiry","later"]],"o":{"b":{"t":"blue"},"k":{"t":"gray","nm":"said aloud","rows":["✓ get  ✓ put  ✓ delete","✓ capacity at least 1","→ threads, expiry, LFU: later","– on several servers: see C8"],"hl":{"0":"lime","2":"blue"}},"m":{"p":"=four minutes, no more","pt":"teal"}},"f":[],"what":"What comes back if it isn’t there? With <code>None<\/code> you can’t store a <code>None<\/code> yourself. Say it, choose one. <b>Announce<\/b> threads and expiry, and then begin with the simple version.","say":"Define miss semantics and capacity edge cases, then start simple.","ask":["May I use OrderedDict?","Ask exactly that. If yes, you’re finished in two minutes and talk about threads. Usually it’s: “By hand, please.”"]}],"own":1},"cl":{"vb":[420,199],"label":"Hash map plus doubly linked list","mean":{"purple":"Dictionary","blue":"Node: key, value","gray":"Guards","lime":"Is moved"},"objects":[{"id":"h","type":"box","x":40,"y":175.8,"w":1,"d":1,"h":0.5,"t":"gray","name":"guard"},{"id":"n1","type":"box","x":122,"y":175.8,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"c"},{"id":"n2","type":"box","x":204,"y":175.8,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"b"},{"id":"n3","type":"box","x":286,"y":175.8,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"a"},{"id":"t","type":"box","x":372,"y":175.8,"w":1,"d":1,"h":0.5,"t":"gray","name":"guard"},{"id":"d","type":"box","x":204,"y":63.8,"w":2.6,"d":1.6,"h":0.7,"t":"purple","name":"dictionary"}],"steps":[{"title":"Each one alone isn’t enough","m":[["Dictionary","finds: O(1)"],["Dictionary","!knows no order"],["List","knows the order"],["List","!searches: O(n)"]],"o":{},"f":[{"p":["h","n1"],"t":"blue","r":2},{"p":["n1","n2"],"t":"blue","r":2},{"p":["n2","n3"],"t":"blue","r":2},{"p":["n3","t"],"t":"blue","r":2}],"what":"The dictionary finds at once but doesn’t know who’s the oldest. The list knows the order, but to find “a” in it you have to <b>search<\/b> it. In the test with 100,000 entries that was 266 µs per access. So most of the time would go into the order.","say":"Neither structure alone gives both O(1) lookup and O(1) reordering.","ask":["Couldn’t you store the time with each entry?","Then storing is easy, but “find the oldest” means going through all of them. With a heap it would be O(log n)."]},{"title":"The dictionary points to the node","m":[["map[\"a\"]","→ the node itself"],["Take out","neighbours join"],["Put in front","4 pointers"],["Always","0.2 to 0.4 µs"]],"o":{"n3":{"t":"lime"}},"f":[{"p":["d","n1"],"t":"purple","r":2},{"p":["d","n2"],"t":"purple","r":2},{"p":["d","n3"],"t":"purple","r":3},{"p":["n3","h"],"t":"lime","r":2}],"what":"The trick: the dictionary doesn’t hold the value but the <b>node in the list<\/b>. That way you’re in the right place immediately. To take it out, the neighbours are connected with each other. To put it in front, four pointers. Whether 100 or 100,000 entries: nearly the same time.","say":"Map key to list node; unlink and push-front touch a constant number of pointers.","ask":["Why doubly linked?","To take a node out you need the one before it. With a singly linked list you’d have to search for it from the front."]},{"title":"Two guards at the ends","m":[["Front, back","two empty nodes"],["Never leave","always a neighbour"],["Without","4 special cases"],["With","0"]],"o":{"h":{"t":"lime"},"t":{"t":"lime"},"n3":{"t":"blue"}},"f":[{"p":["h","n1"],"t":"lime","r":2},{"p":["n3","t"],"t":"lime","r":2}],"what":"Two empty <b>guard nodes<\/b> stand at the ends and never go away. So every real node always has a neighbour on both sides, even if it’s the only one. The four special cases (empty, first, last, only one) disappear. This saves you from the most common mistake at the whiteboard.","say":"Sentinel head and tail nodes remove every edge case in the list code.","ask":["And why does the node know its key?","When throwing out you come from the list: you’ve got the last node and have to delete it from the dictionary. For that you need its key."]}],"own":1},"co":{"vb":[420,170],"label":"Helper operations of the LRU list","mean":{"blue":"Node","lime":"Goes to the front","red":"Is thrown out","gray":"Guards"},"objects":[{"id":"h","type":"box","x":24,"y":117,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"n1","type":"box","x":66,"y":117,"w":0.95,"d":0.95,"h":0.7,"t":"blue","name":"c"},{"id":"n2","type":"box","x":112,"y":117,"w":0.95,"d":0.95,"h":0.7,"t":"blue","name":"b"},{"id":"n3","type":"box","x":158,"y":117,"w":0.95,"d":0.95,"h":0.7,"t":"blue","name":"a"},{"id":"t","type":"box","x":198,"y":117,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"helpers","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Three helpers","m":[["_unlink(n)","join the neighbours"],["_to_front(n)","behind the guard"],["_remove(n)","unlink + dictionary"],["Everything else","uses only these"]],"o":{"k":{"t":"blue","rows":["n.prev.next = n.next","n.next.prev = n.prev","","_to_front: 4 pointers"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=pointers in 2 places only","pt":"teal"}},"f":[],"what":"Write the three small methods <b>first<\/b>. Unlinking is two lines, putting in front is four pointers. After that no other method touches a pointer any more. In the interview that’s the difference between “finished after 15 minutes” and “it’s wrong somewhere”.","say":"Isolate pointer surgery in unlink, push-front and remove.","ask":["In what order do you set the pointers?","First the new node’s own two, then the two neighbours. If you start with the neighbours you lose one of them."]},{"title":"get and put","m":[["get","find, to the front"],["put, exists","value, to the front"],["put, new","full? last one out"],["Then","to the front"]],"o":{"n3":{"t":"lime"},"n2":{"t":"red"},"k":{"t":"lime","nm":"put(key, value)","rows":["exists?  value new, unlink","new?     full → last one out","then:    _to_front(n)","order: first out, then in"],"hl":{"0":"lime","1":"red"}},"m":{"p":"=existing: nothing goes out","pt":"amber"}},"f":[],"what":"<code>get<\/code> is three lines: find it, unlink it, put it in front. For <code>put<\/code> first look whether <b>the key’s already there<\/b>. If so, only the value changes and nothing’s thrown out. Only with a new key and a full cache does the last one go. Whoever turns this round throws out one too many.","say":"On put, check for update first; evict only for a genuinely new key.","ask":["How do you check that it’s right?","200,000 random steps with <code>get<\/code> and <code>put<\/code>, compared with <code>OrderedDict<\/code>: same answers and same order. Finds mistakes in seconds."]},{"title":"With expiry","m":[["Each node","knows until when"],["On get","expired? a miss"],["No cleaner","it falls out anyway"],["Clock","handed in"]],"o":{"n2":{"t":"blue"},"n3":{"t":"blue"},"n1":{"t":"red"},"k":{"t":"amber","nm":"ttl = 10 s","rows":["after  9 s: x = 1","after 10 s: x = None","noticed when reading","rest: goes out at the back"],"hl":{"1":"red"}},"m":{"p":"=lazy, that’s enough","pt":"teal"}},"f":[],"what":"Each node gets a time “until”. Whoever reads an expired one removes it and gets “not there”. You don’t need a <b>cleaner<\/b>: whatever nobody reads any more wanders to the back and falls out. It only takes up room until then.","say":"Lazy expiry on read; unread entries age out through eviction anyway.","ask":["When do you need a cleaner after all?","If the values are large or something has to happen on expiry. Then a second list ordered by time, or a timing wheel."]}],"own":1},"cc":{"vb":[420,178],"label":"Read lock corruption and sharding","mean":{"blue":"Threads","red":"Broken","amber":"Lock","lime":"Part of the cache"},"objects":[{"id":"t0","type":"box","x":26,"y":35,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"t1","type":"box","x":26,"y":69,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"t2","type":"box","x":26,"y":103,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"t3","type":"box","x":26,"y":137,"w":0.7,"d":0.7,"h":0.5,"t":"blue","name":""},{"id":"l","type":"box","x":86,"y":99,"w":0.9,"d":0.9,"h":0.8,"t":"amber","name":"lock"},{"id":"p0","type":"box","x":166,"y":39,"w":1,"d":1,"h":0.4,"t":"lime","name":""},{"id":"p1","type":"box","x":166,"y":75,"w":1,"d":1,"h":0.4,"t":"lime","name":""},{"id":"p2","type":"box","x":166,"y":111,"w":1,"d":1,"h":0.4,"t":"lime","name":""},{"id":"p3","type":"box","x":166,"y":147,"w":1,"d":1,"h":0.4,"t":"lime","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"4 threads","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"A read lock looks clever","m":[["Idea","many read at once"],["But get()","moves the node"],["Map","!39,999 of 10,000"],["List","!1 entry"]],"o":{"l":{"t":"red","p":"=read"},"p0":{"t":"red"},"p1":{"t":"red"},"p2":{"t":"red"},"p3":{"t":"red"},"k":{"t":"red","rows":["in the map:       39,999","along the list:        1","allowed:          10,000","hits: 99%, no error"],"hl":{"0":"red","1":"red","3":"amber"}},"m":{"p":"=never forgets anything again","pt":"red"}},"f":[{"p":["t0","l"],"t":"red","r":4},{"p":["t1","l"],"t":"red","r":4},{"p":["t2","l"],"t":"red","r":4},{"p":["t3","l"],"t":"red","r":4}],"what":"A read lock allows several readers at once. But here <b>reading is writing<\/b>: two threads change the same pointers. Afterwards the list was in pieces, only 1 entry could be reached, but the map had 39,999 instead of 10,000. No error message. The hit rate even <i>rose<\/i> to 99%, until the memory’s full.","say":"get() relinks nodes, so a read lock corrupts the list without any error.","ask":["How would you have noticed that?","By a test that walks along the list afterwards and counts, and by a graph “number of entries” with a line at the limit."]},{"title":"One lock for everything","m":[["get and put","the same lock"],["Result","right"],["Speed","2.9 M/s"],["Enough?","nearly always"]],"o":{"l":{"t":"amber","p":"=lock"},"p0":{"t":"lime"},"p1":{"t":"lime"},"p2":{"t":"lime"},"p3":{"t":"lime"},"k":{"t":"amber","nm":"synchronized","rows":["read lock   5.0 M/s, broken","one lock    2.9 M/s, right","hits 51.3%, list whole"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=right, and quick enough","pt":"teal"}},"f":[{"p":["t0","l"],"t":"blue","r":2},{"p":["t1","l"],"t":"blue","r":2},{"p":["l","p0"],"t":"amber","r":2}],"what":"The simple, right answer: one lock, for reading too. That manages 2.9 million accesses a second here. A web server with 5,000 requests a second and 20 accesses each needs 100,000. So say: “This is enough. If a measurement shows people waiting here, I’ll split it.”","say":"Start with one mutex; it handles millions of ops per second.","ask":["What must not be under the lock?","Fetching a missing value from the database. That’s 5 ms in which nobody else can read."]},{"title":"16 parts, 16 locks","m":[["Key","hash → part"],["Each part","its own LRU + lock"],["Speed","8.1 M/s"],["Price","not quite the oldest"]],"o":{"l":false,"k":{"t":"lime","nm":"4 threads","rows":["one lock      2.9 M/s","16 parts      8.1 M/s","hits   51.3% and 51.3%","oldest: only in its part"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=2.8 × quicker, same hits","pt":"teal"}},"f":[{"p":["t0","p0"],"t":"blue","r":3},{"p":["t1","p2"],"t":"blue","r":3},{"p":["t2","p1"],"t":"blue","r":3},{"p":["t3","p3"],"t":"blue","r":3}],"what":"Sixteen small caches, and the key decides which one. Threads hardly ever meet at the same one: 8.1 instead of 2.9 million. The price: what’s thrown out is the oldest <b>of this part<\/b>, not of all of them. In the test the hit rate was the same. That’s how nearly all real ones do it.","say":"Shard by key hash: near-linear scaling for approximate global LRU.","ask":["How do really quick caches do it?","They note reads in a small buffer and change the order later, in one go (Caffeine). Or they do entirely without an exact order: Redis takes a random sample and removes the oldest of those (topic 80)."]}],"own":1},"ex":{"vb":[420,170],"label":"Single-flight loading and LFU","mean":{"blue":"Threads","amber":"Is being fetched","teal":"Database","purple":"Groups by number of uses"},"objects":[{"id":"t1","type":"server","x":62,"y":70.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t2","type":"server","x":50.2,"y":77.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t3","type":"server","x":38.4,"y":84.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t4","type":"server","x":26.7,"y":91,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t5","type":"server","x":73.8,"y":77.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t6","type":"server","x":62,"y":84.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t7","type":"server","x":50.2,"y":91,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t8","type":"server","x":38.4,"y":97.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t9","type":"server","x":85.6,"y":84.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t10","type":"server","x":73.8,"y":91,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t11","type":"server","x":62,"y":97.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t12","type":"server","x":50.2,"y":104.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t13","type":"server","x":97.3,"y":91,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t14","type":"server","x":85.6,"y":97.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t15","type":"server","x":73.8,"y":104.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"t16","type":"server","x":62,"y":111.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"g1","type":"box","x":44,"y":113,"w":1.1,"d":1.1,"h":1.4,"t":"red","name":"1 ×","off":1},{"id":"g2","type":"box","x":104,"y":113,"w":1.1,"d":1.1,"h":0.5,"t":"purple","name":"2 ×","off":1},{"id":"g3","type":"box","x":164,"y":113,"w":1.1,"d":1.1,"h":0.9,"t":"purple","name":"7 ×","off":1},{"id":"w","type":"box","x":126,"y":91,"w":1,"d":1,"h":0.7,"t":"amber","name":"load"},{"id":"d","type":"cyl","x":178,"y":91,"r":0.95,"h":1.2,"t":"teal","name":"db"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"50 want the same","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Fifty threads, one fetch","m":[["Without","!50 × fetched"],["With","1 ×"],["The first","fetches, unlocked"],["The others","wait for his result"]],"o":{"k":{"t":"amber","rows":["running[key]? → wait","otherwise: note yourself,","  fetch, enter, wake all","error? everyone gets it"],"hl":{"0":"lime","2":"amber"}},"m":{"p":"=50 → 1","pt":"teal"}},"f":[{"p":["t7","w"],"t":"blue","r":5},{"p":["w","d"],"t":"amber","r":1}],"what":"A popular value is missing, and 50 threads notice it in the same millisecond. Without a rule all 50 go to the database. So the first one notes “I’m fetching it”, the others <b>wait for him<\/b>. It’s a wrapper around any cache (decorator). Important: the fetching itself is outside the lock.","say":"Single-flight wrapper: the first miss loads, concurrent misses await it.","ask":["What if fetching fails?","Then all who are waiting get the error, and the note is removed. Otherwise the next ones wait forever. That’s the most frequent mistake here."]},{"title":"“And now LFU”","m":[["Goes out","what was used least"],["Structure","a group per number"],["Rises","to the next group"],["The least","+1 or back to 1"]],"o":{"t1":false,"t2":false,"t3":false,"t4":false,"t5":false,"t6":false,"t7":false,"t8":false,"t9":false,"t10":false,"t11":false,"t12":false,"t13":false,"t14":false,"t15":false,"t16":false,"w":false,"d":false,"g1":{"off":0},"g2":{"off":0},"g3":{"off":0},"k":{"t":"purple","nm":"used how often?","rows":["1 ×:  x  y  z   ← goes out","2 ×:  c","7 ×:  a  b","least = 1"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=O(1) here too","pt":"teal"}},"f":[{"p":["g1","g2"],"t":"purple","r":2}],"what":"The most common follow-up. Not the oldest goes but the <b>least used<\/b>. For each number of uses there’s a small ordered group. If an entry’s read, it moves to the next group. And the smallest group? It can only rise by one or fall back to 1 when something new comes, so no searching is needed.","say":"LFU in O(1): frequency buckets plus a minimum pointer that moves by one.","ask":["Do I have to be able to write that?","For “hard” rounds yes, about 25 lines. The most important sentence is the one about the smallest number."]},{"title":"Which one’s better? It depends","m":[["Some always popular","LFU 51.1 : 43.3"],["A report reads all","LFU 33.8 : 24.0"],["What’s popular moves","LRU 43.2 : 19.1"],["Practice","a mixture"]],"o":{"g1":{"t":"purple","p":"=LRU","h":2.2},"g2":{"t":"red","p":"=LFU","h":0.95},"g3":false,"k":{"t":"lime","nm":"hit rate, 500 entries","rows":["              LRU     LFU","stays         43.3    51.1","report        24.0    33.8","changes       43.2    19.1"],"hl":{"1":"lime","2":"lime","3":"red"}},"m":{"p":"=LFU never forgets old glory","pt":"amber"}},"f":[],"what":"LFU is better when the same things are always popular, and when a report reads everything once. But when popularity <b>changes<\/b>, it collapses: yesterday’s stars have such high numbers that nothing new stays in. So modern caches mix both and let the numbers fade (topic 80).","say":"LFU wins on stable skew, LRU on shifting popularity; hybrids decay counts.","ask":["How is this question rated?","Junior: it works. Senior: the read lock, updating when full, fetching outside. Lead: “one lock is enough, and here’s the number”."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s an LRU cache?","a":"A store with a fixed size that throws out what hasn’t been used for longest when it’s full."},{"g":"Requirements","q":"Does reading count as using?","a":"Yes. After get the entry is the newest. That’s the difference to a queue."},{"g":"Requirements","q":"What happens when you put an existing key into a full cache?","a":"Only the value changes and it becomes the newest. Nothing’s thrown out."},{"g":"Structure","q":"Which two data structures do you take?","a":"A dictionary from key to node, and a doubly linked list for the order."},{"g":"Structure","q":"Why doubly linked?","a":"To take a node out you need the one before it. With simple links you’d have to search for it."},{"g":"Structure","q":"Why does the node know its key?","a":"When throwing out you come from the end of the list and have to delete the entry from the dictionary."},{"g":"Structure","q":"What are the guard nodes for?","a":"Every real node always has two neighbours. The special cases empty, first, last disappear."},{"g":"Code","q":"Which helpers do you write first?","a":"Unlink, put in front, remove. Only these touch pointers."},{"g":"Code","q":"How do you build in expiry?","a":"Each node has a time. If it’s over when reading, it’s removed and counts as not there. A cleaner isn’t necessary."},{"g":"Code","q":"How do you test it?","a":"Random steps against OrderedDict: same answers and the same order, 200,000 times."},{"g":"Threads","q":"May get() use a read lock?","a":"No. It moves the node, so it writes. In the test the list was in pieces and the map four times too large, without an error."},{"g":"Threads","q":"What’s the simplest right solution?","a":"One lock for get and put. About 2.9 million accesses a second in the test."},{"g":"Threads","q":"How do you make it quicker?","a":"16 parts by hash, each with its own lock: 8.1 million. It’s then only the oldest within its part that goes."},{"g":"Threads","q":"What must not happen under the lock?","a":"Fetching the missing value. Otherwise everybody waits for the database."},{"g":"Extension","q":"How do you prevent 50 threads fetching the same thing?","a":"The first one notes that he’s fetching, the others wait for his result. 50 → 1."},{"g":"Extension","q":"How does LFU manage O(1)?","a":"A group per number of uses, and a pointer to the smallest number. It only rises by one or falls to 1 when something new is added."},{"g":"Leading","q":"A developer wants to replace the cache library with his own, because it’s “40 lines and faster”. How do you decide?","a":"I’d have him show me the measurement first, because it might well be faster, in his test. Then I’d ask what the 40 lines don’t contain: limit by bytes, expiry, protection against 50 simultaneous fetches, numbers for the dashboard, behaviour with eight threads. Each of these will be asked for within a year, and then it’s 400 lines that only he understands. I’d also tell him about the read lock: a version that was quicker, had a better hit rate and quietly held four times as much memory. That’s the kind of mistake a library has already had behind it. On the other hand I don’t want to simply forbid it. If our profile really shows that the cache makes up a noticeable share of the time, I’m prepared to talk about it, and then the first step is setting the library up properly, or splitting it. Usually the cache is 0.1% of the time and the fetching 60%, and then I’d gladly put his energy there. So the answer’s probably: no, not in the product. But write it anyway, as an exercise with a test against the library, and show it to the team in half an hour. We all learn something from that, and he’ll see for himself in the tests what the other 360 lines are for. What I want to avoid is that he learns: good ideas are rejected here."},{"g":"Leading","q":"After adding a cache everything’s quicker, but support reports “wrong prices” every week. What do you do?","a":"First look at how bad it is: wrong prices can mean that we’re selling too cheaply or that a customer’s charged something different from what he saw. The second one is a legal matter, so I’d immediately have the price at checkout read past the cache. That’s one line and removes the worst part. Then I want to understand it, and with caches there are only a handful of causes: the entry is old because nobody deleted it, it was put back in by a slow reader after deletion, the key’s missing something, such as the currency or the customer group, or someone changed an object that everyone shares. The reports from support usually show which one: always the same customer group means key, always after a price change means deletion, all over the place means shared object. I’d switch on a comparison: for 1% of the accesses also read the truth and count the differences. After two days we have a number instead of an impression, and it stays as a permanent measure. The real question is one we should have answered before the cache: how old may a price be? Shown, perhaps a minute. When paying, not a second. That goes to the product team, and it becomes a rule per kind of data, not per place in the code. For the team I’d take away that a cache is only finished when three things are clear: who deletes it, how old it may be, and how we’d notice that it’s wrong. I’d have these three questions in every review from then on."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["r","h","c","m","n","b"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,h,c,m,n,b,f)=>{h=Math.min(h,100);const avg=(h/100*c+(1-h/100)*m*1000);const miss=r*(1-h/100),mem=n*(b+100)/1e6;return [avg<1000?f(avg)+' µs':f(avg/1000)+' ms','on average per access','Without a cache: '+f(m)+' ms. That’s <b>'+f(m*1000/avg)+'</b> times slower.','The database gets '+f(miss)+' instead of '+f(r)+' requests a second. 1% fewer hits means '+f(r/100)+' more.','Memory: about '+f(mem)+' MB, of which '+f(n*100/1e6)+' MB for nodes and the dictionary.',r>2.5e6?'<b>One lock isn’t enough any more</b> (about 2.9 M/s in the test). Split it into 16 parts.':'One lock is busy to about '+f(r/2.9e6*100)+'%. No need to split.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

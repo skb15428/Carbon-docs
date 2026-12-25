@@ -1122,6 +1122,7 @@
   "L3": "pages/l3-elevator-system.html",
   "L4": "pages/l4-tic-tac-toe-and-chess.html",
   "L5": "pages/l5-snake-and-ladder.html",
-  "L6": "pages/l6-library-management.html"
+  "L6": "pages/l6-library-management.html",
+  "L7": "pages/l7-lru-cache.html"
  }
 };
