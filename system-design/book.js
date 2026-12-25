@@ -1118,6 +1118,7 @@
   "C32": "pages/c32-matching-engine.html",
   "C33": "pages/c33-high-frequency-trading.html",
   "L1": "pages/l1-parking-lot.html",
-  "L2": "pages/l2-vending-machine.html"
+  "L2": "pages/l2-vending-machine.html",
+  "L3": "pages/l3-elevator-system.html"
  }
 };
