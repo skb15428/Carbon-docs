@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed job scheduler (cron at scale)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c11">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C11</p>
+  <h1>Distributed job scheduler (cron at scale)</h1>
+  <p class="sub">“Every night at 2:30, send out the invoices.” One line in cron. Then the machine with cron on it dies, or there are two of them. Then 100,000 customers all choose midnight. And in the night of the clock change 2:30 doesn’t exist. A scheduler is a small program with a surprising number of ways of not running.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>8 schedulers, 20,000 jobs</h3><p>First look, then take: 65,650 starts too many.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>02:30 doesn’t exist tonight</h3><p>On 29 March the clock jumps from 02:00 to 03:00. In October 02:30 comes twice.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">This case study brings together leases (87), idempotency (110) and queues (C10). Everything measured with real PostgreSQL and real processes: 8 schedulers fighting for the same jobs, workers that crash and freeze, and three traps of time.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#ta">3 Deep dive: taking jobs</a><a href="#on">4 Deep dive: exactly once</a><a href="#ti">5 Deep dive: time</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Where are the plans?</th><td>database, index on “next time”</td><td>0.05 ms to look, even with 1 M jobs</td></tr><tr><th>Who takes which?</th><td>FOR UPDATE SKIP LOCKED</td><td>0 twice, 2 × as quick as waiting</td></tr><tr><th>Worker crashes</th><td>lease with an expiry</td><td>0 instead of 60 not run</td></tr><tr><th>Exactly once</th><td>key (job, planned time) with the effect</td><td>0 instead of 91 twice</td></tr><tr><th>Exact to the ms</th><td>next minute into memory</td><td>0.2 instead of 990 ms late</td></tr><tr><th>Midnight</th><td>scatter over an hour</td><td>0 instead of 16.5 min late</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Planning and running are two systems, with a queue in between.</li><li>Several schedulers, but each job is taken in one atomic step.</li><li>A lease finds jobs whose worker is dead. But it makes “twice” possible.</li><li>“Exactly once” = at least once + a key made of job and planned time.</li><li>Store the rule and the time zone, not only the next point in time.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>what kind of jobs? how exact?</span></div><div><b>2. 8–18</b><span>table, schedulers, queue, workers</span></div><div><b>3. 18–35</b><span>taking, crashing, exactly once</span></div><div><b>4. 35–45</b><span>midnight, clock change, operation</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I take a leader election, then only one scheduler runs, and nothing happens twice.” Three mistakes in one sentence. One alone doesn’t manage a million jobs. During the change of leader nothing runs, or briefly two believe they’re the leader. And above all: twice doesn’t arise in the <b>scheduler</b> but when a worker crashes after the work and before reporting.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: when, how often, and what if not?</h2>
+  <p class="lede">An alarm clock, a train timetable and a reminder “sometime tomorrow” all have to do with time. But if the alarm clock is five minutes late it’s annoying, if the train is it’s normal, and with the reminder nobody notices.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Missed? Twice?</b> Ask first.</li><li>Midnight: 1,000 × the average.</li><li>Promise: at least once + a key.</li><li>Offer “sometime at night”.</li><li>Workflows are another product.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: planning and running separately</h2>
+  <p class="lede">The secretary knows who has an appointment when, and calls. She doesn’t operate on anybody. If an operation takes for ever, the next patients are still called on time, by other doctors.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Two tables</h3><div class="scroll"><table class="stack"><thead><tr><th>Table</th><th>Columns</th><th>Index</th></tr></thead><tbody><tr><th>job</th><td>id, rule “30 2 * * *”, zone, next_at, policy, active</td><td>next_at WHERE active</td></tr><tr><th>run</th><td>(job, planned) as the key, state, owner, until, tries, result</td><td>until WHERE running</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>Plan → queue → run.</b></li><li>Schedulers only take and enqueue.</li><li>Lease + renew.</li><li>Reaper + dead letters.</li><li>Alarm on “hasn’t run”.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ta">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: 8 schedulers, and each job only once</h2>
+  <p class="lede">Eight people at a buffet with one last piece of cake. “Is there any left?” – yes, eight times. Whoever simply reaches for it has it, and the others take the next thing.</p>
+  <div class="scene" data-scene="ta"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Look, then take: <b>4 × each</b>.</li><li>Take in one command.</li><li>FOR UPDATE SKIP LOCKED: 0 twice, 0.2 s.</li><li>Partial index: 0.05 ms, even with 1 M planned.</li><li>Fetch 50 at a time, not singly.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: 8 schedulers, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 8 schedulers look into the same table for jobs that are due. Who takes which one? Three ways with real PostgreSQL, 1 million planned jobs, 20,000 of them due.</span>
+import threading, time, psycopg
+DSN = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(DSN, autocommit=True); q = lambda s, p=None: A.execute(s, p)
+def fresh():
+    q("DROP TABLE IF EXISTS job"); q("CREATE TABLE job(id int PRIMARY KEY, run_at timestamptz NOT NULL, state text NOT NULL DEFAULT 'waiting', owner int, until timestamptz)")
+    q("INSERT INTO job(id, run_at) SELECT i, now() + CASE WHEN i &lt;= 20000 THEN (i - 20001) * interval '1 second' ELSE i * interval '1 second' END FROM generate_series(1, 1000000) i"); q("CREATE INDEX ON job(run_at) WHERE state = 'waiting'"); q("VACUUM ANALYZE job")
+def look_then_take(c, me):                                        <span class="c"># two steps: between them others see the same ones</span>
+    ids = [i for i, in c.execute("SELECT id FROM job WHERE state = 'waiting' AND run_at &lt;= now() ORDER BY run_at LIMIT 50").fetchall()]
+    if ids: c.execute("UPDATE job SET state = 'running', owner = %s WHERE id = ANY(%s)", (me, ids))
+    return ids
+def waiting_lock(c, me):                                          <span class="c"># one step, but everybody waits for the same first 50 rows</span>
+    return [i for i, in c.execute("UPDATE job SET state = 'running', owner = %s WHERE id IN (SELECT id FROM job WHERE state = 'waiting' AND run_at &lt;= now() ORDER BY run_at LIMIT 50 FOR UPDATE) AND state = 'waiting' RETURNING id", (me,)).fetchall()]
+def skip_locked(c, me):                                           <span class="c"># what somebody else is just taking is skipped</span>
+    return [i for i, in c.execute("UPDATE job SET state = 'running', owner = %s, until = now() + interval '30 s' WHERE id IN (SELECT id FROM job WHERE state = 'waiting' AND run_at &lt;= now() ORDER BY run_at LIMIT 50 FOR UPDATE SKIP LOCKED) RETURNING id", (me,)).fetchall()]
+def run(take):
+    fresh(); got, lock, go = [], threading.Lock(), threading.Barrier(9)
+    def scheduler(me):
+        c = psycopg.connect(DSN, autocommit=True); go.wait(); empty = 0
+        while empty &lt; 5:
+            ids = take(c, me)
+            if ids: empty = 0
+            else: empty += 1; time.sleep(.005)
+            with lock: got.extend(ids)
+    ts = [threading.Thread(target=scheduler, args=(m,)) for m in range(8)]; [t.start() for t in ts]; go.wait(); t = time.perf_counter(); [t_.join() for t_ in ts]; return len(got), len(got) - len(set(got)), time.perf_counter() - t
+print(f"{'8 schedulers, 20,000 jobs are due':42}{'started':&gt;9}{'twice or more':&gt;15}{'time':&gt;9}")
+for name, f in (("look, then take", look_then_take), ("take, others wait (FOR UPDATE)", waiting_lock), ("take, skip what's locked (SKIP LOCKED)", skip_locked)): n, d, s = run(f); print(f"{name:42}{n:9,}{d:15,}{s:7.1f} s")
+fresh(); c = psycopg.connect(DSN, autocommit=True); t = time.perf_counter(); [c.execute("SELECT id FROM job WHERE state = 'waiting' AND run_at &lt;= now() - interval '1 day' ORDER BY run_at LIMIT 50").fetchall() for _ in range(1000)]; print(f"\nlooking once when nothing is due: {(time.perf_counter() - t):.2f} ms, with 1 million planned jobs (partial index)")
+
+<span class="c"># Output:</span>
+<span class="c"># 8 schedulers, 20,000 jobs are due           started  twice or more     time</span>
+<span class="c"># look, then take                              85,650         65,650    0.8 s</span>
+<span class="c"># take, others wait (FOR UPDATE)               20,000              0    0.4 s</span>
+<span class="c"># take, skip what's locked (SKIP LOCKED)       20,000              0    0.2 s</span>
+<span class="c"># </span>
+<span class="c"># looking once when nothing is due: 0.05 ms, with 1 million planned jobs (partial index)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="on">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: the worker dies after the transfer</h2>
+  <p class="lede">You ask somebody to post a letter. He doesn’t come back. Did he post it before he was run over? If you send somebody else, there may be two letters. Unless the recipient notices that both have the same number.</p>
+  <div class="scene" data-scene="on"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Never repeated: 60 lost.</li><li>Lease: 0 lost, <b>91 twice</b>.</li><li>Lease + key: 0 and 0.</li><li>Key = job + <b>planned</b> time.</li><li>Pass it on to foreign systems.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: 4 real workers crash and freeze</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: “run each job exactly once”. 4 real worker processes; in 3% of the jobs one crashes, in 1% one freezes for longer than its lease lasts. The job: transfer 1 euro. How often was it paid?</span>
+import multiprocessing as mp, os, random, time, psycopg
+DSN = "host=/tmp port=5499 user=postgres"; N, LEASE = 4000, .25
+def setup(): c = psycopg.connect(DSN, autocommit=True); [c.execute(s) for s in ("DROP TABLE IF EXISTS run, paid", "CREATE TABLE run(job int, planned timestamptz, state text DEFAULT 'waiting', until timestamptz, tries int DEFAULT 0, PRIMARY KEY (job, planned))", "CREATE TABLE paid(job int, planned timestamptz)", f"INSERT INTO run(job, planned) SELECT i, '2026-05-01' FROM generate_series(1, {N}) i")]; return c
+def worker(way, seed):
+    r = random.Random(seed); c = psycopg.connect(DSN, autocommit=True); idle = 0
+    while idle &lt; 40:
+        lost = "state = 'waiting'" if way == "once at most" else "(state = 'waiting' OR state = 'running' AND until &lt; now())"       <span class="c"># whoever hasn't reported in time counts as dead</span>
+        row = c.execute(f"UPDATE run SET state = 'running', until = now() + interval '{LEASE} s', tries = tries + 1 WHERE (job, planned) IN (SELECT job, planned FROM run WHERE {lost} LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING job, planned", ).fetchone()
+        if not row: idle += 1; time.sleep(.02); continue
+        idle = 0; x = r.random()
+        if x &lt; .015: os._exit(1)                                  <span class="c"># crash before the work</span>
+        if x &gt; .99: time.sleep(LEASE * 1.6)                       <span class="c"># frozen: garbage collection, machine moved …</span>
+        if way == "lease + key":                                  <span class="c"># the effect has a key: (job, planned time). In the same transaction as “done”</span>
+            with c.transaction():
+                if c.execute("INSERT INTO paid SELECT %s, %s WHERE NOT EXISTS (SELECT FROM paid WHERE job = %s AND planned = %s) ON CONFLICT DO NOTHING", (*row, *row)).rowcount and .015 &lt; x &lt; .03: c.execute("SELECT 1"); os._exit(1)
+                c.execute("UPDATE run SET state = 'done' WHERE job = %s AND planned = %s", row)
+        else:
+            c.execute("INSERT INTO paid VALUES (%s, %s)", row)
+            if .015 &lt; x &lt; .03: os._exit(1)                        <span class="c"># crash after the work, before “done”</span>
+            c.execute("UPDATE run SET state = 'done' WHERE job = %s AND planned = %s", row)
+def trial(way):
+    c = setup(); way == "lease + key" and c.execute("CREATE UNIQUE INDEX ON paid(job, planned)"); seed = 0; ps = []
+    for _ in range(4): seed += 1; ps.append(mp.Process(target=worker, args=(way, seed))); ps[-1].start()
+    crashes = 0
+    while any(p.is_alive() for p in ps):
+        for i, p in enumerate(ps):
+            if not p.is_alive() and p.exitcode == 1: crashes += 1; seed += 1; ps[i] = mp.Process(target=worker, args=(way, seed)); ps[i].start()          <span class="c"># somebody starts it again</span>
+        time.sleep(.01)
+    paid = dict(c.execute("SELECT n, count(*) FROM (SELECT count(p.job) n FROM run r LEFT JOIN paid p USING (job, planned) GROUP BY r.job) x GROUP BY n").fetchall()); return crashes, paid.get(0, 0), sum(v for k, v in paid.items() if k &gt; 1)
+if __name__ == "__main__":
+    print(f"{'4,000 jobs':50}{'crashes':&gt;8}{'not at all':&gt;12}{'twice or more':&gt;15}")
+    for way, name in (("once at most", "started = done, never repeated"), ("lease", "lease: not reported in time → somebody else"), ("lease + key", "lease + key (job, planned time) with the effect")): a, b, d = trial(way); print(f"{name:50}{a:8}{b:12}{d:15}")
+
+<span class="c"># Output:</span>
+<span class="c"># 4,000 jobs                                         crashes  not at all  twice or more</span>
+<span class="c"># started = done, never repeated                         119          60              0</span>
+<span class="c"># lease: not reported in time → somebody else            128           0             91</span>
+<span class="c"># lease + key (job, planned time) with the effect        128           0              0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ti">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: midnight, milliseconds and the clock change</h2>
+  <p class="lede">If a school lets out all classes at 1 p.m., there’s a crush at the gate. If the clock on the wall jumps forward by an hour at night, everything planned in this hour disappears.</p>
+  <div class="scene" data-scene="ti"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Midnight: <b>scatter</b> by hash(ID).</li><li>Poll: 990 ms, heap: 0.2 ms.</li><li>Store rule + zone, calculate in UTC.</li><li>02:30 is missing in March, comes twice in October.</li><li>Nothing important between 1 and 3 a.m.</li></ul></div>
+  <details class="code"><summary>Python: midnight, exactness, clock change</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three traps of time. Everybody chooses midnight. The database is asked once a second. And in the night of the clock change 02:30 exists twice or not at all.</span>
+import heapq, random, threading, time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+r = random.Random(1)
+def spike(spread, jobs=100_000, workers=200, dur=2.0):            <span class="c"># 100,000 daily reports “at 00:00”, 200 workers, 2 seconds each</span>
+    due = sorted(r.random() * spread for _ in range(jobs)); free = [0.0] * workers; late = []
+    for d in due: t = max(d, heapq.heappop(free)); late.append(t - d); heapq.heappush(free, t + dur)
+    late.sort(); return late[len(late) // 2] / 60, late[int(len(late) * .99)] / 60
+print("100,000 daily jobs, 200 workers, 2 s each. How late do they start?")
+for s, n in ((0, "all at 00:00:00"), (3600, "scattered over one hour"), (7200, "scattered over two hours")): a, b = spike(s); print(f"  {n:28} P50 {a:5.1f} min   P99 {b:5.1f} min")
+def precision(kind, n=2000, sec=4):                               <span class="c"># how exactly does a job start? Real threads</span>
+    t0 = time.monotonic() + .2; due = sorted(t0 + r.random() * sec for _ in range(n)); off = []
+    if kind == "poll": 
+        i = 0
+        while i &lt; n:
+            now = time.monotonic()
+            while i &lt; n and due[i] &lt;= now: off.append(now - due[i]); i += 1
+            time.sleep(1)
+    else:                                                         <span class="c"># the next minute is already in memory, sorted. Sleep exactly until the first one</span>
+        h = list(due); heapq.heapify(h)
+        while h:
+            w = h[0] - time.monotonic()
+            if w &gt; 0: time.sleep(w)
+            now = time.monotonic()
+            while h and h[0] &lt;= now: off.append(now - heapq.heappop(h))
+    off.sort(); return off[n // 2] * 1e3, off[int(n * .99)] * 1e3
+print("\nhow exactly do they start?")
+for k, n in (("poll", "look into the table once a second"), ("heap", "fetch the next minute, sleep until then")): a, b = precision(k); print(f"  {n:42} P50 {a:6.1f} ms   P99 {b:6.1f} ms")
+B = ZoneInfo("Europe/Berlin"); print("\n“every day at 02:30 in Berlin”")
+for day in (datetime(2026, 3, 29), datetime(2026, 10, 25)):
+    t = [u for h in range(-3, 6) for m in (0, 30) if (u := (day.replace(tzinfo=timezone.utc) + timedelta(hours=h, minutes=m))).astimezone(B).strftime("%d %H:%M") == day.strftime("%d ") + "02:30"]; print(f"  {day:%d %b %Y}: 02:30 occurs {len(t)} ×" + ("  → never runs, if you compare the clock on the wall" if not t else "  → runs twice"), [x.strftime("%H:%M UTC") for x in t])
+
+<span class="c"># Output:</span>
+<span class="c"># 100,000 daily jobs, 200 workers, 2 s each. How late do they start?</span>
+<span class="c">#   all at 00:00:00              P50   8.3 min   P99  16.5 min</span>
+<span class="c">#   scattered over one hour      P50   0.0 min   P99   0.0 min</span>
+<span class="c">#   scattered over two hours     P50   0.0 min   P99   0.0 min</span>
+<span class="c"># </span>
+<span class="c"># how exactly do they start?</span>
+<span class="c">#   look into the table once a second          P50  516.6 ms   P99  990.2 ms</span>
+<span class="c">#   fetch the next minute, sleep until then    P50    0.1 ms   P99    0.2 ms</span>
+<span class="c"># </span>
+<span class="c"># “every day at 02:30 in Berlin”</span>
+<span class="c">#   29 Mar 2026: 02:30 occurs 0 ×  → never runs, if you compare the clock on the wall []</span>
+<span class="c">#   25 Oct 2026: 02:30 occurs 2 ×  → runs twice ['00:30 UTC', '01:30 UTC']</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a distributed cron that runs millions of jobs reliably.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>missed? twice? how exact?</span></div><div><b>2. Build</b><span>plans, schedulers, queue, workers</span></div><div><b>3. Exactly once</b><span>lease + key (job, planned time)</span></div><div><b>4. Time</b><span>scatter, heap, time zones</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First the unpleasant questions: what should happen if a run was missed, and how bad is it if it runs twice? I promise at least once, and with a key for each run the job itself can make exactly once of it. A hundred million runs a day are only 1,200 per second, but at midnight it’s a thousand times as many. I separate planning and running. In a database there’s the plan with rule, time zone and next time. Several schedulers look every second for what’s due, take it and put it into a queue, so no long job holds them up. Taking has to be one step. In my test eight schedulers first looked and then marked, and started 20,000 jobs 85,000 times. With FOR UPDATE SKIP LOCKED it was exactly 20,000, and each of them worked on his own rows. A worker gets a run as a lease and renews it. If he dies, somebody else takes over. That’s where “twice” arises: he may have paid and crashed before the tick. With 4,000 jobs and 128 crashes 91 were paid twice. So every run has a key of job and planned time, which is stored together with the effect in one transaction. After that zero twice and zero missing. Then the traps of time: jobs at midnight I scatter over an hour by a hash, otherwise the last one starts 16 minutes late. I store the time zone, because 02:30 doesn’t exist one night in March. And an alarm if a job hasn’t run, because silence doesn’t report itself.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not simply a leader election?</li><li>How do you guarantee exactly once?</li><li>What do you do with missed runs?</li><li>What happens at midnight?</li><li>How do you handle the clock change?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Build or take?</th><td>Up to a few thousand jobs: pg_cron, or a library with SKIP LOCKED (Sidekiq, River, Oban). In the cloud: EventBridge Scheduler, Cloud Scheduler. Kubernetes CronJobs for a hundred, not for a million.</td></tr><tr><th>Workflows</th><td>“B after A, C if both succeeded, wait three days in between”: that’s Temporal or Airflow. They store every step as an event and continue exactly there after a crash.</td></tr><tr><th>Long jobs</th><td>Two hours of work must not start from the beginning after a crash. Break it up into steps of a few minutes with intermediate states, each with a key of its own.</td></tr><tr><th>Overlapping</th><td>The hourly job takes 70 minutes. Then two run at the same time. A rule per job: skip, wait, or allow. Default: skip and report.</td></tr><tr><th>Fair for many customers</th><td>One customer plans a million jobs for 9:00. A queue per customer or an upper limit at the same time, otherwise all the others wait for him.</td></tr><tr><th>A test date</th><td>Let the clock be handed in, and play through a whole year in a second: 29 February, clock change, end of the month (“on the 31st”). Every scheduler that hasn’t done this has a bug.</td></tr><tr><th>History</th><td>100 million rows a day: partitions by day, 30 days, then only totals. Otherwise the table that’s supposed to schedule becomes too slow to schedule.</td></tr><tr><th>Switches for the emergency</th><td>Pause per job, per customer and altogether. And after two hours of standstill let it catch up slowly instead of starting everything at once.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Plan your scheduler</h2>
+  <p class="lede">Runs, midnight, workers → lateness and size.</p>
+  <div class="calc">
+   <div>
+    <label for="uR">Runs per day<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="100000000"></label>
+    <label for="uM">Share at midnight (%)<input id="uM" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="uD">Seconds per run<input id="uD" type="number" inputmode="decimal" min="0.01" step="any" value="2"></label>
+    <label for="uW">Workers<input id="uW" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <label for="uS">Scattered over (minutes)<input id="uS" type="number" inputmode="decimal" min="0" step="any" value="60"></label>
+    <label for="uC">Crashes per million runs<input id="uC" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100000000,1,2,5000,60,50">This page</button><button class="chip" type="button" data-p="100000000,1,2,5000,0,50">Nothing scattered</button><button class="chip" type="button" data-p="20000,60,30,20,0,50">Small</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Missed? Twice?</b><span>Ask first</span></div><div><b>1,160/s</b><span>On average</span></div><div><b>1 M</b><span>In the minute at midnight</span></div><div><b>85,650</b><span>Starts: look, then take</span></div><div><b>SKIP LOCKED</b><span>20,000 of 20,000</span></div><div><b>0.05 ms</b><span>To look, with 1 M planned</span></div><div><b>60 / 91 / 0</b><span>Lost, twice, with a key</span></div><div><b>(job, planned)</b><span>The key of a run</span></div><div><b>16.5 → 0 min</b><span>Scattered over an hour</span></div><div><b>990 → 0.2 ms</b><span>Poll vs heap</span></div><div><b>29 March</b><span>02:30 doesn’t exist</span></div><div><b>Silence</b><span>Needs its own alarm</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C11 in System Design, Volume 3. Next: C12, a leaderboard for a game: 10 million players, and everybody wants to know his place.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Duplicate job pickup","objects":[{"id":"s0","type":"server","x":56,"y":41.6,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"s1","type":"server","x":56,"y":79.6,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"s2","type":"server","x":56,"y":117.6,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"j1","type":"server","x":197.9,"y":56.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j2","type":"server","x":181.7,"y":66.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j3","type":"server","x":165.5,"y":75.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j4","type":"server","x":149.3,"y":84.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j5","type":"server","x":214.1,"y":66.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j6","type":"server","x":197.9,"y":75.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j7","type":"server","x":181.7,"y":84.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j8","type":"server","x":165.5,"y":94.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j9","type":"server","x":230.3,"y":75.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j10","type":"server","x":214.1,"y":84.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j11","type":"server","x":197.9,"y":94.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j12","type":"server","x":181.7,"y":103.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j13","type":"server","x":246.5,"y":84.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j14","type":"server","x":230.3,"y":94.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j15","type":"server","x":214.1,"y":103.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j16","type":"server","x":197.9,"y":113,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j17","type":"server","x":262.7,"y":94.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j18","type":"server","x":246.5,"y":103.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j19","type":"server","x":230.3,"y":113,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j20","type":"server","x":214.1,"y":122.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"}],"steps":[{"o":{},"f":[{"p":["s0","j7"],"t":"red","r":4},{"p":["s1","j7"],"t":"red","r":4},{"p":["s2","j7"],"t":"red","r":4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Daylight saving gap","objects":[{"id":"t0","type":"box","x":62,"y":92.1,"w":1.3,"d":1.3,"h":0.8,"t":"blue","name":"01:30"},{"id":"t1","type":"box","x":150,"y":92.1,"w":1.3,"d":1.3,"h":0.8,"t":"gray","name":"02:30"},{"id":"t2","type":"box","x":238,"y":92.1,"w":1.3,"d":1.3,"h":0.8,"t":"blue","name":"03:30"}],"steps":[{"o":{"t1":{"g":1}},"f":[]}]},"rq":{"vb":[420,177],"label":"Job types","mean":{"blue":"Once, at a point in time","purple":"Again and again","red":"Must not be missed or doubled"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"once","pb":1},{"id":"b","type":"box","x":102,"y":131,"w":1.1,"d":1.1,"h":2.6,"t":"purple","name":"repeated","pb":1},{"id":"c","type":"box","x":172,"y":131,"w":1.1,"d":1.1,"h":0.5,"t":"red","name":"money","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What kind of jobs?","m":[["Once","“in 30 minutes”"],["Again and again","“Mondays, 9:00”"],["How exact?","a second is enough"],["How long?","ms to hours"]],"o":{"k":{"t":"blue","rows":["once or repeated?","a second late: a problem?","missed: catch up or skip?","twice: how bad is that?"],"hl":{"2":"amber","3":"red"}},"m":{"p":"=the last two decide","pt":"amber"}},"f":[],"what":"The most important questions are the unpleasant ones: what if a run was <b>missed<\/b> because everything was down for two hours? Catch up on all, only the last, or none? And what if it runs twice? For a report that doesn’t matter, for a bank transfer it does.","say":"Clarify missed-run policy and tolerance to duplicates before designing.","ask":["What’s a sensible default for missed ones?","Catch up on the last one once and leave out the others. An hourly job that’s been standing still for two days shouldn’t start 48 times."]},{"title":"How much?","m":[["Planned jobs","10 M"],["Per day","100 M runs"],["Average","1,160 per second"],["At midnight","!1 M in one minute"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["100 M ÷ 86,400 = 1,160/s","00:00 → 1,000,000 at once","plan: 200 B × 10 M = 2 GB","history: 100 M rows a day !"],"hl":{"1":"red","3":"amber"}},"m":{"p":"=people love round numbers","pt":"red"}},"f":[],"what":"On average it’s harmless. But people write “00:00” and “every full hour”, and so a thousand times as many come in <b>one<\/b> minute. The plans themselves are small, while the history of runs grows by 100 million rows a day and has to be cleared up.","say":"Load is spiky at round times; the run history dwarfs the schedule table.","ask":["Who decides about scattering?","Whoever writes “every day” instead of “00:00” gets a free place. Offer that: @daily means “sometime at night”."]},{"title":"What it promises","m":[["Loses nothing","what’s saved runs"],["At least once","always"],["At most a few s late","normal case"],["Exactly once","with your help"]],"o":{"k":{"t":"red","nm":"the promise","rows":["saved → will run","at least once","key is supplied:","  (job, planned time)"],"hl":{"0":"lime","2":"purple"}},"m":{"p":"=honest instead of magic","pt":"teal"}},"f":[],"what":"The scheduler promises <b>at least once<\/b> and gives every run a fixed key. “Exactly once” the worker makes of it, by not carrying out the same key a second time. If somebody promises more, he hasn’t thought about crashes.","say":"Promise at-least-once with a stable run key; handlers provide idempotency.","ask":["What do you leave out?","Dependencies between jobs (“B after A”): that’s a workflow engine such as Airflow or Temporal. Mention it and leave it outside."]}],"own":1},"bp":{"vb":[420,226],"label":"Scheduler architecture","mean":{"teal":"Plans and runs","purple":"Schedulers: what’s due?","amber":"Queue by kind","blue":"Workers","gray":"Collects abandoned ones"},"objects":[{"id":"d","type":"cyl","x":64,"y":112.1,"r":0.95,"h":1.3,"t":"teal","name":"plans","w":1.2},{"id":"s0","type":"server","x":162,"y":56.1,"w":1,"d":1,"h":0.8,"t":"purple","name":"schedulers"},{"id":"s1","type":"server","x":162,"y":116.1,"w":1,"d":1,"h":0.8,"t":"purple","name":""},{"id":"s2","type":"server","x":162,"y":176.1,"w":1,"d":1,"h":0.8,"t":"purple","name":""},{"id":"q1","type":"queue","x":220,"y":78.1,"dx":9,"dy":0,"t":"amber","n":0,"name":""},{"id":"q2","type":"queue","x":220,"y":150.1,"dx":9,"dy":0,"t":"amber","n":0,"name":""},{"id":"w0","type":"server","x":376,"y":56.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"workers"},{"id":"w1","type":"server","x":376,"y":116.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"w2","type":"server","x":376,"y":176.1,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"r","type":"box","x":64,"y":204.1,"w":1,"d":1,"h":0.5,"t":"gray","name":"reaper"}],"steps":[{"title":"What’s due?","m":[["Table","job, rule, next time"],["Schedulers","look every second"],["Take","50 at a time"],["Put into","the queue"]],"o":{"q1":{"n":4},"q2":{"n":3}},"f":[{"p":["d","s0"],"t":"purple","r":3},{"p":["d","s1"],"t":"purple","r":3},{"p":["d","s2"],"t":"purple","r":3},{"p":["s0","q1"],"t":"amber","r":3},{"p":["s1","q1"],"t":"amber","r":2},{"p":["s2","q2"],"t":"amber","r":3}],"what":"Several schedulers look for whatever has a <b>next time<\/b> in the past, take it and put it into a queue. For repeated ones they calculate the following time straight away. They don’t do the work itself, so nothing can hold them up.","say":"Schedulers only claim due rows, enqueue them and compute the next occurrence.","ask":["Why several?","One is enough for the load, but if it’s down, nothing runs. With three it’s nobody’s emergency."]},{"title":"Running it","m":[["Worker","takes from the queue"],["Lease","“back by 14:05”"],["Renews it","while it’s working"],["At the end","done, with a result"]],"o":{"q1":{"n":3},"q2":{"n":2}},"f":[{"p":["q1","w0"],"t":"amber","r":3},{"p":["q1","w1"],"t":"amber","r":2},{"p":["q2","w2"],"t":"amber","r":2},{"p":["w0","d"],"t":"teal","r":1}],"what":"A worker takes a run and gets it as a <b>lease<\/b>. As long as he’s working he renews it. If he’s finished, he writes down the result. A queue per kind (short, long, important) makes sure that a two-hour report doesn’t hold up any reminders.","say":"Workers hold leases with heartbeats; separate queues isolate job classes.","ask":["Why not start straight from the scheduler?","Then its connection would hang on the slowest job, and after a crash nobody would know what had been started."]},{"title":"Collecting the abandoned","m":[["Reaper","lease expired?"],["Then","back into the queue"],["After 5 times","dead letter + alarm"],["History","30 days, partitions"]],"o":{"q1":{"n":2},"q2":{"n":1},"w1":{"t":"gray","g":1}},"f":[{"p":["r","d"],"t":"cream","r":2},{"p":["d","s0"],"t":"purple","r":1}],"what":"If a worker dies, his lease runs out, and a small job puts the run <b>back<\/b>. After five attempts it goes aside, with an alarm, because then it’s the job’s fault. Without this part everything looks all right, and a run simply never finishes.","say":"A reaper returns expired leases; repeated failures go to a dead-letter state.","ask":["How does somebody notice that a job didn’t run at all?","A dead man’s switch: “has to have succeeded once by 6:00, otherwise an alarm.” That’s the most important alarm for scheduled things, because silence doesn’t report itself."]}],"own":1},"ta":{"vb":[420,177],"label":"Claiming strategies","mean":{"purple":"Scheduler","amber":"Due","red":"Taken by several","lime":"Taken by one"},"objects":[{"id":"s0","type":"server","x":26,"y":31,"w":0.8,"d":0.8,"h":0.6,"t":"purple","name":""},{"id":"s1","type":"server","x":26,"y":73,"w":0.8,"d":0.8,"h":0.6,"t":"purple","name":""},{"id":"s2","type":"server","x":26,"y":115,"w":0.8,"d":0.8,"h":0.6,"t":"purple","name":""},{"id":"s3","type":"server","x":26,"y":157,"w":0.8,"d":0.8,"h":0.6,"t":"purple","name":""},{"id":"j1","type":"server","x":124.3,"y":63.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j2","type":"server","x":108.8,"y":72.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j3","type":"server","x":93.4,"y":81.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j4","type":"server","x":77.9,"y":90.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j5","type":"server","x":139.7,"y":72.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j6","type":"server","x":124.3,"y":81.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j7","type":"server","x":108.8,"y":90.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j8","type":"server","x":93.4,"y":99.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j9","type":"server","x":155.2,"y":81.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j10","type":"server","x":139.7,"y":90.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j11","type":"server","x":124.3,"y":99.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j12","type":"server","x":108.8,"y":108.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j13","type":"server","x":170.6,"y":90.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j14","type":"server","x":155.2,"y":99.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j15","type":"server","x":139.7,"y":108.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j16","type":"server","x":124.3,"y":117.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j17","type":"server","x":186.1,"y":99.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j18","type":"server","x":170.6,"y":108.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j19","type":"server","x":155.2,"y":117.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"j20","type":"server","x":139.7,"y":126.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"amber"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"look, then take","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"First look, then take","m":[["SELECT … LIMIT 50","all see the same 50"],["UPDATE","each marks them"],["Started","!85,650 of 20,000"],["Too many","!65,650"]],"o":{"j1":{"t":"red"},"j2":{"t":"red"},"j3":{"t":"red"},"j4":{"t":"red"},"j5":{"t":"red"},"j6":{"t":"red"},"j7":{"t":"red"},"j8":{"t":"red"},"k":{"t":"red","rows":["A: SELECT → 1 … 50","B: SELECT → 1 … 50","both: UPDATE … running","85,650 starts, 20,000 jobs"],"hl":{"1":"red","3":"red"}},"m":{"p":"=four times each","pt":"red"}},"f":[{"p":["s0","j3"],"t":"red","r":3},{"p":["s1","j3"],"t":"red","r":3},{"p":["s2","j3"],"t":"red","r":3},{"p":["s3","j3"],"t":"red","r":3}],"what":"All eight look at the same moment and see the same fifty. Each marks them as “running” and starts them. On average every job ran more than <b>four times<\/b>. With a single scheduler in testing you never notice this.","say":"Check-then-claim lets every scheduler grab the same due rows.","ask":["That’s the same as with bikes and seats?","Exactly (topic 30, 107). It appears in almost every case study, and interviewers wait for it each time."]},{"title":"One takes, the others wait","m":[["FOR UPDATE","locks the 50 rows"],["Others","stand in a queue"],["Twice","0"],["Time","0.4 s"]],"o":{"j1":{"t":"lime"},"j2":{"t":"lime"},"j3":{"t":"lime"},"j4":{"t":"lime"},"j5":{"t":"lime"},"j6":{"t":"lime"},"j7":{"t":"lime"},"j8":{"t":"lime"},"k":{"t":"amber","nm":"FOR UPDATE","rows":["A: locks 1 … 50","B: wants 1 … 50 → waits","C, D, E … wait as well","right, but one by one"],"hl":{"0":"lime","1":"amber"}},"m":{"p":"=8 people, 1 works","pt":"amber"}},"f":[{"p":["s0","j3"],"t":"lime","r":3},{"p":["s1","j3"],"t":"cream","r":1,"x":1},{"p":["s2","j3"],"t":"cream","r":1,"x":1}],"what":"Reading and marking in <b>one<\/b> command with a lock: now nothing happens twice. But all of them want the same first rows, and seven of eight stand and wait. It works as if there were only one.","say":"Row locks make claiming safe but serialize all schedulers on the same rows.","ask":["Why don’t you simply number them (job mod 8)?","Possible, and it avoids the locks. But if one is down, his eighth stays undone until somebody else takes over."]},{"title":"Skip what’s locked","m":[["SKIP LOCKED","the next free ones"],["Each","his own 50"],["Twice","0"],["Time","0.2 s"]],"o":{"j1":{"t":"lime"},"j2":{"t":"lime"},"j3":{"t":"lime"},"j4":{"t":"lime"},"j5":{"t":"lime"},"j6":{"t":"lime"},"j7":{"t":"lime"},"j8":{"t":"lime"},"j9":{"t":"lime"},"j10":{"t":"lime"},"j11":{"t":"lime"},"j12":{"t":"lime"},"j13":{"t":"lime"},"j14":{"t":"lime"},"j15":{"t":"lime"},"j16":{"t":"lime"},"j17":{"t":"lime"},"j18":{"t":"lime"},"j19":{"t":"lime"},"j20":{"t":"lime"},"k":{"t":"lime","nm":"SKIP LOCKED","rows":["A: 1 … 50","B: 51 … 100","C: 101 … 150 …","20,000 of 20,000, 0.2 s"],"hl":{"3":"lime"}},"m":{"p":"=two words","pt":"teal"}},"f":[{"p":["s0","j3"],"t":"lime","r":3},{"p":["s1","j8"],"t":"lime","r":3},{"p":["s2","j13"],"t":"lime","r":3},{"p":["s3","j18"],"t":"lime","r":3}],"what":"Two more words, and whoever finds something locked simply takes the <b>next<\/b> free ones. Everybody works at the same time, nothing happens twice. That’s how a normal table becomes a job queue, and it carries thousands per second. Almost every job library works like this.","say":"FOR UPDATE SKIP LOCKED turns a table into a concurrent work queue.","ask":["And when that’s no longer enough?","Split by hash into several tables or databases. Before that move the history out, usually that’s the actual problem."]}],"own":1},"on":{"vb":[420,183],"label":"Leases, crashes and run keys","mean":{"blue":"Worker","teal":"Runs","amber":"Effect","red":"Dead or twice","lime":"Exactly once"},"objects":[{"id":"w","type":"server","x":34,"y":60.4,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"worker 1"},{"id":"v","type":"server","x":34,"y":160.4,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"worker 2","off":1},{"id":"r","type":"cyl","x":112,"y":108.4,"r":0.95,"h":0.9,"t":"teal","name":"run","w":1},{"id":"e","type":"box","x":180,"y":108.4,"w":1.1,"d":1.1,"h":0.8,"t":"amber","name":"€1"},{"id":"k","type":"card","x":212,"y":20.4,"w":200,"name":"done = started","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":158.4,"name":""}],"steps":[{"title":"Mark it, then never again","m":[["Taken","= counts as done"],["Crashes","119"],["Not run at all","!60 of 4,000"],["Twice","0"]],"o":{"w":{"t":"red","dead":1},"k":{"t":"red","nm":"at most once","rows":["take job → “running”","   ← crash","nobody looks after it","60 people without money"],"hl":{"1":"red","3":"red"}},"m":{"p":"=forgotten silently","pt":"red"}},"f":[{"p":["w","r"],"t":"blue","r":2}],"what":"If a job is only ever started once, nothing happens twice. But if the worker dies, the job is <b>gone<\/b>, and it still says “running”. 60 of 4,000. That’s how those cases arise in which somebody asks after weeks why the invoice never came.","say":"Fire-and-forget execution loses jobs whenever a worker dies.","ask":["Is that ever right?","For things that come again soon anyway: refreshing the weather every minute. Then a missed one doesn’t matter."]},{"title":"Lease expired → somebody else","m":[["Lease","250 ms, then free"],["Not at all","0"],["Twice","!91"],["Because","crash after the work"]],"o":{"v":{"t":"blue"},"e":{"t":"red","p":"=€2"},"k":{"t":"amber","nm":"at least once","rows":["worker 1: pays €1","   ← crash before “done”","lease expires","worker 2: pays €1 again !"],"hl":{"1":"red","3":"red"}},"m":{"p":"=91 paid twice","pt":"red"}},"f":[{"p":["w","e"],"t":"red","r":1},{"p":["v","r"],"t":"blue","r":2},{"p":["v","e"],"t":"red","r":2}],"what":"With a lease somebody else takes over, and nothing is left undone. But if worker 1 had <b>already<\/b> paid and died before the tick, worker 2 pays again. And if he was only frozen, both do it at the same time. No timeout in the world can tell these cases apart.","say":"Leases guarantee completion but re-run work finished just before the crash.","ask":["Does a longer lease help?","Only against frozen ones, not against the crash. And in return an abandoned job waits longer."]},{"title":"A key made of job + planned time","m":[["Key","(4711, 1 May 02:30)"],["With the effect","in one transaction"],["Second attempt","does nothing"],["Not / twice","0 / 0"]],"o":{"e":{"t":"lime","p":"=€1"},"k":{"t":"lime","nm":"exactly once","rows":["INSERT paid(job, planned)","  UNIQUE → already there?","UPDATE run SET done","COMMIT: both or neither"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=128 crashes, 0 mistakes","pt":"teal"}},"f":[{"p":["v","r"],"t":"lime","r":2},{"p":["v","e"],"t":"lime","r":2}],"what":"The run has a name that never changes: job and <b>planned<\/b> time (not the real one!). It’s stored together with the effect, unique, in one transaction. No matter how often somebody tries, it only takes effect once. 128 crashes, no mistake.","say":"A unique (job, scheduled time) recorded with the effect yields exactly-once results.","ask":["And if the effect is outside, at a bank?","Pass the same key on to them (topic 110). If they don’t support that, ask before repeating."]}],"own":1},"ti":{"vb":[420,176],"label":"Time traps","mean":{"red":"Crush at midnight","lime":"Scattered","purple":"Next minute in memory","gray":"Hour that doesn’t exist"},"objects":[{"id":"h0","type":"box","x":24,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"0h","pb":1},{"id":"h1","type":"box","x":55,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"","pb":1},{"id":"h2","type":"box","x":86,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"","pb":1},{"id":"h3","type":"box","x":117,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"","pb":1},{"id":"h4","type":"box","x":148,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"","pb":1},{"id":"h5","type":"box","x":179,"y":131,"w":1,"d":1,"h":0.8,"t":"lime","name":"1h","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"100,000 × “00:00”","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Everybody wants midnight","m":[["All at 00:00","!P99 16.5 min late"],["Over an hour","0.0 min"],["Work","exactly the same"],["How","hash(job) mod 3,600"]],"o":{"h0":{"t":"red","h":3.6},"h1":{"h":0.1},"h2":{"h":0.1},"h3":{"h":0.1},"h4":{"h":0.1},"h5":{"h":0.1},"k":{"t":"red","rows":["at 00:00   P99 16.5 min","over 1 h   P99  0.0 min","offset = hash(id) % 3600","→ always the same minute"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=the same 200 workers","pt":"teal"}},"f":[],"what":"100,000 reports at midnight need 200 workers for a quarter of an hour. If you <b>scatter<\/b> them over the hour, none waits. The offset comes from the hash of the ID, so each customer gets his report at the same minute every day. This costs nothing and is worth more than 1,000 servers.","say":"Spread schedules with a deterministic hash offset to flatten round-time spikes.","ask":["And if somebody really needs 00:00?","Then he says so (“exact”), and those few get reserved workers."]},{"title":"Exact to the millisecond","m":[["Ask once a second","!P99 990 ms late"],["The next minute","into a heap"],["Sleep","until the first one"],["P99","0.2 ms"]],"o":{"h0":{"t":"purple","h":0.8},"h1":{"t":"purple","h":0.8},"h2":{"t":"purple","h":0.8},"h3":{"t":"purple","h":0.8},"h4":{"t":"purple","h":0.8},"h5":{"t":"purple","h":0.8},"k":{"t":"purple","nm":"heap in memory","rows":["14:03:07.120  job 81","14:03:07.480  job 12","sleep(120 ms)","poll 990 ms → heap 0.2 ms"],"hl":{"0":"purple","3":"lime"}},"m":{"p":"=only if you need it","pt":"teal"}},"f":[],"what":"Whoever asks the table once a second is half a second late on average. For most that’s fine. If it has to be more exact, fetch the jobs of the next <b>minute<\/b> into memory, sorted, and sleep until exactly the first one. The database is asked less often, and it’s 5,000 times more exact.","say":"Prefetch the next minute into an in-memory heap for sub-millisecond precision.","ask":["What if this machine crashes?","The minute was taken as a lease. Somebody else gets it after a few seconds. Those jobs are late then, but not lost."]},{"title":"The night of the clock change","m":[["29 March","!02:30 doesn’t exist"],["25 October","!02:30 comes twice"],["Store","rule + time zone"],["Key","planned time in UTC"]],"o":{"h2":{"t":"gray","g":1},"h3":{"t":"gray","g":1},"k":{"t":"amber","nm":"Europe/Berlin","rows":["29 Mar  01:59 → 03:00","  → run at 03:00","25 Oct  02:30, 02:30","  → only the first time"],"hl":{"0":"red","1":"lime","2":"red","3":"lime"}},"m":{"p":"=decide it, write it down","pt":"amber"}},"f":[],"what":"In one night a year 02:30 doesn’t exist, in another it comes twice. So store the <b>rule and the time zone<\/b> and calculate the next point in time in UTC. For the missing hour run just afterwards, for the double one only the first time. The best tip for users: nothing between 1 and 3 a.m.","say":"Store cron rule plus zone, compute UTC instants, and define DST behaviour explicitly.","ask":["Why not everything in UTC?","For machines yes. But “every day at 9 in the office” would then come at 10 in summer. That’s a wish of people, so it needs their time zone."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"Once or repeated, how exact, what happens to missed ones, how bad is twice, how long do jobs take?"},{"g":"Requirements","q":"What can a scheduler promise?","a":"At least once. Exactly once only comes about together with an idempotent worker and a fixed key."},{"g":"Requirements","q":"Which policy for missed runs?","a":"Catch up all, only the last, or skip. A sensible default: catch up the last one once."},{"g":"Build","q":"Why separate planning and running?","a":"So that a long or crashing job doesn’t hold up the schedulers, and workers can be scaled on their own."},{"g":"Build","q":"How do you find due jobs quickly?","a":"Index on next_at, only for active or waiting ones. 0.05 ms, even with a million planned."},{"g":"Build","q":"Isn’t a leader enough?","a":"For small ones yes. But it’s a bottleneck, there’s a gap during the change, and it doesn’t solve crashes of workers."},{"g":"Taking","q":"Why isn’t SELECT and then UPDATE enough?","a":"Several see the same rows. In the test 20,000 jobs were started 85,650 times."},{"g":"Taking","q":"What does SKIP LOCKED do?","a":"Rows somebody else is just taking are skipped. So everyone works on his own ones at the same time."},{"g":"Taking","q":"What’s a lease here?","a":"The worker has the run until a certain time and renews it. If he doesn’t, somebody else takes over."},{"g":"Once only","q":"Why can a job run twice despite a lease?","a":"The worker crashes after the work but before reporting it, or he’s only frozen. From outside that looks the same."},{"g":"Once only","q":"What’s the key of a run?","a":"Job ID and planned time. Not the actual start time, which is different with every attempt."},{"g":"Once only","q":"How do you use it?","a":"Store it together with the effect, unique and in one transaction. For foreign systems pass it on as an idempotency key."},{"g":"Time","q":"What do you do about midnight?","a":"Scatter by a hash of the job ID over an hour. Exactly on time only for those who demand it."},{"g":"Time","q":"How do you start exactly to the millisecond?","a":"Fetch the next minute into a heap in memory and sleep until the first one."},{"g":"Time","q":"What happens when the clocks change?","a":"02:30 is missing in March and comes twice in October. Store rule and zone, calculate UTC, and define the behaviour."},{"g":"Time","q":"How do you notice that a job has not run?","a":"With an alarm on the absence: “has to have succeeded by 6:00.”"},{"g":"Leading","q":"The nightly invoice run failed, and nobody noticed for four days. What do you change?","a":"First today’s problem: catch up on the invoices, with keys per customer and month, so that nobody gets two. And tell the finance people before they find out. Then the four days: there was an alarm for errors, but the job hadn’t failed, it had never started. So for every important job a dead man’s switch: if there’s no success report by 6 a.m., somebody is called. That’s an hour of work, and I’d do it the same day for the ten most important ones. After that the inventory: which jobs are there at all, who owns them, when did they last succeed? Usually nobody knows, and there are cron entries on machines that nobody dares to switch off. Those come into one system bit by bit. And a weekly glance at a page: all jobs, last success, duration, trend. A job that used to take 10 minutes and now takes 50 is going to be the next one."},{"g":"Leading","q":"Should you build your own scheduler or use Temporal, Airflow or the cloud?","a":"I go by three questions. How many and how different are the jobs? A hundred internal ones: Kubernetes CronJobs or the cloud scheduler, an afternoon. Do they have several steps, waiting times, or do they depend on each other? Then a workflow system, because exactly that is hard to build yourself, and you only notice it after half a year. Is scheduling part of the product, so that customers create their own reminders by the million? Then it’s worth building it yourself on Postgres with SKIP LOCKED, because the ready-made ones cost per run and don’t fit your data. What I wouldn’t do is write a general platform “for all teams” before there are three teams with a real need. In any case I’d lay down two things from the start, whatever we use: every run has a key, and every important job has an alarm for silence."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uR","uM","uD","uW","uS","uC"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,m,d,w,s,c,f)=>{const avg=r/86400,busy=avg*d,mid=r*m/100,work=mid*d,cap=w-Math.min(w,busy),t=cap>0?work/cap:Infinity,late=Math.max(0,t-s*60);return [late<=1?'on time':isFinite(late)?f(late/60)+' minutes late':'never gets done','the last one planned for midnight','Average: '+f(avg)+' runs/s, that keeps '+f(busy)+' workers busy'+(busy>w?' – <b>more than you have</b>':'')+'.','Midnight: '+f(mid)+' runs = '+f(work/3600)+' hours of work, with '+f(cap)+' free workers '+f(t/60)+' minutes.',late>60&&s<120?'<b>Scatter over '+f(Math.ceil(t/60))+' minutes, then nobody is late, without a single additional worker.</b>':'Scattering is enough.','Crashes: '+f(r*c/1e6)+' a day. Around half of them after the work: without a key about <b>'+f(r*c/2e6)+' runs a day would happen twice</b>.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

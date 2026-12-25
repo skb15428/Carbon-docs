@@ -1093,6 +1093,7 @@
   "C7": "pages/c7-web-crawler.html",
   "C8": "pages/c8-distributed-cache.html",
   "C9": "pages/c9-key-value-store.html",
-  "C10": "pages/c10-message-queue-design.html"
+  "C10": "pages/c10-message-queue-design.html",
+  "C11": "pages/c11-job-scheduler.html"
  }
 };
