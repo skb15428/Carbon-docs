@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed file system (HDFS, GFS)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c30">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Advanced: specialist depth / Case study C30</p>
+  <h1>Distributed file system (HDFS, GFS)</h1>
+  <p class="sub">A file of 100 terabytes. No disk is that large. So over 1,000 machines, of which one breaks every day. And one of them doesn’t say so: it answers in a friendly way, and what it delivers is wrong.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One dies, one freezes, one lies</h3><p>The file comes back exactly the same. And half a second later everything’s there three times again.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Safer, with half of the space</h3><p>3 copies: 2 may break. 6 + 3 parts: 3 may break, and only 1.5 × the space.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Rests on replication (31, 72), leases (87) and object storage (34, 78). Built here: a small file system over 9 real processes, of which one dies, one freezes and one lies. Plus error correction (Reed-Solomon) calculated by hand, and the memory of a master with millions of files.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#fa">3 Deep dive: failures</a><a href="#ec">4 Deep dive: copies or parts</a><a href="#ms">5 Deep dive: the master</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Cutting files up</th><td>blocks of 64 to 256 MB</td><td>little to remember, reading in parallel</td></tr><tr><th>Who knows where what is?</th><td>one master, everything in memory</td><td>simple. Limit: number of files</td></tr><tr><th>Do data pass through the master?</th><td>never</td><td>it only says where</td></tr><tr><th>Copies</th><td>3, in different racks</td><td>2 may break at the same time</td></tr><tr><th>Old, large files</th><td>6 + 3 parts (erasure coding)</td><td>1.5 instead of 3 × the space, and safer</td></tr><tr><th>Silent mistakes</th><td>a checksum with every block</td><td>a wrong bit was noticed at once</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>One brain, many hands. The brain never touches the data.</li><li>Failure is everyday life, not an exception. Repairing is part of normal operation.</li><li>A disk that dies is harmless. One that lies is dangerous.</li><li>Many small files are the enemy: they fill the master’s memory.</li><li>What counts isn’t the number of copies but how quickly a lost one is replaced.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>large files? append? who reads?</span></div><div><b>2. 8–18</b><span>master, block servers, client</span></div><div><b>3. 18–33</b><span>writing, failures, checksums</span></div><div><b>4. 33–45</b><span>erasure coding, master fails, small files</span></div></div>
+  <p class="trap"><b>Common trap:</b> “The client sends the file to the master, and it distributes it.” Then 100 terabytes go through one machine with one network card, and that takes a day. The master only says <b>where</b>. The second trap: “three copies, so I’m safe.” If all three are in the same rack, one power strip’s enough.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: large, sequential, and something’s always broken</h2>
+  <p class="lede">A warehouse for whole pallets, not for single screws. Forklifts instead of drawers. And because there are a thousand forklifts, one of them is always in the workshop. Nobody closes the warehouse because of that.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Write once, append, read in full.</li><li>1.3 broken disks <b>a day</b>.</li><li>1,000 disks: 100 TB in 42 s.</li><li>Confirmed = there three times.</li><li>Never serve anything wrong.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: a brain that carries nothing</h2>
+  <p class="lede">A librarian who knows every book but never carries one. “Third floor, shelf 17, and there’s a copy in the basement.” So a single person’s enough for a thousand visitors.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The master says <b>where</b>, never what.</li><li>Bucket chain: the client sends once.</li><li>Reading in parallel, from the closest.</li><li>Journal with a majority, standby reads along.</li><li>Places are reported by the servers themselves.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="fa">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: dead, frozen, and one that lies</h2>
+  <p class="lede">Three colleagues are ill. The first has reported it. The second just doesn’t come. The third is there, friendly as always, and writes nonsense into the files. Which one is the most dangerous?</p>
+  <div class="scene" data-scene="fa"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Silence counts as dead, but <b>don’t be hasty</b>.</li><li>A checksum with every block.</li><li>The one that lies is the most dangerous.</li><li>All help with repairing: minutes instead of 22 h.</li><li>Only one copy left? First!</li></ul></div>
+  <details class="code"><summary>Python: a file system over 9 real processes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small file system over 9 real processes (as in GFS / HDFS). Store a 400 MB file with three copies each. Then one server dies, one only freezes, and one lies: a bit in one of its blocks has turned over. Does the file come back, and how quickly is everything there three times again?</span>
+import concurrent.futures as cf, hashlib, http.client, http.server, multiprocessing as mp, os, random, shutil, signal, sys, time
+DIR, N, BLOCK, COPIES = "/tmp/dfs", 9, 16 &lt;&lt; 20, 3; port = lambda k: 7300 + k; sha = lambda b: hashlib.sha256(b).hexdigest()
+class Store(http.server.BaseHTTPRequestHandler):                  <span class="c"># a block server only knows: put, get, “I'm alive”</span>
+    protocol_version = "HTTP/1.1"
+    def log_message(s, *a): pass
+    def say(s, code, b=b""): s.send_response(code); s.send_header("Content-Length", str(len(b))); s.end_headers(); s.wfile.write(b)
+    def do_PUT(s):                                                <span class="c"># store it, and pass it on to the next in the chain. The client sends only once</span>
+        b = s.rfile.read(int(s.headers["Content-Length"])); open(f"{DIR}/{s.server.k}{s.path}", "wb").write(sha(b).encode() + b); rest = [int(x) for x in s.headers["Next"].split(",") if x]
+        ok = not rest or call(rest[0], "PUT", s.path, b, {"Next": ",".join(map(str, rest[1:]))})[0] == 200; s.say(200 if ok else 500)
+    def do_GET(s):
+        if s.path == "/alive": return s.say(200)
+        d = open(f"{DIR}/{s.server.k}{s.path}", "rb").read(); s.say(200, d[64:]) if sha(d[64:]).encode() == d[:64] else s.say(410)       <span class="c"># the checksum is stored along with it and checked on every read</span>
+def call(k, how, path, b=None, h={}, wait=2):
+    try: c = http.client.HTTPConnection("127.0.0.1", port(k), timeout=wait); c.request(how, path, b, h); r = c.getresponse(); return r.status, r.read()
+    except OSError: return 0, b""
+def serve(k): os.makedirs(f"{DIR}/{k}", exist_ok=True); s = http.server.ThreadingHTTPServer(("127.0.0.1", port(k)), Store); s.k = k; s.handle_error = lambda *a: None; s.serve_forever()
+class Master:                                                     <span class="c"># the master only knows names and places, never the content</span>
+    def __init__(s): s.files, s.where, s.dead = {}, {}, set()
+    def choose(s, n, not_=()): return random.sample([k for k in range(N) if k not in s.dead and k not in not_], n)
+    def write(s, name, data):
+        ids = [f"{name}-{i}" for i in range(0, len(data), BLOCK)]; s.files[name] = ids
+        def one(j): t = s.choose(COPIES); st, _ = call(t[0], "PUT", "/" + ids[j], data[j * BLOCK:(j + 1) * BLOCK], {"Next": ",".join(map(str, t[1:]))}); assert st == 200; s.where[ids[j]] = set(t)
+        with cf.ThreadPoolExecutor(4) as ex: list(ex.map(one, range(len(ids))))
+    def read(s, name):
+        def one(b):
+            for k in s.where[b] - s.dead:
+                st, d = call(k, "GET", "/" + b)
+                if st == 200: return d
+                if st == 410: s.where[b].discard(k); print(f"    block {b}: server {k} has a wrong checksum → taken from another one")
+            raise IOError(b)
+        with cf.ThreadPoolExecutor(4) as ex: return b"".join(ex.map(one, s.files[name]))
+    def look(s): s.dead |= {k for k in range(N) if k not in s.dead and call(k, "GET", "/alive", wait=.5)[0] != 200}
+    def repair(s):                                                <span class="c"># who's missing copies? One that has it sends it to a new one. All help, so it's quick</span>
+        def one(b):
+            have = s.where[b] - s.dead; n = 0
+            while len(have) &lt; COPIES:
+                st, d = next((x for x in (call(k, "GET", "/" + b) for k in have) if x[0] == 200)); t = s.choose(1, have)[0]; call(t, "PUT", "/" + b, d, {"Next": ""}); have.add(t); n += 1
+            s.where[b] = have; return n
+        with cf.ThreadPoolExecutor(6) as ex: return sum(ex.map(one, list(s.where)))
+if __name__ == "__main__":
+    random.seed(3); shutil.rmtree(DIR, ignore_errors=True); P = [mp.Process(target=serve, args=(k,), daemon=True) for k in range(N)]; [p.start() for p in P]; time.sleep(.6); M = Master(); data = os.urandom(400 &lt;&lt; 20); want = sha(data)
+    T = time.perf_counter; t = T(); M.write("film", data); print(f"written: 400 MB in {len(M.files['film'])} blocks × 3 copies in {T() - t:.1f} s")
+    os.kill(P[0].pid, signal.SIGKILL); os.kill(P[1].pid, signal.SIGSTOP); b = next(b for b, w in M.where.items() if {2} &lt;= w and not {0, 1} &amp; w); f = open(f"{DIR}/2/{b}", "r+b"); f.seek(5_000_000); x = f.read(1); f.seek(5_000_000); f.write(bytes([x[0] ^ 1])); f.close()
+    print("server 0 killed, server 1 frozen, server 2 has one wrong bit"); t = T(); M.look(); print(f"  noticed after {T() - t:.1f} s: no sign of life from {sorted(M.dead)}. Server 2 answers and looks healthy")
+    M.where[b] = {2} | M.where[b]; t = T(); ok = sha(M.read("film")) == want; print(f"  read: {'exactly the same file' if ok else 'BROKEN'}, {T() - t:.1f} s")
+    few = sum(len(w - M.dead) &lt; COPIES for w in M.where.values()); t = T(); n = M.repair(); print(f"  repaired: {few} blocks had too few copies, {n} new copies in {T() - t:.1f} s. Now everywhere three: {all(len(w - M.dead) == 3 for w in M.where.values())}")
+    os.kill(P[1].pid, signal.SIGCONT); [p.kill() for p in P]; shutil.rmtree(DIR, ignore_errors=True)
+
+<span class="c"># Output:</span>
+<span class="c"># written: 400 MB in 25 blocks × 3 copies in 1.2 s</span>
+<span class="c"># server 0 killed, server 1 frozen, server 2 has one wrong bit</span>
+<span class="c">#   noticed after 0.5 s: no sign of life from [0, 1]. Server 2 answers and looks healthy</span>
+<span class="c">#     block film-0: server 2 has a wrong checksum → taken from another one</span>
+<span class="c">#   read: exactly the same file, 0.9 s</span>
+<span class="c">#   repaired: 14 blocks had too few copies, 16 new copies in 0.5 s. Now everywhere three: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ec">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: safer with half of the space (erasure coding)</h2>
+  <p class="lede">Write down two numbers, 4 and 9, and also their sum, 13. If one of the three gets lost, you can calculate it. You’ve written three numbers instead of four, and yet one may be missing.</p>
+  <div class="scene" data-scene="ec"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>3 copies: 3.0 ×, 2 may break. For what’s new.</li><li>6 + 3: <b>1.5 ×, 3 may break</b>. For what’s old.</li><li>Any 6 of 9 are enough: 84 of 84.</li><li>Replaced after 1 h instead of 24 h: 600 × safer.</li><li>Calculated safety assumes independence.</li></ul></div>
+  <details class="code"><summary>Python: Reed-Solomon and the calculation of safety</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three full copies, or 6 parts + 3 calculated ones (Reed-Solomon, as in HDFS and S3)? Calculate it for real, throw away any 3 of 9 parts, bring everything back. Then: how safe is each kind, and what does it cost?</span>
+import itertools, os, time
+import numpy as np
+EXP = np.zeros(512, np.uint8); LOG = np.zeros(256, int); x = 1    <span class="c"># calculating with bytes in which adding never overflows: the field GF(256)</span>
+for i in range(255): EXP[i] = EXP[i + 255] = x; LOG[x] = i; x = (x &lt;&lt; 1) ^ (0x11D if x &amp; 0x80 else 0)
+MUL = np.array([[0 if not a or not b else EXP[LOG[a] + LOG[b]] for b in range(256)] for a in range(256)], np.uint8); inv = lambda a: int(EXP[255 - LOG[a]])
+def times(M, parts):                                              <span class="c"># matrix × parts. “Adding” is XOR, multiplying a look into a table</span>
+    out = []
+    for row in M:
+        s = np.zeros_like(parts[0])
+        for c, p in zip(row, parts): c and np.bitwise_xor(s, MUL[c][p], out=s)
+        out.append(s)
+    return out
+def solve(M):                                                     <span class="c"># invert the matrix, as at school, only with bytes</span>
+    n = len(M); A = [list(map(int, r)) + [int(i == j) for j in range(n)] for i, r in enumerate(M)]
+    for i in range(n):
+        k = next(r for r in range(i, n) if A[r][i]); A[i], A[k] = A[k], A[i]; f = inv(A[i][i]); A[i] = [int(MUL[f][v]) for v in A[i]]
+        for r in range(n):
+            if r != i and A[r][i]: f = A[r][i]; A[r] = [v ^ int(MUL[f][w]) for v, w in zip(A[r], A[i])]
+    return [r[n:] for r in A]
+K, P = 6, 3; G = [[int(i == j) for j in range(K)] for i in range(K)] + [[inv((K + p) ^ j) for j in range(K)] for p in range(P)]       <span class="c"># 6 rows “as it is”, 3 rows with factors</span>
+data = [np.frombuffer(os.urandom(8 &lt;&lt; 20), np.uint8) for _ in range(K)]; t = time.perf_counter(); parts = data + times(G[K:], data); d = time.perf_counter() - t
+ok = sum(all((a == b).all() for a, b in zip(times(solve([G[i] for i in keep]), [parts[i][:4096] for i in keep]), [p[:4096] for p in data])) for keep in itertools.combinations(range(K + P), K)); t = time.perf_counter(); times(solve([G[i] for i in (3, 4, 5, 6, 7, 8)]), parts[3:]); e = time.perf_counter() - t
+print(f"48 MB in 6 parts, 3 calculated in addition: {48 / d:.0f} MB/s to calculate, {48 / e:.0f} MB/s to bring back (numpy, 1 core; with SIMD several GB/s)\nany 3 of 9 parts gone: {ok} of {len(list(itertools.combinations(range(9), 3)))} cases come back exactly\n")
+def loss(n, need, hours, afr=.04):                                <span class="c"># chance that a block is lost within a year: so many must break before a new one is made</span>
+    l = afr / 8760; p = n * afr
+    for i in range(1, n - need + 1): p *= (n - i) * l * hours
+    return p
+BLOCKS = 1e9; print(f"{'1 billion blocks, 4% of disks break per year':50}{'space':&gt;8}{'may break':&gt;11}{'lost blocks per year':&gt;26}")
+for n, need, h, t in ((1, 1, 0, "one copy"), (2, 1, 24, "2 copies, replaced after 24 h"), (3, 1, 24, "3 copies, replaced after 24 h"), (3, 1, 1, "3 copies, replaced after 1 h"), (9, 6, 24, "6 + 3 parts, replaced after 24 h"), (9, 6, 1, "6 + 3 parts, replaced after 1 h"), (14, 10, 1, "10 + 4 parts, replaced after 1 h")): v = min(BLOCKS, loss(n, need, h) * BLOCKS); print(f"{t:50}{n / need:7.1f}×{n - need:11}{(f'{v:,.0f}' if v &gt;= 1 else f'1 in {1 / v:,.0f} years'):&gt;26}")
+
+<span class="c"># Output:</span>
+<span class="c"># 48 MB in 6 parts, 3 calculated in addition: 519 MB/s to calculate, 438 MB/s to bring back (numpy, 1 core; with SIMD several GB/s)</span>
+<span class="c"># any 3 of 9 parts gone: 84 of 84 cases come back exactly</span>
+<span class="c"># </span>
+<span class="c"># 1 billion blocks, 4% of disks break per year         space  may break      lost blocks per year</span>
+<span class="c"># one copy                                              1.0×          0                40,000,000</span>
+<span class="c"># 2 copies, replaced after 24 h                         2.0×          1                     8,767</span>
+<span class="c"># 3 copies, replaced after 24 h                         3.0×          2                         3</span>
+<span class="c"># 3 copies, replaced after 1 h                          3.0×          2            1 in 200 years</span>
+<span class="c"># 6 + 3 parts, replaced after 24 h                      1.5×          3              1 in 6 years</span>
+<span class="c"># 6 + 3 parts, replaced after 1 h                       1.5×          3         1 in 86,834 years</span>
+<span class="c"># 10 + 4 parts, replaced after 1 h                      1.4×          4    1 in 239,370,788 years</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ms">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: one brain, and what overfills it</h2>
+  <p class="lede">The librarian knows a million books by heart. Give her a million slips of paper as well, each with one word on it, and she needs just as much room in her head for each. The library’s empty, and she can’t go on.</p>
+  <div class="scene" data-scene="ms"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Large blocks → few entries → <b>one</b> master.</li><li>190 bytes per file, 49 per block.</li><li>10 kB files: 1,895 GB of memory for 100 TB.</li><li>Put them together at night.</li><li>Really large: names in a sharded database.</li></ul></div>
+  <details class="code"><summary>Go: what the master has to remember</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: the master keeps all names and places in memory. How much is that, for 100 TB in large files or in many small ones? How long does a new master need until it knows everything again? And why are small files slow as well?</span>
+package main
+
+import (
+	"bufio"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"time"
+)
+
+type File struct { size int64; blocks []uint64 }
+type Master struct { files map[string]*File; where map[uint64][3]uint16 }
+
+func (m *Master) add(name string, size int64, first uint64, n int) { f := &amp;File{size: size, blocks: make([]uint64, n)}; for i := range f.blocks { f.blocks[i] = first + uint64(i) }; m.files[name] = f }
+func heap() float64 { runtime.GC(); var s runtime.MemStats; runtime.ReadMemStats(&amp;s); return float64(s.HeapAlloc) }
+func build(files int, blocks int) (*Master, float64) {
+	h := heap(); m := &amp;Master{map[string]*File{}, map[uint64][3]uint16{}}; id := uint64(1)
+	for i := 0; i &lt; files; i++ { m.add(fmt.Sprintf("/logs/2026/12/%02d/server-%04d/part-%07d", i%31, i%5000, i), int64(blocks)&lt;&lt;27, id, blocks); for b := 0; b &lt; blocks; b++ { m.where[id] = [3]uint16{uint16(id % 1000), uint16(id % 997), uint16(id % 991)}; id++ } }
+	return m, heap() - h
+}
+func main() {
+	const S = 2_000_000; m, a := build(S, 1); per := a / S; big, b := build(20_000, 50); perBlock := b / (20_000 * 50); _ = big
+	fmt.Printf("%-44s%14s%14s%22s\n", "100 TB in …", "files", "blocks", "memory of the master")
+	for _, c := range []struct{ n string; f, bl float64 }{{"files of 6.4 GB (50 blocks of 128 MB)", 100e12 / 6.4e9, 100e12 / 128e6}, {"files of 128 MB", 100e12 / 128e6, 100e12 / 128e6}, {"files of 1 MB", 100e6, 100e6}, {"files of 10 kB", 1e10, 1e10}} { mem := c.f * per; if c.bl &gt; c.f { mem = c.bl * perBlock }; fmt.Printf("%-44s%14.3g%14.3g%19.2f GB\n", c.n, c.f, c.bl, mem/1e9) }
+	fmt.Printf("measured: %.0f bytes per small file, %.0f per block of a large one\n\n", per, perBlock)
+	p := "/tmp/journal"; f, _ := os.Create(p); w := bufio.NewWriterSize(f, 1&lt;&lt;20); for n, x := range m.files { binary.Write(w, binary.LittleEndian, uint16(len(n))); w.WriteString(n); binary.Write(w, binary.LittleEndian, [2]uint64{uint64(x.size), x.blocks[0]}) }; w.Flush(); f.Close(); m = nil; runtime.GC()
+	t := time.Now(); f, _ = os.Open(p); r := bufio.NewReaderSize(f, 1&lt;&lt;20); n := &amp;Master{map[string]*File{}, nil}; c := 0
+	for { var l uint16; if binary.Read(r, binary.LittleEndian, &amp;l) != nil { break }; s := make([]byte, l); io.ReadFull(r, s); var v [2]uint64; binary.Read(r, binary.LittleEndian, &amp;v); n.add(string(s), int64(v[0]), v[1], 1); c++ }
+	d := time.Since(t).Seconds(); st, _ := f.Stat(); f.Close(); fmt.Printf("new master reads %d million entries (%.0f MB) in %.1f s → 100 million: %.0f s. A standby that reads along all the time: 0 s\n", c/1e6, float64(st.Size())/1e6, d, d*50)
+	os.RemoveAll("/tmp/small"); os.MkdirAll("/tmp/small", 0o755); buf := make([]byte, 4096); for i := 0; i &lt; 50_000; i++ { os.WriteFile(fmt.Sprintf("/tmp/small/%d", i), buf, 0o644) }; g, _ := os.Create("/tmp/large"); for i := 0; i &lt; 50_000; i++ { g.Write(buf) }; g.Close()
+	t = time.Now(); for i := 0; i &lt; 50_000; i++ { os.ReadFile(fmt.Sprintf("/tmp/small/%d", i)) }; x := time.Since(t).Seconds(); t = time.Now(); os.ReadFile("/tmp/large"); y := time.Since(t).Seconds()
+	fmt.Printf("reading 200 MB: as one file %.0f ms, as 50,000 small ones %.0f ms, and that without any network or master\n", y*1e3, x*1e3); os.RemoveAll("/tmp/small"); os.Remove("/tmp/large"); os.Remove(p); runtime.KeepAlive(n)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 100 TB in …                                          files        blocks  memory of the master</span>
+<span class="c">// files of 6.4 GB (50 blocks of 128 MB)             1.56e+04      7.81e+05               0.04 GB</span>
+<span class="c">// files of 128 MB                                   7.81e+05      7.81e+05               0.15 GB</span>
+<span class="c">// files of 1 MB                                        1e+08         1e+08              18.95 GB</span>
+<span class="c">// files of 10 kB                                       1e+10         1e+10            1895.34 GB</span>
+<span class="c">// measured: 190 bytes per small file, 49 per block of a large one</span>
+<span class="c">// </span>
+<span class="c">// new master reads 2 million entries (118 MB) in 1.7 s → 100 million: 86 s. A standby that reads along all the time: 0 s</span>
+<span class="c">// reading 200 MB: as one file 59 ms, as 50,000 small ones 406 ms, and that without any network or master</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a distributed file system like HDFS or GFS.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>large files, append, throughput</span></div><div><b>2. Build</b><span>master, blocks, chain of copies</span></div><div><b>3. Go deeper</b><span>failures, checksum, erasure coding</span></div><div><b>4. Limits</b><span>master, small files, failover</span></div></div>
+  <div class="say"><b>Say it in the interview</b>It’s for very large files that are written once and read in full. A file’s cut into blocks of 128 megabytes, and each is on three servers in at least two racks. A master keeps names and places in memory. The data never pass through it: the client asks where to, and then sends to the first server, which passes it on to the second and that one to the third. With 12,000 disks one breaks every day, so repairing is normal operation. In a small version of my own with nine processes I killed one, froze another and turned over a bit at the third. The first two are noticed because there’s no sign of life. The third looked healthy, only the checksum showed it, and the client took another copy. Afterwards the missing copies are made again, and because the blocks are spread over all the servers, everybody helps, so it takes minutes and not a day. That speed is the most important thing for safety: with three copies and a billion blocks it’s three lost ones a year if you replace them after a day, and one in 200 years if you do it within an hour. For older data I’d use erasure coding, 6 parts plus 3 calculated ones: half of the space, and any three may be missing. The master writes every change into a journal with a majority, and a standby reads along. The limit is the number of files: 190 bytes each, so 100 terabytes in 10-kilobyte files would need 2 terabytes of memory. So small files are put together, and if that isn’t enough, the names move into a sharded database, as with S3.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What happens when a server fails while you’re writing?</li><li>How do you notice wrong data?</li><li>Three copies or erasure coding?</li><li>Isn’t the master a single point of failure?</li><li>Why are small files a problem?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Take S3</th><td>For almost everyone today: object storage instead of your own HDFS. Computing and storing separately, each scaled on its own. HDFS is worth it with a data centre of your own or extreme throughput.</td></tr><tr><th>Failures belong together</th><td>A power strip, a batch of bad disks, a faulty update. Spread copies over racks, buildings and software versions, and never update all of them at the same time.</td></tr><tr><th>Rebalancing</th><td>New machines are empty, old ones full. Move slowly in the background, otherwise all new blocks land on the new ones and those glow.</td></tr><tr><th>Slow is worse than dead</th><td>A disk with 5 MB/s instead of 200 holds up every job. Measure, compare with the neighbours, and take it out as if it were dead.</td></tr><tr><th>Deleting</th><td>Into the bin, really gone after 3 days. And the master hands out at most 1% of all blocks for deletion per hour. That has saved companies.</td></tr><tr><th>Hot blocks</th><td>A small file that 5,000 machines read at the same time (a program, a table). Raise the number of copies for it to 10 or 50, or hand it out through a cache.</td></tr><tr><th>Capacity</th><td>At 85% it’s full, because repairing needs room. If a rack breaks and there’s nowhere to put the copies, you’re on two copies without wanting it.</td></tr><tr><th>Upgrade without stopping</th><td>Server by server, always only one rack. And be able to go back: the new version reads the old format for months.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Plan your cluster</h2>
+  <p class="lede">Data, disks, copies → machines, failures, memory.</p>
+  <div class="calc">
+   <div>
+    <label for="uD">Data (TB)<input id="uD" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="uF">Average file (MB)<input id="uF" type="number" inputmode="decimal" min="0.001" step="any" value="256"></label>
+    <label for="uC">Space factor (3 copies = 3, 6 + 3 = 1.5)<input id="uC" type="number" inputmode="decimal" min="1" step="any" value="3"></label>
+    <label for="uS">TB per disk<input id="uS" type="number" inputmode="decimal" min="0.5" step="any" value="16"></label>
+    <label for="uN">Disks per machine<input id="uN" type="number" inputmode="decimal" min="1" step="any" value="12"></label>
+    <label for="uA">Disks breaking per year (%)<input id="uA" type="number" inputmode="decimal" min="0.1" step="any" value="4"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10000,256,3,16,12,4">Copies</button><button class="chip" type="button" data-p="10000,256,1.5,16,12,4">Erasure coding</button><button class="chip" type="button" data-p="10000,0.05,3,16,12,4">Small files</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>1.3 a day</b><span>Broken disks out of 12,000</span></div><div><b>Master</b><span>Knows where, never carries</span></div><div><b>0 → 2 → 3</b><span>Bucket chain when writing</span></div><div><b>128 MB</b><span>A block, so that there are few</span></div><div><b>Checksum</b><span>Catches the one that lies</span></div><div><b>22 h → 7 min</b><span>Repairing, if all help</span></div><div><b>3.0 → 1.5 ×</b><span>Copies → 6 + 3 parts</span></div><div><b>84 of 84</b><span>Any 3 parts may be missing</span></div><div><b>24 h → 1 h</b><span>600 × safer</span></div><div><b>190 bytes</b><span>Per file in the master</span></div><div><b>1,895 GB</b><span>100 TB in 10 kB files</span></div><div><b>85%</b><span>Then it’s full</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C30 in System Design, Volume 3. Next: C31, clicks on adverts: a click belongs to an advert that was shown 40 minutes ago, and each one costs money.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Failing chunk servers","objects":[{"id":"s0","type":"server","x":48,"y":92.8,"w":1,"d":1,"h":0.9,"t":"red","name":"dead"},{"id":"s1","type":"server","x":90,"y":92.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"s2","type":"server","x":132,"y":92.8,"w":1,"d":1,"h":0.9,"t":"amber","name":"lies"},{"id":"s3","type":"server","x":174,"y":92.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"s4","type":"server","x":216,"y":92.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"s5","type":"server","x":258,"y":92.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""}],"steps":[{"o":{"s0":{"dead":1},"s1":{"g":1}},"f":[{"p":["s3","s4"],"t":"lime","r":2},{"p":["s4","s5"],"t":"lime","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Replication versus erasure coding","objects":[{"id":"a","type":"box","x":92,"y":114.2,"w":1.4,"d":1.4,"h":3.4,"t":"red","name":"3.0 ×"},{"id":"b","type":"box","x":204,"y":114.2,"w":1.4,"d":1.4,"h":1.7,"t":"lime","name":"1.5 ×"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,182],"label":"Workload of a distributed file system","mean":{"teal":"Large files, read in full","blue":"New things at the end","gray":"Changes in the middle: no"},"objects":[{"id":"a","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":4,"t":"teal","name":"read","pb":1},{"id":"b","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":1.6,"t":"blue","name":"append","pb":1},{"id":"c","type":"box","x":174,"y":135,"w":1.2,"d":1.2,"h":0.1,"t":"gray","name":"change","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Create","write once"],["Append","at the end"],["Read","in full, in parallel"],["Not","change in the middle"]],"o":{"k":{"t":"blue","rows":["create, append, read, delete","files of GB to TB","thousands read in parallel","no changing in the middle"],"hl":{"3":"amber"}},"m":{"p":"=giving something up helps","pt":"teal"}},"f":[],"what":"It isn’t a disk for everything but a store for <b>very large<\/b> files that are written once and read often: logs, data for Spark, training data. The fact that nobody changes anything in the middle makes everything simple: copies can’t contradict each other.","say":"Optimise for huge, append-only, sequentially read files; forbid random writes.","ask":["What’s the difference from S3?","S3 is the same as a finished service over HTTP, without folders and without appending. Today you usually take S3. The ideas behind it are the same, and that’s what this question is about."]},{"title":"Numbers on the board","m":[["Machines","1,000 × 12 disks"],["Space","192 PB"],["Breaks","4% of disks a year"],["That’s","!1.3 disks a day"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["12,000 disks × 4% ÷ 365","= 1.3 broken every day","200 MB/s per disk","→ 100 TB from 1,000: 42 s"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=broken is normal","pt":"red"}},"f":[],"what":"With one computer a broken disk is a disaster. With 12,000 it’s <b>Tuesday<\/b>. So nobody may have to get up for it. On the other hand many disks together are incredibly quick: 100 TB read by 1,000 machines at the same time take under a minute.","say":"At 12k disks, failures are daily; recovery must be automatic and parallel.","ask":["How long would one machine need?","100 TB at 2 GB/s: 14 hours. That’s why the calculation comes to the data and not the other way round (topic 39)."]},{"title":"What it promises","m":[["Nothing lost","with 2 failures"],["Confirmed","= stored three times"],["Wrong bits","are noticed"],["Throughput","before reaction time"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["confirmed = 3 × there","2 may break at once","wrong data are never served","a few ms more: all right"],"hl":{"0":"lime","2":"lime"}},"m":{"p":"=lorry, not sports car","pt":"teal"}},"f":[],"what":"It promises a lot for the content and little for speed: the first byte may take 10 ms. For a database that’s unusable, for analyses it doesn’t matter. The third line is the one that most candidates forget: <b>never serve anything wrong<\/b> without noticing.","say":"Prefer throughput and integrity over latency; checksum everything.","ask":["How often do bits turn over?","Rarely per disk, but with petabytes constantly. CERN and Google measured it: a few errors per petabyte that the disk itself doesn’t report."]}],"own":1},"bp":{"vb":[420,202],"label":"Master and chunk servers","mean":{"purple":"Master: names and places","blue":"Block servers","teal":"Journal of the master","amber":"Standby","lime":"Data, past the master"},"objects":[{"id":"c","type":"crowd","x":30,"y":130.9,"size":1.5,"n":1,"name":"client"},{"id":"m","type":"server","x":150,"y":62.9,"w":1.2,"d":1.2,"h":1.1,"t":"purple","name":"master"},{"id":"j","type":"box","x":240,"y":62.9,"w":1.1,"d":1.1,"h":0.6,"t":"teal","name":"journal"},{"id":"n","type":"server","x":330,"y":62.9,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"standby"},{"id":"s0","type":"server","x":150,"y":178.9,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":"blocks"},{"id":"s1","type":"server","x":220,"y":178.9,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":""},{"id":"s2","type":"server","x":290,"y":178.9,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":""},{"id":"s3","type":"server","x":360,"y":178.9,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":""}],"steps":[{"title":"Writing","m":[["Master","“→ servers 0, 2, 3”"],["Client","sends to the first"],["Chain","0 → 2 → 3"],["All three have it","confirmed"]],"o":{},"f":[{"p":["c","m"],"t":"purple","r":1},{"p":["c","s0"],"t":"lime","r":4},{"p":["s0","s2"],"t":"lime","r":3},{"p":["s2","s3"],"t":"lime","r":3}],"what":"The client asks the master <b>where to<\/b> and then sends the block directly to the first server. That one passes it on while it’s still receiving, like a bucket chain. So the client uses its line only once, although three copies are made. Only when all three have it is it confirmed.","say":"Client gets placement from the master, then pipelines data through the replica chain.","ask":["What if server 2 dies in the middle of it?","It’s taken out of the chain, the other two are enough for the moment, and the master has a third copy made later."]},{"title":"Reading","m":[["Master","“the blocks are …”"],["Client","remembers it"],["Reads","many at once"],["From","the closest copy"]],"o":{},"f":[{"p":["c","m"],"t":"purple","r":1},{"p":["s0","c"],"t":"lime","r":3},{"p":["s1","c"],"t":"lime","r":3},{"p":["s3","c"],"t":"lime","r":3}],"what":"One question to the master, then thousands of blocks <b>directly<\/b> from the servers, in parallel. The client remembers the places, so the master is hardly needed. If a copy doesn’t answer or its checksum is wrong, it takes the next.","say":"One metadata lookup, then parallel direct reads from the nearest replicas.","ask":["How does the calculation come to the data?","Spark asks the same master where the blocks are and starts its work on exactly these machines."]},{"title":"The master falls over","m":[["Everything","in memory + journal"],["Every change","into the journal"],["Standby","takes over"],["Places","servers report them"]],"o":{"m":{"t":"red","dead":1}},"f":[{"p":["j","n"],"t":"teal","r":2},{"p":["s0","n"],"t":"blue","r":1},{"p":["s1","n"],"t":"blue","r":1},{"p":["s2","n"],"t":"blue","r":1},{"p":["s3","n"],"t":"blue","r":1}],"what":"Names and block lists are in the <b>journal<\/b>, which is stored on several machines with a majority (topic 85). A standby reads along and takes over within seconds. Where the blocks lie isn’t even stored: every server reports itself what it has. That can never be out of date.","say":"Metadata is journaled to a quorum with a hot standby; locations are rebuilt from block reports.","ask":["How do you prevent two masters?","A lease and a running number (fencing, topic 87). Journal servers refuse anything with an old number."]}],"own":1},"fa":{"vb":[420,173],"label":"Crash, hang and silent corruption","mean":{"blue":"Healthy","red":"Dead","gray":"Frozen","amber":"Has a wrong bit","lime":"New copy"},"objects":[{"id":"s0","type":"server","x":40,"y":43,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s1","type":"server","x":102,"y":43,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s2","type":"server","x":164,"y":43,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s3","type":"server","x":40,"y":97,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s4","type":"server","x":102,"y":97,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s5","type":"server","x":164,"y":97,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s6","type":"server","x":40,"y":151,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s7","type":"server","x":102,"y":151,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"s8","type":"server","x":164,"y":151,"w":1.05,"d":1.05,"h":0.7,"t":"blue","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"9 real processes","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"Dead and frozen","m":[["Server 0","killed"],["Server 1","frozen, says nothing"],["Noticed","after 0.5 s (here)"],["For real","after 30 s to 10 min"]],"o":{"s0":{"t":"red","dead":1},"s1":{"t":"gray","g":1},"k":{"t":"red","rows":["“are you alive?”","0: connection refused","1: … silence … → too long","both: don’t ask any more"],"hl":{"1":"red","2":"amber"}},"m":{"p":"=silence counts as dead","pt":"amber"}},"f":[],"what":"Every server gives a <b>sign of life<\/b> every few seconds. If it fails to come for a while, it counts as dead, no matter whether it’s crashed or only frozen. Don’t be too hasty: copying 50 TB because somebody restarted a machine is more expensive than waiting for ten minutes.","say":"Heartbeat timeouts treat silence as death, but wait before re-replicating.","ask":["And if the frozen one wakes up again?","It reports its blocks. The master sees: now there are four of them, and has one deleted. With an old version number it’s thrown away."]},{"title":"The one that lies","m":[["One wrong bit","says nothing"],["Alive?","yes"],["Checksum","doesn’t match → 410"],["The client","takes another copy"]],"o":{"s2":{"t":"amber"},"k":{"t":"amber","nm":"server 2: one wrong bit","rows":["sign of life: ✓","answers quickly: ✓","SHA-256 of the block: ✗","→ next copy, file is right"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=the most dangerous of all","pt":"red"}},"f":[{"p":["s2","s4"],"t":"red","r":1,"x":1},{"p":["s5","s4"],"t":"lime","r":2}],"what":"Server 2 seems healthy. But one bit in one of its blocks is wrong, because of a disk that doesn’t notice it itself. That’s why with every block there’s a <b>checksum<\/b>, and it’s calculated again on each reading. In the test it was noticed immediately, and the file was exactly the same.","say":"Per-block checksums verified on read catch silent corruption that heartbeats miss.","ask":["And blocks that nobody reads for years?","Somebody walks through at night and checks everything once every few weeks (scrubbing). Otherwise you only notice when the other two copies are gone as well."]},{"title":"Repairing","m":[["14 blocks","had too few copies"],["New copies","16 in 0.5 s"],["Everybody","helps along"],["First of all","only 1 copy left"]],"o":{"s0":{"t":"gray","g":1},"s2":{"t":"blue"},"s3":{"t":"lime"},"s5":{"t":"lime"},"s7":{"t":"lime"},"s8":{"t":"lime"},"k":{"t":"lime","nm":"three times again","rows":["16 new copies in 0.5 s","a disk 16 TB, 1 → 1: 22 h","a disk 16 TB, 200 help: 7 min","quick = safe"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=that’s what safety consists of","pt":"teal"}},"f":[{"p":["s4","s3"],"t":"lime","r":2},{"p":["s6","s7"],"t":"lime","r":2},{"p":["s4","s5"],"t":"lime","r":2},{"p":["s6","s8"],"t":"lime","r":2}],"what":"Because the blocks of a disk are spread over <b>all<\/b> the others, everybody helps with the repair: each reads a little, each writes a little. Not 22 hours from one disk to one new one but a few minutes. In this time nothing more may break, so the speed is a part of the safety.","say":"Declustered replicas let the whole cluster rebuild a disk in minutes, not a day.","ask":["Doesn’t that slow down normal operation?","Yes, so it’s limited, for example to 10% of the line. Except for blocks with only one copy left: these with everything there is."]}],"own":1},"ec":{"vb":[420,170],"label":"Replication versus Reed-Solomon","mean":{"blue":"Part of the data","amber":"Calculated part","red":"Lost","lime":"Calculated back"},"objects":[{"id":"d0","type":"box","x":28,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":"data"},{"id":"d1","type":"box","x":58,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"d2","type":"box","x":88,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"d3","type":"box","x":118,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"d4","type":"box","x":148,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"d5","type":"box","x":178,"y":71,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"p0","type":"box","x":28,"y":147,"w":1,"d":1,"h":0.8,"t":"amber","name":"extra"},{"id":"p1","type":"box","x":58,"y":147,"w":1,"d":1,"h":0.8,"t":"amber","name":""},{"id":"p2","type":"box","x":88,"y":147,"w":1,"d":1,"h":0.8,"t":"amber","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"3 copies","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"Three copies","m":[["Space","3.0 ×"],["May break","2"],["Reading","from any copy"],["192 PB of disks","64 PB of data"]],"o":{"d0":{"t":"blue"},"d1":{"t":"blue"},"d2":{"t":"amber"},"d3":{"t":"amber"},"d4":{"t":"amber"},"d5":{"t":"amber"},"p0":{"g":1},"p1":{"g":1},"p2":{"g":1},"k":{"t":"blue","rows":["A A A   B B B","2 may break","simple, quick to repair","200% for insurance"],"hl":{"3":"red"}},"m":{"p":"=simple and expensive","pt":"amber"}},"f":[],"what":"The simplest solution, and still the right one for everything that’s <b>new and often read<\/b>. Every copy is complete, so three readers can be served at once, and repairing is only copying. But two thirds of all disks are only insurance.","say":"Triple replication is simple and read-friendly but spends 200% overhead.","ask":["Where do the three go?","One in the same rack as the writer, two in another. Then a failed rack takes at most two with it, and only one copy crosses the thin line between the racks."]},{"title":"6 parts + 3 calculated","m":[["Space","1.5 ×"],["May break","any 3 of 9"],["Tried out","84 of 84 cases"],["Calculating","510 MB/s here"]],"o":{"d0":{"t":"blue"},"d1":{"t":"red","g":1},"d2":{"t":"blue"},"d3":{"t":"blue"},"d4":{"t":"red","g":1},"d5":{"t":"blue"},"p0":{"g":0},"p1":{"g":1,"t":"red"},"p2":{"g":0},"k":{"t":"lime","nm":"Reed-Solomon 6 + 3","rows":["p1 = d1 + d2 + … + d6","p2 = a·d1 + b·d2 + …","p3 = …","any 6 of 9 → everything"],"hl":{"3":"lime"}},"m":{"p":"=school maths with bytes","pt":"teal"}},"f":[],"what":"Cut the block into 6 parts and calculate 3 more from them, each with different factors. If <b>any<\/b> three are missing, there are six equations for six unknowns left, and you get everything back. Tried out with all 84 possibilities. Half of the space, and one more may break.","say":"RS(6,3) tolerates any three losses at 1.5× by solving linear equations over GF(256).","ask":["What’s the disadvantage?","To repair one part you have to read six others. And small reads are more expensive. That’s why it’s used for what’s older than a few weeks."]},{"title":"How safe is it?","m":[["3 copies, 24 h","!3 lost per year"],["3 copies, 1 h","1 in 200 years"],["6 + 3, 1 h","1 in 86,834 years"],["Assumed","independent failures"]],"o":{"d0":{"t":"lime","g":0},"d1":{"t":"lime","g":0},"d2":{"t":"lime","g":0},"d3":{"t":"lime","g":0},"d4":{"t":"lime","g":0},"d5":{"t":"lime","g":0},"p0":{"t":"amber"},"p1":{"t":"amber","g":0},"p2":{"t":"amber"},"k":{"t":"teal","nm":"1 billion blocks","rows":["3 copies, 24 h: 3 a year","3 copies,  1 h: 1 in 200 y","6 + 3,    24 h: 1 in 6 y","6 + 3,     1 h: 86,834 y"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=replacing quickly counts most","pt":"teal"}},"f":[],"what":"The same three copies: if a lost one is replaced after 24 hours, three blocks a year are lost. After one hour one in 200 years. So <b>speed<\/b> brings more than a further copy. But be honest: these numbers assume that disks fail independently of each other. In reality it’s racks, buildings and mistakes in software.","say":"Repair time dominates durability; beware correlated failures the maths ignores.","ask":["Which failure is the most common one in reality?","A person or a program that deletes the wrong thing. No copy helps against that, only a bin with a waiting time and a separate backup."]}],"own":1},"ms":{"vb":[420,198],"label":"Master memory and the small-file problem","mean":{"teal":"Few large files","red":"Many small ones","purple":"Memory of the master","lime":"Put together"},"objects":[{"id":"f","type":"box","x":44,"y":66.3,"w":2.4,"d":2.4,"h":0.7,"t":"teal","name":"100 TB"},{"id":"g1","type":"server","x":50,"y":127.8,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g2","type":"server","x":39.4,"y":133.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g3","type":"server","x":28.8,"y":140.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g4","type":"server","x":18.2,"y":146.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g5","type":"server","x":7.6,"y":152.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g6","type":"server","x":60.6,"y":133.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g7","type":"server","x":50,"y":140.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g8","type":"server","x":39.4,"y":146.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g9","type":"server","x":28.8,"y":152.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g10","type":"server","x":18.2,"y":158.4,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g11","type":"server","x":71.2,"y":140.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g12","type":"server","x":60.6,"y":146.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g13","type":"server","x":50,"y":152.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g14","type":"server","x":39.4,"y":158.4,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g15","type":"server","x":28.8,"y":164.5,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g16","type":"server","x":81.8,"y":146.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g17","type":"server","x":71.2,"y":152.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g18","type":"server","x":60.6,"y":158.4,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g19","type":"server","x":50,"y":164.5,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g20","type":"server","x":39.4,"y":170.7,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g21","type":"server","x":92.4,"y":152.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g22","type":"server","x":81.8,"y":158.4,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g23","type":"server","x":71.2,"y":164.5,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g24","type":"server","x":60.6,"y":170.7,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g25","type":"server","x":50,"y":176.8,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"m","type":"server","x":152,"y":134.3,"w":1.3,"d":1.3,"h":0.3,"t":"purple","name":"master"},{"id":"k","type":"card","x":214,"y":26.3,"w":198,"name":"large files","rows":["…"],"t":"gray"},{"id":"t","type":"tag","x":313,"y":164.3,"name":""}],"steps":[{"title":"Large files","m":[["100 TB","in 6.4 GB files"],["Files","15,600"],["Blocks","781,000"],["Memory","0.04 GB"]],"o":{"k":{"t":"teal","rows":["100 TB, blocks of 128 MB","15,600 files","49 bytes per block","the master is asleep"],"hl":{"2":"lime"}},"t":{"p":"=that’s why blocks are so large","pt":"teal"}},"f":[{"p":["f","m"],"t":"teal","r":1}],"what":"Blocks are so large (128 MB instead of 4 kB) so that there are <b>few<\/b> of them. 100 terabytes are 781,000 blocks, for the master 40 megabytes. One machine manages exabytes like that, and with it everything stays simple: a single place that knows what’s true.","say":"Large blocks keep the namespace small enough for one in-memory master.","ask":["Isn’t half of every last block wasted?","No, the last one is only as large as its content. A 1 MB file occupies 1 MB, but in the head of the master just as much as a large one."]},{"title":"Many small ones","m":[["100 TB","in files of 10 kB"],["Files","10 billion"],["Memory","!1,895 GB"],["Reading","!7 × slower, locally"]],"o":{"f":{"t":"gray","g":1},"g1":{"t":"red","h":0.25},"g2":{"t":"red","h":0.25},"g3":{"t":"red","h":0.25},"g4":{"t":"red","h":0.25},"g5":{"t":"red","h":0.25},"g6":{"t":"red","h":0.25},"g7":{"t":"red","h":0.25},"g8":{"t":"red","h":0.25},"g9":{"t":"red","h":0.25},"g10":{"t":"red","h":0.25},"g11":{"t":"red","h":0.25},"g12":{"t":"red","h":0.25},"g13":{"t":"red","h":0.25},"g14":{"t":"red","h":0.25},"g15":{"t":"red","h":0.25},"g16":{"t":"red","h":0.25},"g17":{"t":"red","h":0.25},"g18":{"t":"red","h":0.25},"g19":{"t":"red","h":0.25},"g20":{"t":"red","h":0.25},"g21":{"t":"red","h":0.25},"g22":{"t":"red","h":0.25},"g23":{"t":"red","h":0.25},"g24":{"t":"red","h":0.25},"g25":{"t":"red","h":0.25},"m":{"t":"red","h":3.4},"k":{"t":"red","nm":"the same 100 TB","rows":["files of 1 MB      19 GB","files of 10 kB  1,895 GB","190 bytes per file","200 MB: 59 → 406 ms"],"hl":{"1":"red","3":"amber"}},"t":{"p":"=full although it’s empty","pt":"red"}},"f":[{"p":["g13","m"],"t":"red","r":5}],"what":"The same data in 10 kB files: 10 billion entries, almost <b>2 terabytes<\/b> of memory in one machine. The disks are empty and the system is still full. In addition every tiny file costs a question to the master and an opening. That’s the most common operating problem of HDFS.","say":"Small files exhaust master memory long before disk space.","ask":["Where do they come from?","Usually from streams that write a file every minute and for each partition. So: write more seldom, or put them together at night."]},{"title":"What helps","m":[["Put together","1 file with an index"],["Several masters","a part each"],["Names in a database","as with S3, Colossus"],["New master","100 M entries: 86 s"]],"o":{"f":{"t":"teal","g":0},"g1":{"t":"lime","h":0.12},"g2":{"t":"lime","h":0.12},"g3":{"t":"lime","h":0.12},"g4":{"t":"lime","h":0.12},"g5":{"t":"lime","h":0.12},"g6":{"t":"lime","h":0.12},"g7":{"t":"lime","h":0.12},"g8":{"t":"lime","h":0.12},"g9":{"t":"lime","h":0.12},"g10":{"t":"lime","h":0.12},"g11":{"t":"lime","h":0.12},"g12":{"t":"lime","h":0.12},"g13":{"t":"lime","h":0.12},"g14":{"t":"lime","h":0.12},"g15":{"t":"lime","h":0.12},"g16":{"t":"lime","h":0.12},"g17":{"t":"lime","h":0.12},"g18":{"t":"lime","h":0.12},"g19":{"t":"lime","h":0.12},"g20":{"t":"lime","h":0.12},"g21":{"t":"lime","h":0.12},"g22":{"t":"lime","h":0.12},"g23":{"t":"lime","h":0.12},"g24":{"t":"lime","h":0.12},"g25":{"t":"lime","h":0.12},"m":{"t":"purple","h":0.5},"k":{"t":"lime","nm":"ways out","rows":["compaction every night","/logs → master 1, /ml → 2","names in a sharded DB","standby reads along: 0 s"],"hl":{"0":"lime","3":"lime"}},"t":{"p":"=first put together, then split","pt":"teal"}},"f":[{"p":["g13","f"],"t":"lime","r":3}],"what":"First the simple thing: a nightly job that <b>puts together<\/b> small files (as with Kafka and Parquet). Then share the tree out between several masters. And if it gets really large, the names go into a sharded database. That’s what Google did with Colossus, the successor of GFS, and that’s how S3 is built.","say":"Compact files, federate namespaces, or move metadata into a sharded store.","ask":["So was the single master a mistake?","No. It was finished in a short time, was easy to understand and lasted for ten years. A good example of “simple until it hurts”."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What is such a file system good for?","a":"Very large files that are written once, appended to and read in full. Not for many small changes."},{"g":"Requirements","q":"How often does something break?","a":"With 12,000 disks and 4% a year about 1.3 a day. Repairing is normal operation."},{"g":"Requirements","q":"Why are blocks so large?","a":"So that there are few of them: the master keeps them all in memory, and reading in sequence is quick."},{"g":"Build","q":"What does the master know?","a":"Names, which blocks belong to a file, and where the copies are. Never the content."},{"g":"Build","q":"How is a block written?","a":"Directly to the first server, it passes it on to the second, that one to the third. Confirmed when all have it."},{"g":"Build","q":"Where do the places of the blocks come from after a restart?","a":"From the servers themselves: each reports what it has. So it’s never out of date."},{"g":"Failures","q":"How is a dead server noticed?","a":"No sign of life for a while. Then its blocks count as missing and are copied anew."},{"g":"Failures","q":"How do you find a wrong bit?","a":"By the checksum with every block, checked on each reading and by a nightly walk-through."},{"g":"Failures","q":"Why is repairing so quick?","a":"The blocks of a disk are spread over all the others. Hundreds of machines help at the same time."},{"g":"Failures","q":"Why don’t you start repairing immediately?","a":"A restart takes a few minutes. Copying terabytes because of that would be more expensive. So wait about 10 minutes."},{"g":"Parts","q":"What’s erasure coding?","a":"Cut the data into k parts and calculate m more. Any k of k + m are enough to get everything back."},{"g":"Parts","q":"When copies, when parts?","a":"Copies for new, often-read data. Parts (6 + 3) for older data: half of the space, but repairing reads six others."},{"g":"Parts","q":"What brings the most safety?","a":"Replacing lost ones quickly. 1 hour instead of 24 made three copies 600 times safer."},{"g":"Master","q":"Isn’t the master a single point of failure?","a":"It has a journal on several machines and a standby that reads along and takes over in seconds."},{"g":"Master","q":"What’s the problem with small files?","a":"Each costs the master about 190 bytes, no matter how small. 100 TB in 10 kB files would be 2 TB of memory."},{"g":"Master","q":"How do you get past a single master?","a":"Several, each with a part of the tree, or names in a sharded database, as with Colossus and S3."},{"g":"Leading","q":"You’ve inherited a 400-machine Hadoop cluster. The company wants to go to the cloud. How do you proceed?","a":"First I’d find out what it’s used for, because experience shows that 20 percent of the jobs do 90 percent of the useful work, and half of the data haven’t been opened for a year. That’s the first list: delete, archive, move. Then I’d separate storing and computing in my mind. The data go to object storage first, in parallel to the cluster, new data into both. That costs a bit more for a while, but then jobs can move one by one without anybody having to wait for all the others. Start with one team that wants to, with five jobs, and compare results and costs. What usually surprises people: some jobs become more expensive because they were written for machines that are there anyway. These have to be rewritten or thinned out, and I’d plan time for it. The second surprise is small files: with object storage every one costs a request, so put them together before the move. I’d plan 12 to 18 months for 400 machines, with a clear number every month: how many jobs still run on the old one. And I’d switch off machines as we go along, rack by rack, because otherwise we pay for both. The people who run the cluster I’d take along from the beginning. They know why things are the way they are, and they need to know that they’ve got a place afterwards."},{"g":"Leading","q":"A script has deleted 30% of the data on the cluster. What now?","a":"Stop first, everything: put the master into safe mode, so that nothing more is deleted. In such a system deleting is at first only a note at the master, the blocks themselves disappear bit by bit over hours. Every minute counts, and that’s the one thing somebody on call has to know by heart. Then look at whether there’s a bin or a snapshot. If so, it’s an hour of work. If not, take the journal of the master from before the script and start a second master with this older state. For all the blocks that haven’t been cleared yet, the files are there again. In the meantime I tell the teams which directories are affected and since when, so that nobody calculates with incomplete data and sends out wrong reports. That often does more harm than the loss itself. What’s really gone is calculated anew from the sources, in an order that the business decides. Afterwards I’d change three things. Everything goes into the bin first, for everybody, including scripts. The master gets a brake: more than one percent an hour needs a person who confirms it. And the script only had rights to the whole tree because nobody had taken the time for finer ones. I wouldn’t look for a guilty person. If one line can delete 30 percent, it wasn’t the line."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uD","uF","uC","uS","uN","uA"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(d,f0,c,s,n,a,f)=>{const raw=d*c/.8,disks=Math.ceil(raw/s),mach=Math.ceil(disks/n),files=d*1e6/f0,blocks=Math.max(files,d*1e6/128),mem=files*140+blocks*50,brk=disks*a/100,reb=s*1e6/(Math.max(1,disks-1)*20)/60;return [f(mach)+' machines',f(disks)+' disks, 80% full at most','About '+f(brk)+' disks break a year, one every '+f(365/brk)+' days.','A lost disk is replaced in about '+f(Math.max(reb,.5))+' min if all help with 10% of their speed. One to one: '+f(s*1e6/200/3600)+' hours.','Master: '+f(files/1e6)+' million files, '+f(mem/1e9)+' GB of memory.'+(mem>200e9?' <b>Too much for one machine. Put the small files together</b> (128 MB each: '+f(d*1e6/128*190/1e9)+' GB).':''),c>=2.5?'With 6 + 3 parts instead of copies: '+f(Math.ceil(mach/2))+' machines, and one more may break.':'Reading small pieces and repairing cost more. For new, hot data take copies.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

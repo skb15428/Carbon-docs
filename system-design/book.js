@@ -1112,6 +1112,7 @@
   "C26": "pages/c26-live-streaming.html",
   "C27": "pages/c27-collaborative-editor.html",
   "C28": "pages/c28-maps-navigation.html",
-  "C29": "pages/c29-video-conferencing.html"
+  "C29": "pages/c29-video-conferencing.html",
+  "C30": "pages/c30-distributed-file-system.html"
  }
 };
