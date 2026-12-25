@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>In-memory SQL-like database engine</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l19">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L19</p>
+  <h1>In-memory SQL-like database engine</h1>
+  <p class="sub"><code>SELECT name FROM person WHERE age > 30</code>. That’s only text. In six steps an answer comes of it: words, a tree, a plan, rows, filter, result. Whoever has built that once never again looks at a slow query with awe.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>20,000 questions, SQLite says the same</h3><p>Chance writes the statements, two databases answer, any difference is a mistake.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>22 ms, or 0.05</h3><p>Find one of 200,000 rows: go through all, or know where it is.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The finale. A small database in about 260 lines of Python that can do SELECT with WHERE, JOIN, GROUP BY, ORDER BY and LIMIT, INSERT, UPDATE, DELETE, indexes and transactions. Checked with 20,000 random statements against SQLite: the same answer every time. And killed 20 times in the middle of a transaction.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Six steps</a><a href="#co">3 Words and tree</a><a href="#pl">4 Index and plan</a><a href="#cc">5 NULL, all or nothing</a><a href="#ex">6 Extension and rating</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Step</th><th>What it does</th><th>Why it’s on its own</th></tr></thead><tbody><tr><th>1 Words</th><td>text → “SELECT”, “name”, 30</td><td>the rest never sees a letter again</td></tr><tr><th>2 Tree</th><td>words → what depends on what</td><td>AND binds more strongly than OR</td></tr><tr><th>3 Functions</th><td>condition → <code>f(row)</code></td><td>NULL is neither true nor false</td></tr><tr><th>4 Tables, indexes</th><td>rows, and sorted lists of values</td><td>an index finds, a scan searches</td></tr><tr><th>5 Plan</th><td>index or scan? decided by counting</td><td>the user says <i>what</i>, not <i>how</i></td></tr><tr><th>6 Pipeline</th><td>filter → group → sort → limit</td><td>each step takes rows from the last one</td></tr><tr><th>Log</th><td>first written, then “ok”</td><td>0 of 42,907 transfers lost</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Text → words → tree → plan → rows. Each step only knows its neighbours.</li><li>SQL says what, the plan decides how.</li><li>An index is a sorted list of (value, row).</li><li>NULL means “unknown”: neither true nor false.</li><li>A statement does everything or nothing.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–5</b><span>which statements? agree on little</span></div><div><b>2. 5–20</b><span>words, tree, SELECT with WHERE</span></div><div><b>3. 20–32</b><span>index and plan</span></div><div><b>4. 32–45</b><span>transaction, log, join</span></div></div>
+  <p class="trap"><b>Common trap:</b> Taking the statement apart with <code>sql.split("WHERE")</code> and then <code>eval()</code> on the condition. It works for the first example. After that comes a name with “where” in it, a bracket, a <code>NULL</code>. And with <code>eval</code> any user can run any program on your server.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements: agree on a small language</h2>
+  <p class="lede">“Build a car.” In 45 minutes you can build a soapbox car: four wheels, a steering wheel, a brake. It drives, it steers, it stops. Whoever begins with the leather seats has nothing at the end.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Four example statements as the <b>contract</b>.</li><li>AND, OR, brackets: that’s the core.</li><li>Ask about NULL.</li><li>Which question comes often? → index.</li><li>End to end first, then wider.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>The structure: six steps in a row</h2>
+  <p class="lede">In a restaurant: the waiter writes down what you say. The kitchen reads the slip, not your lips. The cook decides whether he takes the pan or the oven. You’ve only said what you’d like to eat.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The parts on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>Gets</th><th>Gives</th><th>Lines, roughly</th></tr></thead><tbody><tr><th><code>words</code></th><td>text</td><td>list of words</td><td>10</td></tr><tr><th><code>Parser</code></th><td>words</td><td>tree (tuples)</td><td>90</td></tr><tr><th><code>build</code></th><td>condition, columns</td><td>function: row → true / false / None</td><td>25</td></tr><tr><th><code>Table</code></th><td>rows</td><td>check, put, remove, indexes</td><td>20</td></tr><tr><th><code>_path</code></th><td>table, condition</td><td>index or scan</td><td>20</td></tr><tr><th><code>do_select</code></th><td>tree</td><td>rows</td><td>35</td></tr><tr><th><code>Durable</code></th><td>statements</td><td>log on the disk</td><td>30</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Every step only knows its <b>neighbours</b>.</li><li>The tree says what, the plan how.</li><li>Rows flow one at a time.</li><li>An index is a second, sorted list.</li><li>Errors say what was expected.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>From text to a tree: who binds more strongly?</h2>
+  <p class="lede">2 + 3 × 4 is 14 and not 20. You know that without brackets because you learned that × comes first. In a condition it’s the same with AND and OR, and hardly anyone thinks of it.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A regex, never <b>split()</b>.</li><li>One method per level, the weakest on top.</li><li>A bracket calls the top one again.</li><li>Resolve names once, before the first row.</li><li>Never eval().</li></ul></div>
+  <details class="code"><summary>Python: the complete database</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small SQL database in memory: text → words → tree → plan → rows. With indexes, a join, groups and transactions.</span>
+import operator, re
+from bisect import bisect_left, bisect_right, insort
+from collections import defaultdict
+class SqlError(Exception): pass
+
+<span class="c"># ---------- 1. text → words</span>
+WORD = re.compile(r"\s*(?:(\d+\.\d+|\d+)|'((?:[^']|'')*)'|([A-Za-z_][\w.]*)|(&lt;=|&gt;=|&lt;&gt;|!=|[-+*=&lt;&gt;(),;]))")
+def words(sql):
+    out, i, sql = [], 0, sql.rstrip().rstrip(';')
+    while i &lt; len(sql):
+        m = WORD.match(sql, i)
+        if not m: raise SqlError(f'don’t understand {sql[i:].strip()[:10]!r} at position {i}')
+        n, s, w, o = m.groups(); i = m.end()
+        out.append(('value', float(n) if '.' in n else int(n)) if n else ('value', s.replace("''", "'")) if s is not None else ('word', w) if w else ('op', o))
+    return out + [('end', 'the end')]
+
+<span class="c"># ---------- 2. words → tree. One method per level: whoever binds more strongly is further down</span>
+KEYWORDS = set('SELECT FROM WHERE JOIN ON GROUP ORDER BY LIMIT AND OR NOT IS NULL IN BETWEEN INSERT INTO VALUES SET ASC DESC'.split())
+AGG = {'COUNT', 'SUM', 'AVG', 'MIN', 'MAX'}
+class Parser:
+    def __init__(self, sql): self.t, self.i = words(sql), 0
+    def take(self, *ws):
+        kind, v = self.t[self.i]
+        if kind in ('word', 'op') and v.upper() in ws: self.i += 1; return v.upper()
+    def need(self, *ws): return self.take(*ws) or self.fail(' or '.join(ws))
+    def fail(self, want): raise SqlError(f'expected {want}, found {self.t[self.i][1]!r}')
+    def name(self):
+        kind, v = self.t[self.i]
+        if kind != 'word' or v.upper() in KEYWORDS: self.fail('a name')
+        self.i += 1; return v.lower()
+    def many(self, f):
+        out = [f()]
+        while self.take(','): out.append(f())
+        return out
+    def expr(self):                                        <span class="c"># OR is the weakest …</span>
+        a = self.both()
+        while self.take('OR'): a = ('or', a, self.both())
+        return a
+    def both(self):
+        a = self.negated()
+        while self.take('AND'): a = ('and', a, self.negated())
+        return a
+    def negated(self): return ('not', self.negated()) if self.take('NOT') else self.compared()
+    def compared(self):
+        a = self.sum()
+        if op := self.take('=', '&lt;&gt;', '!=', '&lt;', '&gt;', '&lt;=', '&gt;='): return ('&lt;&gt;' if op == '!=' else op, a, self.sum())
+        if self.take('IS'): n = self.take('NOT'); self.need('NULL'); return ('not', ('isnull', a)) if n else ('isnull', a)
+        if self.take('BETWEEN'): lo = self.sum(); self.need('AND'); return ('and', ('&gt;=', a, lo), ('&lt;=', a, self.sum()))
+        if self.take('IN'):
+            self.need('('); xs = self.many(self.sum); self.need(')'); e = ('=', a, xs[0])
+            for x in xs[1:]: e = ('or', e, ('=', a, x))
+            return e
+        return a
+    def sum(self):
+        a = self.product()
+        while op := self.take('+', '-'): a = (op, a, self.product())
+        return a
+    def product(self):
+        a = self.atom()
+        while self.take('*'): a = ('*', a, self.atom())
+        return a
+    def atom(self):                                        <span class="c"># … and brackets, numbers and names the strongest</span>
+        if self.take('('): e = self.expr(); self.need(')'); return e
+        if self.take('-'): return ('-', ('value', 0), self.atom())
+        if self.take('NULL'): return ('value', None)
+        if self.t[self.i][0] == 'value': self.i += 1; return self.t[self.i - 1]
+        if self.t[self.i][1].upper() in AGG and self.t[self.i + 1][1] == '(':
+            f = self.take(*AGG); self.need('('); x = None if self.take('*') else self.expr(); self.need(')'); return ('agg', f, x)
+        return ('col', self.name())
+    def statement(self):
+        s = getattr(self, '_' + self.need('CREATE', 'INSERT', 'SELECT', 'DELETE', 'UPDATE', 'EXPLAIN', 'BEGIN', 'COMMIT', 'ROLLBACK').lower())()
+        if self.t[self.i][0] != 'end': self.fail('the end')
+        return s
+    def _where(self): return self.expr() if self.take('WHERE') else None
+    def _create(self):
+        if self.take('INDEX'): self.need('ON'); t = self.name(); self.need('('); c = self.name(); self.need(')'); return ('index', t, c)
+        self.need('TABLE'); t = self.name(); self.need('('); cols = self.many(lambda: (self.name(), self.need('INT', 'REAL', 'TEXT'))); self.need(')'); return ('table', t, cols)
+    def _insert(self):
+        def row(): self.need('('); r = self.many(self.expr); self.need(')'); return r
+        self.need('INTO'); t = self.name(); self.need('VALUES'); return ('insert', t, self.many(row))
+    def _delete(self): self.need('FROM'); return ('delete', self.name(), self._where())
+    def _update(self):
+        def one(): c = self.name(); self.need('='); return c, self.expr()
+        t = self.name(); self.need('SET'); return ('update', t, self.many(one), self._where())
+    def _explain(self): self.need('SELECT'); return ('explain', self._select())
+    def _begin(self): return ('begin',)
+    def _commit(self): return ('commit',)
+    def _rollback(self): return ('rollback',)
+    def _select(self):
+        q = dict(items=[('*',)] if self.take('*') else self.many(self.expr)); self.need('FROM'); q['table'] = self.name(); q['join'] = None
+        if self.take('JOIN'): u = self.name(); self.need('ON'); a = self.name(); self.need('='); q['join'] = (u, a, self.name())
+        q['where'] = self._where(); q['group'] = self.many(self.expr) if self.take('GROUP') and self.need('BY') else []
+        q['order'] = self.many(lambda: (self.expr(), self.take('ASC', 'DESC') == 'DESC')) if self.take('ORDER') and self.need('BY') else []
+        q['limit'] = self.atom()[1] if self.take('LIMIT') else None; return ('select', q)
+
+<span class="c"># ---------- 3. expression → function(row). NULL means “unknown”: neither true nor false</span>
+def has_agg(e): return isinstance(e, tuple) and (e[0] == 'agg' or any(has_agg(x) for x in e[1:]))
+OPS = {'=': operator.eq, '&lt;&gt;': operator.ne, '&lt;': operator.lt, '&gt;': operator.gt, '&lt;=': operator.le, '&gt;=': operator.ge, '+': operator.add, '-': operator.sub, '*': operator.mul}
+def find(name, cols):
+    hits = [i for i, c in enumerate(cols) if c == name or c.endswith('.' + name)]
+    if len(hits) != 1: raise SqlError(f'{"no column" if not hits else "more than one column"} {name}')
+    return hits[0]
+def build(e, cols):
+    kind = e[0]
+    if kind == 'value': v = e[1]; return lambda r: v
+    if kind == 'col': i = find(e[1], cols); return lambda r: r[i]
+    if kind == 'agg': raise SqlError(f'{e[1]} isn’t possible here')
+    f = build(e[1], cols)
+    if kind == 'not': return lambda r: None if (x := f(r)) is None else not x
+    if kind == 'isnull': return lambda r: f(r) is None
+    g = build(e[2], cols)
+    if kind == 'and': return lambda r: False if (a := f(r)) is False or (b := g(r)) is False else None if a is None or b is None else True
+    if kind == 'or': return lambda r: True if (a := f(r)) is True or (b := g(r)) is True else None if a is None or b is None else False
+    op = OPS[kind]
+    def run(r):
+        a, b = f(r), g(r)
+        if a is None or b is None: return None
+        try: return op(a, b)
+        except TypeError: raise SqlError(f'{a!r} {kind} {b!r} isn’t possible') from None
+    return run
+
+<span class="c"># ---------- 4. tables and indexes</span>
+class Table:
+    def __init__(self, name, cols): self.name, self.cols, self.types, self.rows, self.index, self.next = name, [c for c, _ in cols], [t for _, t in cols], {}, {}, 1
+    def check(self, row):
+        if len(row) != len(self.cols): raise SqlError(f'{self.name} has {len(self.cols)} columns, not {len(row)}')
+        ok = {'INT': int, 'REAL': (int, float), 'TEXT': str}
+        for c, t, v in zip(self.cols, self.types, row):
+            if v is not None and not isinstance(v, ok[t]): raise SqlError(f'{c} is {t}, not {v!r}')
+        return tuple(row)
+    def put(self, id, row):
+        self.rows[id] = row
+        for c, ix in self.index.items():
+            if (v := row[c]) is not None: insort(ix, (v, id))                   <span class="c"># sorted (value, row number): finds = and &lt; &gt; quickly</span>
+    def remove(self, id):
+        row = self.rows.pop(id)
+        for c, ix in self.index.items():
+            if row[c] is not None: del ix[bisect_left(ix, (row[c], id))]
+        return row
+
+class Database:
+    def __init__(self): self.tables, self.undo, self.open = {}, [], False
+    def table(self, n): return self.tables[n] if n in self.tables else self._no(n)
+    def _no(self, n): raise SqlError(f'no table {n}')
+    def run(self, sql):
+        s = Parser(sql).statement(); mark = len(self.undo)
+        try: out = getattr(self, 'do_' + s[0])(*s[1:])
+        except Exception: self._back_to(mark); raise       <span class="c"># a statement does everything or nothing</span>
+        if not self.open: self.undo.clear()
+        return out
+    def _back_to(self, mark):
+        while len(self.undo) &gt; mark: self.undo.pop()()
+    def do_begin(self): self.open = True
+    def do_commit(self): self.open = False
+    def do_rollback(self): self._back_to(0); self.open = False
+    def do_table(self, n, cols):
+        if n in self.tables: raise SqlError(f'{n} exists already')
+        self.tables[n] = Table(n, cols)
+    def do_index(self, n, col): t = self.table(n); c = find(col, t.cols); t.index[c] = sorted((r[c], i) for i, r in t.rows.items() if r[c] is not None)
+    def _put(self, t, id, row): t.put(id, row); self.undo.append(lambda: t.remove(id))
+    def _remove(self, t, id): row = t.remove(id); self.undo.append(lambda: t.put(id, row))
+    def do_insert(self, n, rows):
+        t = self.table(n)
+        for r in rows: self._put(t, t.next, t.check([build(e, [])(()) for e in r])); t.next += 1
+        return len(rows)
+    def _ids(self, t, where): f = build(where, t.cols) if where else lambda r: True; return [i for i in self._path(t, where)[1] if f(t.rows[i]) is True]
+    def do_delete(self, n, where): t = self.table(n); ids = self._ids(t, where); [self._remove(t, i) for i in ids]; return len(ids)
+    def do_update(self, n, sets, where):
+        t = self.table(n); ids = self._ids(t, where); fs = [(find(c, t.cols), build(e, t.cols)) for c, e in sets]
+        for i in ids:
+            old = t.rows[i]; new = list(old)
+            for c, f in fs: new[c] = f(old)
+            self._remove(t, i); self._put(t, i, t.check(new))
+        return len(ids)
+
+    <span class="c"># ---------- 5. the plan: which way to the rows is the shortest?</span>
+    def _path(self, t, where):
+        best = (len(t.rows) * .3, f'scan {t.name} ({len(t.rows)} rows)', t.rows)                 <span class="c"># an index is only worth it if it leaves out a lot</span>
+        todo = [where] if where else []
+        while todo:
+            e = todo.pop()
+            if e[0] == 'and': todo += e[1:]; continue      <span class="c"># only parts that ALL have to be true help</span>
+            if e[0] not in OPS or e[0] == '&lt;&gt;' or len(e) &lt; 3: continue
+            op, a, b = e
+            if a[0] == 'value' and b[0] == 'col': op, a, b = {'&lt;': '&gt;', '&gt;': '&lt;', '&lt;=': '&gt;=', '&gt;=': '&lt;='}.get(op, op), b, a
+            if a[0] != 'col' or b[0] != 'value' or b[1] is None or op not in ('=', '&lt;', '&gt;', '&lt;=', '&gt;='): continue
+            c = next((i for i in t.index if a[1] in (t.cols[i], f'{t.name}.{t.cols[i]}')), None)
+            if c is None: continue
+            ix, v = t.index[c], b[1]
+            lo = 0 if op in ('&lt;', '&lt;=') else bisect_right(ix, v, key=lambda x: x[0]) if op == '&gt;' else bisect_left(ix, v, key=lambda x: x[0])
+            hi = len(ix) if op in ('&gt;', '&gt;=') else bisect_left(ix, v, key=lambda x: x[0]) if op == '&lt;' else bisect_right(ix, v, key=lambda x: x[0])
+            if hi - lo &lt; best[0]: best = (hi - lo, f'index {t.name}.{t.cols[c]} {op} {v!r} ({hi - lo} rows)', [i for _, i in ix[lo:hi]])
+        return best[1], best[2]
+    def _source(self, q):
+        t = self.table(q['table']); how, ids = self._path(t, q['where']); cols = [f'{t.name}.{c}' for c in t.cols]; rows = (t.rows[i] for i in list(ids))
+        if not q['join']: return cols, rows, [how]
+        u = self.table(q['join'][0]); ucols = [f'{u.name}.{c}' for c in u.cols]; a, b = q['join'][1:]
+        if not any(c == a or c.endswith('.' + a) for c in cols) or a.startswith(u.name + '.'): a, b = b, a
+        ka, kb = find(a, cols), find(b, ucols); by = defaultdict(list)          <span class="c"># hash join: one table into a dictionary, look up with the other</span>
+        for r in u.rows.values():
+            if r[kb] is not None: by[r[kb]].append(r)
+        return cols + ucols, (r + s for r in rows for s in by.get(r[ka], ())), [how, f'hash join with {u.name} ({len(u.rows)} rows)']
+
+    <span class="c"># ---------- 6. the pipeline: each step takes rows from the one before</span>
+    def do_explain(self, s): return self._source(s[1])[2] + ['filter'] * bool(s[1]['where']) + ['group'] * bool(s[1]['group']) + ['sort'] * bool(s[1]['order']) + [f'limit {s[1]["limit"]}'] * (s[1]['limit'] is not None)
+    def do_select(self, q):
+        cols, rows, _ = self._source(q); items = [('col', c) for c in cols] if q['items'] == [('*',)] else q['items']; order = [e for e, _ in q['order']]
+        if q['where']: f = build(q['where'], cols); rows = (r for r in rows if f(r) is True)       <span class="c"># NULL isn't true, so out</span>
+        if q['group'] or any(has_agg(e) for e in items): rows = self._grouped(q, rows, cols, items + order)
+        else: fs = [build(e, cols) for e in items + order]; rows = (tuple(f(r) for f in fs) for r in rows)
+        n = len(items)
+        if order:
+            rows = list(rows)
+            for k in reversed(range(len(order))): rows.sort(key=lambda r: (r[n + k] is not None, r[n + k]) if r[n + k] is not None else (False, 0), reverse=q['order'][k][1])
+        out = []
+        for r in rows:                                     <span class="c"># without ORDER BY nothing more is fetched after LIMIT</span>
+            if q['limit'] is not None and len(out) &gt;= q['limit']: break
+            out.append(r[:n])
+        return out
+    def _grouped(self, q, rows, cols, items):
+        keys = [build(e, cols) for e in q['group']]; groups = {} if q['group'] else {(): []}
+        for r in rows: groups.setdefault(tuple(k(r) for k in keys), []).append(r)
+        def one(e):
+            if e in q['group']: i = q['group'].index(e); return lambda k, rs: k[i]
+            if e[0] != 'agg': raise SqlError(f'{e[1]} is neither in GROUP BY nor in COUNT, SUM …')
+            if e[2] is None: return lambda k, rs: len(rs)
+            f = build(e[2], cols); do = {'COUNT': len, 'SUM': sum, 'AVG': lambda x: sum(x) / len(x), 'MIN': min, 'MAX': max}[e[1]]
+            return lambda k, rs: do(x) if (x := [v for r in rs if (v := f(r)) is not None]) or e[1] == 'COUNT' else None
+        fs = [one(e) for e in items]; return (tuple(f(k, rs) for f in fs) for k, rs in groups.items())
+
+if __name__ == '__main__':
+    db = Database()
+    for s in ('CREATE TABLE city (name TEXT, country TEXT)', "INSERT INTO city VALUES ('Pune', 'IN'), ('Berlin', 'DE'), ('Oslo', 'NO')", 'CREATE TABLE person (id INT, name TEXT, age INT, city TEXT)', 'CREATE INDEX ON person (age)',
+              "INSERT INTO person VALUES (1, 'Anna', 31, 'Berlin'), (2, 'Ravi', 28, 'Pune'), (3, 'Meera', 45, 'Pune'), (4, 'O''Neil', NULL, 'Oslo'), (5, 'Kim', 39, 'Berlin')"): db.run(s)
+    for s in ("SELECT name, age + 1 FROM person WHERE age &gt;= 30 AND NOT city = 'Pune'", 'SELECT name FROM person WHERE age &lt; 100 OR age &gt;= 100', 'SELECT city, COUNT(*), AVG(age) FROM person GROUP BY city ORDER BY COUNT(*) DESC, city',
+              "SELECT person.name, country FROM person JOIN city ON person.city = city.name WHERE age &gt; 29 ORDER BY age DESC LIMIT 2", 'EXPLAIN SELECT name FROM person WHERE age = 45', 'EXPLAIN SELECT name FROM person WHERE age &gt; 1 AND id = 3',
+              "SELECT name FORM person", 'SELECT nam FROM person', "INSERT INTO person VALUES (6, 'Lea', 20, 'Oslo'), (7, 'Tom', 'old', 'Oslo')", 'SELECT COUNT(*) FROM person', 'BEGIN', "UPDATE person SET age = 0", "DELETE FROM person WHERE city = 'Pune'", 'ROLLBACK', 'SELECT SUM(age), COUNT(age), COUNT(*) FROM person'):
+        try: r = db.run(s)
+        except SqlError as e: r = f'error: {e}'
+        print('&gt;', s); r is None or print('   ', r)
+
+<span class="c"># Output:</span>
+<span class="c"># &gt; SELECT name, age + 1 FROM person WHERE age &gt;= 30 AND NOT city = 'Pune'</span>
+<span class="c">#     [('Anna', 32), ('Kim', 40)]</span>
+<span class="c"># &gt; SELECT name FROM person WHERE age &lt; 100 OR age &gt;= 100</span>
+<span class="c">#     [('Anna',), ('Ravi',), ('Meera',), ('Kim',)]</span>
+<span class="c"># &gt; SELECT city, COUNT(*), AVG(age) FROM person GROUP BY city ORDER BY COUNT(*) DESC, city</span>
+<span class="c">#     [('Berlin', 2, 35.0), ('Pune', 2, 36.5), ('Oslo', 1, None)]</span>
+<span class="c"># &gt; SELECT person.name, country FROM person JOIN city ON person.city = city.name WHERE age &gt; 29 ORDER BY age DESC LIMIT 2</span>
+<span class="c">#     [('Meera', 'IN'), ('Kim', 'DE')]</span>
+<span class="c"># &gt; EXPLAIN SELECT name FROM person WHERE age = 45</span>
+<span class="c">#     ['index person.age = 45 (1 rows)', 'filter']</span>
+<span class="c"># &gt; EXPLAIN SELECT name FROM person WHERE age &gt; 1 AND id = 3</span>
+<span class="c">#     ['scan person (5 rows)', 'filter']</span>
+<span class="c"># &gt; SELECT name FORM person</span>
+<span class="c">#     error: expected FROM, found 'FORM'</span>
+<span class="c"># &gt; SELECT nam FROM person</span>
+<span class="c">#     error: no column nam</span>
+<span class="c"># &gt; INSERT INTO person VALUES (6, 'Lea', 20, 'Oslo'), (7, 'Tom', 'old', 'Oslo')</span>
+<span class="c">#     error: age is INT, not 'old'</span>
+<span class="c"># &gt; SELECT COUNT(*) FROM person</span>
+<span class="c">#     [(5,)]</span>
+<span class="c"># &gt; BEGIN</span>
+<span class="c"># &gt; UPDATE person SET age = 0</span>
+<span class="c">#     5</span>
+<span class="c"># &gt; DELETE FROM person WHERE city = 'Pune'</span>
+<span class="c">#     2</span>
+<span class="c"># &gt; ROLLBACK</span>
+<span class="c"># &gt; SELECT SUM(age), COUNT(age), COUNT(*) FROM person</span>
+<span class="c">#     [(143, 4, 5)]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pl">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>The plan: search all, or look it up?</h2>
+  <p class="lede">You’re looking for “penguin” in a book. You take the index at the back. You’re looking for “the”. It’s on every page. With the index you’d be leafing back and forth, so you read the book.</p>
+  <div class="scene" data-scene="pl"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Index = <b>sorted list</b> (value, row number).</li><li>22 ms → 0.05 ms.</li><li>More than about a third of the rows: scan.</li><li>AND helps, OR alone doesn’t.</li><li>Don’t calculate with the column.</li></ul></div>
+  <details class="code"><summary>Python: 20,000 statements against SQLite, and the index</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the same 20,000 random statements for our database and for SQLite. Any difference is a mistake. And what an index is worth.</span>
+import random, sqlite3, time
+from l19a import Database, SqlError
+r = random.Random(7); TXT = ['a', 'b', "it''s", 'zz', '']
+def value(t): return 'NULL' if r.random() &lt; .12 else str(r.randrange(-5, 20)) if t == 'n' else f"'{r.choice(TXT)}'"
+def cond(d=0):
+    x = r.random()
+    if d &lt; 3 and x &lt; .35: return f'({cond(d + 1)} {r.choice(["AND", "OR"])} {cond(d + 1)})'
+    if d &lt; 3 and x &lt; .42: return f'NOT ({cond(d + 1)})'
+    c, t = r.choice([('id', 'n'), ('x', 'n'), ('y', 'n'), ('s', 't')])
+    if x &lt; .5: return f'{c} IS {r.choice(["", "NOT "])}NULL'
+    if x &lt; .57 and t == 'n': a = r.randrange(-3, 12); return f'{c} BETWEEN {a} AND {a + r.randrange(6)}'
+    if x &lt; .64: return f'{c} IN ({", ".join(value(t) for _ in range(r.randrange(1, 4)))})'
+    if x &lt; .72 and t == 'n': return f'{c} + {r.randrange(4)} {r.choice(["&lt;", "&gt;="])} {r.choice(["x", "y"])} * 2'
+    return f'{c} {r.choice(["=", "&lt;&gt;", "&lt;", "&gt;", "&lt;=", "&gt;="])} {value(t)}' if r.random() &lt; .8 else f'{value(t)} {r.choice(["=", "&lt;", "&gt;="])} {c}'
+def statement():
+    x = r.random()
+    if x &lt; .12: return f'INSERT INTO t VALUES ({r.randrange(200)}, {value("n")}, {value("n")}, {value("t")}), ({r.randrange(200)}, {value("n")}, {value("n")}, {value("t")})'
+    if x &lt; .20: return f'DELETE FROM t WHERE {cond(1)} AND id &lt; {r.randrange(60)}'
+    if x &lt; .28: return f'UPDATE t SET {r.choice(["x", "y"])} = {r.choice(["x + 1", "y - x", "id", value("n")])} WHERE {cond(1)}'
+    if x &lt; .55: return f'SELECT id, x, y, s FROM t WHERE {cond()}'
+    if x &lt; .70: return f'SELECT s, COUNT(*), COUNT(x), SUM(y), MIN(x), MAX(y) FROM t WHERE {cond()} GROUP BY s'
+    if x &lt; .85: return f'SELECT id, x * 2 - y, s FROM t WHERE {cond()} ORDER BY id, x DESC, y, s LIMIT {r.randrange(1, 20)}'
+    return f'SELECT t.id, t.s, u.w FROM t JOIN u ON t.x = u.k WHERE {cond().replace("id", "t.id")}'
+ours, lite = Database(), sqlite3.connect(':memory:', isolation_level=None); n = same = rows = 0; kinds = {}
+for q in ('CREATE TABLE t (id INT, x INT, y INT, s TEXT)', 'CREATE INDEX ON t (x)', 'CREATE INDEX ON t (s)', 'CREATE TABLE u (k INT, w TEXT)'): ours.run(q); 'INDEX' in q or lite.execute(q)
+for k in range(-3, 15): ours.run(f"INSERT INTO u VALUES ({k}, 'w{k % 4}')"); lite.execute(f"INSERT INTO u VALUES ({k}, 'w{k % 4}')")
+key = lambda row: [(v is None, str(v)) for v in row]
+for _ in range(20_000):
+    q = statement(); a = ours.run(q); c = lite.execute(q); b = c.fetchall() if c.description else c.rowcount
+    if isinstance(a, list) and 'ORDER' not in q: a, b = sorted(a, key=key), sorted(b, key=key)
+    if a != b: print('DIFFERENT:', q, '\n  ours  ', a[:3] if isinstance(a, list) else a, '\n  SQLite', b[:3] if isinstance(b, list) else b); break
+    n += 1; rows += len(a) if isinstance(a, list) else 0; w = q.split()[0]; kinds[w] = kinds.get(w, 0) + 1
+print(f'{n:,} random statements, same answer as SQLite each time ({rows:,} rows compared)  {kinds}')
+
+db = Database(); db.run('CREATE TABLE p (id INT, age INT, name TEXT)')
+for i in range(0, 200_000, 1000): db.run('INSERT INTO p VALUES ' + ', '.join(f"({j}, {j * 7919 % 90}, 'n{j}')" for j in range(i, i + 1000)))
+def ms(q, k=5): t = time.perf_counter(); [db.run(q) for _ in range(k)]; return (time.perf_counter() - t) / k * 1000
+Q = [('one row:    id = 4711', 'SELECT name FROM p WHERE id = 4711'), ('1% of rows: age = 40', 'SELECT id FROM p WHERE age = 40'), ('78% of rows: age &gt;= 20', 'SELECT id FROM p WHERE age &gt;= 20'), ('LIMIT 10 without ORDER BY', 'SELECT id FROM p LIMIT 10')]
+before = [ms(q) for _, q in Q]; db.run('CREATE INDEX ON p (id)'); db.run('CREATE INDEX ON p (age)')
+print('\n200,000 rows                    without an index   with an index   chosen way')
+for (name, q), b in zip(Q, before): print(f'  {name:30s}{b:10.2f} ms{ms(q):13.3f} ms   {db.run("EXPLAIN " + q)[0]}')
+ins = lambda: ms(f"INSERT INTO p VALUES (999999, 50, 'x')", 200) * 1000
+two = ins(); db.tables['p'].index.clear(); print(f'  {"one INSERT":30s}{ins():10.0f} µs{two:13.0f} µs   (every index has to be kept up to date)')
+
+<span class="c"># Output:</span>
+<span class="c"># 20,000 random statements, same answer as SQLite each time (3,990,185 rows compared)  {'SELECT': 14341, 'DELETE': 1635, 'INSERT': 2441, 'UPDATE': 1583}</span>
+<span class="c"># </span>
+<span class="c"># 200,000 rows                    without an index   with an index   chosen way</span>
+<span class="c">#   one row:    id = 4711              22.36 ms        0.050 ms   index p.id = 4711 (1 rows)</span>
+<span class="c">#   1% of rows: age = 40               24.13 ms        1.389 ms   index p.age = 40 (2222 rows)</span>
+<span class="c">#   78% of rows: age &gt;= 20             77.82 ms       75.974 ms   scan p (200000 rows)</span>
+<span class="c">#   LIMIT 10 without ORDER BY           1.37 ms        1.143 ms   scan p (200000 rows)</span>
+<span class="c">#   one INSERT                            13 µs           28 µs   (every index has to be kept up to date)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>NULL, ROLLBACK, and the plug</h2>
+  <p class="lede">“Is Kim older than 30?” – “I don’t know.” – “Then she’s 30 or younger?” – “I don’t know that either!” A person understands that immediately. A program that only knows yes and no gets it wrong.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>NULL = <b>unknown</b>. WHERE only takes true.</li><li><> and NOT IN swallow NULLs.</li><li>For each change note the way back.</li><li>Log first, then “ok”.</li><li>A checksum recognises the torn line.</li></ul></div>
+  <details class="code"><summary>Python: a log, 20 crashes, 334 cuts</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: makes the database survive a crash: every change goes into a log first. Kills the program 20 times and cuts the log at every single byte.</span>
+import json, os, random, signal, subprocess, sys, tempfile, time, zlib
+from l19a import Database
+class Durable:
+    """First the log, then “ok”. After a start the log is simply carried out again."""
+    def __init__(self, path):
+        self.db, self.path, self.pending = Database(), path, []; self.replayed = self._recover(); self.f = open(path, 'ab')
+    def run(self, sql):
+        out = self.db.run(sql); w = sql.split()[0].upper()                      <span class="c"># an invalid statement raises here and never gets into the log</span>
+        if w == 'ROLLBACK': self.pending.clear()
+        elif w not in ('SELECT', 'EXPLAIN', 'BEGIN', 'COMMIT'): self.pending.append(sql)
+        if not self.db.open and self.pending: self._write(self.pending); self.pending = []       <span class="c"># a transaction is ONE entry: all of it or nothing</span>
+        return out
+    def _write(self, stmts):
+        data = json.dumps(stmts).encode(); self.f.write(b'%08x %d ' % (zlib.crc32(data), len(data)) + data + b'\n'); self.f.flush(); os.fsync(self.f.fileno())
+    def _recover(self):
+        n = good = 0
+        if os.path.exists(self.path):
+            for line in open(self.path, 'rb'):
+                try: crc, size, data = line.split(b' ', 2); data = data[:-1] if line.endswith(b'\n') else data; ok = int(size) == len(data) and int(crc, 16) == zlib.crc32(data) and line.endswith(b'\n')
+                except ValueError: ok = False
+                if not ok: break                           <span class="c"># torn off in the middle: this one was never confirmed</span>
+                for s in json.loads(data): self.db.run(s); n += 1
+                good += len(line)
+            os.truncate(self.path, good)
+        return n
+
+if len(sys.argv) &gt; 1:                                      <span class="c"># the child: moves money until somebody kills it, and reports every confirmed transfer</span>
+    d = Durable(sys.argv[1])
+    for i in range(10**6):
+        a, b = i % 4, (i * 7 + 1) % 4
+        d.run('BEGIN'); d.run(f'UPDATE acc SET money = money - 5 WHERE id = {a}'); d.run(f'UPDATE acc SET money = money + 5 WHERE id = {b}'); d.run(f'INSERT INTO done VALUES ({i})'); d.run('COMMIT')
+        print(i, flush=True)
+
+p = tempfile.mktemp(); d = Durable(p); d.run('CREATE TABLE acc (id INT, money INT)'); d.run('INSERT INTO acc VALUES (0, 1000), (1, 1000), (2, 1000), (3, 1000)'); d.run('CREATE TABLE done (n INT)'); d.f.close(); base = open(p, 'rb').read()
+lost = halves = confirmed = 0; r = random.Random(1)
+for _ in range(20):
+    open(p, 'wb').write(base); c = subprocess.Popen([sys.executable, __file__, p], stdout=subprocess.PIPE); time.sleep(.25 + r.random() * .3); c.send_signal(signal.SIGKILL); out = c.stdout.read().split(); c.wait()
+    d = Durable(p); there = {x for x, in d.run('SELECT n FROM done')}; confirmed += len(out); lost += sum(int(x) not in there for x in out); halves += d.run('SELECT SUM(money) FROM acc') != [(4000,)]; d.f.close()
+print(f'20 × kill -9 during {confirmed:,} transfers: {lost} confirmed ones lost, {halves} × the sum was wrong')
+open(p, 'wb').write(base); d = Durable(p)
+for i in range(3): d.run('BEGIN'); d.run('UPDATE acc SET money = money - 5 WHERE id = 0'); d.run('UPDATE acc SET money = money + 5 WHERE id = 1'); d.run('COMMIT')
+d.f.close(); whole = open(p, 'rb').read(); bad = 0
+for cut in range(len(base), len(whole) + 1): open(p, 'wb').write(whole[:cut]); x = Durable(p); bad += x.db.run('SELECT SUM(money) FROM acc') != [(4000,)]; x.f.close()
+print(f'log cut off at each of {len(whole) - len(base) + 1} places: {bad} × half a transfer')
+d = Durable(p); t = time.perf_counter(); [d.run(f'INSERT INTO done VALUES ({i})') for i in range(2000)]; one = (time.perf_counter() - t) / 2000 * 1e6
+d.run('BEGIN'); t = time.perf_counter(); [d.run(f'INSERT INTO done VALUES ({i})') for i in range(2000)]; d.run('COMMIT'); print(f'one INSERT with its own fsync {one:.0f} µs, 2,000 in one transaction {(time.perf_counter() - t) / 2000 * 1e6:.0f} µs each')
+
+<span class="c"># Output:</span>
+<span class="c"># 20 × kill -9 during 42,907 transfers: 0 confirmed ones lost, 0 × the sum was wrong</span>
+<span class="c"># log cut off at each of 334 places: 0 × half a transfer</span>
+<span class="c"># one INSERT with its own fsync 111 µs, 2,000 in one transaction 8 µs each</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Extension: join, groups, and how it’s rated</h2>
+  <p class="lede">Two lists of names, 1,000 each. Compare each with each: a million times. Or sort one of them into pigeonholes first, then it’s two thousand.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Hash join: n + m instead of <b>n × m</b>.</li><li>GROUP BY: a dictionary again.</li><li>Each topic of Volume 2 has its place here.</li><li>A thin line end to end, then wider.</li><li>Test against something that already works.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design an in-memory SQL-like database.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Agree</b><span>four example statements</span></div><div><b>2. Build</b><span>words, tree, function, rows</span></div><div><b>3. Speed up</b><span>index and plan</span></div><div><b>4. Secure</b><span>undo, log, test against SQLite</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d agree on a few example statements first: create table, insert, select with a condition with AND, OR and brackets. If they run, we widen it. I divide it into steps, each of which only knows its neighbours. First the text becomes words, with a regular expression, each with its kind. Then a parser makes a tree out of them: one method per level of priority, OR at the top, then AND, then comparisons, at the bottom names, values and brackets. So AND binds more strongly than OR without any extra rule. The condition becomes a function once, before the first row, in which names are already column numbers. NULL is a third truth value, and WHERE only lets through what’s really true. A table is a dictionary from row number to row. An index is a sorted list of value and row number, so equals and greater than are both a binary search. For 200,000 rows that was 0.05 instead of 22 milliseconds. Whether the index is used is decided by the plan: with two binary searches I know how many rows there would be, and if it’s more than about a third, I’d rather go through all of them. Only the parts joined by AND help. Then the rows run through a chain of filter, group, sort, limit, one at a time. Each change notes its way back, so an error in the second row takes the first one back too, and ROLLBACK is the same thing. If it’s to survive a restart, each transaction is written to a log before I answer. And I’d test it with thousands of random statements against SQLite. In my version it was the same answer 20,000 times.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How does the parser know that AND comes before OR?</li><li>When does the database not use an index?</li><li>What’s special about NULL?</li><li>How does ROLLBACK work?</li><li>How would you test it?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Test against something finished</th><td>20,000 random statements, ours and SQLite, compare. It finds what nobody thinks of: NULL in NOT IN, empty groups, brackets. The same works when replacing an old system: both run, compare the answers.</td></tr><tr><th>Reading while somebody’s writing</th><td>Never change rows but write new versions with a number. A reader takes the number at the beginning and only sees what was there then (MVCC). In our code that would be: row number → list of versions.</td></tr><tr><th>The plan is wrong</th><td>The most frequent reason for “suddenly slow”: old statistics, or a value that’s much more frequent than the others. First look at EXPLAIN, then update the statistics, only then an index.</td></tr><tr><th>Prepared statements</th><td>Words, tree and functions once, then only new values. In our version that saves about 7 µs per question, in a real one much more, because planning is what takes time there. And it’s the protection against injected SQL: a value never becomes a word.</td></tr><tr><th>Limits against users</th><td>A time limit, a maximum number of rows, at most so much memory per query. One person with a join without a condition otherwise brings everybody to a standstill.</td></tr><tr><th>Changing a table while it’s running</th><td>A new column with a default: don’t rewrite the old rows but fill it in when reading. That’s what real ones do too.</td></tr><tr><th>Where this helps at work</th><td>A filter language for users, rules in a workflow, alarms: <code>errors > 5 AND service = "pay"</code>. This parser, 60 lines, and never <code>eval</code>.</td></tr><tr><th>What isn’t worth it</th><td>Building your own database for a product. SQLite is there, free, in every telephone and better tested than nearly any other program in the world.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Scan or index?</h2>
+  <p class="lede">Rows, share that fits and number of queries → which way, and whether an index is worth it at all.</p>
+  <div class="calc">
+   <div>
+    <label for="n">Rows<input id="n" type="number" inputmode="decimal" min="10" step="any" value="200000"></label>
+    <label for="p">Share that fits (%)<input id="p" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="q">Queries per second<input id="q" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <label for="w">INSERTs per second<input id="w" type="number" inputmode="decimal" min="0" step="any" value="500"></label>
+    <label for="s">Per row when going through (µs)<input id="s" type="number" inputmode="decimal" min="0.01" step="any" value="0.115"></label>
+    <label for="j">Per row through the index (µs)<input id="j" type="number" inputmode="decimal" min="0.01" step="any" value="0.6"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200000,1,50,500,0.115,0.6">1% fits</button><button class="chip" type="button" data-p="200000,0.0005,500,500,0.115,0.6">One row</button><button class="chip" type="button" data-p="200000,50,50,500,0.115,0.6">Half of them</button><button class="chip" type="button" data-p="50000000,0.001,0.01,20000,0.115,0.6">Log, hardly read</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>6 steps</b><span>Text, words, tree, plan, rows, result</span></div><div><b>Regex</b><span>Never split()</span></div><div><b>One method per level</b><span>AND before OR by itself</span></div><div><b>f(row)</b><span>Built once, called 200,000 times</span></div><div><b>Sorted list</b><span>(value, row number) = index</span></div><div><b>22 → 0.05 ms</b><span>Scan against index</span></div><div><b>> ⅓ of the rows</b><span>Rather go through all</span></div><div><b>NULL</b><span>Unknown: WHERE leaves it out</span></div><div><b>Undo list</b><span>For each change its opposite</span></div><div><b>Log, then “ok”</b><span>0 of 42,907 lost</span></div><div><b>n + m</b><span>Hash join instead of n × m</span></div><div><b>20,000 ×</b><span>The same answer as SQLite</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L19 in System Design, Volume 4. That was the last page. 110 topics, 33 large and 19 small case studies. Pick one, set the clock to 45 minutes, and explain it aloud to somebody.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Differential testing against SQLite","objects":[{"id":"q","type":"box","x":60,"y":108,"w":1.2,"d":1.2,"h":0.6,"t":"amber","name":"random SQL"},{"id":"a","type":"box","x":188,"y":60,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"ours"},{"id":"b","type":"box","x":188,"y":126,"w":1.2,"d":1.2,"h":0.9,"t":"blue","name":"SQLite"}],"steps":[{"o":{},"f":[{"p":["q","a"],"t":"amber","r":4},{"p":["q","b"],"t":"amber","r":4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Full scan vs index","objects":[{"id":"a","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"scan"},{"id":"b","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":0.1,"t":"lime","name":"index"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,191],"label":"Scoping the SQL engine","mean":{"lime":"We build it","blue":"If there’s time","gray":"Left out"},"objects":[{"id":"f0","type":"box","x":40,"y":53.6,"w":0.9,"d":0.9,"h":0.7,"t":"lime","name":"SELECT"},{"id":"f1","type":"box","x":106,"y":53.6,"w":0.9,"d":0.9,"h":0.7,"t":"lime","name":"WHERE"},{"id":"f2","type":"box","x":172,"y":53.6,"w":0.9,"d":0.9,"h":0.7,"t":"lime","name":"INSERT"},{"id":"f3","type":"box","x":40,"y":107.6,"w":0.9,"d":0.9,"h":0.7,"t":"lime","name":"INDEX"},{"id":"f4","type":"box","x":106,"y":107.6,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":"ORDER"},{"id":"f5","type":"box","x":172,"y":107.6,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":"GROUP"},{"id":"f6","type":"box","x":40,"y":161.6,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":"JOIN"},{"id":"f7","type":"box","x":106,"y":161.6,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":"BEGIN"},{"id":"f8","type":"box","x":172,"y":161.6,"w":0.9,"d":0.9,"h":0.35,"t":"gray","name":"views"},{"id":"k","type":"card","x":216,"y":23.5,"w":196,"name":"agree on this","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":169.6,"name":""}],"steps":[{"title":"Little, but complete","m":[["First","CREATE … SELECT"],["WHERE","= < > AND OR NOT ( )"],["Then","index, sort, limit"],["Then","if there’s time"]],"o":{"k":{"t":"lime","rows":["CREATE TABLE t (id INT, …)","INSERT INTO t VALUES (…)","SELECT a, b FROM t","  WHERE a > 3 AND (b = 1 …)"],"hl":{"3":"amber"}},"m":{"p":"=brackets and AND/OR: the core","pt":"teal"}},"f":[],"what":"Write four example statements on the board and get a yes for them: “If these run, we’ve got a database.” The brackets and AND/OR are the part they want to see. Everything else (types, sorting) is diligence.","say":"Fix a tiny grammar with concrete examples before writing any code.","ask":["May I leave out SQL and offer methods?","<code>table.where(age__gt=30)<\/code> is a fair suggestion if there’s little time. Ask. Then the plan and the index become more important."]},{"title":"Four questions","m":[["In memory","no disk at first"],["Types","INT, REAL, TEXT"],["One person","at a time"],["How large?","200,000 rows"]],"o":{"k":{"t":"blue","nm":"ask","rows":["must it survive a restart?","NULL: yes or no?","several at the same time?","which question comes often?"],"hl":{"1":"amber","3":"amber"}},"m":{"p":"=NULL changes the logic","pt":"amber"}},"f":[],"what":"The question about <b>NULL<\/b> is a small one with large consequences: with it there are three truth values instead of two. And “which question comes often?” decides where an index belongs. Without this question every index is a guess.","say":"NULL introduces three-valued logic; access patterns determine indexes.","ask":["And several people at once?","First one lock around everything. Then reading at the same time. How real ones do it is topic 66 and 67."]},{"title":"What’s left out","m":[["In","one table, a join"],["In","groups, sorting"],["Out","views, triggers"],["Out","a real optimiser"]],"o":{"k":{"t":"gray","nm":"said aloud","rows":["✓ words, tree, plan, rows","✓ index, transaction, log","– subqueries, views, rights","– order of many joins"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=260 lines are enough","pt":"teal"}},"f":[],"what":"Say what a real one does in addition, without building it: subqueries, statistics, choosing the order of ten joins, reading and writing at the same time. <b>SQLite<\/b> has 150,000 lines of code and about 600 times as many for tests.","say":"Name what production engines add, then deliver the end-to-end slice.","ask":["Why this question at all?","Because it needs everything: text, trees, sorting, searching, patterns, errors. And because you see how somebody divides up something large."]}],"own":1},"cl":{"vb":[420,199],"label":"Stages of the query engine","mean":{"amber":"Text, words","purple":"Tree, plan","lime":"Rows","blue":"Stored"},"objects":[{"id":"a","type":"box","x":42,"y":56.1,"w":1,"d":1,"h":0.4,"t":"amber","name":"text"},{"id":"b","type":"box","x":120,"y":56.1,"w":1.1,"d":1.1,"h":0.5,"t":"amber","name":"words"},{"id":"c","type":"box","x":200,"y":56.1,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"tree"},{"id":"d","type":"box","x":284,"y":56.1,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"plan"},{"id":"e","type":"box","x":372,"y":56.1,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"rows"},{"id":"t","type":"cyl","x":200,"y":174.1,"r":0.95,"h":1.2,"t":"teal","name":"table"},{"id":"i","type":"box","x":284,"y":174.1,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":"index"},{"id":"l","type":"box","x":100,"y":174.1,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"log"}],"steps":[{"title":"Text → words → tree","m":[["words(sql)","a regex, a list"],["Parser","one method per rule"],["Result","a tuple, no text"],["Error","with place and wish"]],"o":{"d":{"g":1},"e":{"g":1},"t":{"g":1},"i":{"g":1},"l":{"g":1}},"f":[{"p":["a","b"],"t":"amber","r":4},{"p":["b","c"],"t":"amber","r":4}],"what":"First the text is cut into <b>words<\/b>: SELECT, name, FROM. Then the parser builds a <b>tree<\/b> out of them that says what belongs to what. After this nobody looks at letters any more. If something’s wrong, it says what was expected: “expected FROM, found FORM”.","say":"Lexer then recursive-descent parser; later stages see only the AST.","ask":["Is that the interpreter pattern?","Yes: a tree of expressions that can be evaluated. Say so, but only when it’s on the board."]},{"title":"Tree → plan → rows","m":[["Plan","index or scan"],["Then","filter, group, sort"],["Each step","pulls from the last"],["Rows","one at a time"]],"o":{"d":{"g":0},"e":{"g":0},"t":{"g":0},"i":{"g":0}},"f":[{"p":["c","d"],"t":"purple","r":4},{"p":["d","i"],"t":"blue","r":2},{"p":["d","t"],"t":"blue","r":2},{"p":["d","e"],"t":"lime","r":4}],"what":"The tree says <b>what<\/b>’s wanted. The plan decides <b>how<\/b>: through an index or through all the rows. Then the rows run through a chain, and each step fetches the next one from the step before. In Python those are generators, in databases it’s called the volcano model.","say":"Declarative query, chosen access path, then pull-based iterators.","ask":["Why one at a time?","With LIMIT 10 the chain simply stops after ten. And 200,000 rows never have to lie in memory twice."]},{"title":"Table, index, log","m":[["Table","row number → row"],["Index","sorted list"],["Undo","a list of ways back"],["Log","written before “ok”"]],"o":{"l":{"g":0}},"f":[{"p":["d","l"],"t":"amber","r":2},{"p":["t","i"],"t":"blue","r":2}],"what":"The table is a dictionary from number to row. An <b>index<\/b> is a second, sorted list that points to it. For each change a way back is noted, for ROLLBACK. And if it’s to survive a restart, the statement is first written to a <b>log<\/b>. That’s all it takes.","say":"Heap by row id, sorted secondary indexes, undo list, write-ahead log.","ask":["Which classes are that?","Parser, Table, Database. Expressions are tuples, indexes are lists. In Java there’d be a few more."]}],"own":1},"co":{"vb":[420,203],"label":"Recursive descent and precedence","mean":{"amber":"OR: weakest","purple":"AND","blue":"Comparison","lime":"Names, values"},"objects":[{"id":"or","type":"box","x":108,"y":51.9,"w":1.1,"d":1.1,"h":0.5,"t":"amber","name":"OR"},{"id":"a","type":"box","x":50,"y":105.9,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":"a = 1"},{"id":"an","type":"box","x":160,"y":105.9,"w":1.1,"d":1.1,"h":0.5,"t":"purple","name":"AND"},{"id":"b","type":"box","x":116,"y":163.9,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":"b = 2"},{"id":"c","type":"box","x":186,"y":163.9,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":"c = 3"},{"id":"k","type":"card","x":216,"y":35.9,"w":196,"name":"a = 1 OR b = 2 AND c = 3","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":181.9,"name":""}],"steps":[{"title":"Words","m":[["A regex","four kinds of words"],["age>=30","three words"],["‘O‘‘Neil’","one word"],["Something odd","error with position"]],"o":{"k":{"t":"amber","nm":"words()","rows":["word   SELECT","word   name","op     >=","value  30   ← a number"],"hl":{"3":"lime"}},"m":{"p":"=after that no more letters","pt":"teal"}},"f":[],"what":"Cutting with <code>split()<\/code> isn’t enough: <code>age>=30<\/code> has no spaces, and in a text like ‘from me’ there’s a word that isn’t one. A regex with four kinds is, and it’s ten lines. Each word knows <b>what it is<\/b>, so that later 30 is a number and not a text.","say":"Tokenise with one regex into typed tokens; never split on spaces.","ask":["And injected SQL (topic 101)?","Here you see where it comes from: whoever puts text together makes new <i>words<\/i>. With parameters a value stays one word."]},{"title":"One method per level","m":[["expr","OR, calls …"],["both","AND, calls …"],["compared","= < >, calls …"],["atom","( ), names, values"]],"o":{"k":{"t":"purple","nm":"whoever’s weaker is above","rows":["expr()     both { OR both }","both()     neg  { AND neg }","compared() sum [ < sum ]","atom()     name | 30 | ( … )"],"hl":{"0":"amber","1":"purple","3":"lime"}},"m":{"p":"=the levels ARE the priority","pt":"teal"}},"f":[{"p":["or","a"],"t":"amber","r":3},{"p":["or","an"],"t":"amber","r":3},{"p":["an","b"],"t":"purple","r":3},{"p":["an","c"],"t":"purple","r":3}],"what":"Each level of priority is a <b>small method<\/b> that calls the next stronger one. The weakest (OR) is at the top, brackets and names at the bottom. So <code>a = 1 OR b = 2 AND c = 3<\/code> becomes the right tree by itself. And a bracket simply calls the top method again.","say":"Recursive descent: precedence falls out of the call hierarchy.","ask":["Do I have to be able to do that by heart?","The three methods expr, both, compared, yes. They’re worth it: calculators, filters, search languages, all the same."]},{"title":"Tree → function","m":[["build(tree)","once per query"],["Gives","a function(row)"],["Per row","only calls"],["Names","become numbers"]],"o":{"k":{"t":"lime","nm":"age > 30","rows":["find(“age”) → column 2","lambda r: r[2] > 30","built once,","called 200,000 times"],"hl":{"1":"lime"}},"m":{"p":"=compile once, run often","pt":"teal"}},"f":[{"p":["b","an"],"t":"lime","r":2},{"p":["c","an"],"t":"lime","r":2},{"p":["an","or"],"t":"lime","r":2}],"what":"Before the first row the tree’s turned into a <b>function<\/b>: names become column numbers, comparisons become small functions. An unknown name is noticed now, not at row 100,000. That’s a small compiler, and the reason why prepared statements pay off.","say":"Compile the predicate to closures once; resolve columns before scanning.","ask":["Why not eval()?","It’d be quicker to write. And it executes everything a user types. In a database, of all places."]}],"own":1},"pl":{"vb":[420,170],"label":"Access path selection","mean":{"red":"Go through all","lime":"Through the index","blue":"Rows"},"objects":[{"id":"r1","type":"server","x":72,"y":60.4,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r2","type":"server","x":58.8,"y":68.1,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r3","type":"server","x":45.5,"y":75.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r4","type":"server","x":32.3,"y":83.4,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r5","type":"server","x":19,"y":91,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r6","type":"server","x":85.2,"y":68.1,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r7","type":"server","x":72,"y":75.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r8","type":"server","x":58.8,"y":83.4,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r9","type":"server","x":45.5,"y":91,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r10","type":"server","x":32.3,"y":98.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r11","type":"server","x":98.5,"y":75.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r12","type":"server","x":85.2,"y":83.4,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r13","type":"server","x":72,"y":91,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r14","type":"server","x":58.8,"y":98.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r15","type":"server","x":45.5,"y":106.3,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r16","type":"server","x":111.7,"y":83.4,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r17","type":"server","x":98.5,"y":91,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r18","type":"server","x":85.2,"y":98.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r19","type":"server","x":72,"y":106.3,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r20","type":"server","x":58.8,"y":114,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r21","type":"server","x":125,"y":91,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r22","type":"server","x":111.7,"y":98.7,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r23","type":"server","x":98.5,"y":106.3,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r24","type":"server","x":85.2,"y":114,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"r25","type":"server","x":72,"y":121.6,"w":0.85,"d":0.85,"h":0.2,"name":"","t":"blue"},{"id":"i","type":"box","x":172,"y":91,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"index"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"id = 4711","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"An index is a sorted list","m":[["Entry","(value, row number)"],["Find","17 steps"],["Without","!22.36 ms"],["With","0.050 ms"]],"o":{"r13":{"t":"lime","h":0.8},"k":{"t":"lime","rows":["[(4709, 88), (4710, 3),"," (4711, 517), (4712, 9) …]","bisect → 4711 → row 517","450 × quicker"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=for = and also for < >","pt":"teal"}},"f":[{"p":["i","r13"],"t":"lime","r":4}],"what":"Next to the table there’s a <b>sorted<\/b> list of (value, row number). Finding is a binary search: 17 steps for 200,000 rows. And because it’s sorted, it can do “greater than” and “between” as well. A dictionary could only do “equals”. Real databases take a B-tree for this, the idea’s the same.","say":"Sorted (key, rowid) pairs give O(log n) equality and range lookups.","ask":["What does it cost?","Each INSERT has to enter it there too: 28 instead of 13 µs with two indexes. So not one for every column."]},{"title":"How many rows? Count!","m":[["age = 40","2,222 rows: index"],["age >= 20","78%: go through all"],["Border","here 30%"],["Known","before the first row"]],"o":{"r1":{"t":"red","h":0.5},"r2":{"t":"red","h":0.5},"r3":{"t":"red","h":0.5},"r4":{"t":"red","h":0.5},"r5":{"t":"red","h":0.5},"r6":{"t":"red","h":0.5},"r7":{"t":"red","h":0.5},"r8":{"t":"red","h":0.5},"r9":{"t":"red","h":0.5},"r10":{"t":"red","h":0.5},"r11":{"t":"red","h":0.5},"r12":{"t":"red","h":0.5},"r13":{"t":"red","h":0.5},"r14":{"t":"red","h":0.5},"r15":{"t":"red","h":0.5},"r16":{"t":"red","h":0.5},"r17":{"t":"red","h":0.5},"r18":{"t":"red","h":0.5},"r19":{"t":"red","h":0.5},"i":{"g":1},"k":{"t":"amber","nm":"EXPLAIN","rows":["id = 4711       1 row  index","age = 40    2,222     index","age >= 20 156,000      scan","no index               scan"],"hl":{"0":"lime","1":"lime","2":"red"}},"m":{"p":"=what leaves out the most wins","pt":"teal"}},"f":[],"what":"Two positions in the sorted list, and you know <b>how many<\/b> rows it would be, without fetching a single one. Few: the index. Many: better go through all of them, because jumping back and forth is more expensive. If several conditions have an index, the one with the fewest rows wins. That’s a query planner, on a small scale.","say":"Estimate selectivity from index positions; pick the cheapest access path.","ask":["How do real ones do it?","They don’t count but estimate from statistics. If those are old, they choose the wrong way (topic 70)."]},{"title":"Only what ALL need helps","m":[["a = 1 AND b > 2","one is enough"],["a = 1 OR b > 2","!one doesn’t help"],["age + 1 = 41","!not either"],["age = 40","yes"]],"o":{"r1":{"t":"blue","h":0.2},"r2":{"t":"blue","h":0.2},"r3":{"t":"blue","h":0.2},"r4":{"t":"blue","h":0.2},"r5":{"t":"blue","h":0.2},"r6":{"t":"blue","h":0.2},"r7":{"t":"lime","h":0.7},"r8":{"t":"blue","h":0.2},"r9":{"t":"lime","h":0.7},"r10":{"t":"blue","h":0.2},"r11":{"t":"blue","h":0.2},"r12":{"t":"blue","h":0.2},"r13":{"t":"blue","h":0.2},"r14":{"t":"blue","h":0.2},"r15":{"t":"blue","h":0.2},"r16":{"t":"blue","h":0.2},"r17":{"t":"blue","h":0.2},"r18":{"t":"blue","h":0.2},"r19":{"t":"blue","h":0.2},"i":{"g":0},"k":{"t":"purple","nm":"what can the index do?","rows":["x = 5 AND y > 3   ✓","5 = x             ✓ turned","x = 5 OR y > 3    ✗","x + 1 = 6         ✗"],"hl":{"0":"lime","1":"lime","2":"red","3":"red"}},"m":{"p":"=then check the whole condition","pt":"teal"}},"f":[{"p":["i","r7"],"t":"lime","r":3},{"p":["i","r9"],"t":"lime","r":3}],"what":"The planner takes apart only the <b>AND<\/b> parts: each of them has to be true, so one is enough for leaving things out. With OR an index on its own is of no use. And with <code>age + 1 = 41<\/code> it stands there looking at an expression and not at a column. Afterwards the whole condition is checked once more.","say":"Only conjuncts on bare columns are sargable; re-check the full predicate.","ask":["That’s the same as in PostgreSQL?","Exactly the same rules, and now you know why (topic 28)."]}],"own":1},"cc":{"vb":[420,182],"label":"Three-valued logic, undo, WAL","mean":{"lime":"True, or kept","red":"False, or gone","gray":"Unknown","blue":"Log"},"objects":[{"id":"a","type":"box","x":38,"y":54.4,"w":1,"d":1,"h":0.7,"t":"lime","name":"age 31"},{"id":"b","type":"box","x":106,"y":54.4,"w":1,"d":1,"h":0.7,"t":"red","name":"age 28"},{"id":"c","type":"box","x":174,"y":54.4,"w":1,"d":1,"h":0.7,"t":"gray","name":"age ?"},{"id":"q","type":"queue","x":46,"y":138.4,"dx":15,"dy":0,"t":"blue","n":0,"name":""},{"id":"k","type":"card","x":216,"y":14.4,"w":196,"name":"age > 30","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":160.4,"name":""}],"steps":[{"title":"NULL: neither true nor false","m":[["NULL > 30","unknown"],["NOT unknown","unknown"],["false AND unknown","false"],["true OR unknown","true"]],"o":{"k":{"t":"gray","rows":["age < 100 OR age >= 100","→ O’Neil is NOT included!","in WHERE only true counts","unknown is out"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=three truth values","pt":"amber"}},"f":[],"what":"<code>age < 100 OR age >= 100<\/code> sounds as if it covers everybody. O’Neil’s missing, because his age is unknown, and so both are <b>unknown<\/b>. In the code that’s <code>None<\/code> as a third value, and two rules: false AND anything is false, true OR anything is true. SQLite checked it for us with 20,000 statements.","say":"Three-valued logic: WHERE keeps only TRUE; UNKNOWN is dropped.","ask":["Where does that go wrong most often?","With <code><> 'Pune'<\/code> and with <code>NOT IN<\/code>: people without a city are missing, and nobody notices."]},{"title":"Everything or nothing","m":[["For each change","note a way back"],["Row 2 is faulty","row 1 goes back too"],["ROLLBACK","all, in reverse"],["COMMIT","throw the list away"]],"o":{"q":{"n":5},"k":{"t":"amber","nm":"undo list","rows":["INSERT 6 → remove(6)","INSERT 7 → error!","→ carry out remove(6)","ROLLBACK: from the back"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=a list of small functions","pt":"teal"}},"f":[],"what":"For each change its <b>opposite<\/b> goes onto a list: for an insert “remove 6”. If the second of three rows has the wrong type, the list’s carried out in reverse, and it’s as if nothing had been. ROLLBACK is exactly the same, only longer. COMMIT throws the list away.","say":"An undo list of inverse operations gives statement and transaction atomicity.","ask":["Isn’t that the command pattern?","Yes, each entry is a small command with the way back. Here a function’s enough."]},{"title":"First the log, then “ok”","m":[["Written","before the answer"],["42,907 transfers","killed 20 times"],["Lost","0"],["Cut anywhere","334 places: 0 halves"]],"o":{"q":{"n":9},"k":{"t":"blue","nm":"one line per transaction","rows":["checksum, length, statements","fsync → only then “ok”","at the start: carry out again","last line torn? leave it out"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=confirmed is confirmed","pt":"teal"}},"f":[],"what":"To survive a restart, each transaction is <b>first<\/b> written into a file, really onto the disk, and only then does “ok” come. At the start everything in it is carried out again. A checksum shows whether the last line was torn off in the middle. That one was never confirmed, so leave it out. Killed 20 times, nothing lost.","say":"Write-ahead log with checksums: replay on start, drop the torn tail.","ask":["Doesn’t the log get longer and longer?","Yes. Now and then a picture of all the tables, and the log starts again from there. And bundle: 111 µs for one with fsync, 8 µs each with 2,000 in one transaction."]}],"own":1},"ex":{"vb":[420,196],"label":"Hash join and aggregation","mean":{"blue":"person","purple":"city, in pigeonholes","lime":"Result","amber":"Groups"},"objects":[{"id":"p0","type":"box","x":34,"y":45.1,"w":0.7,"d":0.7,"h":0.3,"t":"blue","name":"Pune"},{"id":"p1","type":"box","x":34,"y":89.1,"w":0.7,"d":0.7,"h":0.3,"t":"blue","name":"Pune"},{"id":"p2","type":"box","x":34,"y":133.1,"w":0.7,"d":0.7,"h":0.3,"t":"blue","name":"Berlin"},{"id":"p3","type":"box","x":34,"y":177.1,"w":0.7,"d":0.7,"h":0.3,"t":"blue","name":"Oslo"},{"id":"c0","type":"box","x":112,"y":61.1,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":"Pune"},{"id":"c1","type":"box","x":112,"y":111.1,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":"Berlin"},{"id":"c2","type":"box","x":112,"y":161.1,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":"Oslo"},{"id":"r","type":"box","x":182,"y":111.1,"w":0.9,"d":0.9,"h":0.6,"t":"lime","name":"result"},{"id":"k","type":"card","x":216,"y":23,"w":196,"name":"person JOIN city","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":169.1,"name":""}],"steps":[{"title":"Hash join","m":[["Small table","into a dictionary"],["Large one","go through, look up"],["Steps","n + m, not n × m"],["If there’s an index","look up there"]],"o":{"k":{"t":"purple","rows":["by = {Pune: […], Oslo: […]}","for p in person:","  for c in by[p.city]:","    yield p + c"],"hl":{"0":"purple","3":"lime"}},"m":{"p":"=one table into pigeonholes","pt":"teal"}},"f":[{"p":["p0","c0"],"t":"blue","r":3},{"p":["p1","c0"],"t":"blue","r":3},{"p":["p2","c1"],"t":"blue","r":3},{"p":["p3","c2"],"t":"blue","r":3},{"p":["c0","r"],"t":"lime","r":2}],"what":"Instead of comparing each with each, put one table into a <b>dictionary<\/b> by the column on which they’re joined, and go through the other: 8 lines. If there’s already an index on it, you can use that instead. Real databases choose between three such ways (topic 70).","say":"Build a hash table on the smaller input and probe with the larger.","ask":["And GROUP BY?","The same idea: a dictionary from the group’s value to its rows, then count, sum. That’s why both are so short."]},{"title":"What a real one adds","m":[["Memory","pages, B-tree, cache"],["Several people","versions of rows"],["Statistics","to estimate"],["Our 260 lines","the skeleton"]],"o":{"r":{"t":"amber","p":"=real"},"k":{"t":"gray","nm":"topics for each part","rows":["pages, B-tree      65, 68","plans, joins           70","at the same time   66, 67","log, replicas      65, 72"],"hl":{}},"m":{"p":"=you know the skeleton now","pt":"teal"}},"f":[],"what":"Now you see where every topic from Volume 2 <b>belongs<\/b>: the index is a B-tree on pages, the plan needs statistics, the undo list becomes versions of rows, the log feeds the copies. The skeleton’s the same. A real database is 30 years of work on each of the six steps.","say":"Every storage topic plugs into one of these six stages.","ask":["Would you use something like this at work?","The database never. Its parts often: filters that users type, a small search language, rules. For that this parser is ready."]},{"title":"How it’s rated","m":[["Good","SELECT … WHERE runs"],["Senior","levels, index, NULL"],["Lead","order and tests"],["Weak","split() and eval()"]],"o":{"r":{"t":"lime","p":"=done"},"k":{"t":"purple","nm":"what remains","rows":["junior: words, filter, rows","senior: “AND before OR”","lead:   “checked against","        SQLite, by chance”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=end to end, then wider","pt":"teal"}},"f":[],"what":"It’s about whether you can <b>divide up something large<\/b>. Whoever gets a thin line from the text to the row running after 20 minutes and then widens it has practically passed. Whoever perfects the parser for 40 minutes hasn’t. And the best idea of the evening costs one line: “I’d test it by chance against SQLite.”","say":"Ship a thin vertical slice, widen it, and test differentially against SQLite.","ask":["What’s that called?","Differential testing: two implementations, the same questions, compare. Works wherever there’s an old version or a competitor."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you agree on first?","a":"Four example statements: CREATE, INSERT, SELECT with WHERE, brackets with AND and OR. Then index, sorting, transaction."},{"g":"Requirements","q":"Which question has the largest consequences?","a":"Whether there’s NULL. Then there are three truth values."},{"g":"Structure","q":"Which steps are there?","a":"Text → words → tree → plan → rows → filter, group, sort, limit."},{"g":"Structure","q":"What’s the advantage of steps?","a":"Each only knows its neighbours. You can replace the plan without touching the parser, and test each on its own."},{"g":"Structure","q":"What does “volcano model” mean?","a":"Each step fetches the next row from the step before. With LIMIT 10 everything stops after ten."},{"g":"Words and tree","q":"Why isn’t split() enough?","a":"age>=30 has no spaces, and words like FROM can occur in texts. A regex with four kinds of words is."},{"g":"Words and tree","q":"How does AND come before OR?","a":"One method per level: the one for OR calls the one for AND, that one calls the comparison. Whoever’s deeper binds more strongly."},{"g":"Words and tree","q":"Why don’t you use eval()?","a":"It executes everything that’s typed. Instead the tree’s turned into small functions."},{"g":"Index and plan","q":"What’s an index here?","a":"A sorted list of (value, row number). Binary search finds equal, greater and between."},{"g":"Index and plan","q":"When isn’t the index used?","a":"When more than about a third of the rows fit, with OR alone, or when the column’s being calculated with."},{"g":"Index and plan","q":"How does the planner know how many rows there are?","a":"Two binary searches in the index give the beginning and the end. Real databases estimate from statistics."},{"g":"Index and plan","q":"What does an index cost?","a":"Memory and time with every INSERT: 28 instead of 13 µs with two indexes."},{"g":"NULL and safety","q":"What does age < 100 OR age >= 100 give for NULL?","a":"Unknown. The row’s missing, because WHERE only lets through what’s true."},{"g":"NULL and safety","q":"How does ROLLBACK work?","a":"For each change its opposite is on a list. It’s carried out from the back."},{"g":"NULL and safety","q":"How do you survive a crash?","a":"Write the transaction into a log with a checksum, fsync, only then “ok”. When starting, carry it out again, leave out a torn last line."},{"g":"NULL and safety","q":"How do you test a database?","a":"Random statements against SQLite, compare the answers. And kill it in the middle: is everything confirmed there, is the sum right?"},{"g":"Leading","q":"A team has written its own query language for reports, 8,000 lines, and only its author understands it. He’s leaving in four weeks. What do you do?","a":"First I’d find out what’s needed, not what’s there. We collect all the queries of the last three months, there are logs, and look at which parts of the language they use. I’d bet that 90% are filter, group, sum, sort. That’s SQL. Then I’d use the four weeks for the most valuable thing the author can still give: not documentation of 8,000 lines, nobody reads that, but a collection of examples with the right answers. 500 real queries with their results, automatically saved. With this collection somebody else can change things or replace them later without being afraid. In addition three recorded conversations of an hour each: how does a query run through it, which places are dangerous, what would he do differently today. In parallel the decision about where it’s going. My suggestion would be to translate the language to SQL and let a real database do the work. A parser for the old language that produces SQL, that’s maybe 500 lines instead of 8,000. The users notice nothing. The collection of examples tells us whether it’s right: old and new side by side, compare, for four weeks. For the 10% that can’t be translated we look individually, often nobody needs them any more. I’d also talk openly to the author. He built something that’s worked for years, and that deserves respect. And with the management I’d discuss why this could depend on one person, because that’s not his mistake but ours. From now on nothing that’s important has only one pair of eyes on it."},{"g":"Leading","q":"You’ve worked through all of this: 110 topics and 52 case studies. An interviewer asks at the end: “What makes a good design?” What do you say?","a":"I’d say: that somebody else can change it without being afraid. Everything else serves that. In detail there are a few things that I keep finding, no matter whether it’s a parking lot or a payment system. There’s one place for each truth, and everything else is calculated from it or is a copy that may be thrown away. Looking and taking are one step, because in between there’s always somebody. Whatever’s waiting has an end. Whatever might arrive twice may arrive twice. What’s likely to change sits behind a small door, and what isn’t gets none, because every door costs something as well. And you’ve measured before you believe. I’ve been wrong about that often enough, for example with rules that sounded sensible and brought nothing. But the most important part comes before the design: finding out what the problem is. Who’s it for, how large is it, what may go wrong and what mustn’t under any circumstances? Most bad designs I’ve seen were good answers to a question nobody had asked. So a good design is also one that leaves things out and says so. And as a lead I’d add one sentence: a design is only good if the team understands it. If I’m the only one who can explain it, it’s mine and not ours. Then I’d ask back: “What was the last thing you changed in your system, and how did it feel?” Because the answer tells me more about their design than any diagram."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["n","p","q","w","s","j"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,p,q,w,s,j,f)=>{const m=n*p/100,scan=n*s/1000,ix=(20+m*j)/1000,edge=s/j*100,save=q*(scan-ix),cost=w*.0075;const use=ix<scan;const t=x=>x<1?f(x*1000)+' µs':x<1000?f(x)+' ms':f(x/1000)+' s';return [use?'index':'scan',use?'is '+f(scan/ix)+' × quicker':'all rows: '+t(scan)+' against '+t(ix),f(m)+' rows fit. Going through: <b>'+t(scan)+'</b>, index: <b>'+t(ix)+'</b>.','The border is at about '+f(edge)+'% of the rows. Above that jumping back and forth is more expensive.','An index costs about 7.5 µs per INSERT: '+f(cost)+' ms of work a second. It saves '+(save>0?f(save):0)+' ms.',save>cost*2?'<b>Worth it.</b>':use?'<b>Hardly worth it:</b> there’s a lot of writing and little asking.':'<b>Not worth it</b> for this question.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
