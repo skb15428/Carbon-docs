@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cab booking (Uber)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l16">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L16</p>
+  <h1>Cab booking (Uber)</h1>
+  <p class="sub">Passenger, driver, trip. Three classes, and between them the interesting part: an offer that’s valid for 15 seconds. Whoever builds that properly has no drivers with two passengers and no passengers with two drivers.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>199 offers, 100 drivers</h3><p>200 people order at once. Without a condition nearly every driver gets two.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>13.2, or 5.9 seconds</h3><p>Ask one driver after another, or three at once? Quicker, but 30 press “yes” for nothing.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">C21 was the whole system with maps and millions of positions. Here it’s about the classes: who’s in which state, how the choice can be exchanged, how the fare’s calculated. Complete in Python, 50,000 orders simulated, the race in PostgreSQL.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes and states</a><a href="#co">3 Offer and choice</a><a href="#cc">4 Two passengers</a><a href="#ex">5 Fare, sharing, rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Three things</th><td>Driver, Trip, offer</td><td>the offer’s the step in between</td></tr><tr><th>Who comes?</th><td>an interchangeable function</td><td>nearest, or near and well rated</td></tr><tr><th>Offer</th><td>one driver, 15 seconds</td><td>then the next one</td></tr><tr><th>How many at once?</th><td>1 to 3</td><td>13.2 → 5.9 s, but “yes” for nothing</td></tr><tr><th>Fare</th><td>calculated before, then fixed</td><td>no surprise at the end</td></tr><tr><th>Only live positions</th><td>younger than 30 s</td><td>a silent phone isn’t a driver</td></tr><tr><th>Two passengers</th><td><code>AND state = 'FREE'</code></td><td>199 → 100 offers</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Between “free” and “busy” there’s “offered”, with a time limit.</li><li>The driver’s state and the trip’s state change together.</li><li>Choosing is a function that gets a list and sorts it.</li><li>The price is shown first and then stays.</li><li>A position without a time is worthless.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–6</b><span>kinds of cars, fare, cancel?</span></div><div><b>2. 6–16</b><span>Driver, Trip, two paths of states</span></div><div><b>3. 16–32</b><span>offer, answer, fare</span></div><div><b>4. 32–45</b><span>two at once, timeouts, sharing</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>trip.driver = nearest_driver</code>, finished. But a driver isn’t a thing you assign, he’s a person who may say no, or who’s having a cup of tea. Whoever leaves out the <b>offer</b> has forgotten the hardest part of the question, and nearly everybody does.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: two people who don’t know each other</h2>
+  <p class="lede">At a dance: someone asks, the other may say no. If he doesn’t answer, you ask somebody else after a moment. But you never ask two at the same time without knowing what happens if both say yes.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The driver may say <b>no</b>.</li><li>Every position has a time.</li><li>Nearest isn’t the same as available.</li><li>Distance is a function.</li><li>Ask: classes, or the large system?</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: two paths that belong together</h2>
+  <p class="lede">Two people dancing: if one takes a step, the other has to as well. If only one of them moves, somebody gets his feet trodden on.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The classes on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Task</th><th>Knows</th><th>Can</th></tr></thead><tbody><tr><th><code>Driver</code></th><td>a person with a car</td><td>position + time, kind, rating, state</td><td>nothing by itself</td></tr><tr><th><code>Trip</code></th><td>one journey from the order to the end</td><td>passenger, from, to, price, driver, history</td><td>nothing by itself</td></tr><tr><th><code>Fare</code></th><td>calculates</td><td>base, per km, per min, minimum, factor</td><td>price(km, minutes)</td></tr><tr><th><code>nearest</code>, <code>near_and_good</code></th><td>strategy: whom to ask first</td><td>–</td><td>sort a list</td></tr><tr><th><code>Cabs</code></th><td>the only door</td><td>drivers, trips, limits</td><td>quote, order, answer, do</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>OFFERED</b> between free and busy.</li><li>Every waiting state has an end.</li><li>Driver and trip change together.</li><li>The fee follows from the state.</li><li>Or: busy = has an open trip.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The core: whom do you ask, and how many?</h2>
+  <p class="lede">You’re looking for somebody to help you move house. Do you ring one friend after another, or write to ten at once? With ten somebody answers at once. And four who also said yes are annoyed.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The strategy <b>sorts</b>, it doesn’t choose.</li><li>One after another: 13.2 s, P95 36.6.</li><li>Three at once: 5.9 s, 30 annoyed per 100.</li><li>Whoever’s silent goes on “pause”.</li><li>Count “yes for nothing” too.</li></ul></div>
+  <details class="code"><summary>Python: the complete cab booking</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete cab booking: looking for drivers, offers one after another, the trip with its steps, and the fare.</span>
+import math, threading
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from enum import Enum
+
+def km(a, b): return math.dist(a, b)                       <span class="c"># a flat town, coordinates in km. In reality: the road network (C28)</span>
+
+class D(Enum): OFFLINE = 0; FREE = 1; OFFERED = 2; BUSY = 3
+class T(Enum): SEARCHING = 1; ACCEPTED = 2; ARRIVED = 3; DRIVING = 4; FINISHED = 5; CANCELLED = 6
+class Impossible(Exception): pass
+
+@dataclass
+class Driver: name: str; at: tuple; car: str = 'mini'; rating: float = 4.8; state: D = D.FREE; seen: datetime | None = None
+@dataclass(frozen=True)
+class Fare:                                                <span class="c"># shown before ordering, and valid afterwards</span>
+    base: int; per_km: int; per_min: int; least: int; factor: float = 1.0
+    def price(self, km_, minutes): return max(self.least, round((self.base + km_ * self.per_km + minutes * self.per_min) * self.factor))
+FARES = {'mini': Fare(150, 90, 20, 450), 'xl': Fare(250, 140, 30, 700)}
+
+@dataclass
+class Trip:
+    id: int; rider: str; start: tuple; goal: tuple; car: str; price: int; state: T = T.SEARCHING; driver: Driver | None = None
+    asked: list = field(default_factory=list); history: list = field(default_factory=list)
+
+<span class="c"># ---- strategies for choosing a driver: (trip, candidates) -&gt; sorted, the best first</span>
+def nearest(trip, ds): return sorted(ds, key=lambda d: km(d.at, trip.start))
+def near_and_good(trip, ds): return sorted(ds, key=lambda d: km(d.at, trip.start) - (d.rating - 4) * 1.0)        <span class="c"># a good rating is worth up to 1 km</span>
+
+STEPS = {(T.ACCEPTED, 'arrive'): T.ARRIVED, (T.ARRIVED, 'start'): T.DRIVING, (T.DRIVING, 'finish'): T.FINISHED,
+         (T.SEARCHING, 'cancel'): T.CANCELLED, (T.ACCEPTED, 'cancel'): T.CANCELLED, (T.ARRIVED, 'cancel'): T.CANCELLED}
+
+class Cabs:
+    RADIUS, FRESH = 5.0, timedelta(seconds=30)
+    def __init__(self, choose=nearest, clock=datetime.now): self.choose, self.clock, self.drivers, self.trips, self.lock = choose, clock, {}, {}, threading.RLock()
+    def report(self, d, at=None):                          <span class="c"># every few seconds from the driver's phone</span>
+        with self.lock: d.at, d.seen = at or d.at, self.clock(); self.drivers[d.name] = d
+    def quote(self, start, goal, car='mini', factor=1.0):
+        way = km(start, goal); return replace(FARES[car], factor=factor).price(way, way / 25 * 60)
+    def order(self, rider, start, goal, car='mini', factor=1.0):
+        with self.lock:
+            if any(t.rider == rider and t.state not in (T.FINISHED, T.CANCELLED) for t in self.trips.values()): raise Impossible(f'{rider} already has a trip')
+            t = Trip(len(self.trips) + 1, rider, start, goal, car, self.quote(start, goal, car, factor)); self.trips[t.id] = t
+            self._offer_next(t); return t
+    def _offer_next(self, t):                              <span class="c"># one after another: each driver has 15 seconds of his own</span>
+        now = self.clock()
+        near = [d for d in self.drivers.values() if d.state is D.FREE and d.car == t.car and d.name not in t.asked and now - d.seen &lt; self.FRESH and km(d.at, t.start) &lt;= self.RADIUS]
+        t.driver = None
+        if not near: t.state = T.CANCELLED; t.history.append('nobody found'); return
+        t.driver = self.choose(t, near)[0]; t.driver.state = D.OFFERED; t.asked.append(t.driver.name); t.history.append(f'offered to {t.driver.name}')
+    def answer(self, t, driver, yes):
+        with self.lock:
+            if t.driver is not driver or driver.state is not D.OFFERED: raise Impossible('this offer has expired')     <span class="c"># too late, somebody else has it</span>
+            if yes: driver.state, t.state = D.BUSY, T.ACCEPTED; t.history.append(f'{driver.name} is coming')
+            else: driver.state = D.FREE; t.history.append(f'{driver.name}: no'); self._offer_next(t)
+    def do(self, t, action):
+        with self.lock:
+            new = STEPS.get((t.state, action))
+            if not new: raise Impossible(f'{action} while {t.state.name}')
+            fee = 300 if action == 'cancel' and t.state is T.ARRIVED else 0        <span class="c"># he's already standing at the door</span>
+            t.state = new; t.history.append(action)
+            if new in (T.FINISHED, T.CANCELLED) and t.driver:
+                t.driver.state = D.FREE
+                if new is T.FINISHED: t.driver.at = t.goal
+            return fee
+
+if __name__ == '__main__':
+    now = [datetime(2026, 5, 4, 8, 0)]; c = Cabs(near_and_good, clock=lambda: now[0]); ds = [Driver('Ali', (1, 0), rating=4.2), Driver('Bea', (1.5, 0), rating=4.9), Driver('Can', (.5, 0), 'xl'), Driver('Dev', (0, 9)), Driver('Eli', (.2, 0))]
+    for d in ds: c.report(d)
+    now[0] += timedelta(seconds=40)
+    for d in ds[:4]: c.report(d)                           <span class="c"># Eli's phone has been silent for 40 seconds</span>
+    q = lambda *a, **k: f'{c.quote((0, 0), *a, **k) / 100:.2f}'
+    print('mini, 10 km:', q((6, 8)), '  in the rush × 1.5:', q((6, 8), factor=1.5), '  xl:', q((6, 8), 'xl'), '  300 m:', q((0, .3)))
+    def show(text, f, *a):
+        try: r = f(*a); r = r.history[-1] if isinstance(r, Trip) else '' if r is None else f'fee {r / 100:.2f}'
+        except Impossible as e: r = f'no: {e}'
+        print(f'  {text:34s}{r}')
+    t = c.order('Pia', (0, 0), (6, 8)); print(f'  {"Pia orders":34s}{t.history[-1]}   (Ali is nearer, Bea is rated better)'); bea, ali = ds[1], ds[0]
+    show('Pia orders a second one', c.order, 'Pia', (0, 0), (1, 1)); show('Bea says no', lambda: (c.answer(t, bea, False), t)[1]); show('Bea wants it after all', c.answer, t, bea, True); show('Ali says yes', lambda: (c.answer(t, ali, True), t)[1])
+    show('start without arriving', c.do, t, 'start'); [c.do(t, a) for a in ('arrive', 'start', 'finish')]; print(f'  {"arrive, start, finish":34s}{t.state.name}, {t.price / 100:.2f} euros as shown, Ali is {ali.state.name} at {ali.at}')
+    u = c.order('Raj', (0, 0), (3, 3)); c.answer(u, bea, True); c.do(u, 'arrive'); show('Raj cancels, Bea’s at the door', c.do, u, 'cancel')
+
+<span class="c"># Output:</span>
+<span class="c"># mini, 10 km: 15.30   in the rush × 1.5: 22.95   xl: 23.70   300 m: 4.50</span>
+<span class="c">#   Pia orders                        offered to Bea   (Ali is nearer, Bea is rated better)</span>
+<span class="c">#   Pia orders a second one           no: Pia already has a trip</span>
+<span class="c">#   Bea says no                       offered to Ali</span>
+<span class="c">#   Bea wants it after all            no: this offer has expired</span>
+<span class="c">#   Ali says yes                      Ali is coming</span>
+<span class="c">#   start without arriving            no: start while ACCEPTED</span>
+<span class="c">#   arrive, start, finish             FINISHED, 15.30 euros as shown, Ali is FREE at (6, 8)</span>
+<span class="c">#   Raj cancels, Bea’s at the door    fee 3.00</span></code></pre></details>
+  <details class="code"><summary>Python: 50,000 orders, 1 to 5 at once</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 50,000 orders. Offer to one driver after another, or to several at once? Shows the wait, and how many drivers pressed “yes” for nothing.</span>
+import random
+def order(r, at_once, yes=.6, limit=15):
+    """Drivers sorted by distance. Everybody thinks for 2 to 15 s, some don't answer at all."""
+    t = lost = pings = rank = 0
+    for _ in range(12):
+        answers = []
+        for k in range(at_once):
+            pings += 1; x = r.random(); think = min(2 + r.expovariate(1 / 5), limit)
+            if x &lt; yes: answers.append((think, rank + k))                        <span class="c"># yes</span>
+            elif x &lt; yes + .25: answers.append((think, None))                     <span class="c"># no</span>
+            else: answers.append((limit, None))                                   <span class="c"># silent until the time is up</span>
+        rank += at_once; good = sorted(a for a in answers if a[1] is not None)
+        if good: return t + good[0][0], good[0][1], sum(1 for a in good[1:] if a[0] &lt; good[0][0] + 2), pings       <span class="c"># who pressed in the next 2 s, too</span>
+        t += max(a[0] for a in answers)
+    return t, rank, 0, pings
+print('50,000 orders           seconds until somebody’s coming    how far down the list   “yes” for nothing   messages')
+print('                              average      P95                  average                    per 100 orders   per order')
+for k in (1, 2, 3, 5):
+    r = random.Random(1); x = [order(r, k) for _ in range(50_000)]; w = sorted(a[0] for a in x)
+    print(f'  to {k} at once{"":12s}{sum(w) / len(w):8.1f}{w[int(len(w) * .95)]:10.1f}{sum(a[1] for a in x) / len(x) + 1:24.1f}{sum(a[2] for a in x) / len(x) * 100:27.0f}{sum(a[3] for a in x) / len(x):16.1f}')
+
+<span class="c"># Output:</span>
+<span class="c"># 50,000 orders           seconds until somebody’s coming    how far down the list   “yes” for nothing   messages</span>
+<span class="c">#                               average      P95                  average                    per 100 orders   per order</span>
+<span class="c">#   to 1 at once                13.2      36.6                     1.7                          0             1.7</span>
+<span class="c">#   to 2 at once                 8.1      22.0                     1.9                         14             2.4</span>
+<span class="c">#   to 3 at once                 5.9      17.3                     2.2                         30             3.2</span>
+<span class="c">#   to 5 at once                 4.1       8.9                     3.0                         67             5.1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Two passengers, one driver</h2>
+  <p class="lede">Two people hail the same taxi, one from the left, one from the right. The driver only sees one. The other’s already opened the door.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>199 offers for 100 drivers, <b>without an error</b>.</li><li>AND state = FREE: 100 for 100.</li><li>0 rows: the next in the list.</li><li>An expired offer counts as free.</li><li>A late yes has to be checked.</li></ul></div>
+  <details class="code"><summary>PostgreSQL: 200 orders at once</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 200 people order at once, 100 drivers are free. Shows drivers with two passengers, and the condition that rules it out on several servers too.</span>
+import psycopg, random, threading, time
+DB = 'host=/tmp port=5499 user=postgres'
+db = psycopg.connect(DB, autocommit=True)
+def setup():
+    db.execute('DROP TABLE IF EXISTS cab_driver'); db.execute("CREATE TABLE cab_driver (id int PRIMARY KEY, x float, y float, state text DEFAULT 'FREE', trip int, until timestamptz)")
+    db.execute('INSERT INTO cab_driver (id, x, y) SELECT i, random() * 10, random() * 10 FROM generate_series(1, 100) i')
+NEAR = "SELECT id FROM cab_driver WHERE state = 'FREE' OR (state = 'OFFERED' AND until &lt; now()) ORDER BY (x - %s) ^ 2 + (y - %s) ^ 2 LIMIT 5"
+def rush(guarded):
+    setup(); got, tries, lock, go = [], [0], threading.Lock(), threading.Barrier(50); ids = iter(range(200))
+    def server():
+        with psycopg.connect(DB, autocommit=True) as c:
+            go.wait()
+            while True:
+                with lock: i = next(ids, None)
+                if i is None: return
+                r = random.Random(i); at = r.uniform(0, 10), r.uniform(0, 10)
+                for _ in range(20):
+                    near = [x[0] for x in c.execute(NEAR, at)]; hit = None
+                    if not near: break
+                    for d in near:                         <span class="c"># the nearest one that still says FREE at the moment of writing</span>
+                        with lock: tries[0] += 1
+                        cond = " AND (state = 'FREE' OR (state = 'OFFERED' AND until &lt; now()))" if guarded else ''
+                        if c.execute("UPDATE cab_driver SET state = 'OFFERED', trip = %s, until = now() + interval '15 s' WHERE id = %s" + cond, (i, d)).rowcount: hit = d; break
+                    if hit:
+                        with lock: got.append(hit)
+                        break
+    ts = [threading.Thread(target=server) for _ in range(50)]; t = time.perf_counter(); [x.start() for x in ts]; [x.join() for x in ts]
+    return len(got), len(set(got)), tries[0], (time.perf_counter() - t) * 1000
+print('200 orders at once, 100 free drivers, 50 connections')
+for name, g in (('look, then assign', False), ("… AND state = 'FREE' (or offer expired)", True)):
+    a, b, n, ms = rush(g); print(f'  {name:42s}{a:4d} offers to {b:3d} drivers   ({n} attempts, {ms:.0f} ms)')
+
+<span class="c"># Output:</span>
+<span class="c"># 200 orders at once, 100 free drivers, 50 connections</span>
+<span class="c">#   look, then assign                          199 offers to 100 drivers   (199 attempts, 159 ms)</span>
+<span class="c">#   … AND state = 'FREE' (or offer expired)    100 offers to 100 drivers   (392 attempts, 180 ms)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>The fare, and three wishes in minute 35</h2>
+  <p class="lede">“It’ll be about 15 euros.” In the end it’s 23. Even if every single euro is justified, you don’t get in there again.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Fare: <b>data</b>, not a class per car.</li><li>The minimum fare isn’t a detail.</li><li>Shown = paid. The jam is our risk.</li><li>Passenger’s price ≠ driver’s pay.</li><li>Sharing changes the model: stops.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a cab booking system.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>may he say no? fixed fare?</span></div><div><b>2. Model</b><span>driver and trip, two paths</span></div><div><b>3. Code</b><span>offer, answer, fare</span></div><div><b>4. Harden</b><span>two at once, late yes, sharing</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First: do you mean the classes or the large system with millions of positions? For the classes I’d ask whether the driver may say no, whether the fare’s fixed beforehand, and until when you can cancel for free. The driver may say no, so this isn’t an assignment but an offer. I’ve got Driver with position, time of the position, kind of car and state, and Trip with passenger, from, to, price and state. The driver is free, offered or busy. Offered is the step most people forget: for 15 seconds he belongs to exactly one trip, after that the next one’s asked. In question are only drivers who are free, have the right car, are within 5 kilometres, and whose position is younger than 30 seconds. Whom I ask first is an interchangeable function that sorts the list, because after a no I need the second. Asking one after another takes 13 seconds on average in my simulation, three at once 6, but then in 30 of 100 orders somebody presses yes for nothing. I’d start with one and make it adjustable. If many people order at once, two may see the same free driver. So I assign with a condition: set to offered, if he’s still free. If that changes no row, I take the next one in my list. When he says yes, driver and trip change in one step. The fare is base plus kilometres plus minutes, with a minimum and a factor for the rush. It’s calculated before ordering and then stays, a traffic jam’s our risk. If you want to share rides, the model changes: a trip then has several stops.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why the state “offered”?</li><li>How do you choose the driver?</li><li>What if two order at the same moment?</li><li>How’s the fare calculated?</li><li>What changes with sharing?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>One truth about “busy”</th><td>In the database: a unique index on driver_id for all open trips. Then a second trip isn’t possible, no matter which code writes. The state in Driver’s only a copy for searching.</td></tr><tr><th>The app dies in the middle</th><td>The driver’s phone is off while he’s driving. The trip stays DRIVING. After 10 minutes without a position somebody looks. Never finish automatically, there’s a person in the car.</td></tr><tr><th>Every message may come twice</th><td>“Arrived”, sent twice because of a bad network. The table refuses the second one, so answer “already arrived” instead of an error (topic 110).</td></tr><tr><th>Fairness in numbers</th><td>Trips per hour per driver, spread. If a few get nearly everything, the rule’s wrong, even if waiting times look good.</td></tr><tr><th>Changing the rule</th><td>The new strategy runs along silently and writes down whom it would have asked. Then 5% of a city, comparing whole cities, because drivers affect each other.</td></tr><tr><th>Cheating</th><td>Driver and passenger agree and cancel after arriving. Show patterns (same pair, always cancelled), but let a person decide.</td></tr><tr><th>Safety first</th><td>A number to share the trip, an emergency button, no phone numbers visible. That isn’t an extension but belongs to version 1.</td></tr><tr><th>What isn’t worth it</th><td>Abstract factories for vehicles, a visitor for trips. Two state tables, one sorted list, one condition.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many should you ask at once?</h2>
+  <p class="lede">Willingness, time limit and number at once → waiting time and annoyed drivers.</p>
+  <div class="calc">
+   <div>
+    <label for="y">Say yes (%)<input id="y" type="number" inputmode="decimal" min="1" step="any" value="60"></label>
+    <label for="n">Say no (%)<input id="n" type="number" inputmode="decimal" min="0" step="any" value="25"></label>
+    <label for="l">Time limit (s)<input id="l" type="number" inputmode="decimal" min="3" step="any" value="15"></label>
+    <label for="k">Asked at once<input id="k" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="o">Orders per hour in the city<input id="o" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <label for="d">Drivers on duty<input id="d" type="number" inputmode="decimal" min="1" step="any" value="3000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="60,25,15,1,5000,3000">One after another</button><button class="chip" type="button" data-p="60,25,15,3,5000,3000">Three at once</button><button class="chip" type="button" data-p="40,30,8,2,300,150">At night, 8 s limit</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>May say no</b><span>So it’s an offer, not an assignment</span></div><div><b>OFFERED</b><span>15 s, belongs to one trip</span></div><div><b>30 s</b><span>No older position counts</span></div><div><b>Sorts</b><span>After a no you need the next</span></div><div><b>13.2 s</b><span>One after another</span></div><div><b>5.9 s, 30 ✗</b><span>Three at once, yes for nothing</span></div><div><b>Together</b><span>Driver and trip change in one step</span></div><div><b>199 → 100</b><span>AND state = 'FREE'</span></div><div><b>0 rows</b><span>On to the next in the list</span></div><div><b>1.50 + km + min</b><span>At least the minimum</span></div><div><b>Shown = paid</b><span>The jam is our risk</span></div><div><b>Stops</b><span>What sharing changes</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L16 in System Design, Volume 4. Next: L17, BookMyShow: 200 people want the same seat, and someone goes to fetch his credit card.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Double assignment","objects":[{"id":"p1","type":"server","x":72.5,"y":47.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p2","type":"server","x":57.5,"y":56.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p3","type":"server","x":42.5,"y":65.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p4","type":"server","x":27.4,"y":73.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p5","type":"server","x":87.5,"y":56.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p6","type":"server","x":72.5,"y":65.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p7","type":"server","x":57.5,"y":73.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p8","type":"server","x":42.5,"y":82.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p9","type":"server","x":102.5,"y":65.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p10","type":"server","x":87.5,"y":73.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p11","type":"server","x":72.5,"y":82.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p12","type":"server","x":57.5,"y":91.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p13","type":"server","x":117.5,"y":73.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p14","type":"server","x":102.5,"y":82.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p15","type":"server","x":87.5,"y":91.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p16","type":"server","x":72.5,"y":99.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p17","type":"server","x":132.6,"y":82.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p18","type":"server","x":117.5,"y":91.2,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p19","type":"server","x":102.5,"y":99.9,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"p20","type":"server","x":87.5,"y":108.5,"w":0.85,"d":0.85,"h":0.45,"name":"","t":"blue"},{"id":"d0","type":"box","x":214,"y":52.2,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"d1","type":"box","x":254,"y":80.2,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"d2","type":"box","x":214,"y":108.2,"w":1,"d":1,"h":0.6,"t":"red","name":""}],"steps":[{"o":{},"f":[{"p":["p10","d0"],"t":"red","r":5},{"p":["p12","d1"],"t":"red","r":5},{"p":["p18","d2"],"t":"red","r":5}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Sequential vs parallel offers","objects":[{"id":"a","type":"box","x":92,"y":111.6,"w":1.4,"d":1.4,"h":3.1,"t":"amber","name":"1 at once"},{"id":"b","type":"box","x":212,"y":111.6,"w":1.4,"d":1.4,"h":1.4,"t":"lime","name":"3 at once"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,178],"label":"Scoping cab booking","mean":{"blue":"Passenger","lime":"Free driver","gray":"Silent, or too far","amber":"On the way"},"objects":[{"id":"p","type":"crowd","x":104,"y":99,"size":1.5,"n":1,"name":"Pia"},{"id":"a","type":"box","x":52,"y":59,"w":0.9,"d":0.9,"h":0.6,"t":"lime","name":"Ali"},{"id":"b","type":"box","x":160,"y":59,"w":0.9,"d":0.9,"h":0.6,"t":"lime","name":"Bea"},{"id":"d","type":"box","x":36,"y":139,"w":0.9,"d":0.9,"h":0.6,"t":"gray","name":"Dev"},{"id":"e","type":"box","x":172,"y":139,"w":0.9,"d":0.9,"h":0.6,"t":"gray","name":"Eli"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"What’s the question about?","m":[["Order","from, to, car"],["Driver","may say no"],["Trip","come, arrive, drive"],["End","fare, rating"]],"o":{"k":{"t":"blue","rows":["mini, xl: kinds of cars?","may the driver say no? yes","fare: fixed or by meter?","cancel: until when, a fee?"],"hl":{"1":"amber","2":"amber"}},"m":{"p":"=the driver decides as well","pt":"teal"}},"f":[{"p":["a","p"],"t":"lime","r":2},{"p":["b","p"],"t":"lime","r":2}],"what":"The question that decides about the design: <b>may the driver say no?<\/b> If not, it’s an assignment, five lines. If so, there’s an offer, a time limit and a next one. In reality he always may.","say":"Drivers may decline, so matching is an offer protocol, not an assignment.","ask":["And if the interviewer says “just assign”?","Then do that, but say in one sentence what you’re leaving out. It usually comes back in minute 30."]},{"title":"Who’s in question?","m":[["State","free"],["Position","younger than 30 s"],["Distance","up to 5 km"],["Car","the right kind"]],"o":{"b":{"t":"amber"},"k":{"t":"lime","nm":"near","rows":["Ali 1.0 km  4.2 ★  ✓","Bea 1.5 km  4.9 ★  ✓","Dev 9 km           ✗","Eli 0.2 km, 40 s old ✗"],"hl":{"0":"lime","1":"lime","3":"red"}},"m":{"p":"=the nearest one isn’t there","pt":"amber"}},"f":[],"what":"Eli’s the nearest, but his phone hasn’t reported for 40 seconds. Perhaps the battery’s flat. So each position carries its <b>time<\/b>, and old ones don’t count. Without this check you offer trips to people who are asleep.","say":"Filter by state, freshness, radius and category before ranking.","ask":["How do you find those nearby among 100,000?","With a grid or geohash (C20, topic 76). In this question a list is enough, but say that you know it."]},{"title":"What’s left out","m":[["In","order, trip, fare"],["Out","map, route, traffic"],["Out","paying"],["Later","sharing, rush"]],"o":{"b":{"t":"lime"},"k":{"t":"gray","nm":"said aloud","rows":["✓ order  ✓ offer  ✓ trip","– map: km(a, b) is a box","– paying: interface","→ sharing a ride: at the end"],"hl":{"0":"lime","3":"blue"}},"m":{"p":"=km() can be exchanged","pt":"teal"}},"f":[],"what":"The distance is <b>one function<\/b>, here as the crow flies. Later it asks the map. Nobody else notices. That’s all that’s needed as preparation for the real system.","say":"Hide distance behind one function so the routing engine can replace it.","ask":["What’s the difference from C21?","There it’s about load and places, here about rules and responsibilities. If someone asks “design Uber”, ask which of the two he means."]}],"own":1},"cl":{"vb":[420,195],"label":"Driver and trip state machines","mean":{"lime":"Driver’s states","blue":"Trip’s states","amber":"Offer: valid for 15 s"},"objects":[{"id":"d0","type":"box","x":72,"y":54.4,"w":1.4,"d":1.4,"h":0.5,"t":"lime","name":"FREE"},{"id":"d1","type":"box","x":210,"y":54.4,"w":1.4,"d":1.4,"h":0.5,"t":"amber","name":"OFFERED"},{"id":"d2","type":"box","x":348,"y":54.4,"w":1.4,"d":1.4,"h":0.5,"t":"lime","name":"BUSY"},{"id":"t0","type":"box","x":44,"y":172.4,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"SEARCH"},{"id":"t1","type":"box","x":126,"y":172.4,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"ACCEPT"},{"id":"t2","type":"box","x":208,"y":172.4,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"ARRIVED"},{"id":"t3","type":"box","x":290,"y":172.4,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"DRIVE"},{"id":"t4","type":"box","x":372,"y":172.4,"w":1.1,"d":1.1,"h":0.4,"t":"blue","name":"END"}],"steps":[{"title":"The trip’s path","m":[["SEARCHING","offered one by one"],["ACCEPTED","he’s coming"],["ARRIVED","he’s at the door"],["DRIVING, FINISHED","and CANCELLED"]],"o":{"d0":{"g":1},"d1":{"g":1},"d2":{"g":1}},"f":[{"p":["t0","t1"],"t":"blue","r":3},{"p":["t1","t2"],"t":"blue","r":3},{"p":["t2","t3"],"t":"blue","r":3},{"p":["t3","t4"],"t":"blue","r":3}],"what":"The trip has a clear path, as with the food order. Every state decides what’s allowed: <code>start<\/code> isn’t possible before <code>arrive<\/code>. And cancelling costs nothing until the driver’s <b>at the door<\/b>. After that 3 euros. So the fee follows from the state, not from a clock.","say":"Trip states gate actions and determine cancellation fees.","ask":["Is “nobody found” a state of its own?","An end with a reason. For the passenger it’s something quite different from “cancelled by you”, so keep the reason."]},{"title":"The driver’s path","m":[["FREE","can be asked"],["OFFERED","15 s, by one trip"],["BUSY","from yes to the end"],["Refused, silent","FREE again"]],"o":{"d0":{"g":0},"d1":{"g":0},"d2":{"g":0}},"f":[{"p":["d0","d1"],"t":"amber","r":4},{"p":["d1","d2"],"t":"lime","r":3},{"p":["d1","d0"],"t":"red","r":2}],"what":"<b>OFFERED<\/b> is the state that most people forget. While Bea’s thinking, nobody else may ask her, otherwise two passengers get a yes. And because people sometimes don’t answer at all, it has an end: after 15 seconds she’s free again and the next one is asked.","say":"OFFERED reserves a driver briefly; it expires so silence can’t block.","ask":["Who notices that the 15 seconds are over?","Whoever looks next, or a timer. Both have to use the same condition (see below)."]},{"title":"Both at the same time","m":[["Yes","BUSY + ACCEPTED"],["End","FREE + FINISHED"],["In one step","one transaction"],["Otherwise","!someone’s stranded"]],"o":{},"f":[{"p":["d1","d2"],"t":"lime","r":4},{"p":["t0","t1"],"t":"blue","r":4},{"p":["d2","d0"],"t":"lime","r":2},{"p":["t3","t4"],"t":"blue","r":2}],"what":"With “yes” <b>two things<\/b> change: the driver’s busy, the trip’s accepted. If only one of them succeeds, there’s a driver who’s waiting for nobody, or a passenger who’s waiting for nobody. So one step: one lock in memory, one transaction in the database.","say":"Transition driver and trip atomically, or you strand one of them.","ask":["Couldn’t the driver’s state be calculated from the trips?","Yes: busy = has an open trip. Then there’s only one truth. In the database a unique index on the driver for open trips. Good answer."]}],"own":1},"co":{"vb":[420,170],"label":"Offer protocol and ranking","mean":{"amber":"Is being asked","lime":"Yes","red":"No, or silent","blue":"Not asked yet"},"objects":[{"id":"d0","type":"box","x":28,"y":123,"w":1,"d":1,"h":1.6,"t":"blue","name":"Bea"},{"id":"d1","type":"box","x":68,"y":123,"w":1,"d":1,"h":1.35,"t":"blue","name":"Ali"},{"id":"d2","type":"box","x":108,"y":123,"w":1,"d":1,"h":1.1,"t":"blue","name":"Can"},{"id":"d3","type":"box","x":148,"y":123,"w":1,"d":1,"h":0.85,"t":"blue","name":"Dia"},{"id":"d4","type":"box","x":188,"y":123,"w":1,"d":1,"h":0.6,"t":"blue","name":"Eva"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"sorted by choose()","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"The choice is a function","m":[["nearest","by distance only"],["near_and_good","rating = up to 1 km"],["Gets a list","gives it back sorted"],["New rule","1 function"]],"o":{"d0":{"t":"amber"},"k":{"t":"amber","rows":["Ali 1.0 km − 0.2 = 0.8","Bea 1.5 km − 0.9 = 0.6","→ Bea first, then Ali","rule: near_and_good"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=sort, don’t pick one","pt":"teal"}},"f":[],"what":"The strategy gets the candidates and <b>sorts<\/b> them. Not “gives the best one”, because after a no you need the second. With <code>near_and_good<\/code> Bea’s first although Ali’s nearer: her rating’s worth 0.7 km more.","say":"A ranking strategy returns an ordering, because declines need a next candidate.","ask":["Is that fair to drivers with a bad rating?","They then get fewer trips and hardly ever improve. That’s a decision for the business with consequences, so name it."]},{"title":"One after another","m":[["To 1","13.2 s on average"],["P95","!36.6 s"],["“Yes” for nothing","0"],["Messages","1.7 per order"]],"o":{"d0":{"t":"red"},"d1":{"t":"amber"},"k":{"t":"blue","nm":"50,000 orders","rows":["         avg   P95  wasted","1      13.2  36.6      0","2       8.1  22.0     14","3       5.9  17.3     30"],"hl":{"1":"lime"}},"m":{"p":"=nice to drivers, slow","pt":"amber"}},"f":[],"what":"Asked one after another, each driver’s taken seriously: when he says yes, he <b>gets<\/b> the trip. But two say nothing, and 30 seconds are gone. One in twenty passengers waits longer than 36 seconds before he knows whether anybody’s coming at all.","say":"Sequential offers honour every yes, but the tail latency is long.","ask":["How do you shorten it without asking several?","8 instead of 15 seconds, and somebody who doesn’t answer three times in a row is set to “pause”."]},{"title":"Several at once","m":[["To 3","5.9 s, P95 17.3"],["“Yes” for nothing","!30 per 100 orders"],["To 5","4.1 s, 67 wasted"],["Who wins?","the first yes"]],"o":{"d1":{"t":"lime"},"d2":{"t":"amber"},"d3":{"t":"red"},"k":{"t":"lime","nm":"50,000 orders","rows":["         avg   P95  wasted","1      13.2  36.6      0","3       5.9  17.3     30","5       4.1   8.9     67"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=quick, but 30 annoyed","pt":"amber"}},"f":[],"what":"With three at once it’s twice as quick. But in 30 of 100 orders somebody else presses “yes” as well and hears: “too late”. That happens to a driver several times an hour, and he changes to the competition. The <b>first<\/b> yes counts, and that has to be decided in one place.","say":"Parallel offers cut latency at the cost of wasted accepts.","ask":["What would you take?","One at first, two at night or in quiet areas. And the time limit shorter. That’s a setting, not a rebuild."]}],"own":1},"cc":{"vb":[420,194],"label":"Claiming a driver atomically","mean":{"blue":"Passenger","red":"Two at once","lime":"Exactly one","amber":"Next one"},"objects":[{"id":"a","type":"crowd","x":30,"y":66.8,"size":1.5,"n":1,"name":"Pia"},{"id":"b","type":"crowd","x":30,"y":154.8,"size":1.5,"n":1,"name":"Raj"},{"id":"d","type":"box","x":118,"y":110.8,"w":1.2,"d":1.2,"h":0.8,"t":"red","name":"Bea"},{"id":"n","type":"box","x":182,"y":158.8,"w":1,"d":1,"h":0.6,"t":"amber","name":"Ali"},{"id":"k","type":"card","x":216,"y":26.8,"w":196,"name":"200 orders at once","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":172.8,"name":""}],"steps":[{"title":"Look, then assign","m":[["Orders","200"],["Free drivers","100"],["Offers","!199"],["So","nearly all have two"]],"o":{"k":{"t":"red","rows":["who’s near and free? Bea","UPDATE … offered, trip = 1","UPDATE … offered, trip = 2","trip 1 is overwritten"],"hl":{"2":"red","3":"red"}},"m":{"p":"=Pia waits, nobody comes","pt":"red"}},"f":[{"p":["a","d"],"t":"red","r":4},{"p":["b","d"],"t":"red","r":4}],"what":"Two orders look, both see Bea free, both write their trip next to her. The second <b>overwrites<\/b> the first. Pia sees “Bea’s coming”, Bea drives to Raj. In the test 199 offers went to 100 drivers.","say":"Blind updates overwrite each other: 199 offers on 100 drivers.","ask":["Why 199 and not 200?","The last one found nobody who was still “free”. It’s chance, and that’s exactly the problem."]},{"title":"Free at the moment of writing","m":[["UPDATE driver","… AND state = FREE"],["1 row","he’s yours"],["0 rows","take the next one"],["Result","100 for 100"]],"o":{"d":{"t":"lime"},"k":{"t":"lime","nm":"392 attempts, 180 ms","rows":["UPDATE … SET offered, trip","WHERE id = Bea","  AND state = FREE","0 rows → on to Ali"],"hl":{"2":"lime","3":"amber"}},"m":{"p":"=the condition decides","pt":"teal"}},"f":[{"p":["a","d"],"t":"lime","r":4},{"p":["b","d"],"t":"red","r":3,"x":1},{"p":["b","n"],"t":"amber","r":3}],"what":"The same trick as with the order: the old state in the condition. If it changes one row, the driver’s reserved for you. If none, somebody was quicker, and you go <b>further down your list<\/b>. That’s why the strategy sorts. 392 attempts for 100 drivers, 180 ms, on any number of servers.","say":"Compare-and-swap on driver state; fall through to the next candidate.","ask":["Would FOR UPDATE SKIP LOCKED do it too?","Yes, for “any free one”. Here we want the nearest one in a certain order, so one condition per candidate is simpler."]},{"title":"Offers that have run out","m":[["Expired","until < now()"],["Counts as","free"],["“Yes” after 16 s","“too late”"],["No job","needed for it"]],"o":{"d":{"t":"amber"},"n":{"t":"lime"},"k":{"t":"amber","nm":"the same condition","rows":["state = FREE","OR (state = OFFERED","    AND until < now())","late yes: trip still mine?"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=silence ends by itself","pt":"teal"}},"f":[{"p":["b","n"],"t":"lime","r":3}],"what":"If Bea doesn’t answer, she isn’t blocked: whoever looks next treats an expired offer like “free”. And if she presses yes after 16 seconds, it’s checked whether the offer’s <b>still hers<\/b>. If not, she’s told in a friendly way. Two places, one rule.","say":"Expired offers count as free; late accepts must verify ownership.","ask":["What if the server’s clock and the phone’s differ?","Only the server’s counts. The phone shows a countdown but decides nothing."]}],"own":1},"ex":{"vb":[420,170],"label":"Fare calculation and extensions","mean":{"blue":"Base, km, minutes","amber":"Rush","lime":"Shown = paid","purple":"New"},"objects":[{"id":"a","type":"box","x":30,"y":127,"w":1,"d":1,"h":0.4,"t":"blue","name":"1.50"},{"id":"b","type":"box","x":78,"y":127,"w":1,"d":1,"h":1.6,"t":"blue","name":"9.00"},{"id":"c","type":"box","x":126,"y":127,"w":1,"d":1,"h":0.95,"t":"blue","name":"4.80"},{"id":"t","type":"box","x":178,"y":127,"w":1.1,"d":1.1,"h":2.6,"t":"lime","name":"15.30"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"10 km, 24 minutes","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Base + km + minutes","m":[["Base","1.50"],["10 km","× 0.90 = 9.00"],["24 min","× 0.20 = 4.80"],["At least","4.50"]],"o":{"k":{"t":"blue","rows":["1.50 + 9.00 + 4.80 = 15.30","300 m → minimum: 4.50","xl: 23.70","rush × 1.5 → 22.95"],"hl":{"0":"lime","3":"amber"}},"m":{"p":"=Fare is a value with 5 numbers","pt":"teal"}},"f":[{"p":["a","b"],"t":"blue","r":2},{"p":["b","c"],"t":"blue","r":2},{"p":["c","t"],"t":"lime","r":2}],"what":"The fare is a <b>value<\/b> with five numbers per kind of car. A new kind is a new row in a table, not a class. The factor for the rush is one of the numbers, so everything else stays the same. The most important line’s the minimum, otherwise nobody drives 300 metres.","say":"Fare as data: base, per-km, per-minute, minimum, surge factor.","ask":["Doesn’t a class per kind of car belong here?","Only if one of them calculates <i>differently<\/i>, e.g. per hour. Then the strategy gets a second function."]},{"title":"Shown before, then fixed","m":[["Shown","15.30"],["Stored","in the trip"],["Traffic jam","our risk"],["Changed goal","a new quote"]],"o":{"t":{"p":"=fixed"},"k":{"t":"lime","nm":"who bears the risk?","rows":["jam: +12 min → still 15.30","detour by the driver: same","passenger changes the goal","→ new price, he agrees"],"hl":{"0":"lime","2":"amber","3":"amber"}},"m":{"p":"=the price is a promise","pt":"teal"}},"f":[],"what":"The price is calculated <b>before ordering<\/b> and stored in the trip. If there’s a jam, that’s the provider’s risk, he makes up for it with the many other trips. Only if the passenger himself wants something different is there a new price, and he has to agree.","say":"Quote upfront and freeze it; only rider-initiated changes requote.","ask":["And the driver, in the jam?","He’s paid by real time. Both sides have their own calculation. So “price for the passenger” and “pay for the driver” are two numbers."]},{"title":"Wishes and rating","m":[["Sharing a ride","several stops"],["For tomorrow","a delayed order"],["Senior","offer, late yes"],["Lead","good for whom?"]],"o":{"t":{"p":"=15.30"},"k":{"t":"purple","nm":"what remains","rows":["junior: nearest driver","senior: “and if he says no?”","lead:   “fair to drivers?","        and to passengers?”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=two kinds of customers","pt":"teal"}},"f":[],"what":"<b>Sharing<\/b> changes the model: a trip then has a list of stops, and a driver several passengers. Say honestly that this isn’t just “one more class”. Booking in advance is easier: a list that orders by itself 15 minutes beforehand. And the best remark: this platform has <i>two<\/i> kinds of customers.","say":"Pooling reshapes the model to stops; scheduling is just a delayed order.","ask":["What’s the most frequent mistake?","No offer, no time limit, and a class RideManager with 400 lines."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Which question decides about the design?","a":"May the driver say no? Then there’s an offer with a time limit and a next one, and not just an assignment."},{"g":"Requirements","q":"Which drivers are in question?","a":"Free, the right kind of car, within the radius, and with a position that’s younger than 30 seconds."},{"g":"Requirements","q":"How is this different from C21?","a":"There it’s about load, places and maps for millions. Here about classes, states and rules."},{"g":"Classes","q":"Which states does a driver have?","a":"Offline, free, offered (15 s, only for one trip), busy."},{"g":"Classes","q":"Which states does a trip have?","a":"Searching, accepted, arrived, driving, finished, cancelled."},{"g":"Classes","q":"What has to change together?","a":"Driver and trip: on “yes” busy and accepted, at the end free and finished. One lock or one transaction."},{"g":"Classes","q":"When does cancelling cost something?","a":"When the driver’s at the door. The fee follows from the state “arrived”."},{"g":"Offer","q":"Why does the strategy sort instead of choosing one?","a":"After a no, or if somebody was quicker, you need the next one."},{"g":"Offer","q":"One after another or several at once?","a":"One: 13.2 s, nobody’s disappointed. Three: 5.9 s, but in 30 of 100 orders somebody presses yes for nothing."},{"g":"Offer","q":"What if the driver doesn’t answer?","a":"After 15 seconds the offer’s expired, and the next one is asked. After three silent ones he’s set to pause."},{"g":"Two at once","q":"What happens without protection?","a":"Both see the same free driver, the second overwrites the first: 199 offers for 100 drivers."},{"g":"Two at once","q":"How do you prevent it?","a":"UPDATE … AND state = 'FREE'. One row: he’s yours. None: the next in the list."},{"g":"Two at once","q":"What about a “yes” that comes too late?","a":"Check whether the offer’s still valid and belongs to this trip. Otherwise a friendly “already taken”."},{"g":"Fare","q":"How’s the fare calculated?","a":"Base + km × price + minutes × price, times the factor, at least the minimum fare."},{"g":"Fare","q":"What happens in a traffic jam?","a":"The price shown stays. The risk is the provider’s. Only if the passenger changes his goal is there a new price."},{"g":"Fare","q":"What changes if rides are shared?","a":"A trip has a list of stops, a driver has several passengers, and the price has to be shared out. That’s a change to the model, not an extra class."},{"g":"Leading","q":"The drivers complain that the algorithm is unfair. The data team says it’s optimal. Who’s right?","a":"Both, because they’re measuring different things. The data team optimises the time until a passenger’s picked up, and it’s probably good at that. The drivers see what they’ve earned at the end of the day. I’d put this second number next to the first: income per hour on duty, not as an average but as a spread. And then look at who’s at the bottom. My suspicion is that there’s a loop: whoever has a slightly worse rating is asked later, gets shorter trips and more cancellations, and therefore a worse rating again. You don’t see that in the average waiting time. I’d invite ten drivers, the unhappy ones too, and have them show me on their phones what happens on a shift. That usually brings more than another week of evaluation. Then we decide on a second target: for example that nobody who’s been on duty for an hour waits longer than 25 minutes for an offer. In the algorithm that’s a small addition, waiting time counts as distance, like ageing in a queue. I’d try it out in two cities and compare: how much longer do passengers wait? I’d expect a few seconds. And then the management has to decide whether that’s worth it to them. I’d recommend it, because a driver who leaves costs more than ten seconds. And I’d explain the rule to the drivers openly, in three sentences. Often half of the feeling of unfairness is that nobody knows how it works."},{"g":"Leading","q":"Two teams, “passenger” and “driver”, both write to the table of trips. There are contradictions every week. How do you bring order into this?","a":"The table has two owners, so it has none. I’d first collect the contradictions of the last four weeks, there are probably five or six kinds: finished and cancelled at the same time, accepted without a driver, a fee without an arrival. For each I’d look at which two places in the code were involved. That makes it concrete, and nobody has to feel accused. Then my suggestion: the trip gets one owner, with its own small service or module, and only that may change the state. Both teams can order things there: “arrive”, “cancel”, with a table of who may do what when. Nobody writes to the table directly any more, and to make sure of that the rights in the database are taken away at the end. That’s the most important step, because without it somebody will do it again in a hurry. The way there: first the module with the table of transitions, that only <i>notes<\/i> what it would refuse. After two weeks we know which existing paths are wrong. Then switch over one action after another, starting with cancelling, because that’s where most of the trouble is. I’d plan eight weeks for it. Who gets it? Whoever changes it most, probably the passenger team, or two people from both teams form a small one. What I’d avoid is a third team that then becomes the bottleneck for both. As a check: the number of contradictions per week on the wall. It should be 0 by the end, and I’d leave the query in place as a permanent alarm."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["y","n","l","k","o","d"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(y,n,l,k,o,d,f)=>{y=Math.min(y,99)/100;n=Math.min(n/100,1-y);const none=Math.pow(1-y,k),mean=2+Math.min(5,l-2)*(1-Math.exp(-(l-2)/5));const first=2+5/Math.max(k*y,1)*(1-Math.exp(-(l-2)*Math.max(k*y,1)/5));const fail=(1-n/(1-y))>0?l*(1-Math.pow(n/(1-y||1),k))+mean*Math.pow(n/(1-y||1),k):mean;const rounds=none/(1-none),t=first+rounds*fail,lost=Math.max(k*y-(1-none),0)/(1-none)*.33;return [f(t)+' s','until somebody’s coming','In the first round nobody says yes: <b>'+f(none*100)+'%</b>. Then it takes up to '+f(l)+' s until the next ones are asked.','“Yes” for nothing: about <b>'+f(lost*100)+'</b> per 100 orders, that’s '+f(o*lost/d)+' per driver and hour.','Messages: '+f(k/(1-none))+' per order, '+f(o*k/(1-none))+' an hour.',lost*o/d>.5?'<b>Every driver’s disappointed every two hours at least.</b> Ask fewer, shorten the limit instead.':'Hardly anyone notices that.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

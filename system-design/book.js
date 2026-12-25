@@ -1131,6 +1131,7 @@
   "L12": "pages/l12-in-memory-file-system.html",
   "L13": "pages/l13-splitwise.html",
   "L14": "pages/l14-amazon-locker.html",
-  "L15": "pages/l15-food-ordering.html"
+  "L15": "pages/l15-food-ordering.html",
+  "L16": "pages/l16-cab-booking.html"
  }
 };
