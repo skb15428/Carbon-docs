@@ -1098,6 +1098,7 @@
   "C12": "pages/c12-leaderboard.html",
   "C13": "pages/c13-metrics-alerting.html",
   "C14": "pages/c14-chat.html",
-  "C15": "pages/c15-news-feed.html"
+  "C15": "pages/c15-news-feed.html",
+  "C16": "pages/c16-ticket-booking.html"
  }
 };
