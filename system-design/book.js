@@ -1076,6 +1076,7 @@
   "100": "pages/100-capacity-autoscaling.html",
   "101": "pages/101-security-depth.html",
   "102": "pages/102-oop-fundamentals.html",
-  "103": "pages/103-solid.html"
+  "103": "pages/103-solid.html",
+  "104": "pages/104-creational-patterns.html"
  }
 };
