@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fault tolerance</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-97">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.6 Architecture and resilience / Topic 97</p>
+  <h1>Fault tolerance</h1>
+  <p class="sub">A service can handle 1,000 requests per second. 1,100 arrive, just 10% too many, and it only delivers 276 useful answers. A fault lasts 10 seconds, and 70 seconds later the system is still overloaded because everybody is trying again. This page shows how small faults become large outages, and the few rules that prevent it.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Better to refuse than to drown</h3><p>A full service that says “no” to some helps the others.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Compartments keep the ship afloat</h3><p>If one floods, the others stay dry.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topic 41 explains timeouts, retries and circuit breakers one by one. Here it’s about how they work together under overload. Load and retry storms are simulated, the shop page with a hanging service ran with real threads.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#shed">1 Load shedding</a><a href="#storm">2 Retry storms</a><a href="#bulk">3 Bulkhead and breaker</a><a href="#back">4 Backpressure</a><a href="#less">5 Doing with less</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>After a fault of 10 seconds</th><th>Answered in time</th><th>Calm again</th></tr></thead><tbody><tr><th>No retries</th><td>75%</td><td>after 16.5 s</td></tr><tr><th>3 retries, with or without waiting</th><td><b>12%</b></td><td><b>never</b></td></tr><tr><th>Random waiting + budget of 10%</th><td>67%</td><td>after 23.7 s</td></tr><tr><th>+ at most 300 may wait</th><td><b>90%</b></td><td>after 1.0 s</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>In overload the useful output falls: work is done for people who’ve already gone.</li><li>Limit every queue. Refusing at once costs nothing, a late answer costs everything.</li><li>Retries make a short fault permanent. Waiting randomly isn’t enough, you need a budget.</li><li>Bulkhead: own small pool per dependency. Breaker: don’t ask any more.</li><li>Decide beforehand what may be missing. In the incident it’s too late for that.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Four lines of defence</h3>
+  <div class="frame"><div><b>1. 1. Limit</b><span>queue, concurrency, time</span></div><div><b>2. 2. Separate</b><span>bulkhead, breaker</span></div><div><b>3. 3. Brake</b><span>retry budget, backpressure</span></div><div><b>4. 4. Do with less</b><span>stale, simple, leave out</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We’ve got retries with exponential backoff and jitter, so we’re safe.” That only spreads the calls, it doesn’t make them <b>fewer</b>. In the simulation all three kinds of retry kept the service down for good, although the fault itself was over after ten seconds. Only a budget (at most 10% extra) and a limited queue brought it back.</p>
+ </div>
+</section>
+
+<section class="band topic" id="shed">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Load shedding: say no early, so the yes is worth something</h2>
+  <p class="lede">A restaurant with 40 seats lets in 60 people. Now nobody gets their food in time, not even the first 40. Whoever says “full, please come back in an hour” at the door saves the evening.</p>
+  <div class="scene" data-scene="shed"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Overload: 1,100/s in → 276 useful.</li><li><b>Limit</b> the queue: 1,000 useful, always.</li><li>No at once is better than yes too late.</li><li>Important first: 100% of the orders.</li><li>Mark the priority at the gateway, pass it on.</li></ul></div>
+  <details class="code"><summary>Python: overload with four strategies</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a service can do 1,000 requests per second. What does it deliver when more and more arrive? Without protection, with a limited queue, newest first, and important ones first.</span>
+import heapq, random
+from collections import deque
+CAP, LIMIT, SECS = 1_000, 1.0, 40                                   <span class="c"># per second; after 1 s the user has gone; simulated seconds</span>
+def run(load, mode, seed=1):
+    r = random.Random(seed); q, good, bad, vip, vips, delay, step = deque(), 0, 0, 0, 0, [], .01
+    for i in range(int(SECS / step)):
+        now = i * step
+        for _ in range(int(load * step) + (r.random() &lt; load * step % 1)):
+            important = r.random() &lt; .1; vips += important
+            if mode == "limit" and len(q) &gt;= 300: continue           <span class="c"># at most 300 wait, the rest get an immediate “503, please later”</span>
+            if mode == "priority" and len(q) &gt;= (300 if important else 150): continue                     <span class="c"># for unimportant ones it's full earlier</span>
+            q.append((now, important))
+        for _ in range(int(CAP * step)):
+            if not q: break
+            came, important = q.pop() if mode == "newest" else q.popleft()
+            if now - came &lt;= LIMIT: good += 1; vip += important; delay.append(now - came)
+            else: bad += 1                                          <span class="c"># calculated, but nobody is waiting any more</span>
+    delay.sort(); return good / SECS, 100 * vip / max(vips, 1), (delay[int(len(delay) * .99)] if delay else 0) * 1000
+print("useful answers per second (capacity 1,000)   " + "".join(f"{l:&gt;9,}/s" for l in (800, 1_100, 1_500, 3_000)) + "     important ones answered / P99 at 3,000/s")
+for name, m in (("no protection, everyone queues", "none"), ("at most 300 wait, refuse the rest", "limit"), ("newest first (LIFO)", "newest"), ("limited, important ones first", "priority")):
+    x = [run(l, m) for l in (800, 1_100, 1_500, 3_000)]; print(f"  {name:43}" + "".join(f"{g:9.0f}  " for g, _, _ in x) + f"  {x[-1][1]:22.0f}% / {x[-1][2]:.0f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># useful answers per second (capacity 1,000)         800/s    1,100/s    1,500/s    3,000/s     important ones answered / P99 at 3,000/s</span>
+<span class="c">#   no protection, everyone queues                   800        276         75         38                         1% / 1000 ms</span>
+<span class="c">#   at most 300 wait, refuse the rest                800       1000       1000       1000                        34% / 290 ms</span>
+<span class="c">#   newest first (LIFO)                              800       1000       1000       1000                        33% / 0 ms</span>
+<span class="c">#   limited, important ones first                    800       1000       1000       1000                       100% / 150 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="storm">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Retry storms: when helping makes it worse</h2>
+  <p class="lede">The lift is out of order. Everyone presses the button again and again. When it’s repaired after ten seconds, it’s got 500 calls and goes to every floor, although hardly anyone is standing there any more.</p>
+  <div class="scene" data-scene="storm"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Late answer → another call → even later.</li><li>Backoff + jitter <b>don’t</b> reduce the load.</li><li>Budget: at most 10% extra calls.</li><li>+ limited queue: calm after 1 s.</li><li>3 levels × 3 attempts = 27.</li></ul></div>
+  <details class="code"><summary>Python: ten seconds of fault, six ways to react</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a retry storm. A service manages 1,000 per second and gets 700. For 10 s it only manages 200. What do the callers' retries do afterwards?</span>
+import heapq, random
+def run(policy, seed=2, base=700, cap=1_000, secs=90, step=.01, limit=1.0):
+    r = random.Random(seed); q, later, n, ok, calls, series, tokens = [], [], 0, 0, 0, [], 50.0; head = 0
+    for i in range(int(secs / step)):
+        now = i * step; c = 200 if 10 &lt;= now &lt; 20 else cap; new = int(base * step) + (r.random() &lt; base * step % 1); sent = 0
+        for _ in range(new):
+            if policy == "all three" and len(q) - head &gt; 300: tokens = min(100.0, tokens + .1); continue       <span class="c"># full: say no at once instead of letting it wait</span>
+            q.append((now, 0)); calls += 1; sent += 1; tokens = min(100.0, tokens + .1)      <span class="c"># budget: every normal request earns a tenth of a retry</span>
+        while later and later[0][0] &lt;= now: _, _, t = heapq.heappop(later); q.append((now, t)); calls += 1; sent += 1
+        for _ in range(int(c * step)):
+            if head &gt;= len(q): break
+            came, tries = q[head]; head += 1
+            if now - came &lt;= limit: ok += 1; continue
+            if tries &gt;= 3 or policy == "none": continue                                 <span class="c"># the caller's time is up; it tries again, up to 3 times</span>
+            if policy == "at once": wait = 0
+            elif policy == "backoff": wait = .5 * 2 ** tries
+            else: wait = r.uniform(0, 1 * 2 ** (tries + 1))
+            if policy in ("budget", "all three"):
+                if tokens &lt; 1: continue
+                tokens -= 1
+            n += 1; heapq.heappush(later, (now + wait, n, tries + 1))
+        series.append((sent / step, len(q) - head))
+    calm = next((i * step for i in range(2_000, len(series)) if series[i][1] &lt; 50), None); per = [sum(s for s, _ in series[k:k + 100]) / 100 for k in range(0, len(series), 100)]
+    return max(per), 100 * ok / (base * secs), (f"{calm - 20:5.1f} s after the fault" if calm else "never (70 s later still overloaded)")
+print("policy                                      calls per second at worst   answered in time   calm again")
+for name, p in (("no retries", "none"), ("3 retries, at once", "at once"), ("3 retries, waiting 0.5, 1, 2 s", "backoff"), ("3 retries, random waiting (jitter)", "jitter"), ("jitter + budget of 10% retries", "budget"), ("+ at most 300 may wait", "all three")): a, b, c = run(p); print(f"  {name:42}{a:22,.0f}{b:18.0f}%   {c}")
+print("\nretries on several levels multiply (3 attempts each):", ", ".join(f"{d} levels -&gt; {3 ** d}" for d in (1, 2, 3, 4)), "calls at the bottom")
+
+<span class="c"># Output:</span>
+<span class="c"># policy                                      calls per second at worst   answered in time   calm again</span>
+<span class="c">#   no retries                                                   700                75%    16.5 s after the fault</span>
+<span class="c">#   3 retries, at once                                         1,700                12%   never (70 s later still overloaded)</span>
+<span class="c">#   3 retries, waiting 0.5, 1, 2 s                             1,721                12%   never (70 s later still overloaded)</span>
+<span class="c">#   3 retries, random waiting (jitter)                         1,730                12%   never (70 s later still overloaded)</span>
+<span class="c">#   jitter + budget of 10% retries                               813                67%    23.7 s after the fault</span>
+<span class="c">#   + at most 300 may wait                                       745                90%     1.0 s after the fault</span>
+<span class="c"># </span>
+<span class="c"># retries on several levels multiply (3 attempts each): 1 levels -&gt; 3, 2 levels -&gt; 9, 3 levels -&gt; 27, 4 levels -&gt; 81 calls at the bottom</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bulk">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Bulkhead and circuit breaker: one leak mustn’t sink the ship</h2>
+  <p class="lede">A ship has watertight compartments. If one is flooded, it lies a little lower but goes on sailing. Without walls a single hole is enough.</p>
+  <div class="scene" data-scene="bulk"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Threads = requests/s × duration.</li><li>Own <b>small</b> pool per dependency.</li><li>Bulkhead alone: 36%, with a breaker: 100%.</li><li>Half open: one test call.</li><li>Cells: a fault only hits a part.</li></ul></div>
+  <details class="code"><summary>Python: a page with a hanging service, real threads</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a shop page asks three services; “reviews” hangs. How many checkouts still work? One common pool of threads, separate ones (bulkhead), and a circuit breaker. Real threads, real waiting.</span>
+import random, threading, time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as Late
+class Breaker:
+    """closed: count errors. open: refuse at once. half open: after a pause let one test request through."""
+    def __init__(s, share=.5, seen=20, pause=1.0): s.share, s.seen, s.pause, s.last, s.state, s.since, s.lock = share, seen, pause, [], "closed", 0, threading.Lock()
+    def allow(s):
+        with s.lock:
+            if s.state == "open" and time.monotonic() - s.since &gt; s.pause: s.state = "half open"; return True
+            return s.state == "closed"
+    def done(s, ok):
+        with s.lock:
+            if s.state == "half open": s.state, s.last, s.since = ("closed", [], 0) if ok else ("open", [], time.monotonic()); return
+            s.last = (s.last + [ok])[-s.seen:]
+            if len(s.last) == s.seen and s.last.count(False) / s.seen &gt;= s.share: s.state, s.since = "open", time.monotonic()
+sick = threading.Event()
+def reviews(): time.sleep(3 if sick.is_set() else .01)                                       <span class="c"># hangs for 3 s, exactly like a service in trouble</span>
+def checkout(): time.sleep(.01)
+def shop(mode):
+    main, extra, b = ThreadPoolExecutor(20), ThreadPoolExecutor(5), Breaker(); res = {"checkout": [0, 0], "page": [0, 0], "without reviews": 0}; lock = threading.Lock(); sick.clear()
+    def product_page():
+        time.sleep(.005)
+        if mode == "shared": reviews(); return
+        if mode == "breaker" and not b.allow(): res["without reviews"] += 1; return             <span class="c"># open: not even tried</span>
+        f = extra.submit(reviews)                                                             <span class="c"># own small pool: at most 5 can hang there</span>
+        try: f.result(.2); b.done(True)
+        except Late: f.cancel(); b.done(False); res["without reviews"] += 1                   <span class="c"># page without reviews instead of no page</span>
+    def user(kind, f):
+        t = time.monotonic(); job = main.submit(f)
+        try: job.result(1.0); ok = True
+        except Late: job.cancel(); ok = False
+        with lock: res[kind][0] += ok; res[kind][1] += 1; times.append((kind, time.monotonic() - t))
+    times = []; us = ThreadPoolExecutor(400); end = time.monotonic() + 6; i = 0
+    while time.monotonic() &lt; end:
+        if time.monotonic() &gt; end - 5: sick.set()
+        us.submit(user, "checkout", checkout); [us.submit(user, "page", product_page) for _ in range(2)]; time.sleep(.01)
+    us.shutdown(); sick.clear(); main.shutdown(cancel_futures=True); extra.shutdown(cancel_futures=True); p = sorted(t for k, t in times if k == "page")
+    return f"{100 * res['checkout'][0] / res['checkout'][1]:15.0f}%{100 * res['page'][0] / res['page'][1]:15.0f}%{res['without reviews']:18,}{p[len(p) // 2] * 1e3:16.0f} ms"
+print("“reviews” hangs for 5 of 6 seconds        checkouts ok   product pages ok   without reviews   page (median)")
+for name, m in (("one pool of 20 threads for all", "shared"), ("own pool of 5 for reviews, 200 ms limit", "bulkhead"), ("the same + circuit breaker", "breaker")): print(f"  {name:40}{shop(m)}")
+
+<span class="c"># Output:</span>
+<span class="c"># “reviews” hangs for 5 of 6 seconds        checkouts ok   product pages ok   without reviews   page (median)</span>
+<span class="c">#   one pool of 20 threads for all                       19%             17%                 0            1000 ms</span>
+<span class="c">#   own pool of 5 for reviews, 200 ms limit              36%             31%               559            1000 ms</span>
+<span class="c">#   the same + circuit breaker                          100%            100%               980               5 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="back">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Backpressure: the slow one sets the pace</h2>
+  <p class="lede">On an assembly line the last one can press a button: “Too fast!” Then the belt slows down. Without the button the parts pile up on the floor.</p>
+  <div class="scene" data-scene="back"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Every buffer needs a <b>limit</b>.</li><li>Full → wait, drop or refuse. Choose.</li><li>Pull: the consumer sets the pace.</li><li>Limit concurrency, not only the rate.</li><li>At the edge: 429 / 503 with Retry-After.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="less">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Doing with less, and practising it</h2>
+  <p class="lede">If the kitchen’s oven breaks down, a good restaurant offers cold dishes. A bad one sends everybody home. The difference is a second menu in the drawer, printed beforehand.</p>
+  <div class="scene" data-scene="less"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Levels</b> per page, decided beforehand.</li><li>Old is usually better than nothing.</li><li>Security and money: refuse when in doubt.</li><li>Static stability: nothing has to start.</li><li>Test with slow, not only with dead.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “one of your dependencies becomes slow. What happens to your service, and how do you protect it?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. What happens</b><span>Threads fill, queue grows</span></div><div><b>2. Limit</b><span>Time, queue, concurrency</span></div><div><b>3. Separate</b><span>Bulkhead, breaker</span></div><div><b>4. Brake</b><span>Budget, do with less</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Slow is worse than down. If a dependency takes three seconds instead of ten milliseconds, every request holds a thread for that long. With 200 requests per second I’d need 600 threads, so the pool is empty in no time, and pages that have nothing to do with it fail as well. In a test with a hanging review service only 19 percent of the checkouts worked. My protection has four parts. Each call gets a time limit derived from the healthy P99. Each dependency gets its own small limit on simultaneous calls. A circuit breaker stops asking after a number of failures, and the page is shown without reviews; with that all checkouts worked. And I watch the retries: they turn a short fault into a permanent one, because the calls exceed what even the healthy service can do. Backoff with jitter doesn’t change that in my simulation, only a budget of about ten percent extra calls does, and only at one level. On the receiving side I limit the queue and refuse early, unimportant requests first, since otherwise the service computes for users who’ve gone: with 10 percent too much load the useful output fell to a quarter. Finally I’d agree with the business what may be missing, and I’d test it by slowing the dependency down on purpose.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why is slow worse than dead?</li><li>What’s a retry budget?</li><li>What does half open mean?</li><li>Which requests do you refuse first?</li><li>What’s the difference between backpressure and load shedding?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Order of introduction</th><td>1. Time limits everywhere (a day’s work, most of the benefit). 2. Limit queues and pools. 3. Retries in one place with a budget. 4. Breakers for optional things. 5. Priorities. Not the other way round.</td></tr><tr><th>Pass the deadline on</th><td>“You’ve got 400 ms left” as a header (gRPC does it). Every service checks: is it still worth starting? That stops work for people who’ve gone, across all levels.</td></tr><tr><th>Errors by kind</th><td>Retry: timeout, 503, connection refused. Never: 400, 401, 409. And 429 / 503 with Retry-After: respect it. A wrong list of “retryable” errors is one of the most common causes of storms.</td></tr><tr><th>Breaker settings</th><td>By share of errors, not by number, with a minimum of calls. Per target, not global. If it opens, that’s an event with an alarm, or a feature is missing for weeks without anyone noticing.</td></tr><tr><th>Coming back is the hard part</th><td>After a repair everybody comes at once: cold caches, waiting clients, full queues. Empty queues, let traffic in step by step (10, 25, 50, 100%), and have a switch for this at the gateway.</td></tr><tr><th>Blast radius as a number</th><td>“If X fails, how many percent of the users are affected?” Write it down for each component and each kind of deployment. A goal such as “never more than 10% at once” leads to cells and staged rollouts by itself.</td></tr><tr><th>Protection as a risk</th><td>Every one of these mechanisms has caused outages itself: ejection that removes everyone, a breaker stuck open, a wrong limit. So put them behind switches, with defaults, and first run them in “only log” mode.</td></tr><tr><th>Learn without blame</th><td>For every incident: what limited the damage, what made it larger? Usually it’s a missing limit, not a person. Three measures with a name and a date, not twenty.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What happens if a dependency hangs?</h2>
+  <p class="lede">Load, time, pool, retries → occupied threads, amplification, recovery.</p>
+  <div class="calc">
+   <div>
+    <label for="hR">Requests per second<input id="hR" type="number" inputmode="decimal" min="0.1" step="any" value="200"></label>
+    <label for="hN">Normal duration (ms)<input id="hN" type="number" inputmode="decimal" min="0.1" step="any" value="10"></label>
+    <label for="hS">Duration when it hangs (ms)<input id="hS" type="number" inputmode="decimal" min="1" step="any" value="3000"></label>
+    <label for="hP">Threads / connections in the pool<input id="hP" type="number" inputmode="decimal" min="1" step="any" value="20"></label>
+    <label for="hL">Levels that retry<input id="hL" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="hA">Attempts per level<input id="hA" type="number" inputmode="decimal" min="1" step="any" value="3"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200,10,3000,20,2,3">Our shop page</button><button class="chip" type="button" data-p="2000,25,1000,200,3,3">Large API</button><button class="chip" type="button" data-p="200,10,50,20,1,1">With a 50 ms limit</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>1,100/s → 276</b><span>Useful, without protection</span></div><div><b>Max. 300 wait</b><span>1,000 useful, always</span></div><div><b>34 → 100%</b><span>Important ones first</span></div><div><b>12%, never calm</b><span>3 retries after a fault</span></div><div><b>Budget 10%</b><span>Calm after 23.7 s</span></div><div><b>+ limit</b><span>Calm after 1.0 s</span></div><div><b>3 × 3 × 3 = 27</b><span>Retries on three levels</span></div><div><b>19 → 36 → 100%</b><span>Pool, bulkhead, breaker</span></div><div><b>r × t</b><span>Occupied threads</span></div><div><b>Wait, drop, refuse</b><span>Buffer full</span></div><div><b>20 at once</b><span>Adapts by itself</span></div><div><b>+3 s</b><span>The best test</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 97 in System Design, Volume 2. Next: topic 98, multi-region and disaster recovery: RPO, RTO, and what happens when a whole region is gone.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Load shedding","objects":[{"id":"u1","type":"server","x":56,"y":62.4,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u2","type":"server","x":36.9,"y":73.5,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u3","type":"server","x":17.7,"y":84.5,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u4","type":"server","x":75.1,"y":73.5,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u5","type":"server","x":56,"y":84.5,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u6","type":"server","x":36.9,"y":95.6,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u7","type":"server","x":94.3,"y":84.5,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u8","type":"server","x":75.1,"y":95.6,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"u9","type":"server","x":56,"y":106.6,"w":0.6,"d":0.6,"h":0.7,"name":"","t":"cream"},{"id":"s","type":"server","x":226,"y":90.5,"w":1.3,"d":1.3,"h":1.2,"t":"lime","name":"1,000/s"}],"steps":[{"o":{},"f":[{"p":["u5","s"],"t":"blue","r":7,"x":0.4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Bulkheads isolating dependencies","objects":[{"id":"b0","type":"box","x":54,"y":72.8,"w":1.6,"d":1.6,"h":1.1,"t":"teal","name":"pay","pb":1},{"id":"b1","type":"box","x":116,"y":72.8,"w":1.6,"d":1.6,"h":1.1,"t":"teal","name":"stock","pb":1},{"id":"b2","type":"box","x":178,"y":72.8,"w":1.6,"d":1.6,"h":1.1,"t":"red","name":"reviews","pb":1},{"id":"b3","type":"box","x":240,"y":72.8,"w":1.6,"d":1.6,"h":1.1,"t":"teal","name":"mail","pb":1}],"steps":[{"o":{},"f":[]}]},"shed":{"vb":[420,170],"label":"Goodput under overload","mean":{"blue":"Request","gray":"Waiting","red":"For nothing","lime":"Useful answer"},"objects":[{"id":"u","type":"box","x":30,"y":95,"w":0.7,"d":0.7,"h":1,"t":"blue","name":"users"},{"id":"q","type":"queue","x":62,"y":97,"dx":10,"dy":0,"t":"gray"},{"id":"s","type":"server","x":180,"y":93,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"1,000/s"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"useful answers / s","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Up to the limit: all fine","m":[["Arriving","800 per second"],["Can do","1,000"],["Useful","800"],["Queue","almost empty"]],"o":{"q":{"n":1},"k":{"t":"lime","rows":["  800/s →   800"],"hl":{"0":"lime"}},"m":{"p":"=reserve of 20%","pt":"teal"}},"f":[{"p":["u","q"],"t":"blue","r":3},{"p":["q","s"],"t":"lime","r":3}],"what":"As long as less arrives than can be handled, everyone gets a quick answer. Nobody sees how close the edge is: at 1,000 everything changes <b>abruptly<\/b>.","say":"Below capacity latency is flat; the cliff is at saturation.","ask":["At what utilization should you stop?","Plan for 50 to 70%. Above that the waiting times rise steeply (topic 11), and there’s no reserve left if a server fails."]},{"title":"10% too many: 72% less","m":[["Arriving","1,100"],["Useful","!276"],["At 3,000/s","!38"],["Why?","works for the gone"]],"o":{"q":{"n":11,"t":"red"},"s":{"t":"red"},"k":{"t":"red","nm":"no protection","rows":["  800/s →   800","1,100/s →   276","1,500/s →    75","3,000/s →    38"],"hl":{"0":null,"1":"red","3":"red"}},"m":{"p":"=congestion collapse","pt":"red"}},"f":[{"p":["u","q"],"t":"red","r":5},{"p":["q","s"],"t":"red","r":3}],"what":"The queue grows, and soon everyone waits for more than a second. The user has given up, but his request is still in the queue and is <b>calculated all the same<\/b>. The service works at 100% and delivers almost nothing.","say":"Unbounded queues turn overload into wasted work: goodput collapses.","ask":["Wouldn’t more servers help?","Yes, but they take minutes, and until then you have to survive. And often the bottleneck is the database behind it, which more servers would only burden more."]},{"title":"Limit the queue","m":[["At most","300 wait"],["The rest","503 at once"],["Useful at 3,000/s","1,000"],["P99","290 ms"]],"o":{"q":{"n":4,"t":"gray"},"s":{"t":"lime"},"k":{"t":"lime","nm":"at most 300 wait","rows":["1,100/s → 1,000","1,500/s → 1,000","3,000/s → 1,000"],"hl":{"1":null,"2":"lime","3":null}},"m":{"p":"=full output again","pt":"teal"}},"f":[{"p":["u","q"],"t":"blue","r":5,"x":0.6},{"p":["q","s"],"t":"lime","r":4}],"what":"Whoever doesn’t fit gets <b>“no” immediately<\/b>. That costs almost nothing. The accepted ones get through in 0.3 seconds, and the service delivers its full 1,000 even at three times the load.","say":"Bounding the queue keeps goodput at capacity regardless of offered load.","ask":["How long may the queue be?","Capacity × (time limit ÷ 3). With 1,000/s and 1 s that’s about 300. Better still, limit how many run at the same time, because that adapts by itself."]},{"title":"Who gets the no?","m":[["At random","34% of the orders"],["Important first","100% of them"],["Newest first","P99 near 0 ms"],["Order","pay > look > bots"]],"o":{"q":{"n":4,"t":"gray"},"k":{"t":"lime","nm":"at 3,000/s, 10% important","rows":["no protection       1%","at random          34%","newest first       33%","important first   100%"],"hl":{"0":"red","2":null,"3":"lime"}},"m":{"p":"=decide who has to wait","pt":"teal"}},"f":[{"p":["u","q"],"t":"blue","r":5,"x":0.6},{"p":["q","s"],"t":"lime","r":4}],"what":"If you have to refuse some, then not at random. Mark requests: checkout, logged in, just looking, bot. For the unimportant it’s “full” <b>earlier<\/b>. So all important ones got through, even at three times the load.","say":"Shed by priority: critical traffic keeps its share while the rest is dropped first.","ask":["Where does the importance come from?","Set it at the gateway (path, customer, kind) and pass it on as a header, so that the fifth service still knows whether it’s about a payment."]}]},"storm":{"vb":[420,170],"label":"Retry amplification and retry budget","mean":{"blue":"First attempt","red":"Repeat","lime":"Calm again","gray":"Waiting"},"objects":[{"id":"u","type":"box","x":30,"y":95,"w":0.7,"d":0.7,"h":1,"t":"blue","name":"700/s"},{"id":"q","type":"queue","x":62,"y":97,"dx":10,"dy":0,"t":"gray"},{"id":"s","type":"server","x":180,"y":93,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"service"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"10 s of fault","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"A fault of 10 seconds","m":[["Normal","700 of 1,000"],["Fault","only 200/s possible"],["After 10 s","repaired"],["Without retries","calm after 16.5 s"]],"o":{"q":{"n":7},"s":{"t":"amber"},"k":{"t":"amber","rows":["0–10 s   700/s, fine","10–20 s  service: 200/s","20 s     repaired"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=75% answered in time","pt":"amber"}},"f":[{"p":["u","q"],"t":"blue","r":3},{"p":["q","s"],"t":"blue","r":1}],"what":"A database hangs for ten seconds and then works again. In between a pile has built up. Without any repeats it’s cleared after 16.5 seconds, because there’s a reserve of 300 per second.","say":"A brief slowdown builds a backlog that spare capacity must drain.","ask":["Why is 16 seconds of tidying up necessary?","In the fault 5,000 requests were left over. 5,000 ÷ 300 of reserve ≈ 17 seconds. The less reserve, the longer."]},{"title":"3 retries: never again","m":[["Calls","!700 → 1,700"],["Answered in time","!12%"],["70 s later","!still down"],["Jitter helps?","!no"]],"o":{"q":{"n":11,"t":"red"},"s":{"t":"red"},"k":{"t":"red","nm":"3 retries","rows":["at once         12%  never","0.5, 1, 2 s     12%  never","with jitter     12%  never"],"hl":{"0":"red","1":"red","2":"red"}},"m":{"p":"=the fault feeds itself","pt":"red"}},"f":[{"p":["u","q"],"t":"red","r":7},{"p":["q","s"],"t":"red","r":3}],"what":"Every late answer produces another call. 700 become 1,700, more than the service can do even when it’s <b>healthy<\/b>. So everyone stays late, everyone repeats, and it never ends. Waiting only shifts the calls, it doesn’t reduce them.","say":"Retries raise load above healthy capacity, so the outage outlives its cause.","ask":["So never use jitter?","Yes, always! It helps against many clients in step after a short dropout. But against permanent overload only fewer calls help."]},{"title":"A budget: at most 10% more","m":[["Per 10 calls","allow 1 retry"],["Worst","813 instead of 1,700"],["Answered","67%"],["Calm","after 23.7 s"]],"o":{"q":{"n":6,"t":"gray"},"s":{"t":"amber"},"k":{"t":"amber","nm":"retry budget","rows":["+0.1 token per request","−1   token per retry","empty? → no retry"],"hl":{"0":null,"1":null,"2":"amber"}},"m":{"p":"=limits the damage","pt":"teal"}},"f":[{"p":["u","q"],"t":"blue","r":4},{"p":["q","s"],"t":"blue","r":3}],"what":"Every normal call saves up a tenth of a retry. With single errors there’s always enough. If <b>everything<\/b> fails, the budget is empty after moments, and only 10% extra calls remain instead of 300%.","say":"A retry budget caps retries as a fraction of traffic, not per request.","ask":["Where does that exist ready-made?","gRPC (retryThrottling), Envoy (retry_budget), Finagle, AWS SDK in standard mode. In your own code it’s ten lines: a counter."]},{"title":"Budget + limited queue","m":[["Answered in time","90%"],["Calm","after 1.0 s"],["Best possible","about 92%"],["Levels","retry in only 1"]],"o":{"q":{"n":3,"t":"gray"},"s":{"t":"lime"},"k":{"t":"lime","nm":"both together","rows":["no protection   12%  never","budget          67%  24 s","+ max. 300      90%   1 s"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=back after 1 second","pt":"teal"}},"f":[{"p":["u","q"],"t":"blue","r":3},{"p":["q","s"],"t":"lime","r":3}],"what":"If the service also refuses when it’s full, no pile arises at all. <b>One second<\/b> after the repair everything is as before. That’s nearly the best that’s possible with such a fault.","say":"Budgets plus bounded queues recover in about a second instead of never.","ask":["And with several levels?","Three services in a row with 3 attempts each: 27 calls at the bottom. Retry only in one place, and pass “don’t repeat” upwards when you’re overloaded."]}]},"bulk":{"vb":[420,181],"label":"Thread pools separated per dependency","mean":{"blue":"Free","red":"Hangs","lime":"Works","purple":"Breaker"},"objects":[{"id":"t0","type":"box","x":30,"y":69.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t1","type":"box","x":54,"y":69.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t2","type":"box","x":78,"y":69.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t3","type":"box","x":102,"y":69.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t4","type":"box","x":30,"y":99.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t5","type":"box","x":54,"y":99.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t6","type":"box","x":78,"y":99.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t7","type":"box","x":102,"y":99.8,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"r","type":"server","x":176,"y":57.8,"w":1,"d":1,"h":0.9,"t":"red","name":"reviews"},{"id":"p","type":"server","x":176,"y":143.8,"w":1,"d":1,"h":0.9,"t":"lime","name":"checkout"},{"id":"k","type":"card","x":214,"y":21.8,"w":198,"name":"20 threads for all","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":159.8,"name":""}],"steps":[{"title":"One pool: everything stops","m":[["“reviews” hangs","3 s per call"],["Threads","!all 20 are waiting"],["Checkouts ok","!19%"],["Product pages","!17%"]],"o":{"t0":{"t":"red"},"t1":{"t":"red"},"t2":{"t":"red"},"t3":{"t":"red"},"t4":{"t":"red"},"t5":{"t":"red"},"t6":{"t":"red"},"t7":{"t":"red"},"p":{"t":"red"},"k":{"t":"red","rows":["200 pages/s × 3 s","= 600 threads needed","there are 20","→ nothing works"],"hl":{"2":"red","3":"red"}},"m":{"p":"=19% of the checkouts","pt":"red"}},"f":[{"p":["t2","r"],"t":"red","r":4}],"what":"The reviews are unimportant. But every page waits for them, and all pages use the <b>same<\/b> 20 threads. After a fraction of a second all of them hang, and the checkout, which has nothing to do with it, gets none any more.","say":"A hung optional dependency exhausts the shared pool and takes everything down.","ask":["How do you calculate it?","Requests per second × duration = occupied threads (Little’s law). 200 × 3 s = 600. No pool is large enough for that."]},{"title":"Own pool: a wall","m":[["Reviews","at most 5 threads"],["Time limit","200 ms"],["Checkouts ok","!36%"],["Still too few","200 × 0.2 s = 40"]],"o":{"t0":{"t":"amber"},"t1":{"t":"amber"},"t2":{"t":"amber"},"t3":{"t":"amber"},"t4":{"t":"amber"},"t5":{"t":"amber"},"t6":{"t":"red"},"t7":{"t":"red"},"p":{"t":"amber"},"k":{"t":"amber","nm":"bulkhead + 200 ms","rows":["reviews: own pool of 5","page waits up to 200 ms","200/s × 0.2 s = 40 > 20"],"hl":{"2":"red","3":null}},"m":{"p":"=better, but not enough","pt":"amber"}},"f":[{"p":["t6","r"],"t":"red","r":2}],"what":"A pool of its own: at most five hang there. But each page still <b>waits<\/b> 200 ms for the answer that never comes, and with 200 pages per second that’s still 40 threads. So a wall and a time limit alone weren’t enough here.","say":"Bulkheads cap the damage, but waiting on timeouts still ties up callers.","ask":["So what’s the right time limit?","As short as the page can bear: P99 of the healthy service plus a little, here 30 ms rather than 200. Then 6 threads would be enough."]},{"title":"Breaker: don’t even ask","m":[["20 calls, half bad","→ open"],["While open","no waiting: 0 ms"],["Checkouts ok","100%"],["Product pages","100%, 5 ms"]],"o":{"t0":{"t":"blue"},"t1":{"t":"blue"},"t2":{"t":"blue"},"t3":{"t":"blue"},"t4":{"t":"blue"},"t5":{"t":"blue"},"t6":{"t":"blue"},"t7":{"t":"blue"},"r":{"t":"gray"},"p":{"t":"lime"},"k":{"t":"lime","nm":"+ circuit breaker","rows":["open: page without reviews","after 1 s: 1 test call","ok → closed, else open"],"hl":{"0":"lime","1":null,"2":null}},"m":{"p":"=100% / 100%","pt":"teal"}},"f":[{"p":["t3","p"],"t":"lime","r":4}],"what":"After some failures the breaker opens: nobody asks “reviews” any more, the page appears immediately <b>without<\/b> them. Every second a single test call checks whether it’s back. All checkouts and all pages worked.","say":"An open breaker removes the wait entirely; half-open probes detect recovery.","ask":["What does half open mean?","After the pause exactly one request may try. If it works, the breaker closes. That way not everyone rushes at a service that’s just getting back on its feet."]},{"title":"Where you put the walls","m":[["Per dependency","own limit"],["Per customer","own share"],["Per cell","users in groups"],["Smallest","a bug hits 5%"]],"o":{"k":{"t":"purple","nm":"cells","rows":["cell A  users  0–20%","cell B  users 20–40%","…","fault in A → 80% unaffected"],"hl":{"0":null,"3":"lime"}},"m":{"p":"=limit the blast radius","pt":"teal"}},"f":[{"p":["t3","p"],"t":"lime","r":3}],"what":"The same idea on a larger scale: separate queues per customer, or whole <b>cells<\/b>, complete copies of the system for a share of the users. A faulty release or a poisonous request then only hits one cell.","say":"Cell-based architecture bounds blast radius: a bad deploy hits one slice of users.","ask":["What’s shuffle sharding?","Each customer gets 2 of 8 servers in a random combination. If one customer brings down his two, hardly any other has exactly the same pair. So nearly everyone still has at least one that works."]}]},"back":{"vb":[420,170],"label":"Bounded buffers and pull-based flow","mean":{"amber":"Fast producer","gray":"Buffer","teal":"Slow consumer","red":"Overflow"},"objects":[{"id":"p","type":"server","x":34,"y":95,"w":1,"d":1,"h":1,"t":"amber","name":"fast"},{"id":"q","type":"queue","x":66,"y":99,"dx":10,"dy":0,"t":"gray"},{"id":"c","type":"server","x":178,"y":95,"w":1,"d":1,"h":1,"t":"teal","name":"slow"},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"buffer without a limit","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"An endless buffer is a bomb","m":[["Coming in","1,000 per second"],["Going out","800"],["After 1 hour","!720,000 waiting"],["Then","!out of memory"]],"o":{"q":{"n":11,"t":"red"},"k":{"t":"red","rows":["10 min    120,000","1 hour    720,000","  × 2 kB = 1.4 GB","→ killed, all gone"],"hl":{"3":"red"}},"m":{"p":"=only postpones the problem","pt":"red"}},"f":[{"p":["p","q"],"t":"amber","r":5},{"p":["q","c"],"t":"teal","r":3}],"what":"A buffer smooths out <b>short<\/b> peaks. If more comes in permanently than goes out, it only moves the crash by an hour, and then everything in it is lost as well. Every list, every queue, every channel needs an upper limit.","say":"Buffers absorb bursts, not sustained imbalance; every buffer needs a bound.","ask":["Where are such hidden buffers?","ExecutorService with LinkedBlockingQueue (Java’s default!), asyncio.Queue() without maxsize, unlimited channels in Go through goroutines, log appenders, WebSocket send buffers."]},{"title":"Full: three possibilities","m":[["1. Wait","slows the sender"],["2. Throw away","oldest or newest"],["3. Refuse","error to the sender"],["Choose","depends on the data"]],"o":{"q":{"n":6,"t":"gray"},"k":{"t":"purple","nm":"buffer full?","rows":["order       refuse (3)","file import wait (1)","position    drop oldest (2)","log line    drop + count"],"hl":{"3":null}},"m":{"p":"=decide, don’t hope","pt":"teal"}},"f":[{"p":["p","q"],"t":"amber","r":3},{"p":["q","c"],"t":"teal","r":3}],"what":"When the buffer is full, there are exactly three options: the sender <b>waits<\/b>, something is <b>thrown away<\/b>, or the sender gets an <b>error<\/b>. If you don’t choose, the operating system chooses: out of memory.","say":"On a full buffer: block, drop, or reject. Choose per data type.","ask":["Which one is backpressure?","The first: the slowness spreads backwards to the source. TCP does exactly that with its receive window (topic 6)."]},{"title":"Pull instead of push","m":[["Consumer says","“give me 100”"],["Producer","sends no more"],["Fast?","he asks more often"],["Examples","Kafka, gRPC, streams"]],"o":{"q":{"n":2,"t":"gray"},"p":{"t":"teal"},"k":{"t":"lime","nm":"pull","rows":["consumer: request(100)","producer: 100, then stop","consumer: done, 100 more"],"hl":{"0":"lime","3":null}},"m":{"p":"=can’t be overrun","pt":"teal"}},"f":[{"p":["c","q"],"t":"lime","r":1},{"p":["p","q"],"t":"teal","r":3}],"what":"With pull the <b>consumer<\/b> decides how much it gets. It can never be overrun. The rest lies where there’s room: in Kafka on the disk. That’s one of the main reasons why logs and queues sit between services.","say":"Pull-based flow control lets the consumer set the rate; the log holds the backlog.","ask":["And from outside, with HTTP from customers?","You can’t slow down people, only refuse: 429 or 503 with Retry-After. So backpressure ends at the edge of the system, and there it becomes load shedding."]},{"title":"Limit what runs at once","m":[["Limit per second","doesn’t notice it"],["At the same time","does"],["Database slower","fewer get through"],["Adaptive","finds it by itself"]],"o":{"q":{"n":3,"t":"gray"},"k":{"t":"lime","nm":"concurrency limit = 20","rows":["5 ms each  → 4,000/s","50 ms each →   400/s","same setting, right twice"],"hl":{"0":"lime","1":"amber","2":"lime"}},"m":{"p":"=adapts by itself","pt":"teal"}},"f":[{"p":["p","q"],"t":"amber","r":3},{"p":["q","c"],"t":"teal","r":3}],"what":"“At most 20 <b>at the same time<\/b>” is better than “at most 1,000 per second”: if the database gets ten times slower, only a tenth gets through, without anyone changing a setting.","say":"Concurrency limits self-adjust when latency rises; rate limits do not.","ask":["How does an adaptive limit work?","Like TCP: raise it as long as the response time stays the same, lower it when it rises. Netflix’s concurrency-limits and Envoy do that. No number that’s out of date after half a year."]}]},"less":{"vb":[420,170],"label":"Graceful degradation levels","mean":{"lime":"Everything there","amber":"Simpler","red":"Emergency","gray":"Left out"},"objects":[{"id":"l0","type":"box","x":36,"y":111,"w":1.3,"d":1.3,"h":2.2,"t":"lime","name":"0","pb":1},{"id":"l1","type":"box","x":80,"y":111,"w":1.3,"d":1.3,"h":1.6500000000000001,"t":"amber","name":"1","pb":1},{"id":"l2","type":"box","x":124,"y":111,"w":1.3,"d":1.3,"h":1.1,"t":"amber","name":"2","pb":1},{"id":"l3","type":"box","x":168,"y":111,"w":1.3,"d":1.3,"h":0.55,"t":"red","name":"3","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"product page","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Levels, decided beforehand","m":[["0 normal","everything"],["1","no recommendations"],["2","cached prices"],["3","static + checkout"]],"o":{"k":{"t":"gray","nm":"levels of the shop","rows":["0  everything","1  no recommendations","2  prices ≤ 10 min old","3  static, checkout only"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=the second menu","pt":"teal"}},"f":[],"what":"Work out for each page what may be <b>missing<\/b>, in several levels, with somebody from the business side. In the incident you then turn a switch instead of holding a discussion.","say":"Define degradation levels per page in advance and drive them with switches.","ask":["Who flips the switch?","Lower levels automatically (breaker), higher ones a person with a clear rule: “error rate above 5% for 2 minutes → level 2”."]},{"title":"Old is better than nothing","m":[["Cache expired","deliver anyway"],["Search down","yesterday’s top list"],["Permissions down","!refuse"],["Never","invent prices"]],"o":{"l0":{"t":"gray"},"k":{"t":"amber","nm":"fallback","rows":["recommendations → top 10","stock  → “available soon”","login  → no, never open"],"hl":{"0":"amber","1":"amber","2":"red","3":null}},"m":{"p":"=fail open or closed?","pt":"amber"}},"f":[],"what":"For most things an old value is fine. But for security and money the opposite holds: if the permission service doesn’t answer, the answer is <b>no<\/b>. Decide for each dependency: open or closed on failure.","say":"Fail open for convenience features, fail closed for security and money.","ask":["What’s dangerous about fallbacks?","They’re hardly ever used and therefore often broken. And if the fallback puts load on something else (cache down → database), it takes that down, too."]},{"title":"Static stability","m":[["Control plane down","data plane goes on"],["No failover needed","spare already runs"],["Last settings","on the local disk"],["Example","3 zones at 50%"]],"o":{"k":{"t":"lime","nm":"zone fails","rows":["3 zones, each 50% used","→ 2 zones, each 75%","nothing has to start"],"hl":{"0":null,"1":null,"2":"lime"}},"m":{"p":"=works without doing anything","pt":"teal"}},"f":[],"what":"The most robust system doesn’t have to <b>do<\/b> anything when something fails. Whoever only starts new servers in an emergency depends on the cloud’s control plane, which everybody is storming at that moment.","say":"Static stability: pre-provision so failure requires no control-plane action.","ask":["Isn’t that wasteful?","Three zones at 50% cost 50% more than would be needed without failures. Compare that with the cost of an hour of outage."]},{"title":"Break it on purpose","m":[["Kill -9","a server, daytime"],["+3 s of delay","per dependency"],["Zone away","once a quarter"],["Afterwards","1 list, 3 repairs"]],"o":{"k":{"t":"purple","nm":"game day","rows":["hypothesis: checkout works","experiment: reviews +3 s","result: 19% …!","→ breaker, try again"],"hl":{"0":null,"1":null,"2":"red","3":"lime"}},"m":{"p":"=find it before 3 a.m.","pt":"teal"}},"f":[],"what":"Whatever has never been tested doesn’t work. Slow is a better test than dead: delay a dependency by 3 seconds and see what happens. First in the test environment, then in production, during the day, with a <b>stop button<\/b>.","say":"Chaos experiments: state a hypothesis, inject latency, limit blast radius, abort fast.","ask":["Where do you start in an ordinary company?","With one hour per quarter and one question: “What if X is slow?” For the most important five dependencies. A script with tc netem or Toxiproxy is enough."]}]}};
+const QA=[{"g":"Overload","q":"What happens to a service with too much load and no limits?","a":"The queue grows, answers come too late, and it works for users who’ve gone. In the test 276 useful answers at 1,100 per second instead of 1,000."},{"g":"Overload","q":"What is load shedding?","a":"Refusing excess requests immediately, so that the accepted ones are answered in time."},{"g":"Overload","q":"How long should a queue be?","a":"Capacity × about a third of the time limit. Better still, limit what runs at the same time."},{"g":"Overload","q":"How do you choose whom to refuse?","a":"By importance: payment before browsing before bots. The mark is set at the gateway and passed on."},{"g":"Retries","q":"What is a retry storm?","a":"Late answers trigger repeats, which create more load, which makes answers even later. It continues after the fault is over."},{"g":"Retries","q":"Why aren’t backoff and jitter enough?","a":"They spread the calls over time but don’t make them fewer. In permanent overload you need a budget."},{"g":"Retries","q":"How does a retry budget work?","a":"Each normal call saves e.g. 0.1 tokens, each retry costs one. If too much fails, there are simply no more retries."},{"g":"Retries","q":"Why retry only at one level?","a":"Attempts multiply: 3 levels with 3 attempts are 27 calls at the bottom."},{"g":"Separating","q":"What is a bulkhead?","a":"Each dependency has its own limited resources (threads, connections), so a hanging one can’t use up everything."},{"g":"Separating","q":"How does a circuit breaker work?","a":"Closed: calls go through, errors are counted. Open: refused at once. Half open: a test call decides."},{"g":"Separating","q":"Why is slow worse than dead?","a":"A dead one gives an error at once. A slow one holds threads and connections until none are left."},{"g":"Separating","q":"What are cells?","a":"Complete copies of the system for a share of the users. A fault or a bad release only hits one cell."},{"g":"Braking","q":"What is backpressure?","a":"The slow consumer slows down the sender, instead of being overrun. For example by fetching only as much as it can handle."},{"g":"Braking","q":"What do you do when a buffer is full?","a":"Let the sender wait, throw something away or refuse. Which one depends on the data."},{"g":"Braking","q":"Why limit concurrency rather than the rate?","a":"If each request takes longer, fewer get through by themselves. A fixed rate doesn’t notice."},{"g":"Braking","q":"What does static stability mean?","a":"The system keeps working when something fails without having to do anything, because the reserve is already running."},{"g":"Leading","q":"After a network fault of 30 seconds your platform was down for two hours. How do you explain it, and what do you change first?","a":"I draw the curve: incoming calls per second at the most important service. It probably rose to two or three times during the fault and stayed there: retries at several levels, plus users who press reload, plus cold caches. The service was healthy but overloaded, so nobody found “the” cause. It came back only when someone took load away. Changes in this order: retries only at one level with a budget of 10%, limited queues with an early no, and a switch at the gateway to let in only x% of the users. Then an exercise with the same 30 seconds. Goal: back within one minute. And the runbook gets a sentence at the top: “First reduce the load, then look for the cause.”"},{"g":"Leading","q":"A team wants to build in circuit breakers everywhere, for all 60 calls. Do you support that?","a":"Not everywhere at once. A breaker brings something where there’s an alternative: page without reviews, cached price. For a call without which nothing works, it only turns a slow error into a quick one. That’s useful, too, but time limits and a limit on concurrency bring most of it, and they belong everywhere, as a default in the shared library. So: defaults for all 60, breakers with a real fallback for the perhaps eight optional ones, each tested once by slowing it down. And every open breaker shows up on the dashboard. 60 breakers with guessed thresholds would be 60 new ways to cause an outage."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["hR","hN","hS","hP","hL","hA"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,n,s,p,l,a,f)=>{const need=r*s/1000,norm=r*n/1000,t=need>p?p/(r)*1000:0,max=p/s*1000,amp=Math.pow(a,l);return [f(Math.ceil(need))+' threads','needed when it hangs; normally '+f(Math.ceil(norm))+', available '+f(p),need>p?'<b>Pool empty after about '+f(Math.round(t))+' ms.</b> After that only '+f(max)+' requests per second get through ('+f(100*max/r)+'%).':'The pool is large enough even then.','Longest time limit this pool can bear: '+f(p/r*1000*.7)+' ms (with 30% reserve).','Calls at the bottom if everything fails: '+f(amp)+' × = '+f(r*amp)+' per second.'+(amp>4?' Retry only at one level!':''),need>p?'With a circuit breaker the waiting disappears completely.':'Still put a breaker in, for the moment when it takes even longer.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
