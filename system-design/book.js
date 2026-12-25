@@ -1060,6 +1060,7 @@
   "84": "pages/84-time-and-ordering.html",
   "85": "pages/85-consensus.html",
   "86": "pages/86-membership-failure-detection.html",
-  "87": "pages/87-distributed-locks.html"
+  "87": "pages/87-distributed-locks.html",
+  "88": "pages/88-distributed-transactions.html"
  }
 };
