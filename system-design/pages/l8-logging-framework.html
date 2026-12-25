@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logging framework (like Log4j)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l8">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L8</p>
+  <h1>Logging framework (like Log4j)</h1>
+  <p class="sub"><code>log.info("order paid")</code>. Behind this line there’s a small machine: Is anyone interested in it? Where does it go? In which form? And above all: how do we manage that a customer doesn’t have to wait because a disk is hanging?</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>60 µs for nothing</h3><p>A debug line that’s switched off. But its text was built all the same.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>30 ms, or 0.3</h3><p>The disk hangs for a moment. Who waits: the customer, or a thread in the background?</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">A design question with real patterns: chain, observer, template, decorator, each in the place where it’s needed. Complete in Python, plus measurements: a line that’s switched off, a disk that stutters, a crash, and four programs writing to one file.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes</a><a href="#co">3 Quick and quiet</a><a href="#cc">4 In the background</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Is it wanted?</th><td>the nearest logger with an opinion decides</td><td>a chain by name</td></tr><tr><th>Switched off</th><td>check before the text is built</td><td>0.24 instead of 60 µs</td></tr><tr><th>Where to?</th><td>outputs, each with a level and a format</td><td>console: INFO, file: all</td></tr><tr><th>Writing</th><td>a queue and a thread in the background</td><td>worst 0.3 instead of 30 ms</td></tr><tr><th>Queue full</th><td>lose debug lines, let errors wait briefly</td><td>the customer comes first</td></tr><tr><th>Logging breaks</th><td>caught, the program goes on</td><td>never the reason for a failure</td></tr><tr><th>Several programs</th><td>each its own file, or stdout</td><td>otherwise 3,980 of 20,000 lines gone</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ask first whether it’s wanted, then build the text.</li><li>Loggers form a chain, outputs hang on it.</li><li>The caller only puts it in a queue.</li><li>Decide what happens when the queue is full.</li><li>Logging must never bring down the program.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–6</b><span>levels, targets, how much?</span></div><div><b>2. 6–15</b><span>Logger, Record, Output</span></div><div><b>3. 15–30</b><span>chain, level, format, file</span></div><div><b>4. 30–45</b><span>background, crash, turning over</span></div></div>
+  <p class="trap"><b>Common trap:</b> A singleton <code>Logger</code> with <code>if level == "ERROR": … elif …</code>, that opens the file, writes and closes it. That’s three mistakes in one class: you can’t set one part of the program differently, you can’t test it, and every line waits for the disk.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: who reads this, and when?</h2>
+  <p class="lede">A ship’s log. On a quiet day nobody reads it. After an accident everybody does, every line. It has to be right on exactly the day when everything goes wrong.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Who speaks, and who listens: <b>two</b> settings.</li><li>ERROR = somebody has to act.</li><li>Never waiting and never losing contradict each other.</li><li>An audit log is data, not a log.</li><li>Turning over belongs in version 1.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: a chain with outputs hanging on it</h2>
+  <p class="lede">In a company a problem goes from the employee to the team leader and on to the head of department. Each one decides whether to do something with it, and then passes it on.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The classes on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Task</th><th>Knows</th><th>Can</th></tr></thead><tbody><tr><th><code>Record</code></th><td>one event</td><td>level, name, text, values, time</td><td>message()</td></tr><tr><th><code>Logger</code></th><td>is it wanted? hand on</td><td>name, parent, level, outputs</td><td>debug, info, warn, error</td></tr><tr><th><code>Loggers</code></th><td>each name once</td><td>the tree</td><td>get(name)</td></tr><tr><th><code>Output</code></th><td>level, format, lock</td><td>level, form</td><td>accept, write, close</td></tr><tr><th><code>Background</code></th><td>decouple</td><td>queue, thread, number lost</td><td>accept, close</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>First an <b>object</b>, then text.</li><li>Level: the nearest one that has one.</li><li>Outputs: all along the way up.</li><li>Background wraps any output.</li><li>Name the pattern when it’s on the board.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The core: say nothing, and pay nothing for it</h2>
+  <p class="lede">You ask at the door: “Is anyone interested in that?” Before you carry the heavy suitcase up to the fourth floor. Not afterwards.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>An f-string costs even when it’s <b>switched off</b>.</li><li>Text and values separately: 60 → 0.24 µs.</li><li>First line in log(): is it wanted?</li><li>Catch errors per output.</li><li>Report that something’s lost.</li></ul></div>
+  <details class="code"><summary>Python: the complete framework</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a complete small logging framework: a chain of loggers, outputs with their own level, and writing in the background.</span>
+import json, os, queue, sys, threading, time
+from dataclasses import dataclass, field
+from enum import IntEnum
+
+class Level(IntEnum): DEBUG = 10; INFO = 20; WARN = 30; ERROR = 40
+
+@dataclass(frozen=True)
+class Record:                                              <span class="c"># one event. Text and values stay separate, so you can search later</span>
+    level: Level; name: str; text: str; args: tuple; fields: dict; time: float = field(default_factory=time.time); thread: str = ''
+    def message(self): return self.text.format(*self.args) if self.args else self.text
+
+class Logger:
+    """A link in the chain. 'shop.pay' hands on to 'shop', and that to the root."""
+    def __init__(self, name='', parent=None, level=None): self.name, self.parent, self.level, self.outputs, self.pass_on = name, parent, level, [], True
+    def enabled(self, level):
+        log = self
+        while log:
+            if log.level is not None: return level &gt;= log.level              <span class="c"># the nearest one that has an opinion decides</span>
+            log = log.parent
+        return True
+    def log(self, level, text, *args, **fields):
+        if not self.enabled(level): return                 <span class="c"># out again as early as possible: most lines end here</span>
+        r = Record(level, self.name, text, args, fields, thread=threading.current_thread().name); log = self
+        while log:
+            for o in log.outputs:
+                try: o.accept(r)
+                except Exception as e: print(f'(logging itself: {type(e).__name__}: {e})', file=sys.stdout)      <span class="c"># never bring down the program</span>
+            log = log.parent if log.pass_on else None
+    def debug(self, t, *a, **f): self.log(Level.DEBUG, t, *a, **f)
+    def info(self, t, *a, **f): self.log(Level.INFO, t, *a, **f)
+    def warn(self, t, *a, **f): self.log(Level.WARN, t, *a, **f)
+    def error(self, t, *a, **f): self.log(Level.ERROR, t, *a, **f)
+
+class Loggers:                                             <span class="c"># creates each name once and hangs it in the right place</span>
+    def __init__(self): self.root, self.known, self.lock = Logger('root', level=Level.INFO), {}, threading.Lock()
+    def get(self, name):
+        with self.lock:
+            parent = self.root; parts = name.split('.')
+            for i in range(1, len(parts) + 1): n = '.'.join(parts[:i]); parent = self.known.setdefault(n, Logger(n, parent))
+            return parent
+
+plain = lambda r: f'{r.level.name:5s} {r.name:10s} {r.message()}' + ''.join(f' {k}={v}' for k, v in r.fields.items())
+as_json = lambda r: json.dumps({'level': r.level.name, 'logger': r.name, 'message': r.message(), **r.fields})
+
+class Output:                                              <span class="c"># template: every output has a level and a format, only write() differs</span>
+    def __init__(self, level=Level.DEBUG, form=plain): self.level, self.form, self.lock = level, form, threading.Lock()
+    def accept(self, r):
+        if r.level &gt;= self.level:
+            line = self.form(r)
+            with self.lock: self.write(line)               <span class="c"># one line belongs together</span>
+    def write(self, line): raise NotImplementedError
+    def close(self): pass
+class Console(Output):
+    def write(self, line): print('  ' + line)
+class File(Output):
+    def __init__(self, path, max_bytes=10**7, keep=3, **kw): super().__init__(**kw); self.path, self.max, self.keep, self.f = path, max_bytes, keep, open(path, 'a'); self.size = self.f.tell()
+    def write(self, line):
+        if self.size + len(line) &gt;= self.max: self._turn()
+        self.f.write(line + '\n'); self.size += len(line) + 1                <span class="c"># counted, because f.tell() would empty the buffer every time</span>
+    def _turn(self):                                       <span class="c"># app.log -&gt; app.log.1 -&gt; app.log.2, the oldest falls out</span>
+        self.f.close()
+        for i in range(self.keep - 1, 0, -1):
+            a = self.path + (f'.{i - 1}' if i &gt; 1 else ''); os.path.exists(a) and os.replace(a, f'{self.path}.{i}')
+        self.f, self.size = open(self.path, 'a'), 0
+    def close(self): self.f.close()
+
+class Background(Output):                                  <span class="c"># wraps any other output: the caller only puts it in a queue</span>
+    def __init__(self, inner, size=10_000, **kw):
+        super().__init__(**kw); self.inner, self.q, self.lost = inner, queue.Queue(size), 0
+        self.t = threading.Thread(target=self._run, daemon=True); self.t.start()
+    def accept(self, r):
+        if r.level &lt; self.level: return
+        try:
+            if r.level &gt;= Level.WARN: self.q.put(r, timeout=.05)              <span class="c"># important ones may wait a moment</span>
+            else: self.q.put_nowait(r)
+        except queue.Full: self.lost += 1                  <span class="c"># full: rather lose a debug line than hold up a customer</span>
+    def _run(self):
+        while (r := self.q.get()) is not None: self.inner.accept(r)
+    def close(self):
+        self.q.put(None); self.t.join()                    <span class="c"># what's still in the queue is written before the end</span>
+        if self.lost: self.inner.accept(Record(Level.WARN, 'logging', '{} lines lost, the queue was full', (self.lost,), {}))
+        self.inner.close()
+
+if __name__ == '__main__':
+    logs = Loggers(); pay, shop, search = logs.get('shop.pay'), logs.get('shop'), logs.get('search')
+    logs.root.outputs.append(Console()); os.system('rm -f /tmp/l8.log*')
+    file = Background(File('/tmp/l8.log', form=as_json)); shop.outputs.append(file)
+    pay.level = Level.DEBUG
+    print('on the console:')
+    pay.debug('card checked in {} ms', 12); pay.error('card refused', order=17, code=51); search.debug('nobody sees this'); search.info('index loaded')
+    class Broken(Output):
+        def write(self, line): raise OSError('disk full')
+    search.outputs.append(Broken()); search.warn('goes on all the same')
+    file.close(); print('in the file (only shop and below):'); print('  ' + open('/tmp/l8.log').read().replace('\n', '\n  ').rstrip())
+    small = File('/tmp/l8s.log', max_bytes=1000, keep=3); [small.write('x' * 99) for _ in range(35)]; small.close()
+    print('after 35 lines at 10 per file:', {f: os.path.getsize('/tmp/' + f) for f in sorted(os.listdir('/tmp')) if f.startswith('l8s.log')}); os.system('rm -f /tmp/l8s.log*')
+
+<span class="c"># Output:</span>
+<span class="c"># on the console:</span>
+<span class="c">#   DEBUG shop.pay   card checked in 12 ms</span>
+<span class="c">#   ERROR shop.pay   card refused order=17 code=51</span>
+<span class="c">#   INFO  search     index loaded</span>
+<span class="c"># (logging itself: OSError: disk full)</span>
+<span class="c">#   WARN  search     goes on all the same</span>
+<span class="c"># in the file (only shop and below):</span>
+<span class="c">#   {"level": "DEBUG", "logger": "shop.pay", "message": "card checked in 12 ms"}</span>
+<span class="c">#   {"level": "ERROR", "logger": "shop.pay", "message": "card refused", "order": 17, "code": 51}</span>
+<span class="c"># after 35 lines at 10 per file: {'l8s.log': 500, 'l8s.log.1': 1000, 'l8s.log.2': 1000}</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>In the background: who waits for the disk?</h2>
+  <p class="lede">In a restaurant the waiter hangs the order on the rail and goes back to the guests. He doesn’t wait at the stove until the steak’s done. But if the rail’s full, somebody has to decide.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Direct: 30 ms when the disk hangs. Queue: <b>0.3</b>.</li><li>The queue has a limit.</li><li>Full: drop DEBUG, let ERROR wait briefly.</li><li>Crash: the queue is lost, so errors directly.</li><li>On stopping, empty it first.</li></ul></div>
+  <details class="code"><summary>Python: what a line costs, and what a crash swallows</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: what a log line costs the caller: switched off, written directly, in the background, with a disk that stutters, and what a crash swallows.</span>
+import os, signal, subprocess, sys, threading, time
+from l8a import Background, File, Level, Logger, Output, Record
+
+def us(f, n): t = time.perf_counter(); [f() for _ in range(n)]; return (time.perf_counter() - t) / n * 1e6
+class Null(Output):
+    def write(self, line): pass
+
+if len(sys.argv) &gt; 1:                                      <span class="c"># the child: writes 5,000 lines, then somebody kills it</span>
+    kind = sys.argv[1]; f = File('/tmp/l8c.log')
+    if kind == 'flush': w = f.write; f.write = lambda l: (w(l), f.f.flush())
+    o = Background(f) if kind == 'background' else f; log = Logger(level=Level.INFO); log.outputs.append(o)
+    for i in range(5000): log.info('line {}', i)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+basket = {'items': [{'id': i, 'price': i * 1.5} for i in range(200)]}
+log = Logger(level=Level.INFO); log.outputs.append(Null())
+print('a DEBUG line that is switched off')
+print(f'  text built first:  log.debug(f"basket {{basket}}")     {us(lambda: log.debug(f"basket {basket}"), 5000):7.2f} µs')
+print(f'  text built later:  log.debug("basket {{}}", basket)    {us(lambda: log.debug("basket {}", basket), 200_000):7.2f} µs')
+
+class Slow(File):                                          <span class="c"># a disk that hangs for 30 ms every now and then</span>
+    n = 0
+    def write(self, line):
+        self.n += 1
+        if self.n % 4000 == 0: time.sleep(.03)
+        super().write(line)
+class Flush(Slow):
+    def write(self, line): super().write(line); self.f.flush()
+class Sync(Slow):
+    def write(self, line): super().write(line); self.f.flush(); os.fsync(self.f.fileno())
+print('\nan INFO line, from the caller’s view          P50       P99     worst')
+for name, make, n in (('straight to the disk (fsync)', lambda: Sync('/tmp/l8b.log'), 3000), ('to the system (flush)', lambda: Flush('/tmp/l8b.log'), 20_000),
+                      ('into a buffer', lambda: Slow('/tmp/l8b.log'), 20_000), ('in the background', lambda: Background(Slow('/tmp/l8b.log')), 20_000)):
+    o = make(); log = Logger(level=Level.INFO); log.outputs.append(o); ts = []
+    for i in range(n):
+        t = time.perf_counter(); log.info('order {} paid', i, amount=12); ts.append((time.perf_counter() - t) * 1e6)
+        if i % 100 == 0: time.sleep(.004)                  <span class="c"># the program does other things too</span>
+    ts.sort(); lost = getattr(o, 'lost', 0); o.close()
+    print(f'  {name:34s}{ts[n // 2]:10,.0f} µs{ts[int(n * .99)]:7,.0f} µs{ts[-1]:8,.0f} µs' + (f'   lost {lost}' if name.startswith('in the') else '')); os.remove('/tmp/l8b.log')
+
+print('\nkill -9 right after line 5,000: what’s in the file?')
+for kind, name in (('buffer', 'into a buffer'), ('background', 'in the background'), ('flush', 'to the system (flush)')):
+    if os.path.exists('/tmp/l8c.log'): os.remove('/tmp/l8c.log')
+    subprocess.run([sys.executable, __file__, kind]); print(f'  {name:26s}{sum(1 for _ in open("/tmp/l8c.log")):6,d} lines')
+
+<span class="c"># Output:</span>
+<span class="c"># a DEBUG line that is switched off</span>
+<span class="c">#   text built first:  log.debug(f"basket {basket}")       59.85 µs</span>
+<span class="c">#   text built later:  log.debug("basket {}", basket)       0.24 µs</span>
+<span class="c"># </span>
+<span class="c"># an INFO line, from the caller’s view          P50       P99     worst</span>
+<span class="c">#   straight to the disk (fsync)              78 µs    206 µs     654 µs</span>
+<span class="c">#   to the system (flush)                      4 µs     17 µs  30,151 µs</span>
+<span class="c">#   into a buffer                              3 µs     25 µs  30,204 µs</span>
+<span class="c">#   in the background                          2 µs     19 µs     266 µs   lost 0</span>
+<span class="c"># </span>
+<span class="c"># kill -9 right after line 5,000: what’s in the file?</span>
+<span class="c">#   into a buffer              4,906 lines</span>
+<span class="c">#   in the background            320 lines</span>
+<span class="c">#   to the system (flush)      5,000 lines</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Several programs, one file, and secrets</h2>
+  <p class="lede">Four people write in the same diary at the same time, each with his own pen. And each one tears out the full page as soon as he thinks it’s full.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A lock ends at the <b>edge of the program</b>.</li><li>Several turning over: 3,980 of 20,000 lines gone.</li><li>One file, one owner. Best: stdout.</li><li>Filter secrets before the outputs.</li><li>Never interpret what’s logged.</li></ul></div>
+  <details class="code"><summary>Python: torn lines and lost files</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: several threads and several programs write to one file. Shows torn lines, and what turning the file over does to the other programs.</span>
+import os, subprocess, sys, threading, time
+from l8a import File
+P = '/tmp/l8d.log'
+def clean(): [os.remove(f'/tmp/{f}') for f in os.listdir('/tmp') if f.startswith('l8d.log')]
+def torn(paths): return sum(1 for p in paths for l in open(p) if len(set(l.rstrip('\n'))) != 1 or len(l) != 201)
+
+if len(sys.argv) &gt; 1:                                      <span class="c"># a program of its own that writes into the same file and turns it over itself</span>
+    f = File(P, max_bytes=200_000, keep=50); go = float(sys.argv[2])
+    while time.time() &lt; go: pass
+    errors = 0
+    for i in range(5000):
+        try: f.write(sys.argv[1] * 200)
+        except (OSError, ValueError): errors += 1; f = File(P, max_bytes=200_000, keep=50)
+        i % 20 == 0 and f.f.flush()
+    f.close(); sys.exit(min(errors, 99))
+
+clean()
+def pieces(c, lock):                                       <span class="c"># text, then line break: two steps</span>
+    for _ in range(3000):
+        if lock: lock.acquire()
+        os.write(fd, c.encode() * 100); os.write(fd, c.encode() * 100); os.write(fd, b'\n')
+        if lock: lock.release()
+for name, lock in (('without a lock', None), ('with a lock', threading.Lock())):
+    fd = os.open(P, os.O_CREAT | os.O_WRONLY | os.O_APPEND); ts = [threading.Thread(target=pieces, args=(c, lock)) for c in 'abcd']
+    [t.start() for t in ts]; [t.join() for t in ts]; os.close(fd)
+    print(f'4 threads, 12,000 lines, {name:15s} {torn([P]):6,d} torn lines'); clean()
+
+go = str(time.time() + 1.5); ps = [subprocess.Popen([sys.executable, __file__, c, go]) for c in 'abcd']; errors = sum(p.wait() for p in ps)
+files = [f'/tmp/{f}' for f in os.listdir('/tmp') if f.startswith('l8d.log')]
+print(f'4 programs, each turns the file over: 20,000 lines written, {sum(1 for p in files for _ in open(p)):6,d} still there, {errors} errors while turning over'); clean()
+
+<span class="c"># Output:</span>
+<span class="c"># 4 threads, 12,000 lines, without a lock   1,294 torn lines</span>
+<span class="c"># 4 threads, 12,000 lines, with a lock          0 torn lines</span>
+<span class="c"># 4 programs, each turns the file over: 20,000 lines written, 16,020 still there, 0 errors while turning over</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a logging framework.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>levels, targets, how much?</span></div><div><b>2. Model</b><span>Record, Logger, Output</span></div><div><b>3. Code</b><span>chain, lazy text, file</span></div><div><b>4. Harden</b><span>queue, full, crash</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d first ask which targets there are, how many lines a second, and what’s more important in an emergency: that no customer waits, or that no line’s lost. Then I have three things. The Record is an event as an object, with level, name, text and values separately, so that later you can search in them. The Logger is a link in a chain by names: shop.pay hangs under shop, and that under the root. The level comes from the nearest one that has set one, and the record goes to all outputs on the way up. That lets me switch on debug for a single part. The Output has its own level and its own format, and a child only implements write. The first line in log asks whether anyone wants the message at all, and only then is the text put together. In my measurement that was 0.24 instead of 60 microseconds for a line that’s switched off. Then the most important thing: the caller must not wait for the disk. So there’s an output that wraps another one and works with a queue and one thread. With a disk that stutters, the worst case went from 30 milliseconds to 0.3. The queue has a limit. If it’s full, debug lines are dropped and counted, errors wait briefly. The price is that after a hard crash whatever’s in the queue is missing, so errors go out directly. If an output breaks, that’s caught, logging must never bring down the program. With several processes, one file has exactly one owner, best to write to stdout and let something outside collect it. In a real product I’d take a finished library.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you switch on debug for one part only?</li><li>Why isn’t the text built straight away?</li><li>What happens when the queue is full?</li><li>What’s missing after a crash?</li><li>What if several programs write to the same file?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Set the level during operation</th><td>Without a restart, with an end time: “DEBUG for shop.pay, 30 minutes”. A forgotten debug level is a classic for a full disk and a high bill.</td></tr><tr><th>Structure before text</th><td>Agree fields for all teams: <code>order_id</code>, <code>user_id</code>, <code>trace_id</code>, <code>duration_ms</code>. One name each. That’s worth more than any search system.</td></tr><tr><th>Costs</th><td>1.7 TB a day at 0.50 euros a GB for storing and searching are 850 euros, a day. Log every error, every slow request, and 1% of the rest (topic 99).</td></tr><tr><th>Personal data</th><td>E-mail, address, IP are personal data in the log too. Delete after 14 to 30 days, black them out by field name. Check with a test that logs a well-known card number and looks for it.</td></tr><tr><th>The one message at the end</th><td>On an unhandled error and on SIGTERM: empty the queue, at most 2 seconds, then stop. Test it: that’s the line everybody will look for later.</td></tr><tr><th>Logging inside logging</th><td>The output to the network uses a library that logs itself. That goes round in a circle until the stack’s full. A flag per thread “I’m logging right now” breaks it.</td></tr><tr><th>Several threads, one order</th><td>Within a thread the order is right. Between threads only the time counts, and between servers not even that. For sequences you need a trace number, not a clock.</td></tr><tr><th>What isn’t worth it</th><td>Your own framework in the product. Python has <code>logging</code> with <code>QueueHandler</code>, Java Logback and Log4j2, Go <code>slog</code>. Build a format and filters for it, no more.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does your logging cost?</h2>
+  <p class="lede">Requests, lines, size → data per day, money, and how long the queue lasts when the disk hangs.</p>
+  <div class="calc">
+   <div>
+    <label for="r">Requests per second<input id="r" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <label for="l">Lines per request<input id="l" type="number" inputmode="decimal" min="1" step="any" value="20"></label>
+    <label for="b">Bytes per line<input id="b" type="number" inputmode="decimal" min="1" step="any" value="200"></label>
+    <label for="e">Price per GB, stored + searchable (euros)<input id="e" type="number" inputmode="decimal" min="0" step="any" value="0.5"></label>
+    <label for="q">Queue (lines)<input id="q" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="s">Lines per second the disk manages<input id="s" type="number" inputmode="decimal" min="1" step="any" value="400000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="5000,20,200,0.5,10000,400000">Web service</button><button class="chip" type="button" data-p="5000,0.6,400,0.5,10000,400000">Only errors, slow ones and 1%</button><button class="chip" type="button" data-p="5000,300,300,0.5,10000,400000">Debug forgotten</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Record</b><span>First an object, then text</span></div><div><b>shop.pay → shop → root</b><span>The chain by name</span></div><div><b>Two settings</b><span>Who speaks, who listens</span></div><div><b>60 → 0.24 µs</b><span>Text built only if wanted</span></div><div><b>30 → 0.3 ms</b><span>Worst case with a queue</span></div><div><b>Limit</b><span>For the queue, always</span></div><div><b>DEBUG drops</b><span>ERROR waits briefly</span></div><div><b>320 of 5,000</b><span>Lines after kill -9</span></div><div><b>Caught</b><span>Logging never kills the program</span></div><div><b>3,980 gone</b><span>Four programs, one file</span></div><div><b>One owner</b><span>Per file. Best: stdout</span></div><div><b>Turn it over</b><span>In version 1</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L8 in System Design, Volume 4. Next: L9, a hit counter: how many hits in the last five minutes, without remembering every single one?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Cost of a disabled log line","objects":[{"id":"a","type":"box","x":92,"y":112.3,"w":1.4,"d":1.4,"h":3.2,"t":"red","name":"built first"},{"id":"b","type":"box","x":212,"y":112.3,"w":1.4,"d":1.4,"h":0.1,"t":"lime","name":"later"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Synchronous vs asynchronous logging","objects":[{"id":"s","type":"server","x":52,"y":99.1,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":"program"},{"id":"q","type":"queue","x":112,"y":101.1,"dx":14,"dy":0,"t":"amber","n":5,"name":"queue"},{"id":"d","type":"cyl","x":252,"y":99.1,"r":0.95,"h":1.2,"t":"teal","name":"disk"}],"steps":[{"o":{"q":{"n":5}},"f":[{"p":["s","q"],"t":"blue","r":5},{"p":["q","d"],"t":"amber","r":2}]}]},"rq":{"vb":[420,170],"label":"Scoping the logging framework","mean":{"gray":"DEBUG","blue":"INFO","amber":"WARN","red":"ERROR"},"objects":[{"id":"a","type":"box","x":34,"y":127,"w":1.1,"d":1.1,"h":3.2,"t":"gray","name":"DEBUG"},{"id":"b","type":"box","x":84,"y":127,"w":1.1,"d":1.1,"h":1.8,"t":"blue","name":"INFO"},{"id":"c","type":"box","x":134,"y":127,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"WARN"},{"id":"d","type":"box","x":184,"y":127,"w":1.1,"d":1.1,"h":0.3,"t":"red","name":"ERROR"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"levels","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Levels and targets","m":[["Levels","DEBUG to ERROR"],["Targets","console, file, net"],["Each target","a level of its own"],["Per part","set differently"]],"o":{"k":{"t":"blue","rows":["console: from INFO","file:    everything","pager:   only ERROR","shop.pay: DEBUG for an hour"],"hl":{"2":"red","3":"amber"}},"m":{"p":"=who, and where to","pt":"teal"}},"f":[],"what":"Four levels are enough. More important are two independent settings: how much does <b>a part of the program<\/b> say (shop.pay in detail, the rest quietly), and how much does <b>a target<\/b> want (the pager only errors)? Whoever mixes the two can’t switch on debug for one part.","say":"Separate logger levels (who speaks) from output levels (who listens).","ask":["What distinguishes WARN from ERROR?","ERROR: somebody has to do something. WARN: strange, but it went on. If nobody reacts to an ERROR, it wasn’t one."]},{"title":"What must not happen","m":[["Slow customers","because of the log"],["Failure","because of the log"],["Lines missing","after a crash"],["Secrets","in the file"]],"o":{"k":{"t":"red","nm":"must not","rows":["disk hangs → customer waits","disk full  → program dies","crash      → last lines gone","password in the log"],"hl":{"0":"red","1":"red","2":"amber","3":"red"}},"m":{"p":"=1 and 3 contradict each other","pt":"amber"}},"f":[],"what":"The first and the third contradict each other: whoever never wants to wait has to collect, and whoever collects <b>loses<\/b> something in a crash. That’s the actual decision in this question. My suggestion: collect everything, but errors go to the disk straight away.","say":"Latency and durability conflict: buffer routine lines, flush errors.","ask":["And an audit log, who changed what?","That’s not a log but data. It belongs in the database, in the same transaction, and must not lose anything."]},{"title":"How much?","m":[["Per request","20 lines"],["At 5,000 requests/s","100,000 lines/s"],["Per line","200 bytes"],["Per day","1.7 TB"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["100,000 lines a second","× 200 bytes = 20 MB/s","= 1.7 TB a day","→ levels save money"],"hl":{"2":"amber","3":"lime"}},"m":{"p":"=turning over, throwing away","pt":"teal"}},"f":[],"what":"A log grows until somebody stops it. So <b>turning the file over<\/b> (after 100 MB, keep ten) belongs in the first version, not in the wish list. A full disk is the most frequent failure caused by logging.","say":"Rotation and retention are core requirements, not extras.","ask":["What’s left out?","Searching, collecting from many servers, graphs: that’s a system of its own (topic 42, 99). We build the part inside the program."]}],"own":1},"cl":{"vb":[420,219],"label":"Logger hierarchy and appenders","mean":{"blue":"Logger (chain)","amber":"Record","lime":"Output","purple":"Wrapped around"},"objects":[{"id":"p","type":"box","x":60,"y":57.3,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"shop.pay"},{"id":"s","type":"box","x":60,"y":125.3,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"shop"},{"id":"r","type":"box","x":60,"y":195.3,"w":1.2,"d":1.2,"h":0.7,"t":"blue","name":"root"},{"id":"b","type":"box","x":210,"y":125.3,"w":1.4,"d":1.4,"h":0.6,"t":"purple","name":"Background"},{"id":"f","type":"box","x":338,"y":125.3,"w":1.2,"d":1.2,"h":0.7,"t":"lime","name":"File"},{"id":"c","type":"box","x":210,"y":195.3,"w":1.2,"d":1.2,"h":0.7,"t":"lime","name":"Console"},{"id":"n","type":"box","x":210,"y":49.3,"w":1,"d":1,"h":0.4,"t":"amber","name":"Record"}],"steps":[{"title":"Record: what happened","m":[["Level, name, time","who, when, how bad"],["Text + values","kept separate"],["Unchangeable","several read it"],["Thread, order no.","for searching"]],"o":{"s":{"g":1},"r":{"g":1},"b":{"g":1},"f":{"g":1},"c":{"g":1}},"f":[{"p":["p","n"],"t":"amber","r":3}],"what":"Each line is first an <b>object<\/b>, not text: level, name, time, text with gaps, and the values as extra fields. Every output makes what it needs of it: readable for the console, JSON for the machine. If only the finished text exists, “all refused cards with code 51” can later only be guessed.","say":"Capture a structured, immutable record; format it per output.","ask":["Why text and values separately?","“card {} refused” is the same text 10,000 times. That way you can count which message is frequent."]},{"title":"Logger: the chain by name","m":[["shop.pay","→ shop → root"],["Level","from the nearest"],["Outputs","all along the way"],["Off?","out immediately"]],"o":{"s":{"g":0},"r":{"g":0}},"f":[{"p":["p","s"],"t":"blue","r":4},{"p":["s","r"],"t":"blue","r":4}],"what":"The names are a tree: <code>shop.pay<\/code> hangs under <code>shop<\/code>, and that under the root. Two rules: the level comes from the <b>nearest<\/b> one who has set one. And the record goes to <b>all<\/b> the outputs on the way up. That’s the chain (chain of responsibility), and it lets you switch on debug for one part with one line.","say":"Level resolves to the nearest ancestor; records propagate up to all outputs.","ask":["And the classic with DEBUG → INFO → ERROR as a chain?","It’s often shown: one link per level. But then a link per level has to know where to write. The chain by name is how Log4j and Python really do it."]},{"title":"Output: level, format, write()","m":[["Output","checks, forms, locks"],["Console, File","only write()"],["Background","wraps any output"],["New one","1 class, 1 method"]],"o":{"b":{"g":0},"f":{"g":0},"c":{"g":0}},"f":[{"p":["s","b"],"t":"amber","r":3},{"p":["b","f"],"t":"purple","r":3},{"p":["r","c"],"t":"amber","r":3}],"what":"The base class does what’s the same everywhere: check the level, form the text, take the lock. The child only does <code>write()<\/code> (template method). And <b>Background<\/b> wraps any output and moves it to a thread of its own (decorator). A new target, e.g. Slack, is one class with one method.","say":"Template method for outputs; async is a decorator around any of them.","ask":["Which patterns do I name?","The ones that are there: chain, observer (several outputs), strategy (format), template, decorator. But only after the boxes are on the board."]}],"own":1},"co":{"vb":[420,170],"label":"Lazy formatting and log levels","mean":{"red":"Built for nothing","lime":"Asked first","blue":"Program","amber":"Line"},"objects":[{"id":"s","type":"server","x":34,"y":103,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"program"},{"id":"t","type":"box","x":106,"y":103,"w":1.1,"d":1.1,"h":2.4,"t":"red","name":"text"},{"id":"l","type":"box","x":176,"y":103,"w":1.1,"d":1.1,"h":0.6,"t":"lime","name":"wanted?"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"debug, switched off","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"The text is built before the question","m":[["debug(f\"…{basket}\")","!60 µs"],["Afterwards","“no, not wanted”"],["20 such lines","1.2 ms per request"],["Nobody","sees it"]],"o":{"k":{"t":"red","rows":["log.debug(f\"b {basket}\")","1. build the text: 60 µs","2. ask: wanted? no","3. throw it away"],"hl":{"1":"red"}},"m":{"p":"=60 µs for nothing","pt":"red"}},"f":[{"p":["s","t"],"t":"red","r":3},{"p":["t","l"],"t":"red","r":3,"x":1}],"what":"An f-string is built <b>before<\/b> the function’s called. With a basket of 200 items that’s 60 µs, for a line that’s switched off. Twenty of them per request, and debug lines nobody sees cost 1.2 milliseconds.","say":"Eager formatting pays full cost even when the level is disabled.","ask":["Does the compiler not see that?","No. In Java neither: <code>\"x\" + basket<\/code> is put together before the call."]},{"title":"Ask first, build later","m":[["debug(\"{}\", basket)","0.24 µs"],["Handed over","text, value apart"],["Built","only by an output"],["Expensive value?","hand over a function"]],"o":{"t":{"g":1,"h":0.4},"k":{"t":"lime","nm":"debug, switched off","rows":["log.debug(\"b {}\", basket)","1. ask: wanted? no","2. out again: 0.24 µs","","250 × quicker"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=the first line of log()","pt":"teal"}},"f":[{"p":["s","l"],"t":"lime","r":4}],"what":"Hand over text and values <b>separately<\/b>. The first line in <code>log()<\/code> asks whether anyone wants it. If not, out again: 0.24 µs. Only an output that really writes puts the text together. That’s why logging libraries have this strange form with the brackets, it isn’t a matter of taste.","say":"Pass template and arguments separately; format only if an output accepts it.","ask":["And if the value itself is expensive?","Hand over a function that’s only called if needed (Java: <code>() -> …<\/code>), or <code>if log.enabled(DEBUG)<\/code>."]},{"title":"When logging breaks","m":[["Disk full","caught, reported"],["The program","goes on"],["Never","an error outwards"],["And","count what’s lost"]],"o":{"t":{"g":0,"h":0.4,"t":"amber"},"k":{"t":"amber","nm":"OSError: disk full","rows":["for o in outputs:","  try: o.accept(r)","  except: to stderr","→ “goes on all the same”"],"hl":{"2":"amber","3":"lime"}},"m":{"p":"=log is never the culprit","pt":"teal"}},"f":[{"p":["s","l"],"t":"amber","r":3},{"p":["l","t"],"t":"amber","r":3}],"what":"If an output fails, that’s <b>caught<\/b> in the logger, per output. The other outputs still get their line, and the program goes on. Without it a full disk turns into “nobody can order any more”. But don’t swallow it silently: once a minute a message to the error output.","say":"Isolate output failures; logging must never propagate exceptions to callers.","ask":["Is there an exception to this?","An audit log required by law. There it’s sometimes: no entry, no action. But that isn’t a logger, it’s a database."]}],"own":1},"cc":{"vb":[420,176],"label":"Async logging with a bounded queue","mean":{"blue":"Threads of the program","amber":"Queue","purple":"One writer"},"objects":[{"id":"a","type":"server","x":30,"y":56.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"thread"},{"id":"b","type":"server","x":30,"y":142.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"thread"},{"id":"q","type":"queue","x":76,"y":104.1,"dx":9,"dy":0,"t":"amber","n":4,"name":""},{"id":"w","type":"box","x":142,"y":104.1,"w":0.9,"d":0.9,"h":0.8,"t":"purple","name":"writer","pb":1},{"id":"d","type":"cyl","x":190,"y":104.1,"r":0.7,"h":1,"t":"teal","name":"disk"},{"id":"k","type":"card","x":216,"y":16.1,"w":196,"name":"one line","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":154.1,"name":""}],"steps":[{"title":"Direct: the caller waits as well","m":[["Straight to disk","78 µs per line"],["To the system","4 µs, usually"],["Disk stutters","!30 ms"],["Every line","may be the one"]],"o":{"q":{"n":0},"w":{"g":1},"k":{"t":"red","rows":["            P50    worst","fsync      78 µs   0.7 ms","flush       4 µs  30.2 ms","buffer      3 µs  30.2 ms"],"hl":{"2":"red","3":"red"}},"m":{"p":"=the customer waits for the disk","pt":"red"}},"f":[{"p":["a","d"],"t":"red","r":2},{"p":["b","d"],"t":"red","r":2}],"what":"Usually writing takes 4 µs, because the operating system takes the line. But every now and then the disk hangs, here simulated with 30 ms, and then <b>the customer<\/b> whose line it was waits. And because of the lock all the others wait too who want to write.","say":"Synchronous appends are fast until the disk stalls, then every thread stalls.","ask":["Does that happen in reality?","Yes, several times a day: another program writes a lot, the network drive hangs, the virtual disk is throttled."]},{"title":"A queue in between","m":[["Caller","puts it in: 2 µs"],["A writer","takes it out"],["Disk stutters","0.3 ms at worst"],["At the end","empty it, then close"]],"o":{"q":{"n":5},"w":{"g":0},"k":{"t":"lime","nm":"in the background","rows":["            P50    worst","direct      4 µs  30.2 ms","background  2 µs   0.3 ms","close(): empty the queue"],"hl":{"1":"red","2":"lime","3":"amber"}},"m":{"p":"=100 × better at the worst","pt":"teal"}},"f":[{"p":["a","q"],"t":"blue","r":4},{"p":["b","q"],"t":"blue","r":4},{"p":["q","w"],"t":"amber","r":3},{"p":["w","d"],"t":"purple","r":3}],"what":"The caller only puts the record <b>into a queue<\/b>, one thread writes. If the disk hangs, the queue grows, and nobody notices. At worst 0.3 instead of 30 ms. On stopping: first empty the queue, then close the file. Otherwise exactly the last lines are missing.","say":"A bounded queue plus one writer thread decouples callers from disk stalls.","ask":["Isn’t the format expensive?","Yes, that’s why the writer does it. But beware: if someone changes the object in the meantime, the changed value ends up in the log. So only hand over unchangeable values."]},{"title":"Queue full, or a crash","m":[["Queue full","DEBUG, INFO: gone"],["WARN, ERROR","wait up to 50 ms"],["kill -9, background","!320 of 5,000 lines"],["kill -9, flush","all 5,000"]],"o":{"q":{"n":7,"t":"red"},"k":{"t":"amber","nm":"after kill -9","rows":["in the background    320","into a buffer      4,906","flush per line     5,000","→ errors: flush at once"],"hl":{"0":"red","2":"lime","3":"amber"}},"m":{"p":"=quick or safe, per level","pt":"amber"}},"f":[{"p":["a","q"],"t":"red","r":4,"x":1},{"p":["q","w"],"t":"amber","r":2},{"p":["w","d"],"t":"purple","r":2}],"what":"The queue needs a <b>limit<\/b>, otherwise it eats the memory when the disk is dead. If it’s full: debug lines are dropped and counted, errors wait briefly. And in a crash everything in the queue is gone: 320 of 5,000 lines were there. So errors and the last message before dying go out <b>directly<\/b>.","say":"Bound the queue: drop low levels, briefly block for errors; flush errors directly.","ask":["Are flushed lines safe in a power cut?","No, only when the program dies. In a power cut only what’s been written with fsync is safe. For logs that’s hardly ever worth it."]}],"own":1},"ex":{"vb":[420,178],"label":"Multiple writers and rotation","mean":{"blue":"Program","teal":"File","red":"Lines lost","lime":"Collected outside"},"objects":[{"id":"p0","type":"server","x":30,"y":37,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"p1","type":"server","x":30,"y":73,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"p2","type":"server","x":30,"y":109,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"p3","type":"server","x":30,"y":145,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"f","type":"cyl","x":116,"y":95,"r":0.95,"h":1.2,"t":"teal","name":"app.log"},{"id":"g","type":"box","x":184,"y":95,"w":0.9,"d":0.9,"h":0.7,"t":"red","name":"gone"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"one file for all","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Torn lines, lost files","m":[["4 threads, no lock","!1,294 torn lines"],["With a lock","0"],["4 programs","each turns it over"],["Of 20,000 lines","!16,020 left"]],"o":{"k":{"t":"red","rows":["program 1: app.log → .1","program 2: app.log → .1","           .1 → overwritten","3,980 lines gone"],"hl":{"2":"red","3":"red"}},"m":{"p":"=a lock ends at the program","pt":"red"}},"f":[{"p":["p0","f"],"t":"blue","r":3},{"p":["p1","f"],"t":"blue","r":3},{"p":["p2","f"],"t":"blue","r":3},{"p":["p3","f"],"t":"blue","r":3},{"p":["f","g"],"t":"red","r":3}],"what":"Within one program the lock takes care that lines stay whole. Between <b>programs<\/b> it doesn’t work. Each of them sees “the file’s full” and renames it, and one overwrites what the other has just put away. 3,980 of 20,000 lines were gone, almost without an error message.","say":"In-process locks don’t cover processes; concurrent rotation loses files.","ask":["How often does this happen?","Whenever a web server starts several worker processes and all of them use the same settings. So in nearly every Python project."]},{"title":"Write to stdout, let others collect","m":[["The program","writes to stdout"],["Outside","collects, turns over"],["Or","one file per program"],["Never","several owners"]],"o":{"g":{"t":"lime","p":"=collect"},"f":false,"k":{"t":"lime","nm":"in containers","rows":["program → stdout (JSON)","collector → file, server","turning over: only he","one writer per file"],"hl":{"0":"lime","2":"lime"}},"m":{"p":"=one file, one owner","pt":"teal"}},"f":[{"p":["p0","g"],"t":"lime","r":3},{"p":["p1","g"],"t":"lime","r":3},{"p":["p2","g"],"t":"lime","r":3},{"p":["p3","g"],"t":"lime","r":3}],"what":"The simplest rule: <b>one file has one owner<\/b>. In containers the program simply writes to the standard output, line by line as JSON, and a collector outside takes care of files, turning over and sending. Then half of our framework isn’t needed any more, and that’s a good thing. Say it.","say":"Prefer structured stdout with an external collector; one owner per file.","ask":["Is the Background class still needed then?","Yes. If the collector hangs, stdout fills up, and the program waits exactly as with the disk."]},{"title":"Secrets, floods, rating","m":[["Passwords","filter beforehand"],["Same error × 10,000","once + a number"],["Trace number","into every line"],["Senior","“what if it’s full?”"]],"o":{"k":{"t":"purple","nm":"what remains","rows":["junior: levels, console, file","senior: queue, full, crash","lead:   “stdout and a","        library, not our own”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=filter: a list of functions","pt":"teal"}},"f":[],"what":"Three extensions they like to ask for, all in the same place: a list of small <b>filters<\/b> before the outputs. One blacks out passwords and card numbers, one sums up repetitions, one adds the trace number (topic 99). As lead you also say: “In the product I’d take a finished library.”","say":"Filters handle redaction, dedup and trace context before any output.","ask":["What was Log4Shell?","A library that looked for commands in the logged <i>text<\/i> and executed them. Whoever logs what strangers type must never interpret it."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Which levels do you take?","a":"DEBUG, INFO, WARN, ERROR. ERROR means that somebody has to do something."},{"g":"Requirements","q":"Which two settings must be separate?","a":"How much a part of the program says, and how much a target wants. Otherwise you can’t switch on debug for one part only."},{"g":"Requirements","q":"What’s the central contradiction?","a":"Never making anyone wait means collecting. And whatever’s been collected is gone in a crash."},{"g":"Classes","q":"Which classes are there?","a":"Record, Logger, Output with console and file, Background as a wrapper, and a register that creates each logger once."},{"g":"Classes","q":"Which patterns are in it?","a":"Chain (names), observer (several outputs), strategy (format), template method (write), decorator (Background)."},{"g":"Classes","q":"How does a logger find its level?","a":"It asks upwards: the nearest one in the chain that has set one decides."},{"g":"Classes","q":"Why’s a record an object and not text?","a":"So that each output can form it itself, and so that values can be searched later."},{"g":"Core","q":"Why log.debug(\"x {}\", value) and not an f-string?","a":"The f-string is built even when the line’s switched off: 60 against 0.24 µs."},{"g":"Core","q":"What happens if the disk’s full?","a":"The error is caught per output and reported to stderr. The program and the other outputs go on."},{"g":"Core","q":"How do you turn a file over?","a":"When it reaches a size, rename: .1 becomes .2, the current one .1, then a new one. The oldest falls out."},{"g":"Background","q":"Why a queue and a thread?","a":"So that the caller doesn’t wait for the disk. At worst 0.3 instead of 30 ms when the disk hangs."},{"g":"Background","q":"What do you do when the queue’s full?","a":"Drop DEBUG and INFO and count them, let WARN and ERROR wait briefly. Never let it grow without a limit."},{"g":"Background","q":"What’s missing after kill -9?","a":"Everything in the queue: in the test only 320 of 5,000 lines were there. So write errors directly."},{"g":"Background","q":"What do you do when stopping?","a":"First empty the queue (with a time limit), then close the file."},{"g":"Several programs","q":"Why isn’t a lock enough for four programs?","a":"A lock applies within one program. When turning over, one overwrites the other’s file: 3,980 of 20,000 lines gone."},{"g":"Several programs","q":"What’s the better solution?","a":"One file has one owner. Write to stdout as JSON, and a collector outside takes care of the rest."},{"g":"Leading","q":"After an incident it turns out: the crucial log lines are missing. The team wants to write everything with fsync from now on. What do you say?","a":"I understand the wish, but I’d first find out <i>why<\/i> they’re missing, because there are at least four possibilities. The queue was full and dropped them, then there should be a counter for it. The process was killed, and the queue with it. The line was never written because the level was too high or nobody had thought of it. Or it was there and had already been deleted. fsync only helps against a power cut, and that’s probably none of the four. It would cost about 80 microseconds per line, with 100,000 lines a second that’s impossible, and we’d have the next incident. What I’d suggest instead: errors go straight to the output, past the queue. On stopping, the queue is emptied, with a test that really kills the process. And the number of dropped lines goes onto the dashboard with an alarm. That’s two days. If it was the fourth or third cause, it’s about something else: which questions couldn’t we answer in the incident? I’d write those down, the five most important, and check for each whether we could answer it today. Usually what’s missing isn’t a line but a number that connects things, the order or the trace number. In the end, I’d hold on to this: logs are for understanding, they may lose something. If there’s something that must never be missing, such as who changed what amount, it belongs in the database, and then we’ll build that properly."},{"g":"Leading","q":"Logging costs you 40,000 euros a month. The management wants to halve that, the teams say they need everything. How do you proceed?","a":"I’d turn “we need everything” into a number. Two evaluations: which messages make up the volume, and which were ever searched for. In my experience ten messages make up more than half, often something like “health check OK”, and of all the lines not one in a thousand is ever read. I’d put this list per team, with the price next to it. Then I don’t have to persuade anyone, because nobody wants to pay 3,000 euros a month for health checks. The first round is therefore voluntary and often brings 30 to 40%. The second round is a rule for everybody: errors and slow requests completely, of the rest one in a hundred, but all lines of a request together, chosen by the trace number. That way you see less, but what you see is complete. In an emergency it can be switched to 100% for one service, with an end time. Third: old lines go to cheap storage after three days, where searching takes minutes instead of seconds. What I’d promise the teams: nobody loses the ability to solve an incident. And I’d check that, by taking the last ten incidents and seeing whether we’d have had what we needed with the new rules. If not, the rules are adjusted. For the future each team gets a budget and sees it on its dashboard. Not as a punishment, but because costs that nobody sees always grow. I’d tell the management: half in one quarter, and from then on it grows only with the number of customers, not faster."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["r","l","b","e","q","s"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,l,b,e,q,s,f)=>{const n=r*l,gb=n*b*86400/1e9;return [f(gb*e)+' €','per day for storing and searching',f(n)+' lines a second, '+f(n*b/1e6)+' MB/s, <b>'+f(gb>1000?gb/1000:gb)+(gb>1000?' TB':' GB')+' a day</b>.','If the disk hangs, the queue is full after <b>'+f(q/n*1000)+' ms</b>. For one second you’d need '+f(n)+' places, about '+f(n*(b+300)/1e6)+' MB.',n>s?'<b>The disk doesn’t manage that</b> ('+f(s)+' lines/s). The queue is always full.':'The disk is busy to '+f(n/s*100)+'%. After a hang it needs '+f(q/(s-n)*1000)+' ms to catch up.','Lines that are switched off, with text built first (60 µs): 10 per request are '+f(r*10*60/1e6)+' processor cores, for nothing.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

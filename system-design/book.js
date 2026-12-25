@@ -1123,6 +1123,7 @@
   "L4": "pages/l4-tic-tac-toe-and-chess.html",
   "L5": "pages/l5-snake-and-ladder.html",
   "L6": "pages/l6-library-management.html",
-  "L7": "pages/l7-lru-cache.html"
+  "L7": "pages/l7-lru-cache.html",
+  "L8": "pages/l8-logging-framework.html"
  }
 };
