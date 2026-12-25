@@ -1088,6 +1088,7 @@
   "C2": "pages/c2-pastebin.html",
   "C3": "pages/c3-unique-id-generator.html",
   "C4": "pages/c4-distributed-rate-limiter.html",
-  "C5": "pages/c5-notification-system.html"
+  "C5": "pages/c5-notification-system.html",
+  "C6": "pages/c6-search-autocomplete.html"
  }
 };

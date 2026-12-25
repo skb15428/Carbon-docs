@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search autocomplete (typeahead)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c6">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C6</p>
+  <h1>Search autocomplete (typeahead)</h1>
+  <p class="sub">You type “ea”, and before the next letter there are ten suggestions. That’s 200 milliseconds, of which 100 are gone on the way. So there’s no time to search. The answer has to be ready for every beginning before anybody asks: 4.6 million little lists instead of one clever query.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The answer is ready before you ask</h3><p>38 ms in the database, 0.001 ms from the prepared list.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>8.2 requests for one search</h3><p>Every letter is one. After three simple tricks 1.3 are left for you.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The case study for “calculate beforehand instead of when asked”. Three measurements: database against trie against ready-made lists (1 million searches), the flood of keystrokes, and how much you really have to count.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements and numbers</a><a href="#tr">2 Deep dive: the ten best</a><a href="#bp">3 The big picture</a><a href="#ks">4 Deep dive: keystrokes</a><a href="#fr">5 Deep dive: counting and freshness</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Answer</th><td>ten best stored per prefix</td><td>0.001 instead of 28 to 114 ms</td></tr><tr><th>Structure</th><td>trie or key-value: prefix → list</td><td>one access, no searching</td></tr><tr><th>Building</th><td>in the background, every 10 min</td><td>typing never waits for it</td></tr><tr><th>Load</th><td>150 ms pause, browser, CDN</td><td>8.2 → 1.3 requests per search</td></tr><tr><th>Counting</th><td>a sample of the searches</td><td>10% → 90% right</td></tr><tr><th>New topics</th><td>old ones fade out</td><td>30 minutes instead of 10 hours</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>There are only 100 to 200 ms. So calculate beforehand, look up when asked.</li><li>Per prefix the ten best, ready-made. The trie is the way there, not the answer.</li><li>Short prefixes are the same for everybody: the CDN answers them (100% for one letter).</li><li>Building and serving are two separate systems.</li><li>Suggestions can do harm. A filter belongs in from the beginning.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>how quick, how fresh, personal?</span></div><div><b>2. 8–20</b><span>trie, ten best per node, API</span></div><div><b>3. 20–35</b><span>keystrokes, CDN, splitting</span></div><div><b>4. 35–45</b><span>freshness, filter, languages</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I’ll build a trie, walk to the node and collect everything below it.” For “b” that’s 90,000 searches that have to be sorted, <b>on every keystroke</b>. In the test this took 114 ms, longer than the database. The decisive sentence is: “And at each node I store the ten best straight away.”</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: 100 milliseconds, otherwise it’s pointless</h2>
+  <p class="lede">A prompter in the theatre must whisper before the actor falters. If he looks it up first, it’s too late, however right it is.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Value</th><th>Follows from it</th></tr></thead><tbody><tr><th>Time per answer</th><td>P99 < 50 ms at the user</td><td>calculate beforehand, near the user</td></tr><tr><th>Requests</th><td>4,750/s, peak 24,000/s</td><td>avoid them in the browser, CDN</td></tr><tr><th>Data</th><td>1 M searches, 611 MB</td><td>into memory, copies instead of parts</td></tr><tr><th>Freshness</th><td>10 to 60 minutes</td><td>build in the background</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Answer before the next letter: <b>180 ms</b>.</li><li>10 ms are left for us.</li><li>8 × as many requests as the search.</li><li>1 M searches = 0.6 GB.</li><li>Throw away answers that are too late.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Deep dive 1: ready-made lists instead of clever searching</h2>
+  <p class="lede">A baker could bake each roll when somebody comes in. Or he knows what goes every morning, and it’s already on the counter.</p>
+  <div class="scene" data-scene="tr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>LIKE: 38 ms. Trie, collecting: 114 ms. <b>Stored: 0.001 ms.</b></li><li>Always say “ten best at every node”.</li><li>611 MB for 1 million searches.</li><li>Key-value works just as well.</li><li>Small: LIKE is enough.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: three ways, a million searches</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: suggestions while typing. 1 million different searches with their frequency. Ask the database for every letter, walk through a trie, or have the ten best ready for each prefix? Real PostgreSQL.</span>
+import bisect, random, sys, time, tracemalloc
+import numpy as np, psycopg
+r = random.Random(1); syl = [c + v + e for c in "bdfgklmnprst" for v in "aeiou" for e in ("", "n", "r")]
+words = list(dict.fromkeys("".join(r.choice(syl) for _ in range(r.choice([2, 2, 3]))) for _ in range(60_000))); W = lambda: words[min(int(r.paretovariate(.6)) - 1, len(words) - 1)]
+Q = {}
+while len(Q) &lt; 1_000_000: Q.setdefault(" ".join(W() for _ in range(r.choice([1, 2, 2, 3]))), 0)
+Q = {q: int(5e7 / (i + 10) ** 1.05) + 1 for i, q in enumerate(r.sample(sorted(Q), len(Q)))}; S = sorted(Q); print(f"{len(Q):,} different searches, for example {S[5]!r}, {S[500_000]!r}")
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); db.execute("DROP TABLE IF EXISTS s"); db.execute("CREATE TABLE s(q text, n bigint)")
+with db.cursor().copy("COPY s FROM STDIN") as c: [c.write_row(x) for x in Q.items()]
+db.execute("CREATE INDEX ON s(q text_pattern_ops)"); db.execute("VACUUM ANALYZE s")
+def sql(p): return [x for x, in db.execute("SELECT q FROM s WHERE q LIKE %s ORDER BY n DESC LIMIT 10", (p + "%",)).fetchall()]
+def scan(p): i, j = bisect.bisect_left(S, p), bisect.bisect_left(S, p + "\uffff"); return sorted(S[i:j], key=lambda q: -Q[q])[:10]        <span class="c"># like a trie without stored answers: find the place, look at everything below it</span>
+t = time.perf_counter(); top = {}
+for q in sorted(Q, key=lambda q: -Q[q]):                          <span class="c"># most frequent first: whoever comes while there's room is among the best ten</span>
+    for k in range(1, min(len(q), 20) + 1):
+        l = top.get(q[:k])
+        if l is None: top[q[:k]] = [q]
+        elif len(l) &lt; 10: l.append(q)
+build = time.perf_counter() - t; assert all(set(top[p]) == set(scan(p)) for p in ("b", "ba", S[7][:4], S[900][:5]))
+hot = [q for q in sorted(Q, key=lambda q: -Q[q])[:300]]
+def ms(f, k, n=60): v = []; [(lambda t: (f(q[:k]), v.append((time.perf_counter() - t) * 1e3)))(time.perf_counter()) for q in hot[:n] if len(q) &gt;= k]; v.sort(); return v[int(len(v) * .9)]
+print(f"\nP90 per keystroke   {'after 1 letter':&gt;16}{'3 letters':&gt;12}{'6 letters':&gt;12}"); [print(f"  {name:26}" + "".join(f"{ms(f, k):9.3f} ms" for k in (1, 3, 6))) for name, f in (("database, LIKE 'x%'", sql), ("trie, look at all below", scan), ("ten best stored", lambda p: top.get(p)))]
+big = sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in top.items()); full = sum(len(p) for p in top); print(f"\n{len(top):,} prefixes with their ten best: {big / 1e6:.0f} MB, built in {build:.0f} s"); keep = {p: v for p, v in top.items() if len(v) == 10 or len(p) &lt;= 3}; print(f"only prefixes with at least ten continuations: {len(keep):,} ({100 * len(keep) / len(top):.0f}%), the rest is quick to look up directly")
+
+<span class="c"># Output:</span>
+<span class="c"># 1,000,000 different searches, for example 'baban', 'marnanmon nokirgun girdo'</span>
+<span class="c"># </span>
+<span class="c"># P90 per keystroke     after 1 letter   3 letters   6 letters</span>
+<span class="c">#   database, LIKE 'x%'          37.986 ms   28.152 ms   29.001 ms</span>
+<span class="c">#   trie, look at all below     113.883 ms   69.688 ms   69.771 ms</span>
+<span class="c">#   ten best stored               0.001 ms    0.001 ms    0.001 ms</span>
+<span class="c"># </span>
+<span class="c"># 4,623,122 prefixes with their ten best: 611 MB, built in 17 s</span>
+<span class="c"># only prefixes with at least ten continuations: 112,767 (2%), the rest is quick to look up directly</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The big picture: a slow kitchen, a quick counter</h2>
+  <p class="lede">In the back they cook for hours, at the front it takes seconds. If the cook burns something, there’s still yesterday’s on the counter.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Front: only look up, everything in memory.</li><li>Back: log → count → <b>filter</b> → build → swap.</li><li>If the back fails, the front goes on.</li><li>GET with max-age, so the CDN can help.</li><li>Split by language first.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ks">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: from 8.2 requests to 1.3</h2>
+  <p class="lede">If somebody tells you a telephone number, you don’t write down each digit and run to the phone. You wait until there’s a pause.</p>
+  <div class="scene" data-scene="ks"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Wait 150 ms: 8.2 → 5.3.</li><li>Browser: backspace = 0 ms.</li><li>CDN: 100% for one letter, 75% in all.</li><li><b>1.3 per search</b> are left.</li><li>Personal things only in the browser.</li></ul></div>
+  <details class="code"><summary>Python: 200,000 searches, typed letter by letter</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: every keystroke is a request. How many are left if you wait for a moment, remember answers in the browser and let the CDN answer? 200,000 searches, typed letter by letter.</span>
+import random
+from collections import Counter, OrderedDict
+import numpy as np
+r = random.Random(3); g = np.random.default_rng(3); letters = "etaoinshrdlucmfwypvbgkjqxz"; N = 100_000
+def word(): return "".join(r.choices(letters, [12, 9, 8, 7.5, 7, 6.7, 6.3, 6, 6, 4.3, 4, 2.8, 2.8, 2.4, 2.2, 2.4, 2, 1.9, 1, 1.5, 2, .8, .2, .1, .2, .1], k=r.randrange(4, 12)))
+Q = list({word() for _ in range(N)}); p = 1 / np.arange(1, len(Q) + 1) ** 1.0; pick = g.choice(len(Q), 200_000, p=p / p.sum())
+def session(q, wait):                                             <span class="c"># typing: 180 ms per letter on average, sometimes a wrong one and back again</span>
+    out, last = [], []; seq = list(range(1, len(q) + 1))
+    if r.random() &lt; .3: k = r.randrange(1, len(q) + 1); seq[k:k] = [k - 1] * (k &gt; 1) + [k]
+    for i, k in enumerate(seq):
+        pause = r.expovariate(1 / 60) + 120 if i &lt; len(seq) - 1 else 1e9
+        if pause &gt;= wait: out.append(q[:k])
+    return out
+def run(wait, browser, cdn_items):
+    asked = edge = origin = 0; cdn = OrderedDict(); shown = 0; bylen = Counter(), Counter()
+    for i in pick:
+        mine = set()
+        for k in session(Q[i], wait):
+            if browser and k in mine: continue
+            mine.add(k); asked += 1; bylen[0][len(k)] += 1
+            if k in cdn: cdn.move_to_end(k); edge += 1; bylen[1][len(k)] += 1
+            else:
+                origin += 1
+                if cdn_items: cdn[k] = 1; len(cdn) &gt; cdn_items and cdn.popitem(last=False)
+    return asked / len(pick), 100 * edge / asked, origin / len(pick), bylen
+base = run(0, False, 0); print(f"{'':46}{'per search':&gt;11}{'CDN hits':&gt;10}{'left for us':&gt;13}"); print(f"{'every keystroke':46}{base[0]:11.1f}{0:9.0f}%{base[2]:13.1f}")
+for name, a in (("wait 150 ms", (150, False, 0)), ("+ remember in the browser", (150, True, 0)), ("+ CDN holds 20,000 prefixes for an hour", (150, True, 20_000))): x = run(*a); print(f"{name:46}{x[0]:11.1f}{x[1]:9.0f}%{x[2]:13.1f}")
+print("\nCDN hits by length of what's typed:", ", ".join(f"{k}: {100 * x[3][1][k] / x[3][0][k]:.0f}%" for k in (1, 2, 3, 4, 6, 8)))
+
+<span class="c"># Output:</span>
+<span class="c">#                                                per search  CDN hits  left for us</span>
+<span class="c"># every keystroke                                       8.2        0%          8.2</span>
+<span class="c"># wait 150 ms                                           5.3        0%          5.3</span>
+<span class="c"># + remember in the browser                             5.1        0%          5.1</span>
+<span class="c"># + CDN holds 20,000 prefixes for an hour               5.1       75%          1.3</span>
+<span class="c"># </span>
+<span class="c"># CDN hits by length of what's typed: 1: 100%, 2: 99%, 3: 80%, 4: 65%, 6: 61%, 8: 64%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: how fresh, how exact, and what mustn’t be in there</h2>
+  <p class="lede">A pollster doesn’t ask everybody. And a good DJ plays what’s being danced to now and not what was a hit last year.</p>
+  <div class="scene" data-scene="fr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>10% counted → 90% right.</li><li>Counts <b>fade</b>: half after 6 h.</li><li>Trending: a small list on top.</li><li>Filter twice: building and serving.</li><li>Count people; at least 50 of them.</li></ul></div>
+  <details class="code"><summary>Python: samples, and an earthquake</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: where do the frequencies come from? Do you have to count every search? And how quickly does something new show up?</span>
+import numpy as np
+g = np.random.default_rng(5); K = 200_000; p = 1 / np.arange(1, K + 1) ** 1.05; p /= p.sum(); day = 50_000_000
+true = g.multinomial(day, p); order = np.argsort(-true)
+print("50 million searches a day. Count only a sample: how many of the real best ten are found?")
+groups = g.integers(0, 2000, K)                                   <span class="c"># 2,000 prefixes, about 100 searches each</span>
+def best(c, k=10): return {pre: set(np.array(idx)[np.argsort(-c[idx])[:k]]) for pre, idx in G.items()}
+G = {}; [G.setdefault(int(pre), []).append(i) for i, pre in enumerate(groups)]; G = {k: np.array(v) for k, v in G.items() if len(v) &gt;= 10}; right = best(true)
+for share in (1, .1, .01, .001): s = g.binomial(true, share) if share &lt; 1 else true; b = best(s); print(f"  {share:6.1%} counted: {100 * np.mean([len(b[k] &amp; right[k]) / 10 for k in G]):5.1f}% right, {int(day * share):11,} lines")
+print("\n“earthquake” is normally searched 20 times an hour, from 14:05 on 40,000 times. When does it get into the ten best for “ea” (place 10 has 30,000 a day)?")
+def when(kind):
+    score, half = 20 * 24.0, 6.0                                  <span class="c"># half-life: 6 hours</span>
+    for m in range(0, 48 * 60, 10):
+        n = 20 / 6 if m &lt; 5 else 40_000 / 6
+        if kind == "once a day": 
+            if m == 24 * 60 - 14 * 60: return "at midnight, after 10 hours" 
+        elif kind == "every 10 min, today's total":
+            score += n
+            if score &gt; 30_000: return f"after {m + 10} minutes"
+        else:                                                     <span class="c"># old things fade: the bar for place 10 is then its rate per half-life</span>
+            score = score * .5 ** (1 / 6 / half) + n
+            if score &gt; 30_000 / 24 * half * 1.44: return f"after {m + 10} minutes"
+for k in ("once a day", "every 10 min, today's total", "every 10 min, old ones fade (half-life 6 h)"): print(f"  {k:46}{when(k)}")
+
+<span class="c"># Output:</span>
+<span class="c"># 50 million searches a day. Count only a sample: how many of the real best ten are found?</span>
+<span class="c">#   100.0% counted: 100.0% right,  50,000,000 lines</span>
+<span class="c">#    10.0% counted:  90.1% right,   5,000,000 lines</span>
+<span class="c">#     1.0% counted:  73.0% right,     500,000 lines</span>
+<span class="c">#     0.1% counted:  66.5% right,      50,000 lines</span>
+<span class="c"># </span>
+<span class="c"># “earthquake” is normally searched 20 times an hour, from 14:05 on 40,000 times. When does it get into the ten best for “ea” (place 10 has 30,000 a day)?</span>
+<span class="c">#   once a day                                    at midnight, after 10 hours</span>
+<span class="c">#   every 10 min, today's total                   after 60 minutes</span>
+<span class="c">#   every 10 min, old ones fade (half-life 6 h)   after 30 minutes</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design the search suggestions of a large search engine.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>ten best by beginning, 50 ms</span></div><div><b>2. Core</b><span>ready-made list per prefix</span></div><div><b>3. Traffic</b><span>pause, browser, CDN</span></div><div><b>4. Keep fresh</b><span>fade, sample, filter</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The beginning of a word in, the ten most frequent searches out, and that before the next letter is typed, so within 180 milliseconds. Take away the network, and there are perhaps ten milliseconds for me. So I can’t search and sort when asked, I have to calculate beforehand. My first thought is a trie. But walking to the node and collecting everything below it took 114 milliseconds for one letter in my test, longer than the database. So I store the ten best at every node. Then it’s a single look, and a million searches with all their beginnings are 600 megabytes. That fits into the memory of every server, and the front only consists of copies of it. The number of requests is eight times that of the search. In the browser I wait for a pause of 150 milliseconds and remember answers, and since short beginnings are the same for everybody, the CDN answers three quarters. Of 8.2 requests per search 1.3 are left. At the back the finished searches go into a log. Every ten minutes they’re counted, a sample is enough, filtered and built into new lists, and the servers swap them in one go. So that new topics show up, the numbers fade by half every six hours. Then an earthquake is in after 30 minutes instead of ten hours. And because we’re responsible for what we suggest, there’s a filter when building and a quick block list when serving, and I only show what many different people have searched for.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why isn’t a trie on its own enough?</li><li>How do you deal with typing errors?</li><li>How would you personalize it?</li><li>How does a new topic get in quickly?</li><li>How do you stop insults from appearing?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Say the simple version first</th><td>Up to 100,000 entries: Postgres with an index, or Elasticsearch’s completion suggester. An afternoon. Everything here only from millions of searches on.</td></tr><tr><th>Quality instead of popularity</th><td>The most frequent isn’t the best. Better: does somebody click on something after this suggestion? A small model orders the 50 stored ones by this at the last moment: 50 candidates, 2 ms.</td></tr><tr><th>Typing errors</th><td>“eartqh”: don’t calculate distances live. If a prefix is rare, look in a prepared table for the most frequent correction from logs (people correct themselves within seconds).</td></tr><tr><th>Personal, without losing the CDN</th><td>Common ten from the edge, own history from the browser, mixed there. Region and language in the path of the address. Only then a second call for signed-in people.</td></tr><tr><th>Languages are different</th><td>Chinese: pinyin and characters. German: umlauts. Korean: syllables are formed while typing. Normalize on both sides in the same way (NFKC, lower case), and test it with native speakers.</td></tr><tr><th>A bad list</th><td>Automatic check before swapping: size ±20%, 1,000 known prefixes still give sensible answers, block list applied. Then one server, then all. Keep the last three versions.</td></tr><tr><th>Measure the benefit</th><td>Share of searches begun through a suggestion, letters saved, and time to the first click. Not “requests per second”.</td></tr><tr><th>Costs</th><td>3,800 requests per second from memory are two or three small machines per region. The CDN costs more than the servers: 24,000/s × 1 kB = 60 TB a month.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Work it out for your search</h2>
+  <p class="lede">Searches, letters, hits → load, memory, freshness.</p>
+  <div class="calc">
+   <div>
+    <label for="uS">Searches per day<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="50000000"></label>
+    <label for="uL">Requests per search from the browser<input id="uL" type="number" inputmode="decimal" min="0.1" step="any" value="5.1"></label>
+    <label for="uP">Peak factor<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="5"></label>
+    <label for="uH">CDN hit rate (%)<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="75"></label>
+    <label for="uQ">Different searches stored<input id="uQ" type="number" inputmode="decimal" min="1" step="any" value="1000000"></label>
+    <label for="uA">Average length (letters)<input id="uA" type="number" inputmode="decimal" min="1" step="any" value="14"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="50000000,5.1,5,75,1000000,14">This page</button><button class="chip" type="button" data-p="50000000,8.2,5,0,1000000,14">Every key, no CDN</button><button class="chip" type="button" data-p="30000,5.1,8,50,20000,18">Shop with 20,000 products</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>180 ms</b><span>Between two letters</span></div><div><b>10 ms</b><span>Left for us</span></div><div><b>38 ms</b><span>LIKE 'e%'</span></div><div><b>114 ms</b><span>Trie, collecting everything</span></div><div><b>0.001 ms</b><span>Ten best stored</span></div><div><b>611 MB</b><span>1 M searches</span></div><div><b>8.2 → 1.3</b><span>Requests per search</span></div><div><b>100%</b><span>CDN hits for 1 letter</span></div><div><b>10% → 90%</b><span>Sample, right ones</span></div><div><b>30 min</b><span>New topic, with fading</span></div><div><b>≥ 50 people</b><span>Before it’s suggested</span></div><div><b>Swap a pointer</b><span>New lists</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C6 in System Design, Volume 3. Next: C7, a web crawler: a list of addresses that never ends, politeness, and the same text a thousand times.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Precomputed suggestions","objects":[{"id":"p","type":"box","x":50,"y":92.4,"w":1,"d":1,"h":0.8,"t":"blue","name":"ea"},{"id":"l","type":"box","x":150,"y":92.4,"w":1.6,"d":1.6,"h":0.9,"t":"lime","name":"10 best"},{"id":"u","type":"crowd","x":252,"y":96.4,"size":1.5,"n":1,"name":"Client"}],"steps":[{"o":{},"f":[{"p":["u","p"],"t":"cream","r":3},{"p":["p","l"],"t":"lime","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Requests per search","objects":[{"id":"b0","type":"box","x":56,"y":107.9,"w":1.3,"d":1.3,"h":3.904761904761904,"t":"red","name":""},{"id":"b1","type":"box","x":118,"y":107.9,"w":1.3,"d":1.3,"h":2.5238095238095237,"t":"amber","name":""},{"id":"b2","type":"box","x":180,"y":107.9,"w":1.3,"d":1.3,"h":2.4285714285714284,"t":"amber","name":""},{"id":"b3","type":"box","x":242,"y":107.9,"w":1.3,"d":1.3,"h":0.6190476190476191,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,178],"label":"Latency budget per keystroke","mean":{"gray":"On the way","blue":"Browser","lime":"Left for us","red":"Too slow"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.2,"d":1.2,"h":2.2,"t":"gray","name":"network","pb":1},{"id":"b","type":"box","x":104,"y":131,"w":1.2,"d":1.2,"h":0.9,"t":"blue","name":"browser","pb":1},{"id":"c","type":"box","x":172,"y":131,"w":1.2,"d":1.2,"h":0.35,"t":"lime","name":"us","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What it must do","m":[["Input","first letters"],["Output","10 suggestions"],["Order","by frequency"],["Left out","typing errors"]],"o":{"k":{"t":"blue","rows":["only beginnings, or middle?","how many suggestions? 10","personal? first without","languages? one, then more"],"hl":{"0":"blue","2":"amber"}},"m":{"p":"=beginning → ten best","pt":"teal"}},"f":[],"what":"To begin with: the beginning of a search in, the ten most frequent continuations out. Spelling mistakes, personal results and other languages come <b>later<\/b>, and you say so. If you want everything at once, you don’t finish.","say":"Prefix in, top ten by popularity out; defer fuzzy matching and personalization.","ask":["What does “personal” change?","Then the answer is different for everyone, and the CDN no longer helps. Usual: common suggestions from the edge, one’s own history from the browser on top."]},{"title":"How quick?","m":[["Between two letters","180 ms"],["Network","50 to 100 ms"],["Drawing","20 ms"],["Left for us","10 ms"]],"o":{"k":{"t":"lime","nm":"from key to list","rows":["next letter after 180 ms","− network       100 ms","− browser        20 ms","leaves           10–50 ms"],"hl":{"0":"amber","3":"lime"}},"m":{"p":"=no time to search","pt":"red"}},"f":[],"what":"People type a letter roughly every 180 ms. If the answer only comes after the next letter, it’s worthless. Take off the network, and there are <b>10 milliseconds<\/b> left. This excludes any query that has to search and sort.","say":"With 180 ms between keystrokes, the server budget is around 10 ms.","ask":["Is an answer that comes too late dangerous?","Yes: the list for “ea” may arrive after the one for “ear” and overwrite it. The browser has to throw away old answers (number or abort)."]},{"title":"How much?","m":[["Searches","50 M a day = 580/s"],["Letters","× 8.2 = 4,750/s"],["Peak × 5","24,000/s"],["Different ones","100 M, 1 M matter"]],"o":{"k":{"t":"amber","nm":"per second","rows":["searches       580/s","keystrokes   4,750/s","peak        24,000/s","stored: ~1 GB per language"],"hl":{"1":"amber","2":"red"}},"m":{"p":"=8 × more than searching","pt":"amber"}},"f":[],"what":"Suggestions are asked for <b>eight times<\/b> as often as the search itself. On the other hand the data are small: the million most frequent searches with all their beginnings are 600 MB, that fits into the memory of any server.","say":"Typeahead traffic is roughly eight times search traffic, but the index fits in RAM.","ask":["Do you need all 100 million different searches?","No. What was searched for once a year nobody needs as a suggestion. A million covers almost everything that’s typed."]}],"own":1},"tr":{"vb":[420,208],"label":"Trie with stored top suggestions","mean":{"blue":"Beginning","lime":"Ten best, stored","red":"Everything below it","gray":"Not looked at"},"objects":[{"id":"r","type":"box","x":104,"y":50.2,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":"e"},{"id":"a","type":"box","x":56,"y":106.2,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":"ea"},{"id":"x","type":"box","x":152,"y":106.2,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":"eb"},{"id":"l0","type":"box","x":28,"y":164.2,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"l1","type":"box","x":48,"y":164.2,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"l2","type":"box","x":68,"y":164.2,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"l3","type":"box","x":88,"y":164.2,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"l4","type":"box","x":108,"y":164.2,"w":0.7,"d":0.7,"h":0.4,"t":"gray","name":""},{"id":"t","type":"box","x":160,"y":170.2,"w":1.3,"d":1.3,"h":0.6,"t":"lime","name":"10 best","off":1},{"id":"k","type":"card","x":212,"y":34.2,"w":200,"name":"three ways","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":186.2,"name":""}],"steps":[{"title":"Ask the database","m":[["LIKE 'ea%'","with an index"],["After 1 letter","!38 ms"],["Reason","find 100,000, sort"],["× 24,000/s","!impossible"]],"o":{"r":{"t":"blue"},"a":{"t":"red"},"l0":{"t":"red"},"l1":{"t":"red"},"l2":{"t":"red"},"l3":{"t":"red"},"l4":{"t":"red"},"k":{"t":"red","nm":"SELECT … LIKE 'ea%'","rows":["ORDER BY n DESC LIMIT 10","1 letter:   38 ms","3 letters:  28 ms","6 letters:  29 ms"],"hl":{"1":"red"}},"m":{"p":"=searches every time","pt":"red"}},"f":[{"p":["r","a"],"t":"blue","r":2},{"p":["a","l2"],"t":"red","r":4}],"what":"The index quickly finds the place where “ea” begins. But then come tens of thousands of rows, all of which have to be read and <b>sorted<\/b> by frequency, only to throw away all but ten. For 10 users that’s fine.","say":"An index finds the range fast, but ranking it on every keystroke is expensive.","ask":["When is that enough?","For a shop with 5,000 products: LIKE or a small search engine, done. Say that first."]},{"title":"A trie, but the simple way","m":[["To the node","2 steps"],["Below it","!all continuations"],["Time","!114 ms"],["Slower than","the database"]],"o":{"a":{"t":"red"},"l0":{"t":"red"},"l1":{"t":"red"},"l2":{"t":"red"},"l3":{"t":"red"},"l4":{"t":"red"},"k":{"t":"red","nm":"trie, look at all below","rows":["1 letter:  114 ms","3 letters:  70 ms","the way down is quick,","the collecting isn’t"],"hl":{"0":"red"}},"m":{"p":"=the classic wrong track","pt":"red"}},"f":[{"p":["r","a"],"t":"blue","r":2},{"p":["a","l0"],"t":"red","r":3},{"p":["a","l4"],"t":"red","r":3}],"what":"A trie is a tree of letters: from “e” to “ea” is one step. That’s quick. But then you have to walk through <b>everything<\/b> below it and sort. In the test that was even slower than Postgres. Many candidates stop here.","say":"Walking a trie is fast; collecting and ranking the whole subtree is not.","ask":["What is a trie good for, then?","It saves space, because beginnings are only stored once, and it’s good for building. For answering you need one thing more."]},{"title":"The ten best at every node","m":[["One look","the list’s ready"],["Time","0.001 ms"],["Costs","611 MB, 17 s"],["Changes","only when building"]],"o":{"a":{"t":"blue"},"l0":{"t":"gray"},"l1":{"t":"gray"},"l2":{"t":"gray"},"l3":{"t":"gray"},"l4":{"t":"gray"},"t":{"t":"lime"},"k":{"t":"lime","nm":"\"ea\" → [ … 10 … ]","rows":["1 letter:  0.001 ms","4.6 M prefixes, 611 MB","built in 17 s","really needed: 2% of them"],"hl":{"0":"lime","3":"lime"}},"m":{"p":"=look up instead of search","pt":"teal"}},"f":[{"p":["r","a"],"t":"blue","r":2},{"p":["a","t"],"t":"lime","r":4}],"what":"At every beginning you store its <b>ten best<\/b> straight away. The answer is one single look. This costs memory and has to be rebuilt when something changes. Only 2% of the prefixes have more than ten continuations at all. For the others you can also look directly.","say":"Precompute the top ten per prefix: one lookup, built offline.","ask":["Is it still a trie, then?","Doesn’t matter. It can just as well be a key-value table: prefix → list. In Redis or directly in the memory of the service. In the interview say both."]}],"own":1},"bp":{"vb":[420,198],"label":"Autocomplete architecture","mean":{"lime":"Serving (quick)","coral":"Building (slow)","amber":"CDN","teal":"Storage","purple":"Filter"},"objects":[{"id":"u","type":"crowd","x":30,"y":66.8,"size":1.5,"n":4,"name":"users"},{"id":"c","type":"lb","x":116,"y":66.8,"w":1.3,"d":1.3,"h":0.5,"t":"amber","name":"CDN"},{"id":"s","type":"server","x":212,"y":66.8,"w":1.2,"d":1.2,"h":1,"t":"lime","name":"suggest"},{"id":"i","type":"box","x":320,"y":66.8,"w":1.3,"d":1.3,"h":0.6,"t":"lime","name":"lists"},{"id":"l","type":"box","x":70,"y":174.8,"w":1,"d":1,"h":0.5,"t":"coral","name":"log"},{"id":"a","type":"box","x":164,"y":174.8,"w":1.1,"d":1.1,"h":0.8,"t":"coral","name":"count"},{"id":"f","type":"box","x":252,"y":174.8,"w":1.1,"d":1.1,"h":0.7,"t":"purple","name":"filter"},{"id":"b","type":"box","x":346,"y":174.8,"w":1.2,"d":1.2,"h":0.9,"t":"coral","name":"build"}],"steps":[{"title":"Serving","m":[["Browser","from letter 1 on"],["CDN","has the short ones"],["Service","look, answer"],["Lists","in its own memory"]],"o":{},"f":[{"p":["u","c"],"t":"lime","r":9},{"p":["c","s"],"t":"lime","r":3},{"p":["s","i"],"t":"lime","r":3}],"what":"The front does nothing but look things up. Every server has the <b>complete<\/b> lists in memory, so no network is needed in between. More load means more copies. If the back part fails, the old suggestions simply stay for longer.","say":"Serve from in-memory, fully replicated prefix lists behind a CDN.","ask":["What does the API look like?","GET /suggest?q=ea&lang=en, answer: ten texts, Cache-Control: max-age=3600. GET and not POST, so that the CDN can store it."]},{"title":"Building","m":[["Searches","into a log"],["Every 10 min","count, old ones fade"],["Filter","throw out bad ones"],["Then","swap the lists"]],"o":{},"f":[{"p":["u","l"],"t":"coral","r":2},{"p":["l","a"],"t":"coral","r":2},{"p":["a","f"],"t":"coral","r":2},{"p":["f","b"],"t":"coral","r":2},{"p":["b","i"],"t":"coral","r":1}],"what":"At the back <b>searches<\/b> are collected (what was really searched for, not every letter), counted, filtered and turned into lists. The finished file goes into object storage, the servers fetch it and switch over from one moment to the next.","say":"Aggregate completed searches offline, filter, build, then swap atomically.","ask":["How do you switch over without a gap?","Load the new lists beside the old ones, then exchange one pointer (immutable, like in topic 53). One server after another, in case something’s wrong with it."]},{"title":"When it no longer fits","m":[["One language","0.6 GB: fits"],["40 languages","by language"],["Billions","by first letters"],["Careful","“s” is much larger"]],"o":{},"f":[{"p":["u","c"],"t":"lime","r":9},{"p":["c","s"],"t":"lime","r":4},{"p":["s","i"],"t":"lime","r":4}],"what":"First split by <b>language<\/b>, that’s natural and usually enough. Only if one language no longer fits, by beginning: a–c here, d–f there. But not evenly, because many more words begin with s than with x. So measure the ranges.","say":"Shard by locale first, then by measured prefix ranges.","ask":["Why not split by a hash of the prefix?","Works well: each prefix is an independent key, and the load is even. Ranges are only better if you walk through the tree."]}],"own":1},"ks":{"vb":[420,176],"label":"Reducing requests per search","mean":{"red":"Every key","amber":"Fewer from the browser","lime":"Left for us"},"objects":[{"id":"a","type":"box","x":30,"y":131,"w":1,"d":1,"h":3.6,"t":"red","name":"keys","pb":1},{"id":"b","type":"box","x":79,"y":131,"w":1,"d":1,"h":2.33,"t":"amber","name":"pause","pb":1},{"id":"c","type":"box","x":132,"y":131,"w":1,"d":1,"h":2.24,"t":"amber","name":"memo","pb":1},{"id":"d","type":"box","x":182,"y":131,"w":1,"d":1,"h":0.57,"t":"lime","name":"CDN","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"per search","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Wait 150 milliseconds","m":[["Every key","8.2 requests"],["Wait briefly","5.3"],["Longer than 150 ms","feels sluggish"],["First letter","send at once"]],"o":{"c":{"g":1},"d":{"g":1},"k":{"t":"amber","nm":"debounce","rows":["key → start the clock","another one? start again","150 ms of quiet → ask","8.2 → 5.3 per search"],"hl":{"3":"lime"}},"m":{"p":"=−35%, one line of code","pt":"teal"}},"f":[],"what":"Those who type quickly don’t need any suggestions in between. So the browser only asks when nothing has been typed for <b>150 ms<\/b>. That saves a third. If you wait for longer, it saves more, but then it no longer feels like “while typing”.","say":"Debounce around 150 ms: a third fewer requests with no felt delay.","ask":["And answers arriving in the wrong order?","Abort the old request (AbortController), or only show an answer if its prefix still matches what’s in the field."]},{"title":"Remember in the browser","m":[["Backspace","known already"],["Saves","a little: 5.1"],["But also","0 ms of waiting"],["On top","one’s own history"]],"o":{"c":{"g":0},"k":{"t":"amber","nm":"in the browser","rows":["Map: prefix → list","one letter back: 0 ms","own last searches on top","5.3 → 5.1 per search"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=feels instant","pt":"teal"}},"f":[],"what":"If somebody deletes a letter, the answer’s <b>already there<\/b>. It saves few requests, but feels immediate. In addition the browser puts one’s own last searches at the top: personal, without the server knowing anything about it.","say":"A client-side map makes backspace instant and adds personal history for free.","ask":["How long does it remember?","For the session. On the shelf for longer is only what the CDN says (max-age)."]},{"title":"The CDN does the rest","m":[["Hits","75%"],["1 letter","100%"],["8 letters","64%"],["Left for us","1.3 per search"]],"o":{"d":{"g":0},"k":{"t":"lime","nm":"hits by length","rows":["1: 100%   2: 99%","3:  80%   4: 65%","6:  61%   8: 64%","24,000/s → 3,800/s"],"hl":{"0":"lime","3":"lime"}},"m":{"p":"=short ones are the same","pt":"teal"}},"f":[],"what":"There are only 26 beginnings with one letter, and they’re the same for everyone. So the <b>CDN<\/b> answers them completely, 10 ms away from the user. In all it answers three quarters. Of 8.2 requests 1.3 reach us, and of 24,000 per second about 3,800.","say":"Short prefixes are shared by everyone, so a CDN absorbs three quarters.","ask":["What does that cost?","Freshness: with an hour of max-age somebody may see old suggestions for an hour. For short prefixes that hardly change it doesn’t matter, for longer ones take 5 minutes."]}],"own":1},"fr":{"vb":[420,176],"label":"Sampling accuracy and trending","mean":{"coral":"Counted","lime":"Right among the ten best","purple":"New topic","red":"Must not appear"},"objects":[{"id":"b0","type":"box","x":30,"y":131,"w":1,"d":1,"h":3.5714285714285716,"t":"coral","name":"all","pb":1},{"id":"b1","type":"box","x":80,"y":131,"w":1,"d":1,"h":3.2178571428571425,"t":"lime","name":"10%","pb":1},{"id":"b2","type":"box","x":130,"y":131,"w":1,"d":1,"h":2.607142857142857,"t":"lime","name":"1%","pb":1},{"id":"b3","type":"box","x":180,"y":131,"w":1,"d":1,"h":2.375,"t":"lime","name":".1%","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"share counted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"You don’t have to count everything","m":[["All","50 M lines a day"],["10% of them","90% right"],["1% of them","73% right"],["Popular prefixes","always right"]],"o":{"k":{"t":"lime","nm":"best ten found","rows":["100%  50,000,000   100%","10%    5,000,000    90%","1%       500,000    73%"],"hl":{"1":"lime"}},"m":{"p":"=a sample is enough","pt":"teal"}},"f":[],"what":"Whether a search was made 40,000 or 40,300 times doesn’t matter for the order. With a <b>tenth<\/b> of the lines you find nine of the ten best. The mistakes are at place nine and ten of rare beginnings, where nobody notices.","say":"Ten percent sampling keeps 90 percent of the top ten; errors sit in the tail.","ask":["When isn’t it enough?","For rare languages and long prefixes. There count everything, it isn’t much. So a sample by size: large ones 1%, small ones 100%."]},{"title":"An earthquake at 14:05","m":[["Counted once a day","!10 hours later"],["Every 10 min","after 60 minutes"],["Old ones fade","after 30 minutes"],["Then","down again by itself"]],"o":{"b0":{"t":"purple"},"b1":{"t":"purple"},"b2":{"t":"purple"},"b3":{"t":"purple"},"k":{"t":"purple","nm":"score × 0.5 every 6 h","rows":["once a day     10 hours !","today’s total  60 minutes","fading         30 minutes"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=now counts more than then","pt":"purple"}},"f":[],"what":"If you count everything since the beginning, yesterday always wins. So let every number <b>fade<\/b>: after six hours it’s worth half. A new topic rises quickly and disappears by itself. For breaking news a second, small list is added on top, updated every minute.","say":"Exponentially decayed counts surface trends quickly and retire them automatically.","ask":["Why a second list?","Rebuilding 600 MB every minute is pointless. A small one with a few hundred trending searches is mixed in when answering."]},{"title":"What mustn’t be suggested","m":[["Insults, names","with accusations"],["Dangerous things","instructions"],["Someone pushes","count people"],["Remove","within minutes"]],"o":{"b0":{"t":"red"},"b1":{"t":"red"},"b2":{"t":"red"},"b3":{"t":"red"},"k":{"t":"red","nm":"filter, twice","rows":["when building: list + model","when serving: block list,","  loaded every minute","“remove” button for users"],"hl":{"1":"red","2":"red"}},"m":{"p":"=you’re the one saying it","pt":"red"}},"f":[],"what":"If somebody types in a name and “fraudster” appears after it, <b>you’ve<\/b> said that, and there have been court cases about it. So filter when building, and a second block list when serving that takes effect in a minute. Against pushing: count different people per day and not searches, and only show from a minimum number on.","say":"Filter at build time and at serve time; count distinct users and require a minimum.","ask":["Why a minimum number as well?","Data protection: somebody once typed in his own address and telephone number. Only what at least 50 different people have searched for may appear."]}],"own":1}};
+const QA=[{"g":"Basics","q":"What’s the core idea of autocomplete?","a":"Calculate the ten best continuations for every beginning beforehand and only look them up when asked."},{"g":"Basics","q":"How much time do you have?","a":"About 180 ms between two letters. Without network and browser 10 to 50 ms are left for the server."},{"g":"Basics","q":"What is a trie?","a":"A tree of letters in which common beginnings are stored only once. Every node stands for a prefix."},{"g":"Basics","q":"Why isn’t the trie on its own enough?","a":"Below a short prefix there are tens of thousands of searches. Collecting and sorting them took 114 ms in the test."},{"g":"Basics","q":"How large does it become?","a":"A million searches with the ten best per prefix: 4.6 million prefixes, about 600 MB."},{"g":"Basics","q":"Trie or key-value table?","a":"Both work. prefix → list in Redis or in one’s own memory is simpler to split and to swap."},{"g":"Traffic","q":"How do you reduce the requests?","a":"Wait for a pause of 150 ms, remember in the browser, and let the CDN answer: 8.2 becomes 1.3 per search."},{"g":"Traffic","q":"Why does a CDN help so much here?","a":"Short prefixes are the same for everybody. For one letter it has 100% hits."},{"g":"Traffic","q":"What if answers arrive in the wrong order?","a":"Abort the old request, or only show an answer if it fits the current input."},{"g":"Traffic","q":"How do you personalize without losing the CDN?","a":"Common suggestions from the edge, the person’s own history from the browser, and mix the two there."},{"g":"Data","q":"Where do the frequencies come from?","a":"From the log of finished searches, not from single letters. Counted regularly in the background."},{"g":"Data","q":"Do you have to count everything?","a":"No: 10% of the lines find 90% of the ten best. Rare languages completely."},{"g":"Data","q":"How do new topics get in?","a":"Older counts fade (half after six hours), and a small trending list is added on top."},{"g":"Data","q":"How do you swap the lists?","a":"Load the new ones beside the old ones, check them, then exchange a pointer, one server after another."},{"g":"Data","q":"How do you prevent somebody from pushing his own word?","a":"Count different people per day and not searches, and require a minimum number."},{"g":"Data","q":"How do you keep out bad suggestions?","a":"Filter when building, plus a block list when serving that takes effect in a minute."},{"g":"Leading","q":"A newspaper reports that your search suggests an insult after a politician’s name. What do you do?","a":"Within minutes: put the prefix on the block list, which every server loads each minute, and purge the CDN, otherwise it stays there for up to an hour. Then check whether related spellings show the same. After that the reason: did people really search for that, or did somebody push it? The count of different people shows this. A short, honest statement: suggestions come from frequent searches, we’ve removed this one, and what we’re changing. In the following weeks: for names of people a stricter rule, only neutral additions, or none if a model classifies them as derogatory. A report button in the list. And a list of a few thousand sensitive prefixes that’s looked through automatically before every swap. What I’d avoid is censoring by hand one by one: it has to be a rule that’s the same for all parties, written down, so that we can explain it."},{"g":"Leading","q":"The team wants to replace the lists with a language model that completes every search live. How do you decide?","a":"I look at three numbers: time, costs, benefit. Time: 10 ms are left, a small model needs 30 to 50 for ten suggestions, so it’s only possible for pauses and not for every letter. Costs: 24,000 requests per second at the peak on GPUs would be a hundred times what we pay now. Benefit: for short prefixes frequency is hard to beat, because there’s nothing else to go by. It gets interesting with long, rare inputs, where our lists are empty today. So a suggestion: the lists remain for everything they know, and for the rest, about 5% of requests, we try out a small model, with a time limit of 40 ms and otherwise no suggestion. As an experiment with 1% of the users, measured by whether people click on it. Many ideas from the model can also be calculated beforehand and put into the lists overnight. Then we’d have its quality at the price of today."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uS","uL","uP","uH","uQ","uA"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(s,l,p,h,q,a,f)=>{const r=s*l/86400*p,o=r*(1-h/100),pre=q*Math.min(a,20)*.33,mem=pre*132/1e6;return [f(o)+' requests/s for us','of '+f(r)+' per second at the peak','CDN answers <b>'+f(r-o)+'/s</b>.','Prefixes: about '+f(pre/1e6)+' million, <b>'+f(mem)+' MB</b> with their ten best'+(mem<8000?': into the memory of every server':': split by language')+'.',q<100000?'<b>So few entries: a database index or a ready-made search engine is enough.</b>':'Calculating beforehand is worth it.','Build from a sample: '+f(s*.1)+' lines a day at 10%.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
