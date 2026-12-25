@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web crawler</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c7">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C7</p>
+  <h1>Web crawler</h1>
+  <p class="sub">Fetch a page, find links, fetch those. Ten lines of code. After an hour a small website’s server is on its knees, because you knocked on its door 488 times at once, and your program has been stuck for days in a calendar that has a “next month” for ever. A crawler is a program that has to be polite, and suspicious.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>488 times at the same door</h3><p>One common list, and links to the same website stand side by side in it.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>“Next month” without end</h3><p>17,065 of 20,000 fetches went into one single calendar.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">This case study is about a queue that grows faster than you empty it, and about deciding what not to fetch. Simulated and measured: politeness with 2,000 websites, addresses already seen, an endless trap, and SimHash for copies.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements and numbers</a><a href="#bp">2 The big picture</a><a href="#fr">3 Deep dive: politeness</a><a href="#kn">4 Deep dive: known addresses, traps</a><a href="#si">5 Deep dive: copies</a><a href="#op">6 Coming back, failure</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Frontier</th><td>one queue per website + a heap</td><td>0 instead of 197,746 times too soon</td></tr><tr><th>Splitting</th><td>by website, not by address</td><td>politeness and DNS stay in one place</td></tr><tr><th>Known addresses</th><td>tidy up, then a Bloom filter</td><td>12.5 GB instead of 1 TB for 10 billion</td></tr><tr><th>Endless pages</th><td>depth and pages per website limited</td><td>5,000 instead of 17,065 wasted</td></tr><tr><th>Copies</th><td>SimHash, up to ~10 bits different</td><td>100% instead of 0% with a checksum</td></tr><tr><th>Coming back</th><td>as often as the page changes</td><td>news hourly, legal notice yearly</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The hard part isn’t fetching but the order and what you leave out.</li><li>One queue per website, at least a second’s distance, only one at a time.</li><li>Tidy up addresses before comparing. Otherwise the same page has twenty names.</li><li>Limits for depth, number and size. The web is infinite.</li><li>Same content under another address: fingerprints that are similar for similar texts.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>what for, how much, how fresh?</span></div><div><b>2. 8–18</b><span>the circle: list, fetch, read, store</span></div><div><b>3. 18–38</b><span>politeness, known ones, copies</span></div><div><b>4. 38–45</b><span>coming back, failure, robots.txt</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Breadth-first with a queue and a set.” As an exercise in algorithms that’s right. As a crawler it’s an <b>attack</b>: the links of a page almost always point to the same website, so they stand one after another in the queue, and all your workers land on the same server at the same time. The interviewer is waiting for the word “politeness”.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements and numbers: a billion pages a month</h2>
+  <p class="lede">Nobody can read every book in the world. A good librarian decides which ones he gets, and which he looks at again next year.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Value</th><th>Follows from it</th></tr></thead><tbody><tr><th>Fetching</th><td>400/s, ~1 s each</td><td>asynchronous, 2–3 machines</td></tr><tr><th>Reading</th><td>~10 ms each</td><td>separate workers, 4–8 cores</td></tr><tr><th>Contents</th><td>25 TB a month</td><td>object storage</td></tr><tr><th>Addresses</th><td>10 billion</td><td>Bloom filter + key-value store</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Purpose first: breadth or <b>freshness</b>?</li><li>400/s, but 800 at the same time.</li><li>Fetching waits, reading computes: separate them.</li><li>50 links per page: the list never gets empty.</li><li>robots.txt belongs in the requirements.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>The big picture: a circle that feeds itself</h2>
+  <p class="lede">A mushroom picker: he follows a path, finds something, sees new paths, notes them down. The art is in the note-pad and not in picking.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Frontier → fetch → store → read → check → frontier.</li><li>Fetch and read <b>separately</b>.</li><li>Queues between them.</li><li>DNS and robots.txt in the cache.</li><li>Start: known websites and sitemaps.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="fr">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Deep dive 1: one queue per website</h2>
+  <p class="lede">You have 500 questions for 2,000 people. If you put them one after another, the first one gets ninety at once. If everyone has his own stack and you go round, nobody notices anything.</p>
+  <div class="scene" data-scene="fr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Never one common list.</li><li><b>Queue per website + heap by time.</b></li><li>488 → 1 at the same time.</li><li>Distance: robots.txt or answer time × 10.</li><li>Split by domain.</li></ul></div>
+  <details class="code"><summary>Python: 200,000 pages, one list or one queue per website</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the list of addresses to visit (frontier). 200,000 pages on 2,000 websites, some very large. Simply one after another, or one queue per website? Simulated: 500 fetches at the same time, 1 s of distance per website.</span>
+import heapq, random
+from collections import deque
+r = random.Random(2); SITES = 2000; w = [1 / (i + 1) ** .9 for i in range(SITES)]; 
+pick = r.choices(range(SITES), w, k=200_000); order = sorted(range(200_000), key=lambda i: (pick[i] * 7919 % 97, r.random() * 3))                   <span class="c"># links are found site by site, so neighbours in the list belong together</span>
+slow = {s for s in range(SITES) if r.random() &lt; .03}; took = lambda s: r.uniform(5, 10) if s in slow else r.uniform(.1, .8)
+def simulate(mode, workers=500, polite=1.0, stop=600):
+    t, busy, now_at, last, done, rude, worst = 0.0, [], {}, {}, 0, 0, 0
+    if mode == "one list": q = deque(pick[i] for i in order)
+    else:
+        per = {}; [per.setdefault(pick[i], deque()).append(i) for i in order]; ready = [(0.0, s) for s in per]; heapq.heapify(ready)                 <span class="c"># one queue per website + a heap: who may be visited next?</span>
+    free = workers
+    while t &lt; stop:
+        while free:
+            if mode == "one list":
+                if not q: break
+                s = q.popleft()
+            else:
+                if not ready or ready[0][0] &gt; t: break
+                _, s = heapq.heappop(ready); per[s].popleft()
+            if t - last.get(s, -9) &lt; polite - 1e-9: rude += 1
+            last[s] = t; now_at[s] = now_at.get(s, 0) + 1; worst = max(worst, now_at[s]); heapq.heappush(busy, (t + took(s), s)); free -= 1
+        nxt = [busy[0][0]] if busy else []
+        if mode != "one list" and ready and free: nxt.append(max(t + 1e-6, ready[0][0]))
+        if not nxt: break
+        t = min(nxt)
+        while busy and busy[0][0] &lt;= t:
+            _, s = heapq.heappop(busy); free += 1; done += 1; now_at[s] -= 1
+            if mode != "one list" and per[s]: heapq.heappush(ready, (max(t, last[s] + polite), s))
+    return done, t, rude, worst
+print(f"200,000 pages, the largest website has {max(pick.count(s) for s in range(3)):,} of them\n{'':32}{'pages in 10 min':&gt;16}{'too soon again':&gt;16}{'at the same site at once':&gt;26}")
+for m in ("one list", "one queue per website"): d, t, rude, worst = simulate(m); print(f"{m:32}{d:16,}{rude:16,}{worst:26}")
+
+<span class="c"># Output:</span>
+<span class="c"># 200,000 pages, the largest website has 16,591 of them</span>
+<span class="c">#                                  pages in 10 min  too soon again  at the same site at once</span>
+<span class="c"># one list                                 200,000         197,746                       488</span>
+<span class="c"># one queue per website                    136,408               0                         1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kn">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 2: had it already? And rooms without an exit</h2>
+  <p class="lede">If you write down every street you’ve been in, you need tidy names: “High St.”, “high street” and “High Street?ref=mail” are the same one. And there are roundabouts from which you never get out.</p>
+  <div class="scene" data-scene="kn"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Tidy up first</b>, then compare.</li><li>Bloom: 12.5 GB instead of 1 TB.</li><li>0.8% missed: doesn’t matter.</li><li>Limits: depth, number, size, time.</li><li>Many copies = a trap.</li></ul></div>
+  <details class="code"><summary>Python: tidying up, Bloom filter, endless calendar</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: have we had this address already? First tidy it up, then ask a Bloom filter. And a trap: a calendar with “next month” that never ends.</span>
+import hashlib, random, re, sys
+from collections import Counter
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+JUNK = re.compile(r"^(utm_|fbclid|gclid|session|sid$|ref$)")
+def tidy(u, base=None):                                           <span class="c"># many spellings, one page</span>
+    s = urlsplit(urljoin(base, u) if base else u); host = s.hostname.lower(); port = f":{s.port}" if s.port and s.port not in (80, 443) else ""
+    q = urlencode(sorted((k, v) for k, v in parse_qsl(s.query) if not JUNK.match(k))); path = re.sub(r"/+", "/", s.path or "/"); return urlunsplit(("https", host + port, path.rstrip("/") or "/", q, ""))
+for u in ("HTTP://Shop.de:80/a//b/?utm_source=x&amp;b=2&amp;a=1#top", "https://shop.de/a/b?a=1&amp;b=2", "https://shop.de/a/b/?b=2&amp;a=1&amp;fbclid=9"): print(f"  {u:52} -&gt; {tidy(u)}")
+class Bloom:
+    def __init__(s, n, bits=10): s.m = n * bits; s.b = bytearray(s.m // 8 + 1); s.k = 7
+    def _p(s, x): h = hashlib.blake2b(x.encode(), digest_size=16).digest(); a, b = int.from_bytes(h[:8], "big"), int.from_bytes(h[8:], "big") | 1; return [(a + i * b) % s.m for i in range(s.k)]
+    def add(s, x):                                                <span class="c"># says whether it was already there</span>
+        p = s._p(x); was = all(s.b[i &gt;&gt; 3] &gt;&gt; (i &amp; 7) &amp; 1 for i in p)
+        for i in p: s.b[i &gt;&gt; 3] |= 1 &lt;&lt; (i &amp; 7)
+        return was
+N = 500_000; f = Bloom(N); exact = {f"https://s{i % 2000}.de/p/{i}" for i in range(N)}; [f.add(u) for u in exact]; wrong = sum(all(f.b[i &gt;&gt; 3] &gt;&gt; (i &amp; 7) &amp; 1 for i in f._p(f"https://new{i}.de/")) for i in range(100_000))
+mem = sys.getsizeof(exact) + sum(sys.getsizeof(u) for u in list(exact)[:1000]) / 1000 * N; print(f"\n500,000 addresses: as a set {mem / 1e6:.0f} MB, Bloom filter {len(f.b) / 1e6:.1f} MB; new ones wrongly called “known”: {wrong / 1000:.1f}%\n10 billion addresses: set {mem / N * 1e10 / 1e12:.1f} TB, Bloom {len(f.b) / N * 1e10 / 1e9:.1f} GB")
+def crawl(limits, budget=20_000):                                 <span class="c"># one normal site with 3,000 pages, one with an endless calendar</span>
+    q, seen, got = [("shop", 0, 0), ("cal", 0, 0)], set(), Counter(); r = random.Random(1)
+    while q and sum(got.values()) &lt; budget:
+        site, page, depth = q.pop(0)
+        if (site, page) in seen or limits and (depth &gt; 15 or got[site] &gt;= 5_000): continue
+        seen.add((site, page)); got[site] += 1
+        q += [("shop", r.randrange(3000), depth + 1) for _ in range(4)] if site == "shop" else [("cal", page * 2 + 1, depth + 1), ("cal", page * 2 + 2, depth + 1)]
+    return dict(got)
+print("\nendless calendar, budget 20,000 pages: without limits", crawl(False), " with depth 15 and 5,000 per site", crawl(True))
+
+<span class="c"># Output:</span>
+<span class="c">#   HTTP://Shop.de:80/a//b/?utm_source=x&amp;b=2&amp;a=1#top     -&gt; https://shop.de/a/b?a=1&amp;b=2</span>
+<span class="c">#   https://shop.de/a/b?a=1&amp;b=2                          -&gt; https://shop.de/a/b?a=1&amp;b=2</span>
+<span class="c">#   https://shop.de/a/b/?b=2&amp;a=1&amp;fbclid=9                -&gt; https://shop.de/a/b?a=1&amp;b=2</span>
+<span class="c"># </span>
+<span class="c"># 500,000 addresses: as a set 49 MB, Bloom filter 0.6 MB; new ones wrongly called “known”: 0.8%</span>
+<span class="c"># 10 billion addresses: set 1.0 TB, Bloom 12.5 GB</span>
+<span class="c"># </span>
+<span class="c"># endless calendar, budget 20,000 pages: without limits {'shop': 2935, 'cal': 17065}  with depth 15 and 5,000 per site {'shop': 2935, 'cal': 5000}</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="si">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 3: the same text a thousand times</h2>
+  <p class="lede">Two photos of the same person: one with a hat, one without. A pixel comparison says “different”. A friend says “that’s Anna” at once. So you need a comparison that knows what similar means.</p>
+  <div class="scene" data-scene="si"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>MD5: 0 of 200 copies. SimHash: 4.6 bits apart.</li><li>Border: <b>measure</b>. 3 finds too little, 14 too much.</li><li>Bands: one piece is certainly the same.</li><li>Keep the copy with the most links.</li><li>Around a third of the web is copies.</li></ul></div>
+  <details class="code"><summary>Python: SimHash, borders and four tables</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a third of the web is copies: the same article with another header, date and adverts. SimHash turns a text into 64 bits, and similar texts get similar bits. How do you find them among 200,000?</span>
+import hashlib, itertools, random, time
+from collections import defaultdict
+import numpy as np
+r = random.Random(7); V = [f"w{i}" for i in range(20_000)]; CUM = list(itertools.accumulate(1 / (i + 2.7) for i in range(20_000))); H = {}
+def h64(x): return H.get(x) or H.setdefault(x, int.from_bytes(hashlib.blake2b(x.encode(), digest_size=8).digest(), "big"))
+def simhash(words):
+    v = [0] * 64
+    for a, b, c in zip(words, words[1:], words[2:]):              <span class="c"># three words in a row, so the order counts, too</span>
+        h = h64(f"{a} {b} {c}")
+        for i in range(64): v[i] += 1 if h &gt;&gt; i &amp; 1 else -1       <span class="c"># every piece votes on every bit</span>
+    return sum(1 &lt;&lt; i for i in range(64) if v[i] &gt; 0)
+def text(): return r.choices(V, cum_weights=CUM, k=400)           <span class="c"># words as frequent as in real language</span>
+def copy(t, share): t = list(t); [t.__setitem__(r.randrange(len(t)), r.choice(V)) for _ in range(int(len(t) * share))]; return t
+dist = lambda a, b: (a ^ b).bit_count(); base = [text() for _ in range(200)]
+print("changed words:   " + "   ".join(f"{s:.0%}: {sum(dist(simhash(t), simhash(copy(t, s))) for t in base[:100]) / 100:4.1f} bits" for s in (0, .01, .03, .1)) + f"   another text: {sum(dist(simhash(a), simhash(b)) for a, b in zip(base[:100], base[100:])) / 100:4.1f} bits")
+same = sum(hashlib.md5(" ".join(t).encode()).digest() == hashlib.md5(" ".join(copy(t, .01)).encode()).digest() for t in base); print(f"ordinary checksum: recognizes {same} of 200 copies with 1% changes\n")
+texts = [text() for _ in range(1000)]; orig = [simhash(t) for t in texts]; copies = [simhash(copy(t, .01)) for t in texts]; other = [simhash(text()) for _ in range(1000)]; stock = orig + [r.getrandbits(64) for _ in range(200_000)]; S = np.array(stock, dtype=np.uint64)
+near = lambda x: np.bitwise_count(S ^ np.uint64(x)); dc = [(near(x), i) for i, x in enumerate(copies)]; cd = [int(d[i]) for d, i in dc]; od = [int(near(x).min()) for x in other]
+for k in (3, 6, 10, 14): print(f"“copy” if at most {k:2} of 64 bits differ:  {100 * sum(d &lt;= k for d in cd) / 1000:3.0f}% of the copies found, {sum(d &lt;= k for d in od):3} of 1,000 new texts wrongly called copies")
+P = 4; W = 64 // P; T = [defaultdict(list) for _ in range(P)]     <span class="c"># cut into 4 pieces of 16 bits: if at most 3 bits differ, one piece is certainly the same</span>
+for i, y in enumerate(stock): [T[j][y &gt;&gt; W * j &amp; 0xFFFF].append(i) for j in range(P)]
+def quick(x, k): return [i for i in {i for j in range(P) for i in T[j][x &gt;&gt; W * j &amp; 0xFFFF]} if dist(x, stock[i]) &lt;= k]
+t = time.perf_counter(); [[i for i, y in enumerate(stock) if dist(x, y) &lt;= 3] for x in copies[:20]]; a = (time.perf_counter() - t) / 20 * 1e3; t = time.perf_counter(); [quick(x, 3) for x in copies]; b = (time.perf_counter() - t) / 1000 * 1e3; print(f"\none search among {len(stock):,} fingerprints: comparing all {a:.0f} ms, with 4 tables {b:.3f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># changed words:   0%:  0.0 bits   1%:  4.6 bits   3%:  8.5 bits   10%: 15.3 bits   another text: 31.9 bits</span>
+<span class="c"># ordinary checksum: recognizes 0 of 200 copies with 1% changes</span>
+<span class="c"># </span>
+<span class="c"># “copy” if at most  3 of 64 bits differ:   27% of the copies found,   0 of 1,000 new texts wrongly called copies</span>
+<span class="c"># “copy” if at most  6 of 64 bits differ:   78% of the copies found,   0 of 1,000 new texts wrongly called copies</span>
+<span class="c"># “copy” if at most 10 of 64 bits differ:  100% of the copies found,   3 of 1,000 new texts wrongly called copies</span>
+<span class="c"># “copy” if at most 14 of 64 bits differ:  100% of the copies found, 511 of 1,000 new texts wrongly called copies</span>
+<span class="c"># </span>
+<span class="c"># one search among 201,000 fingerprints: comparing all 13 ms, with 4 tables 0.008 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="op">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Coming back, failing, and who may do what</h2>
+  <p class="lede">You read the newspaper every day and the lease once a year. Whoever does it the other way round knows little and is always tired.</p>
+  <div class="scene" data-scene="op"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Changed ÷ 2, unchanged × 2.</li><li>304 instead of the whole page.</li><li>Addresses on <b>loan</b> for 5 minutes.</li><li>robots.txt: 500 means “not now”.</li><li>Name and contact in the User-Agent.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design a web crawler for a search engine.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>breadth, HTML, 1 billion a month</span></div><div><b>2. Circle</b><span>frontier, fetch, read, check</span></div><div><b>3. Polite</b><span>queue per website + heap</span></div><div><b>4. Suspicious</b><span>known, traps, copies</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First the purpose: for a search engine, only HTML, a billion pages a month. That’s 400 per second, and since each takes about a second, under a thousand open at the same time. That’s waiting and not computing, so asynchronous on two or three machines. Reading is separate, because that does cost computing. Each page has around 50 links, so I find far more than I can fetch, and the question is always: what next? The heart is therefore the frontier. A single queue would be an attack: links of a page mostly point to the same website, and in a simulation 488 of 500 workers were at the same server at once. So one queue per website, and a heap that knows when each may be visited again. That’s one at a time with a second’s distance. I split by domain over the machines, then the distance, robots.txt and DNS stay in one place. Then I have to be suspicious. Addresses get tidied up first, then a Bloom filter says whether they’re known: 12 gigabytes instead of a terabyte for 10 billion. Against endless calendars there are limits for depth, number, size and time. And the same text under different addresses I recognize with SimHash, because an ordinary checksum already fails if a date is different. I tune the border with real texts. How often I come back is learned: changed, then half the interval, otherwise double. And we’re polite: robots.txt, a name with a contact, and no tricks if somebody blocks us.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not simply breadth-first?</li><li>How do you divide the frontier over several machines?</li><li>What do you do about endless pages?</li><li>How do you recognize the same content under another address?</li><li>How often do you visit a page again?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Priority and politeness are two things</th><td>First “how important” (several levels), then “when allowed” (per website). Google’s old Mercator paper calls them front and back queues. If you mix them, one large website eats everything up.</td></tr><tr><th>Frontier on disk</th><td>10 billion addresses don’t fit in memory. Per website only the next 100 are in memory, the rest in RocksDB, sorted by priority. That turns 1 TB into a few GB of RAM.</td></tr><tr><th>Rendering costs</th><td>JavaScript pages need a browser: 1 to 3 s of CPU instead of 10 ms. First plain, and only if there’s hardly any text, render. Remember this per website.</td></tr><tr><th>Budget per website</th><td>By rank and yield: how many new, useful pages did the last 1,000 bring? This throttles traps by itself, without special rules.</td></tr><tr><th>Reputation</th><td>If a crawler gets a reputation for being rude, thousands of admins block it, and that can’t be undone. Alarm if one website gets over 1% of errors from us.</td></tr><tr><th>For AI training</th><td>Different rules: licences, opt-out (robots.txt for certain agents), removing personal data, provenance per document. Clear that up before the first fetch.</td></tr><tr><th>Ready-made or build?</th><td>For 5,000 shops: Scrapy or a paid service. For research: Common Crawl, 3 billion pages for free. Building your own pays off from hundreds of millions on.</td></tr><tr><th>Measuring</th><td>New useful pages per 1,000 fetches, age of the important pages, share of copies, errors per website. Not “pages per second”: a trap delivers that brilliantly.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Work it out for your crawl</h2>
+  <p class="lede">Pages, websites, distance → machines, storage, duration.</p>
+  <div class="calc">
+   <div>
+    <label for="uP">Pages per month (million)<input id="uP" type="number" inputmode="decimal" min="0.01" step="any" value="1000"></label>
+    <label for="uH">Websites (thousand)<input id="uH" type="number" inputmode="decimal" min="0.001" step="any" value="2000"></label>
+    <label for="uD">Distance per website (s)<input id="uD" type="number" inputmode="decimal" min="0.1" step="any" value="1"></label>
+    <label for="uT">Duration of a fetch (s)<input id="uT" type="number" inputmode="decimal" min="0.05" step="any" value="1"></label>
+    <label for="uK">kB per page, compressed<input id="uK" type="number" inputmode="decimal" min="1" step="any" value="25"></label>
+    <label for="uM">Pages of the largest website<input id="uM" type="number" inputmode="decimal" min="1" step="any" value="500000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000,2000,1,1,25,500000">Search engine</button><button class="chip" type="button" data-p="30,5,1,0.6,40,60000">5,000 shops, daily</button><button class="chip" type="button" data-p="0.05,0.001,1,0.5,40,50000">One website</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>400/s</b><span>A billion a month</span></div><div><b>50 : 1</b><span>Found to fetched</span></div><div><b>488 → 1</b><span>At one website at once</span></div><div><b>Queue + heap</b><span>Per website, by time</span></div><div><b>By domain</b><span>How it’s split</span></div><div><b>Tidy up</b><span>Before comparing</span></div><div><b>12.5 GB</b><span>Instead of 1 TB</span></div><div><b>17,065 of 20,000</b><span>In one calendar</span></div><div><b>4.6 vs 31.9 bits</b><span>Copy vs another text</span></div><div><b>3 – 10 – 14</b><span>Border: measure it</span></div><div><b>4 drawers</b><span>13 ms → 0.008 ms</span></div><div><b>÷ 2, × 2</b><span>How often again</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C7 in System Design, Volume 3. Next: C8, a distributed cache like Redis: eviction, splitting, copies and hot keys.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Impolite crawling","objects":[{"id":"w1","type":"server","x":68.3,"y":47,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w2","type":"server","x":52.8,"y":55.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w3","type":"server","x":37.4,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w4","type":"server","x":21.9,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w5","type":"server","x":83.7,"y":55.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w6","type":"server","x":68.3,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w7","type":"server","x":52.8,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w8","type":"server","x":37.4,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w9","type":"server","x":99.2,"y":64.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w10","type":"server","x":83.7,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w11","type":"server","x":68.3,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w12","type":"server","x":52.8,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w13","type":"server","x":114.6,"y":73.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w14","type":"server","x":99.2,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w15","type":"server","x":83.7,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w16","type":"server","x":68.3,"y":100.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w17","type":"server","x":130.1,"y":82.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w18","type":"server","x":114.6,"y":91.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w19","type":"server","x":99.2,"y":100.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"w20","type":"server","x":83.7,"y":109.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"s","type":"server","x":240,"y":94.2,"w":1.2,"d":1.2,"h":1,"t":"red","name":"small site"}],"steps":[{"o":{},"f":[{"p":["w8","s"],"t":"red","r":9}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Crawler trap","objects":[{"id":"m0","type":"box","x":40,"y":88.4,"w":1,"d":1,"h":0.5,"t":"lime","name":""},{"id":"m1","type":"box","x":77,"y":88.4,"w":1,"d":1,"h":0.6799999999999999,"t":"lime","name":""},{"id":"m2","type":"box","x":114,"y":88.4,"w":1,"d":1,"h":0.86,"t":"amber","name":""},{"id":"m3","type":"box","x":151,"y":88.4,"w":1,"d":1,"h":1.04,"t":"amber","name":""},{"id":"m4","type":"box","x":188,"y":88.4,"w":1,"d":1,"h":1.22,"t":"amber","name":""},{"id":"m5","type":"box","x":225,"y":88.4,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"m6","type":"box","x":262,"y":88.4,"w":1,"d":1,"h":1.58,"t":"amber","name":""}],"steps":[{"o":{},"f":[{"p":["m0","m1"],"t":"cream","r":2},{"p":["m1","m2"],"t":"cream","r":2},{"p":["m2","m3"],"t":"cream","r":2},{"p":["m3","m4"],"t":"cream","r":2},{"p":["m4","m5"],"t":"cream","r":2},{"p":["m5","m6"],"t":"cream","r":2}]}]},"rq":{"vb":[420,177],"label":"Crawl volume","mean":{"blue":"Pages per second","amber":"Bytes on the line","teal":"Storage"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"pages","pb":1},{"id":"b","type":"box","x":102,"y":131,"w":1.1,"d":1.1,"h":2.2,"t":"amber","name":"line","pb":1},{"id":"d","type":"cyl","x":168,"y":131,"r":1,"h":2,"t":"teal","name":"storage","w":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what for?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What for?","m":[["Search engine","text and links"],["Or","prices, training"],["Only","HTML to begin with"],["Allowed?","robots.txt, terms"]],"o":{"k":{"t":"blue","rows":["which pages? all / a list","only HTML, or pictures too?","how fresh? how often again?","robots.txt: we obey it"],"hl":{"3":"red"}},"m":{"p":"=purpose decides","pt":"teal"}},"f":[],"what":"For a search engine you need breadth, for price comparison 5,000 shops every hour. That gives two completely different systems. We take the <b>search engine<\/b>, only HTML, and we stick to what websites allow.","say":"Clarify purpose first: breadth for search versus freshness for monitoring.","ask":["Is crawling legal?","It depends on the country, the data and the terms. As a developer: obey robots.txt, no personal data without a reason, nothing behind a login, and ask the lawyers."]},{"title":"How much?","m":[["Pages","1 billion a month"],["Per second","400, peak 800"],["Per page","25 kB compressed"],["Line","80 Mbit/s"]],"o":{"k":{"t":"amber","nm":"per second","rows":["1 G ÷ 2.6 M s = 400/s","× 25 kB = 10 MB/s","a page takes ~1 s","→ 400 to 800 at once"],"hl":{"0":"blue","3":"amber"}},"m":{"p":"=almost only waiting","pt":"amber"}},"f":[],"what":"400 pages per second, and each takes about a second, because foreign servers are slow. So 400 to 800 are <b>open<\/b> at the same time. That’s waiting and not computing, thus asynchronous (topic 55): two or three machines are enough.","say":"400 pages/s at about 1 s each means under a thousand concurrent fetches: I/O bound.","ask":["Where’s the computing, then?","In reading: taking HTML apart takes 5 to 20 ms per page, so 400 per second need 4 to 8 cores. That’s why fetching and reading are separate."]},{"title":"How much storage?","m":[["Per month","25 TB compressed"],["In a year","300 TB"],["So","object storage"],["Addresses found","10 billion"]],"o":{"k":{"t":"teal","nm":"storage","rows":["1 G × 25 kB = 25 TB/month","links: 50 per page","→ 50 G found, 10 G new","state: 10 G × 100 B = 1 TB"],"hl":{"0":"teal","2":"red"}},"m":{"p":"=list grows faster than you","pt":"red"}},"f":[],"what":"Every page has around 50 links. So you find fifty times as much as you <b>fetch<\/b>, and the list never gets empty. A crawler is never finished. The most important question is therefore not “how quickly?” but “what next?”.","say":"Discovery outpaces fetching 50 to 1, so prioritization is the core problem.","ask":["How do you decide on importance?","How many other websites link there (PageRank in simple terms), how often it changes, how often people click on it. New websites get a small chance."]}],"own":1},"bp":{"vb":[420,195],"label":"Crawler architecture","mean":{"purple":"List: who is next?","blue":"Fetching","coral":"Reading","teal":"Storage","amber":"Checks: known? copy?","gray":"The web"},"objects":[{"id":"f","type":"box","x":60,"y":61.2,"w":1.4,"d":1.4,"h":0.9,"t":"purple","name":"frontier"},{"id":"g","type":"server","x":164,"y":61.2,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"fetch"},{"id":"w","type":"lb","x":270,"y":61.2,"w":1.6,"d":1.6,"h":0.5,"t":"gray","name":"the web"},{"id":"o","type":"box","x":378,"y":61.2,"w":1.4,"d":1.4,"h":0.8,"t":"teal","name":"pages"},{"id":"p","type":"server","x":300,"y":171.2,"w":1.2,"d":1.2,"h":1,"t":"coral","name":"read"},{"id":"c","type":"box","x":190,"y":171.2,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"copy?"},{"id":"u","type":"box","x":84,"y":171.2,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"known?"}],"steps":[{"title":"Fetching","m":[["Frontier says","whom and when"],["Before that","robots.txt, IP"],["Fetched","into object storage"],["Message","“page X is there”"]],"o":{},"f":[{"p":["f","g"],"t":"blue","r":3},{"p":["g","w"],"t":"cream","r":3},{"p":["w","g"],"t":"cream","r":2},{"p":["g","o"],"t":"teal","r":2}],"what":"The <b>frontier<\/b> is the heart: it knows all the open addresses and says which one is next. The fetcher gets the page, puts it into storage and reports. It doesn’t read it, so that it’s free again at once for the next one.","say":"The frontier schedules; fetchers only download and store raw pages.","ask":["Why DNS in a cache of our own?","400 queries per second to foreign name servers would be slower than fetching itself. An IP is valid for minutes to hours."]},{"title":"Reading","m":[["Taken apart","text and links"],["Copy?","text fingerprint"],["New?","text into the index"],["Links","on to the next check"]],"o":{},"f":[{"p":["o","p"],"t":"teal","r":3},{"p":["p","c"],"t":"coral","r":2},{"p":["p","u"],"t":"coral","r":4}],"what":"The reader takes the HTML apart, calculates a <b>fingerprint<\/b> and asks: have we already got this content under another address? If not, the text goes to the index. In any case the links are passed on.","say":"Parsers extract text and links, and check content fingerprints for duplicates.","ask":["What about pages built with JavaScript?","A real browser (headless) for those that need it. That costs 50 times as much, so only where the plain HTML is empty."]},{"title":"Back into the list","m":[["Tidy up","one spelling"],["Known?","Bloom filter"],["New","into the frontier"],["And again","the circle goes on"]],"o":{},"f":[{"p":["u","f"],"t":"purple","r":4},{"p":["f","g"],"t":"blue","r":3},{"p":["p","u"],"t":"coral","r":4}],"what":"Links are tidied up, checked against everything already <b>known<\/b>, and the new ones go into the frontier with a priority. That closes the circle. Between all the parts there are queues, so each one may be down for a while.","say":"Normalize, deduplicate, prioritize, enqueue: the loop closes.","ask":["How does it begin?","With a list of start addresses: a few thousand well-known websites, directories, and the sitemaps in robots.txt."]}],"own":1},"fr":{"vb":[420,184],"label":"Per-host queues with a heap","mean":{"red":"Overrun","blue":"Fetcher","lime":"May be visited","purple":"Queue per website"},"objects":[{"id":"w0","type":"server","x":28,"y":43,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"w1","type":"server","x":28,"y":99,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"w2","type":"server","x":28,"y":155,"w":0.8,"d":0.8,"h":0.7,"t":"blue","name":""},{"id":"q","type":"queue","x":70,"y":99,"dx":8,"dy":0,"t":"purple","n":0},{"id":"h0","type":"queue","x":84,"y":47,"dx":9,"dy":0,"t":"purple","n":0},{"id":"h1","type":"queue","x":84,"y":103,"dx":9,"dy":0,"t":"purple","n":0},{"id":"h2","type":"queue","x":84,"y":159,"dx":9,"dy":0,"t":"purple","n":0},{"id":"s0","type":"server","x":180,"y":47,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":""},{"id":"s1","type":"server","x":180,"y":103,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":""},{"id":"s2","type":"server","x":180,"y":159,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"one list","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":163,"name":""}],"steps":[{"title":"One list for all","m":[["Links of a page","the same website"],["So in the list","one after another"],["At once","!488 at one site"],["Too soon again","!197,746 of 200,000"]],"o":{"q":{"n":9},"s0":{"t":"red"},"s1":{"t":"gray"},"s2":{"t":"gray"},"k":{"t":"red","rows":["a.de/1 a.de/2 a.de/3 …","500 workers take 500","→ 488 at a.de","its admin blocks you"],"hl":{"2":"red","3":"red"}},"m":{"p":"=that’s an attack","pt":"red"}},"f":[{"p":["w0","s0"],"t":"red","r":7},{"p":["w1","s0"],"t":"red","r":7},{"p":["w2","s0"],"t":"red","r":7}],"what":"A page mostly links to <b>itself<\/b>: menu, next article, archive. So 50 links to the same website stand side by side in the list. 500 workers fetch 500 of them, and 488 land on the same small server at the same moment. It falls over, and you’re blocked.","say":"Links are host-local, so a single FIFO hammers one host at a time.","ask":["Doesn’t it help to shuffle?","A little. But large websites still get many at the same time, because they make up a large part of the list."]},{"title":"A queue each, and a heap","m":[["Per website","own queue"],["Heap","sorted by “when?”"],["Worker","takes the earliest"],["Too soon","0, at once: 1"]],"o":{"q":{"n":0},"h0":{"n":7},"h1":{"n":4},"h2":{"n":2},"s0":{"t":"lime"},"s1":{"t":"lime"},"s2":{"t":"lime"},"k":{"t":"lime","nm":"heap by time","rows":["14:03:06.2  b.de","14:03:06.9  c.org","14:03:07.4  a.de","fetched → back in: +1 s"],"hl":{"0":"lime"}},"m":{"p":"=round and round","pt":"teal"}},"f":[{"p":["w0","h0"],"t":"blue","r":2},{"p":["h0","s0"],"t":"lime","r":2},{"p":["w1","h1"],"t":"blue","r":2},{"p":["h1","s1"],"t":"lime","r":2},{"p":["w2","h2"],"t":"blue","r":2},{"p":["h2","s2"],"t":"lime","r":2}],"what":"Every website has its own queue. A <b>heap<\/b> sorts the websites by when they may be visited next. A worker takes the earliest, fetches one page, and puts the website back with “now + 1 second”. Not one single visit was too soon.","say":"Per-host queues plus a min-heap of next-allowed times enforce politeness.","ask":["How large is the distance?","robots.txt may say Crawl-delay. Otherwise the time of the last answer × 10: a slow server is left in peace for longer."]},{"title":"The price, and how you split","m":[["In 10 minutes","136,408 of 200,000"],["Large websites","!take for days"],["Split","by website"],["One machine","knows a site fully"]],"o":{"h0":{"n":9},"h1":{"n":1},"h2":{"n":0},"s1":{"t":"lime"},"s2":{"t":"gray"},"k":{"t":"amber","nm":"the long tail","rows":["16,591 pages at one site","× 1 s = 4.6 hours","→ more at once for the","   large ones, on purpose"],"hl":{"1":"amber"}},"m":{"p":"=politeness costs time","pt":"amber"}},"f":[{"p":["w0","h0"],"t":"blue","r":2},{"p":["h0","s0"],"t":"lime","r":2},{"p":["w1","h1"],"t":"blue","r":1},{"p":["h1","s1"],"t":"lime","r":1}],"what":"Politeness costs speed: a website with 16,591 pages takes 4.6 hours at one per second. Large ones tolerate <b>more<\/b>, so set the distance by size. With several machines split by website (hash of the domain), then one machine knows everything about it, and nobody has to coordinate.","say":"Partition by host so rate state, robots and DNS stay local to one node.","ask":["And if a machine fails?","Its websites go to others by consistent hashing (topic 33). The queues are on disk or in a database, so little is lost."]}],"own":1},"kn":{"vb":[420,170],"label":"URL normalization and traps","mean":{"amber":"Many spellings","lime":"One address","purple":"Bloom filter","red":"Endless"},"objects":[{"id":"u0","type":"box","x":28,"y":39,"w":0.9,"d":0.9,"h":0.4,"t":"amber","name":""},{"id":"u1","type":"box","x":28,"y":83,"w":0.9,"d":0.9,"h":0.4,"t":"amber","name":""},{"id":"u2","type":"box","x":28,"y":127,"w":0.9,"d":0.9,"h":0.4,"t":"amber","name":""},{"id":"t","type":"box","x":98,"y":99,"w":1.1,"d":1.1,"h":0.6,"t":"lime","name":"tidy"},{"id":"b","type":"box","x":172,"y":99,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"Bloom"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"three spellings","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"First tidy up","m":[["Host","small letters"],["Order","a=1&b=2 sorted"],["Rubbish","utm_, fbclid removed"],["Result","one address"]],"o":{"k":{"t":"lime","rows":["HTTP://Shop.de:80/a//b/?…","https://shop.de/a/b/?b=2&…","→ https://shop.de/a/b","          ?a=1&b=2"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=one page, one name","pt":"teal"}},"f":[{"p":["u0","t"],"t":"cream","r":2},{"p":["u1","t"],"t":"cream","r":2},{"p":["u2","t"],"t":"cream","r":2},{"p":["t","b"],"t":"lime","r":1}],"what":"The same page has dozens of <b>spellings<\/b>: with and without a slash, parameters in a different order, advertising codes attached. Without tidying up you fetch them all. The rules are dull and save a great deal.","say":"Canonicalize URLs before dedup: host case, ports, slashes, sorted and stripped params.","ask":["How do you know which parameters don’t matter?","Known lists (utm_, session IDs). And learn per website: if ?ref=… never changes the content, leave it out. The page itself often says it, too: rel=\"canonical\"."]},{"title":"10 billion in 12.5 GB","m":[["As a set","!1 TB of memory"],["Bloom filter","12.5 GB"],["Wrong","0.8% of new ones"],["Never","wrongly “new”"]],"o":{"k":{"t":"purple","nm":"10 bits per address","rows":["set       1.0 TB","Bloom    12.5 GB","0.8% are missed","→ doesn’t matter here"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=an error that doesn’t hurt","pt":"teal"}},"f":[{"p":["u0","t"],"t":"cream","r":2},{"p":["u1","t"],"t":"cream","r":2},{"p":["t","b"],"t":"purple","r":3}],"what":"A <b>Bloom filter<\/b> (topic 69) only remembers bits and not the addresses. It sometimes says “known” about something new, in 0.8% of cases. For a crawler that’s all right: with 10 billion pages one or the other may be missing. The other way round it’s never wrong.","say":"A Bloom filter trades 0.8 percent missed pages for an 80x smaller seen-set.","ask":["And what if you have to know more, such as the last visit?","That’s in a key-value store on disk (RocksDB, Bigtable). The Bloom filter stands in front of it and saves most of the lookups."]},{"title":"A calendar without end","m":[["“Next month”","always one more link"],["Without limits","!17,065 of 20,000"],["With limits","at most 5,000"],["Also","10 GB files"]],"o":{"t":{"t":"red"},"k":{"t":"red","nm":"suspicion as a principle","rows":["depth        ≤ 15","per website  ≤ n (by rank)","size         ≤ 5 MB","time         ≤ 30 s"],"hl":{"0":"red","1":"red"}},"m":{"p":"=the web is infinite","pt":"red"}},"f":[{"p":["u0","t"],"t":"red","r":4},{"p":["u1","t"],"t":"red","r":4},{"p":["u2","t"],"t":"red","r":4}],"what":"A calendar always has a next month. A search page has infinitely many combinations of filters. Without a limit 85% of the fetches went into this <b>one<\/b> trap. So a limit for everything: depth, number per website, size, time. Important websites get more.","say":"Infinite spaces exist; cap depth, pages per host, size and time.","ask":["How do you recognize traps?","Many pages, hardly any new text: if the last 500 pages of a website were almost all copies, lower its priority drastically."]}],"own":1},"si":{"vb":[420,176],"label":"SimHash thresholds","mean":{"lime":"Copies found","red":"Wrongly called a copy"},"objects":[{"id":"b0","type":"box","x":30,"y":131,"w":1,"d":1,"h":0.9,"t":"lime","name":"3","pb":1},{"id":"b1","type":"box","x":78,"y":131,"w":1,"d":1,"h":2.6,"t":"lime","name":"6","pb":1},{"id":"b2","type":"box","x":126,"y":131,"w":1,"d":1,"h":3.3333333333333335,"t":"lime","name":"10","pb":1},{"id":"b3","type":"box","x":174,"y":131,"w":1,"d":1,"h":3.3333333333333335,"t":"lime","name":"14","pb":1},{"id":"x","type":"box","x":192,"y":131,"w":0.8,"d":0.8,"h":1.7,"t":"red","name":"","off":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"≤ k bits different","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"A checksum isn’t enough","m":[["Same article","another date"],["MD5","!0 of 200 recognized"],["SimHash","1% changed: 4.6 bits"],["Other text","31.9 of 64 bits"]],"o":{"b0":{"g":1},"b1":{"g":1},"b2":{"g":1},"b3":{"g":1},"k":{"t":"red","nm":"bits that differ","rows":["same text      0.0","1% changed     4.6","3% changed     8.5","another text  31.9"],"hl":{"1":"lime","2":"lime","3":"red"}},"m":{"p":"=similar → similar bits","pt":"teal"}},"f":[],"what":"With a normal checksum one changed comma gives a completely different number. <b>SimHash<\/b> is the opposite: every three-word piece of the text votes on every one of the 64 bits. If 1% of the words change, only a few votes tip over. A different text differs in half of the bits.","say":"SimHash lets similar documents share most bits; cryptographic hashes do the opposite.","ask":["Where do the copies come from?","News agencies, mirrored manuals, the same product in 200 shops, print versions. Around a third of the web."]},{"title":"Where’s the border?","m":[["≤ 3 bits","!27% found"],["≤ 10 bits","100%, 3 wrong"],["≤ 14 bits","!511 of 1,000 wrong"],["So","measure it"]],"o":{"b0":{"g":0},"b1":{"g":0},"b2":{"g":0},"b3":{"g":0,"t":"red"},"k":{"t":"amber","nm":"found / wrong","rows":["≤  3    27%     0","≤  6    78%     0","≤ 10   100%     3","≤ 14   100%   511 !"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=a narrow window","pt":"amber"}},"f":[],"what":"In many books it says “3 bits”. That’s right for long texts and nearly identical pages. For our short ones (400 words) this would find only a quarter. At 14 every other new text would be thrown out. The good value lies <b>in between<\/b>, and you only find it by measuring.","say":"Tune the Hamming threshold on real documents; both sides fail quickly.","ask":["Which mistake is worse?","Throwing out a genuine page: nobody will find it any more. So rather a bit too cautious, and among several copies keep the one with the most links."]},{"title":"Finding among billions","m":[["Comparing all","!13 ms for 200,000"],["Cut into 4 pieces","16 bits each"],["≤ 3 differ","one is identical"],["Then","0.008 ms"]],"o":{"b3":{"t":"lime"},"k":{"t":"lime","nm":"pigeonhole principle","rows":["4 pieces, 3 differences","→ one has none","look it up in 4 tables","13 ms → 0.008 ms"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=four drawers","pt":"teal"}},"f":[],"what":"“Similar” can’t be looked up in a table. But a trick helps: cut the 64 bits into four pieces. If at most three bits differ, one piece is certainly <b>the same<\/b>. So four tables, one per piece, and only what’s found there gets compared. 1,600 times as fast.","say":"Split the hash into bands: within k differences some band matches exactly.","ask":["And for 10 bits?","Then you’d need 11 pieces of about 6 bits, and too much lands in each drawer. There you take MinHash with bands, which is built for that. The idea is the same."]}],"own":1},"op":{"vb":[420,189],"label":"Recrawl scheduling","mean":{"coral":"Changes often","blue":"Changes rarely","red":"Not allowed or broken"},"objects":[{"id":"n","type":"box","x":36,"y":65.5,"w":1.1,"d":1.1,"h":1.3,"t":"coral","name":"news"},{"id":"s","type":"box","x":104,"y":65.5,"w":1.1,"d":1.1,"h":0.8,"t":"coral","name":"shop"},{"id":"i","type":"box","x":172,"y":65.5,"w":1.1,"d":1.1,"h":0.3,"t":"blue","name":"imprint"},{"id":"r","type":"box","x":104,"y":165.5,"w":1.2,"d":1.2,"h":0.4,"t":"red","name":"robots.txt","off":1},{"id":"k","type":"card","x":212,"y":25.5,"w":200,"name":"how often again?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":163.5,"name":""}],"steps":[{"title":"How often again?","m":[["Changed?","half the interval"],["The same?","double it"],["News","every 10 minutes"],["Legal notice","once a year"]],"o":{"k":{"t":"coral","rows":["changed  → interval ÷ 2","the same → interval × 2","at least 10 min","at most 1 year"],"hl":{"0":"coral","1":"blue"}},"m":{"p":"=learns by itself","pt":"teal"}},"f":[],"what":"No fixed plan but a simple <b>rule<\/b>: if the page had changed, come back twice as soon next time, otherwise twice as late. After a few visits every page has its own rhythm. And important pages are allowed more visits.","say":"Adapt recrawl intervals: halve on change, double when unchanged.","ask":["How do you save traffic?","If-Modified-Since or ETag: the server answers 304 without content if nothing is new. And sitemaps with a date tell you about changes for free."]},{"title":"Things that go wrong","m":[["Server slow, 503","come back later"],["404 three times","out of the list"],["Worker dies","address comes back"],["DNS","cached"]],"o":{"k":{"t":"blue","nm":"errors are normal","rows":["5–10% of all fetches fail","503 → distance × 2","lease on every address","(topic 87): 5 min"],"hl":{"0":"red","3":"blue"}},"m":{"p":"=5 to 10% fail","pt":"amber"}},"f":[],"what":"On the web something is <b>always<\/b> broken. Whoever takes an address only gets it on loan for five minutes. If the worker dies, somebody else gets it. Twice fetched is no harm. If a website often gives errors, leave it in peace for longer.","say":"Lease URLs to workers, back off per host, and treat double fetches as harmless.","ask":["What if storage is full or the parser hangs?","Then the queues grow, and the frontier slows down by itself (backpressure). Fetching without reading makes no sense."]},{"title":"Who are you, and may you?","m":[["robots.txt","fetched once a day"],["User-Agent","name + contact"],["Personal data","leave it out"],["Blocked?","accept it"]],"o":{"r":{"t":"red"},"k":{"t":"red","nm":"robots.txt","rows":["User-agent: *","Disallow: /cart","Crawl-delay: 5","Sitemap: …/sitemap.xml"],"hl":{"1":"red","2":"amber"}},"m":{"p":"=be a good guest","pt":"teal"}},"f":[],"what":"You’re a guest. In the header there’s your <b>name<\/b> and a page with an explanation and an address for complaints. What robots.txt forbids you don’t fetch. If somebody blocks you, you don’t get round it with other addresses. That’s fair, and it protects your company.","say":"Identify yourself, honour robots.txt, and never evade blocks.","ask":["What if robots.txt gives an error?","404: everything’s allowed. 500: assume that nothing is allowed for now, and ask again later. That’s how Google does it."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you clarify first?","a":"Purpose, which contents, how many pages, how fresh, and whether robots.txt and terms are obeyed (yes)."},{"g":"Requirements","q":"How many machines do you need for 400 pages per second?","a":"Two or three for fetching, because it’s almost only waiting (asynchronous). Plus a few cores for reading."},{"g":"Requirements","q":"Why is the crawler never finished?","a":"Every page brings around 50 links, so more is found than fetched. That’s why priority decides."},{"g":"Frontier","q":"Why isn’t one common queue enough?","a":"Links of a page point to the same website. All workers then land on one server at the same time."},{"g":"Frontier","q":"How do you implement politeness?","a":"A queue per website and a heap by the next permitted time. After the fetch the website goes back with “now + distance”."},{"g":"Frontier","q":"How do you split over several machines?","a":"By domain (hash). Then one machine knows distance, robots.txt and DNS of a website completely."},{"g":"Frontier","q":"How do you decide what’s fetched first?","a":"By importance (links, clicks), expected change and a small share for new things."},{"g":"Known ones","q":"Why do addresses have to be tidied up?","a":"The same page has many spellings: upper case, slashes, order of parameters, advertising codes."},{"g":"Known ones","q":"Why a Bloom filter?","a":"It needs 10 bits per address: 12.5 GB instead of 1 TB for 10 billion. 0.8% wrongly “known” does no harm."},{"g":"Known ones","q":"What is a crawler trap?","a":"Endlessly many pages, such as calendars or filter combinations. Help comes from limits for depth, number, size and time."},{"g":"Copies","q":"Why isn’t a checksum enough for copies?","a":"One changed date gives a completely different value. SimHash gives similar values for similar texts."},{"g":"Copies","q":"How does SimHash work?","a":"Every piece of text votes on every bit. The majority decides. Similar texts have a similar result."},{"g":"Copies","q":"How do you quickly find similar fingerprints?","a":"Cut them into pieces. With at most three differences one of four pieces is identical, and that can be looked up."},{"g":"Operation","q":"How often do you visit a page again?","a":"Adaptively: if changed, half the interval, otherwise double, between 10 minutes and a year."},{"g":"Operation","q":"What happens if a worker dies?","a":"Addresses are only on loan. After five minutes they’re free again. Fetching twice does no harm."},{"g":"Operation","q":"What about JavaScript pages?","a":"Only render with a browser if the plain HTML hardly contains any text. It costs 50 to 100 times as much."},{"g":"Leading","q":"A company complains: your crawler brought down their shop on Black Friday. What do you do?","a":"First stop: this website goes on the exclusion list at once, and takes effect within a minute, that has to be possible without a deployment. Then answer, by a human, the same day: sorry, stopped, we’re looking into it, here’s my direct contact. After that look at the logs: how many requests at the same time and per second, did we respect robots.txt, were we the cause at all? Sometimes it was somebody else with our name in the header. If it was us, usually several domains are on the same server, and we counted per domain and not per IP. The repair: distance per IP address in addition, and slow down automatically if a server’s answers become slower. I write that to the company, too. And internally: an alarm if answer times at a website double while we’re there. Then we notice it before they do."},{"g":"Leading","q":"Management wants “all the web” in three months for an AI product. How do you react?","a":"I ask what for, because nobody needs all the web. Usually it’s about good texts in a few languages, or about certain subjects. Then I show three ways with prices. First Common Crawl: billions of pages, free, available tomorrow, a few weeks old. For a first model or a prototype that’s enough almost every time. Second a targeted crawl of a few thousand sources that really matter for the product, fresh and clean, with three people in two months. Third our own large crawler: a year, a team of its own, and risks regarding rights and reputation. I’d suggest beginning with the first, building the second for what’s missing, and only then talking about the third. And in parallel get legal on board: licences, opt-out, personal data. A model trained on data you weren’t allowed to use may have to be thrown away, and that’s the most expensive variant."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uP","uH","uD","uT","uK","uM"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(p,h,d,t,k,m,f)=>{const r=p*1e6/2.628e6,open=r*t,maxr=h*1000/d,st=p*1e6*k/1e9,big=m*d/86400;return [f(r)+' pages/s',f(open)+' open at the same time','Possible politely: up to '+f(maxr)+' per second'+(maxr<r?' – <b>too few websites for this speed. It can only be done with a smaller distance or in more time.</b>':' over all websites: fine.'),'Storage: '+f(st)+' TB a month, line '+f(r*k*8/1000)+' Mbit/s.','The largest website alone takes <b>'+f(big)+' days</b> at '+f(d)+' s of distance'+(big>7?': agree on a smaller distance, or don’t fetch everything.':'.'),'Reading: about '+f(Math.max(1,Math.ceil(r*.015)))+' core(s).']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
