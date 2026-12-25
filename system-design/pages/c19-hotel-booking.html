@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hotel booking (Airbnb, Booking.com)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c19">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C19</p>
+  <h1>Hotel booking (Airbnb, Booking.com)</h1>
+  <p class="sub">“From the 12th to the 16th.” A concert seat is free or taken. A room is free on Tuesday, taken on Wednesday and free again from Thursday on. This small difference makes searching harder, booking harder, and even the price.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>57 nights with two guests</h3><p>“Is anything overlapping?” – no. And in the same moment somebody else asks too.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>365 bits per room</h3><p>“Free for four nights?” is a single AND. 0.04 instead of 4 ms.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Related to the ticket sale (C16), but without the rush and with ranges instead of single things. Measured with real PostgreSQL: 60 people booking overlapping dates, a search across 1.8 million bookings, and why hotels deliberately sell more rooms than they have.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#ov">3 Deep dive: overlaps</a><a href="#se">4 Deep dive: searching</a><a href="#pr">5 Deep dive: price and overbooking</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>No room twice</th><td>rule in the database (EXCLUDE)</td><td>0 instead of 57 double nights</td></tr><tr><th>Hotel with room types</th><td>number per type and night</td><td>one UPDATE over all the nights</td></tr><tr><th>Searching</th><td>365 bits per room, in memory</td><td>0.04 instead of 4.1 ms</td></tr><tr><th>Age of the result</th><td>up to 10 minutes</td><td>only 0.3% click on something gone</td></tr><tr><th>Price</th><td>calculated per night, fixed when booking</td><td>nobody is charged more than shown</td></tr><tr><th>Overbooking</th><td>7 per 100 rooms (hotels only)</td><td>+633 euros a night</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A stay is a range: arrival included, departure not.</li><li>Search and booking are two systems: one quick and slightly old, one exact.</li><li>Overlaps are forbidden by the database, not by an if.</li><li>A single flat is a calendar. A hotel is a number per night.</li><li>The dates belong to the place of the hotel, not to UTC.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>flats or hotels? instant or on request?</span></div><div><b>2. 8–18</b><span>search ↔ booking, events between</span></div><div><b>3. 18–33</b><span>overlaps, searching over ranges</span></div><div><b>4. 33–45</b><span>price, overbooking, other portals</span></div></div>
+  <p class="trap"><b>Common trap:</b> “A table with room, from, to, and before inserting I check whether something overlaps.” Two people check at the same time, both find nothing, both insert. There isn’t even a row that you could lock, because the booking that’s in the way <b>doesn’t exist yet</b>. That’s the difference from the concert seat.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: lots of looking, little booking</h2>
+  <p class="lede">Somebody looking for a holiday flat opens a hundred pages, compares for three evenings, and then books once. A shop where a thousand people come in for each one that buys something.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Flat = calendar. Hotel = <b>number per night</b>.</li><li>100 searches per booking.</li><li>2.6 bn nights = 320 MB as bits.</li><li>Exact when booking, a little old when searching.</li><li>A date at the place, not UTC.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: two halves and one wire between them</h2>
+  <p class="lede">In a library there’s a catalogue in the reading room and the real shelf in the basement. The catalogue is quick and sometimes a little out of date. Whether the book’s really there is only shown at the shelf.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Search: quick, a little old. Booking: exact.</li><li>First the place, then the dates, then sort.</li><li>Held → paid → confirmed.</li><li>Changes as events into the search.</li><li>Other portals are the biggest source of <b>double bookings</b>.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ov">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: two stays must not overlap</h2>
+  <p class="lede">Two people write into the same paper calendar, but each has only looked at his own photo of it. In the end two names are standing at the 14th.</p>
+  <div class="scene" data-scene="ov"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The booking in the way <b>doesn’t exist yet</b>.</li><li>EXCLUDE: 0 instead of 57.</li><li>[arrival, departure): the day of departure is free.</li><li>Everywhere else: one row per night, UNIQUE.</li><li>Hotel: number per type and night, room at check-in.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: 60 people, overlapping dates</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 60 people book overlapping dates in the same 50 rooms. “From the 12th to the 16th” isn't one key but a range. Three ways with real PostgreSQL: does a room get two guests for one night?</span>
+import random, threading, time, psycopg
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True); ROOMS, P, TRY = 50, 60, 50
+A.execute("CREATE EXTENSION IF NOT EXISTS btree_gist; DROP TABLE IF EXISTS b1, b2, b3, night CASCADE")
+A.execute("CREATE TABLE b1(room int, stay daterange, who int); CREATE INDEX ON b1 USING gist(room, stay)")
+A.execute("CREATE TABLE b2(room int, stay daterange, who int, EXCLUDE USING gist (room WITH =, stay WITH &amp;&amp;))")              <span class="c"># the database itself forbids overlaps</span>
+A.execute("CREATE TABLE b3(room int, stay daterange, who int); CREATE TABLE night(room int, day date, who int, PRIMARY KEY (room, day))")   <span class="c"># one row per room and night</span>
+def wish(r): a = min(59, int(r.triangular(0, 60, 40))); n = r.choice((1, 2, 2, 3, 3, 4, 7)); return r.randrange(ROOMS), a, n
+def look(c, room, a, n, me):
+    if c.execute("SELECT 1 FROM b1 WHERE room = %s AND stay &amp;&amp; daterange(date '2026-08-01' + %s, date '2026-08-01' + %s)", (room, a, a + n)).fetchone(): return 0
+    c.execute("INSERT INTO b1 VALUES (%s, daterange(date '2026-08-01' + %s, date '2026-08-01' + %s), %s)", (room, a, a + n, me)); return 1
+def rule(c, room, a, n, me): c.execute("INSERT INTO b2 VALUES (%s, daterange(date '2026-08-01' + %s, date '2026-08-01' + %s), %s)", (room, a, a + n, me)); return 1
+def nights(c, room, a, n, me): c.execute("INSERT INTO night SELECT %s, date '2026-08-01' + d, %s FROM generate_series(%s::int, %s::int) d", (room, me, a, a + n - 1)); c.execute("INSERT INTO b3 VALUES (%s, daterange(date '2026-08-01' + %s, date '2026-08-01' + %s), %s)", (room, a, a + n, me)); return 1
+def run(f, table):
+    ms, start = [], threading.Barrier(P)
+    def w(k):
+        c = psycopg.connect(D); r = random.Random(k); start.wait()
+        for j in range(TRY):
+            room, a, n = wish(r); t = time.perf_counter()
+            try: f(c, room, a, n, k * 1000 + j); c.commit()
+            except (psycopg.errors.ExclusionViolation, psycopg.errors.UniqueViolation, psycopg.errors.DeadlockDetected): c.rollback()
+            ms.append((time.perf_counter() - t) * 1e3)
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(P)]; [t.start() for t in th]; [t.join() for t in th]; ms.sort()
+    twice = A.execute(f"SELECT count(*) FROM (SELECT room, d FROM {table}, generate_series(lower(stay), upper(stay) - 1, '1 day') d GROUP BY 1, 2 HAVING count(*) &gt; 1) x").fetchone()[0]
+    return A.execute(f"SELECT count(*) FROM {table}").fetchone()[0], twice, ms[len(ms) // 2], ms[int(len(ms) * .99)]
+print(f"{'3,000 attempts, 50 rooms, 60 days':50}{'booked':&gt;8}{'nights with two guests':&gt;24}{'P50':&gt;10}{'P99':&gt;12}")
+for n, f, t in (("look for overlaps, then insert", look, "b1"), ("rule in the database: EXCLUDE (room, stay &amp;&amp;)", rule, "b2"), ("one row per room and night, unique", nights, "b3")): a, b, x, y = run(f, t); print(f"{n:50}{a:8}{b:24}{x:7.1f} ms{y:9.1f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># 3,000 attempts, 50 rooms, 60 days                   booked  nights with two guests       P50         P99</span>
+<span class="c"># look for overlaps, then insert                         797                      57    9.7 ms     46.1 ms</span>
+<span class="c"># rule in the database: EXCLUDE (room, stay &amp;&amp;)          780                       0   10.2 ms     37.5 ms</span>
+<span class="c"># one row per room and night, unique                     785                       0   10.6 ms     45.6 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="se">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: free from the 12th to the 16th, among 20,000 rooms</h2>
+  <p class="lede">A punched card with 365 holes per room, one for each day. Put a second card with holes on the 12th to the 15th on top and hold it up to the light. If light comes through everywhere, it’s free.</p>
+  <div class="scene" data-scene="se"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First the place, then the dates.</li><li>NOT EXISTS: 4.1 ms, P99 105.</li><li>Bits: <b>0.04 ms</b>, 46 bytes a room.</li><li>10 minutes old: 0.3% annoyed.</li><li>Flexible dates = shift the mask.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: three ways of searching</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: “Goa, 12 to 16 August, 2 people, below 120 euros.” 20,000 rooms, 1.8 million bookings in real PostgreSQL. Search in the bookings, in a calendar with one row per night, or with 365 bits per room?</span>
+import random, time, psycopg
+import numpy as np
+A = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); q = lambda s, p=None: A.execute(s, p); r = np.random.default_rng(1); N, DAYS = 20_000, 365
+q("DROP TABLE IF EXISTS room, bk, cal"); q("CREATE TABLE room(id int PRIMARY KEY, city int, guests int, price int)"); q("CREATE TABLE bk(room int, stay int4range)"); q("CREATE TABLE cal(room int, day int, free bool, price int)")
+city, guests, price = r.choice(60, N, p=(w := 1 / np.arange(2, 62)) / w.sum()), r.integers(1, 6, N), (r.lognormal(4.6, .5, N)).astype(int); busy = np.zeros((N, DAYS), bool); rows = []
+for i in range(N):
+    d = int(r.integers(0, 6))
+    while d &lt; DAYS: n = int(r.integers(1, 6)); e = min(d + n, DAYS); busy[i, d:e] = True; rows.append((i, d, e)); d = e + int(r.exponential(1.6))
+with q("SELECT 1") and A.cursor().copy("COPY room FROM STDIN") as c: [c.write_row((i, int(city[i]), int(guests[i]), int(price[i]))) for i in range(N)]
+with A.cursor().copy("COPY bk FROM STDIN") as c: [c.write_row((i, f"[{a},{b})")) for i, a, b in rows]
+with A.cursor().copy("COPY cal FROM STDIN") as c: [c.write_row((i, d, not busy[i, d], int(price[i]))) for i in range(N) for d in range(DAYS)]
+q("CREATE INDEX ON room(city, guests, price)"); q("CREATE INDEX ON bk USING gist(room, stay)"); q("CREATE INDEX ON cal(day, room) WHERE free"); q("CREATE INDEX ON cal(room, day) INCLUDE (free, price)"); q("VACUUM ANALYZE")
+bits = [int("".join("1" if b else "0" for b in busy[i][::-1]), 2) for i in range(N)]; by = {}; [by.setdefault(int(city[i]), []).append(i) for i in range(N)]
+def sql1(c, a, b, g, p): return {x for x, in q("SELECT id FROM room r WHERE city = %s AND guests &gt;= %s AND price &lt; %s AND NOT EXISTS (SELECT 1 FROM bk WHERE room = r.id AND stay &amp;&amp; int4range(%s, %s))", (c, g, p, a, b))}
+def sql2(c, a, b, g, p): return {x for x, in q("SELECT r.id FROM room r JOIN cal ON cal.room = r.id AND day &gt;= %s AND day &lt; %s WHERE city = %s AND guests &gt;= %s AND r.price &lt; %s GROUP BY r.id HAVING bool_and(free)", (a, b, c, g, p))}
+def mask(c, a, b, g, p): m = ((1 &lt;&lt; (b - a)) - 1) &lt;&lt; a; return {i for i in by[c] if not bits[i] &amp; m and guests[i] &gt;= g and price[i] &lt; p}      <span class="c"># one AND per room answers “free on all these nights?”</span>
+R = random.Random(1); ask = [(R.randrange(12), (a := R.randrange(0, 340)), a + R.choice((2, 3, 4, 7)), R.choice((1, 2, 2, 4)), R.choice((90, 120, 200))) for _ in range(200)]; ref = None
+print(f"{len(rows):,} bookings, {N * DAYS:,} calendar rows\n\n{'free on all nights?':46}{'P50':&gt;10}{'P99':&gt;11}{'size':&gt;10}"); size = lambda t: q("SELECT pg_total_relation_size(%s) / 1e6", (t,)).fetchone()[0]
+for n, f, s in (("bookings: “no overlap” (NOT EXISTS)", sql1, size("bk")), ("calendar: one row per room and night", sql2, size("cal")), ("365 bits per room in memory", mask, N * 46 / 1e6)):
+    ms, out = [], []
+    for x in ask: t = time.perf_counter(); out.append(f(*x)); ms.append((time.perf_counter() - t) * 1e3)
+    ref = ref or out; ms.sort(); print(f"{n:46}{ms[100]:7.2f} ms{ms[198]:8.2f} ms{s:7.0f} MB   {'same hits' if out == ref else 'DIFFERENT'}")
+
+<span class="c"># Output:</span>
+<span class="c"># 1,756,232 bookings, 7,300,000 calendar rows</span>
+<span class="c"># </span>
+<span class="c"># free on all nights?                                  P50        P99      size</span>
+<span class="c"># bookings: “no overlap” (NOT EXISTS)              4.12 ms  105.36 ms    258 MB   same hits</span>
+<span class="c"># calendar: one row per room and night             2.01 ms   57.37 ms    599 MB   same hits</span>
+<span class="c"># 365 bits per room in memory                      0.04 ms    0.26 ms      1 MB   same hits</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: a price per night, and rooms that don’t exist</h2>
+  <p class="lede">An airline with 100 seats sells 105 tickets, because five people always miss the flight. If all of them turn up for once, somebody gets a voucher. That’s cheaper than five empty seats on every day.</p>
+  <div class="scene" data-scene="pr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Price per night, <b>frozen</b> when booking.</li><li>Quote with a number and an expiry.</li><li>107 for 100 rooms: + 633 € a night.</li><li>Only hotels, never flats.</li><li>The rules for cancelling are copied too.</li></ul></div>
+  <details class="code"><summary>Python: how old may it be, how many too many?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: two decisions behind the scenes. How old may the search result be? And how many rooms does a hotel sell that it doesn't have, because some guests never turn up?</span>
+import math, random
+r = random.Random(1); ROOMS = 3000; w = [1 / (i + 1) ** .7 for i in range(ROOMS)]                    <span class="c"># popular rooms are clicked far more often</span>
+def stale(ttl, days=1):                                           <span class="c"># the list shows the state at the last refresh. 40 bookings an hour in this city, 12,000 people click</span>
+    free = [True] * ROOMS; seen = free[:]; gone = 0; n = 12_000; next_ = 0
+    for i in range(n):
+        t = i * 86400 / n
+        if t &gt;= next_: seen = free[:]; next_ = t + ttl
+        while True:
+            k = r.choices(range(ROOMS), w)[0]
+            if seen[k]: break
+        if not free[k]: gone += 1
+        elif r.random() &lt; .08: free[k] = False
+        if r.random() &lt; .06: free[r.randrange(ROOMS)] = True      <span class="c"># cancellations, other dates</span>
+    return gone / n * 100
+print(f"{'age of the search result':34}{'clicked, but already gone':&gt;28}")
+for n, t in (("live (every click asks the truth)", 0), ("30 seconds", 30), ("10 minutes", 600), ("1 hour", 3600), ("12 hours", 43200)): print(f"{n:34}{stale(t):26.1f}%")
+R, SHOW, PRICE, WALK = 100, .92, 120, 320                         <span class="c"># 100 rooms, 92% of guests turn up, a room brings 120. Turned away: hotel next door + taxi + anger = 320</span>
+def night(sold):
+    money = turned = empty = 0
+    for k in range(sold + 1): p = math.comb(sold, k) * SHOW ** k * (1 - SHOW) ** (sold - k); away = max(0, k - R); turned += p * away; empty += p * max(0, R - k); money += p * (sold * PRICE - away * (PRICE + WALK))
+    return money, turned, empty, sum(math.comb(sold, k) * SHOW ** k * (1 - SHOW) ** (sold - k) for k in range(R + 1, sold + 1))
+print(f"\n{'100 rooms, 8% never turn up':34}{'per night':&gt;11}{'empty rooms':&gt;13}{'turned away':&gt;13}{'nights with trouble':&gt;21}")
+best = max(range(100, 121), key=lambda s: night(s)[0])
+for s in (100, 103, 105, best, 112): m, t, e, p = night(s); print(f"{f'sell {s}' + (' ← most money' if s == best else ''):34}{m:9,.0f} €{e:13.1f}{t:13.2f}{p * 100:20.0f}%")
+print(f"\nno-shows pay anyway in this example. If they don't: best number {max(range(100, 121), key=lambda s: night(s)[0] - s * (1 - SHOW) * PRICE)}")
+
+<span class="c"># Output:</span>
+<span class="c"># age of the search result             clicked, but already gone</span>
+<span class="c"># live (every click asks the truth)                        0.0%</span>
+<span class="c"># 30 seconds                                               0.0%</span>
+<span class="c"># 10 minutes                                               0.3%</span>
+<span class="c"># 1 hour                                                   1.9%</span>
+<span class="c"># 12 hours                                                18.2%</span>
+<span class="c"># </span>
+<span class="c"># 100 rooms, 8% never turn up         per night  empty rooms  turned away  nights with trouble</span>
+<span class="c"># sell 100                             12,000 €          8.0         0.00                   0%</span>
+<span class="c"># sell 103                             12,355 €          5.3         0.01                   1%</span>
+<span class="c"># sell 105                             12,552 €          3.5         0.11                   7%</span>
+<span class="c"># sell 107 ← most money                12,633 €          2.0         0.47                  24%</span>
+<span class="c"># sell 112                             11,997 €          0.2         3.28                  82%</span>
+<span class="c"># </span>
+<span class="c"># no-shows pay anyway in this example. If they don't: best number 107</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design Airbnb or Booking.com.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>flat or hotel, at once or on request</span></div><div><b>2. Split</b><span>search (quick) and booking (exact)</span></div><div><b>3. Correct</b><span>no overlap, by a rule in the DB</span></div><div><b>4. Go deeper</b><span>bits, price, overbooking</span></div></div>
+  <div class="say"><b>Say it in the interview</b>My first question is whether it’s single flats or hotels. A flat has a calendar, a hotel has a number of equal rooms per night. A hundred people search for one that books, so I split it into two halves. The booking half is exact. The difficulty there is that a stay is a range. If I look for overlaps and then insert, two people can do it at the same time, and there’s no row to lock, because the other booking doesn’t exist yet. In my test with 60 people that gave 57 nights with two guests. With an exclusion rule in PostgreSQL on room and date range it was zero. In other databases I take one row per night with a unique key. For hotels it’s one counter per type and night, and one UPDATE over all the nights has to change exactly as many rows as there are nights. The search half may be a few minutes old. I filter by place first, then by date. For the date I keep 365 bits per room in memory: seven million listings are 320 megabytes, and “free on all these nights” is a single AND. That was 0.04 milliseconds instead of 4 with the bookings table. Changes come by events from the booking half. A result that’s ten minutes old misleads 0.3 percent of the clicks, and when booking everything is checked again. The price is quoted with a number and an expiry and copied into the booking, together with the cancellation rules. Hotels also want to overbook. With 8 percent no-shows about 107 bookings for 100 rooms is best, but that’s a setting of the hotel.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you prevent double bookings over date ranges?</li><li>How do you search 7 million listings by date?</li><li>How do hotels differ from flats?</li><li>What about the same flat on other portals?</li><li>How do you handle price changes?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Two models under one roof</th><td>Whoever wants to sell flats and hotels needs both: a calendar and counters. Decide it early. Later the change is a migration of all the bookings.</td></tr><tr><th>Synchronising calendars</th><td>iCal feeds are asked every few hours, so there are gaps of hours. For important partners use a real interface with immediate notification, and a small buffer: the last room only sold on one portal.</td></tr><tr><th>Search is the business</th><td>What’s shown at the top decides on the turnover. The ranking learns from bookings, not clicks, and needs variety, new hosts and a brake against favouring your own offers.</td></tr><tr><th>Large events</th><td>For a trade fair all dates are searched at once in one city. The bits don’t mind, the ranking does. Prepare popular searches and cache them for minutes.</td></tr><tr><th>Money flows late</th><td>The guest pays now, the host gets it after arrival. In between it’s money of others on your account, with its own rules and its own ledger (C23).</td></tr><tr><th>Long horizon</th><td>365 days are a decision. 18 months are 70 bytes instead of 46. The oldest day drops out every night, at the time zone of the listing.</td></tr><tr><th>Fraud</th><td>Flats that don’t exist, hosts who cancel and offer more expensive ones. New listings are limited and checked, cancelling by hosts costs visibility.</td></tr><tr><th>Migrating without closing</th><td>Switch on the rule against overlaps in a table that already has overlaps? First find and clean them, then add it as NOT VALID or for new rows, then all of them.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Search and overbook</h2>
+  <p class="lede">Listings, searches, no-shows → memory, cores and how many to sell.</p>
+  <div class="calc">
+   <div>
+    <label for="uL">Listings (millions)<input id="uL" type="number" inputmode="decimal" min="0.001" step="any" value="7"></label>
+    <label for="uD">Days in advance<input id="uD" type="number" inputmode="decimal" min="1" step="any" value="365"></label>
+    <label for="uS">Searches per second<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <label for="uC">Candidates per search<input id="uC" type="number" inputmode="decimal" min="1" step="any" value="2000"></label>
+    <label for="uR">Rooms of a hotel<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <label for="uN">Never turn up (%)<input id="uN" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="7,365,5000,2000,100,8">Airbnb</button><button class="chip" type="button" data-p="0.05,540,300,200,250,5">Hotel chain</button><button class="chip" type="button" data-p="0.02,365,20,300,40,10">Small portal</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>100 : 1</b><span>Searches per booking</span></div><div><b>Flat or hotel</b><span>Calendar or counter</span></div><div><b>57 → 0</b><span>Nights with two guests</span></div><div><b>EXCLUDE &&</b><span>UNIQUE for ranges</span></div><div><b>[12, 15)</b><span>Departure day is free</span></div><div><b>46 bytes</b><span>365 nights of a room</span></div><div><b>4.1 → 0.04 ms</b><span>Checking the dates</span></div><div><b>320 MB</b><span>7 million listings</span></div><div><b>10 min = 0.3%</b><span>Clicked but gone</span></div><div><b>Quote + expiry</b><span>No surprise at the till</span></div><div><b>107 for 100</b><span>Best overbooking at 8%</span></div><div><b>Local date</b><span>Never UTC</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C19 in System Design, Volume 3. Next: C20, “what’s nearby?”: finding cafés and friends around you, in the city and in the desert.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Overlapping stays","objects":[{"id":"d0","type":"box","x":54,"y":92.1,"w":1,"d":1,"h":0.8,"t":"gray","name":"11"},{"id":"d1","type":"box","x":92,"y":92.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"12"},{"id":"d2","type":"box","x":130,"y":92.1,"w":1,"d":1,"h":0.8,"t":"blue","name":"13"},{"id":"d3","type":"box","x":168,"y":92.1,"w":1,"d":1,"h":0.8,"t":"red","name":"14"},{"id":"d4","type":"box","x":206,"y":92.1,"w":1,"d":1,"h":0.8,"t":"purple","name":"15"},{"id":"d5","type":"box","x":244,"y":92.1,"w":1,"d":1,"h":0.8,"t":"purple","name":"16"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Availability bitmap","objects":[{"id":"b0","type":"box","x":36,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b1","type":"box","x":57,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b2","type":"box","x":78,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""},{"id":"b3","type":"box","x":99,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""},{"id":"b4","type":"box","x":120,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b5","type":"box","x":141,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b6","type":"box","x":162,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b7","type":"box","x":183,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""},{"id":"b8","type":"box","x":204,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""},{"id":"b9","type":"box","x":225,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""},{"id":"b10","type":"box","x":246,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"red","name":""},{"id":"b11","type":"box","x":267,"y":79.1,"w":0.6,"d":0.6,"h":0.5,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,182],"label":"Look-to-book ratio","mean":{"blue":"Searches","lime":"Bookings","amber":"Changes by hosts"},"objects":[{"id":"s","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":4.2,"t":"blue","name":"search","pb":1},{"id":"b","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":0.15,"t":"lime","name":"book","pb":1},{"id":"c","type":"box","x":172,"y":135,"w":1.2,"d":1.2,"h":0.5,"t":"amber","name":"change","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Search","place, dates, people"],["Book","a range of nights"],["Host","calendar and prices"],["Cancel","by rules"]],"o":{"k":{"t":"blue","rows":["Goa, 12 – 16 Aug, 2 people","book → at once or on request","host: block, price per night","cancel → by the rules"],"hl":{"0":"blue","1":"lime"}},"m":{"p":"=every question has a range","pt":"teal"}},"f":[],"what":"The first question to the interviewer: <b>Airbnb or hotel?<\/b> A flat exists once and has a calendar. A hotel has 40 double rooms of the same kind, and nobody cares which one he gets, so it’s a number per night. Second: is it booked immediately, or does the host have to say yes?","say":"Clarify unique listings vs interchangeable room types, and instant vs request booking.","ask":["What do you leave out?","Messages (C14), reviews, payments (C23) and photos. I’d mention that the payout to the host only happens after arrival."]},{"title":"Numbers on the board","m":[["Listings","7 M"],["Searches","100 M/day = 1,200/s"],["Bookings","1 M/day = 12/s"],["Ratio","100 : 1"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["1,200 searches/s, peak 5,000","12 bookings/s","7 M × 365 nights = 2.6 bn","as bits: 7 M × 46 B = 320 MB"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=320 MB fit into every server","pt":"teal"}},"f":[],"what":"12 bookings a second are nothing for a database. The heavy side is the <b>search<\/b>: 7 million listings with 365 nights each are 2.6 billion facts. As one row each that’s a large table, as one bit each it’s 320 megabytes. That’s the most important number on this board.","say":"Bookings are ~12/s; availability is 2.6B room-nights, or 320 MB as bitmaps.","ask":["How do you split up the data?","Bookings by listing, because everything that must not collide is in one place. The search by region, because one always searches in one place."]},{"title":"What it promises","m":[["One night","one guest"],["Price","the one shown last"],["Search","may be minutes old"],["Time zone","that of the place"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["never two guests a night","price fixed when booking","search: “perhaps free”","arrival = local date"],"hl":{"0":"lime","2":"amber"}},"m":{"p":"=exact only when booking","pt":"teal"}},"f":[],"what":"The booking has to be right, the search doesn’t. That separates the system into two halves with a clear border. And something small that hurts later: a night is a <b>date at the place<\/b>, not a point in time. The 12th of August in Goa begins at another moment than in Lisbon.","say":"Strong consistency at booking, eventual at search; store stays as local dates.","ask":["Why no timestamps for arrival?","Because otherwise a booking from another time zone slips by a day. Date without time, plus the zone of the place for check-in."]}],"own":1},"bp":{"vb":[420,198],"label":"Search and booking split","mean":{"blue":"Services","purple":"Search half: quick, a little old","teal":"Booking half: the truth","amber":"Change events","pink":"Other portals"},"objects":[{"id":"u","type":"crowd","x":30,"y":109.2,"size":1.5,"n":1,"name":"guest"},{"id":"s","type":"server","x":112,"y":61.2,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"search"},{"id":"x","type":"box","x":208,"y":61.2,"w":1.3,"d":1.3,"h":0.7,"t":"purple","name":"index + bits"},{"id":"b","type":"server","x":112,"y":173.2,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"booking"},{"id":"d","type":"cyl","x":208,"y":173.2,"r":0.95,"h":1.1,"t":"teal","name":"bookings","w":1.3},{"id":"q","type":"queue","x":262,"y":125.2,"dx":9,"dy":0,"t":"amber","n":0,"name":"Kafka"},{"id":"c","type":"box","x":372,"y":61.2,"w":1.1,"d":1.1,"h":0.7,"t":"pink","name":"portals"},{"id":"h","type":"crowd","x":372,"y":173.2,"size":1.5,"n":1,"name":"host"}],"steps":[{"title":"Searching","m":[["Place","1,900 listings"],["Dates","bits: 640 are free"],["Sort","price, reviews, fit"],["Show","20"]],"o":{},"f":[{"p":["u","s"],"t":"blue","r":3},{"p":["s","x"],"t":"purple","r":4}],"what":"The search first takes the place and the filters from a search index, then keeps those that are free on <b>all<\/b> the nights, and finally sorts. This half knows no bookings, only a picture that’s a few seconds or minutes old.","say":"Filter by geography and attributes, intersect availability bitmaps, then rank.","ask":["Why not start with the dates?","Because the place throws out much more: 7 million become 2,000. Always the most selective filter first (topic 70)."]},{"title":"Booking","m":[["Price","calculated once more"],["Dates","blocked for 10 min"],["Pay","then confirmed"],["Collision?","“just gone”"]],"o":{},"f":[{"p":["u","b"],"t":"blue","r":2},{"p":["b","d"],"t":"teal","r":3}],"what":"The booking half looks at the <b>truth<\/b>: price today, still free? Then it enters the stay as “held”, with an expiry, as with a seat (C16). After the payment it becomes “confirmed”. If two people collide, the database decides, and one of them gets similar suggestions.","say":"Booking re-validates price and dates, holds the range, then confirms after payment.","ask":["What about “on request”?","The same state “held”, but for 24 hours, until the host has answered. If he’s silent, the dates are released automatically."]},{"title":"The wire between them","m":[["Change","as an event"],["Search","knows it in seconds"],["Other portals","informed"],["Host","calendar"]],"o":{"q":{"n":3}},"f":[{"p":["d","q"],"t":"amber","r":3},{"p":["q","x"],"t":"amber","r":2},{"p":["q","c"],"t":"amber","r":2},{"p":["h","b"],"t":"teal","r":1}],"what":"Every booking and every blocked date goes out as an event (outbox, topic 94). With it the bits in the search are changed, and the calendars on <b>other portals<\/b>, because many flats are listed in several places at the same time. There the greatest risk of double bookings is found.","say":"Booking events update the search index and sync external channels.","ask":["And if the other portal has just booked too?","Then both have promised. It can’t be prevented, only made less likely with quick syncing. For that there’s a rule on who moves the guest and pays."]}],"own":1},"ov":{"vb":[420,170],"label":"Preventing overlapping ranges","mean":{"gray":"Free night","blue":"Anna","purple":"Ben","red":"Both","lime":"Checked by the database"},"objects":[{"id":"d0","type":"box","x":22,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"11"},{"id":"d1","type":"box","x":50,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"12"},{"id":"d2","type":"box","x":78,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"13"},{"id":"d3","type":"box","x":106,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"14"},{"id":"d4","type":"box","x":134,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"15"},{"id":"d5","type":"box","x":162,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"16"},{"id":"d6","type":"box","x":190,"y":107,"w":0.8,"d":0.8,"h":0.6,"t":"gray","name":"17"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"look, then insert","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Look, then insert","m":[["Anna: 12 – 15","nothing in the way"],["Ben: 14 – 17","nothing in the way"],["Both","insert"],["Two guests","!57 nights"]],"o":{"d1":{"t":"blue"},"d2":{"t":"blue"},"d3":{"t":"red"},"d4":{"t":"purple"},"d5":{"t":"purple"},"k":{"t":"red","rows":["A: overlap with 12–15? no","B: overlap with 14–17? no","A: INSERT","B: INSERT   → 14th double"],"hl":{"3":"red"}},"m":{"p":"=no row that could be locked","pt":"red"}},"f":[],"what":"With a concert seat there’s a row that you can lock. Here the booking in the way <b>doesn’t exist yet<\/b>, so FOR UPDATE locks nothing at all. That’s called a phantom (topic 66). In the test there were 57 nights with two guests after 3,000 attempts.","say":"Range conflicts are phantoms: there is no existing row to lock.","ask":["What about SERIALIZABLE?","It works, the database breaks one off, and you repeat. Correct, but slower, and every colleague has to remember it."]},{"title":"The rule belongs in the database","m":[["EXCLUDE","room =, stay &&"],["Overlap","refused"],["Two guests","0"],["P50","10.2 ms"]],"o":{"d1":{"t":"lime"},"d2":{"t":"lime"},"d3":{"t":"lime"},"d4":{"t":"gray"},"d5":{"t":"gray"},"k":{"t":"lime","nm":"PostgreSQL","rows":["EXCLUDE USING gist (","  room WITH =,","  stay WITH && )","[12, 15) and [15, 17) fit"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=UNIQUE for ranges","pt":"teal"}},"f":[],"what":"PostgreSQL knows a rule for exactly this: no two rows with the <b>same room<\/b> and <b>overlapping<\/b> stays. It applies to every path, even to the script that somebody runs by hand on Friday evening. Important: arrival included, departure not, [12, 15). Then the next guest can arrive on the 15th.","say":"An exclusion constraint on (room, daterange) enforces no overlap at the database level.","ask":["And with MySQL or DynamoDB?","One row per room and night with a unique key. A stay of 4 nights inserts 4 rows in one transaction. Also 0 in the test, and it works everywhere."]},{"title":"A hotel is a number per night","m":[["40 double rooms","nobody cares which"],["Row","(type, night) → free"],["Book","all nights − 1"],["One is 0","nothing"]],"o":{"d1":{"t":"lime","p":"=7"},"d2":{"t":"lime","p":"=2"},"d3":{"t":"lime","p":"=5"},"d4":{"t":"gray","p":"=0"},"d0":{"t":"gray","p":"=9"},"d5":{"t":"gray","p":"=3"},"d6":{"t":"gray","p":"=8"},"k":{"t":"teal","nm":"double room, sea view","rows":["UPDATE night SET free=free−1","WHERE type=7 AND day IN(3)","  AND free > 0","3 rows? COMMIT : ROLLBACK"],"hl":{"3":"lime"}},"m":{"p":"=sorted by date, no deadlock","pt":"teal"}},"f":[],"what":"For hotels you count <b>per type and night<\/b> how many are still free. A stay subtracts one from each of its nights, but only if all of them are above zero. Exactly as many rows as nights must have changed, otherwise everything back. The actual room number is only given out at check-in.","say":"For room types keep a per-night counter and decrement all nights atomically.","ask":["Why only at check-in?","Then you can still arrange things. If you gave out fixed rooms when booking, gaps would arise, and the hotel would look full although there are rooms every night."]}],"own":1},"se":{"vb":[420,178],"label":"Bitmap availability search","mean":{"red":"Taken night","lime":"Free night","blue":"The nights you’re looking for"},"objects":[{"id":"r0_0","type":"box","x":24,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":"room 1"},{"id":"r0_1","type":"box","x":46,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r0_2","type":"box","x":68,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r0_3","type":"box","x":90,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r0_4","type":"box","x":112,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r0_5","type":"box","x":134,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r0_6","type":"box","x":156,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r0_7","type":"box","x":178,"y":51,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r1_0","type":"box","x":24,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r1_1","type":"box","x":46,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r1_2","type":"box","x":68,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r1_3","type":"box","x":90,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r1_4","type":"box","x":112,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r1_5","type":"box","x":134,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r1_6","type":"box","x":156,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r1_7","type":"box","x":178,"y":85,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_0","type":"box","x":24,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_1","type":"box","x":46,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r2_2","type":"box","x":68,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_3","type":"box","x":90,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_4","type":"box","x":112,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_5","type":"box","x":134,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"r2_6","type":"box","x":156,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"lime","name":""},{"id":"r2_7","type":"box","x":178,"y":119,"w":0.7,"d":0.7,"h":0.35,"t":"red","name":""},{"id":"w2","type":"box","x":68,"y":159,"w":0.7,"d":0.7,"h":0.35,"t":"blue","name":""},{"id":"w3","type":"box","x":90,"y":159,"w":0.7,"d":0.7,"h":0.35,"t":"blue","name":""},{"id":"w4","type":"box","x":112,"y":159,"w":0.7,"d":0.7,"h":0.35,"t":"blue","name":""},{"id":"w5","type":"box","x":134,"y":159,"w":0.7,"d":0.7,"h":0.35,"t":"blue","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"ask the bookings","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Ask the bookings","m":[["NOT EXISTS","overlapping one"],["P50","4.1 ms"],["P99","!105 ms"],["1.8 M bookings","258 MB"]],"o":{"k":{"t":"amber","rows":["rooms in Goa, 2 people","  no booking that overlaps","P50 4.1 ms   P99 105 ms","× 5,000/s = 20 cores +"],"hl":{"2":"amber","3":"red"}},"m":{"p":"=right, but expensive","pt":"amber"}},"f":[],"what":"For every room in the city the database looks whether <b>something is in the way<\/b>. For a small town that’s quick, for a large one it’s a thousand looks into an index. For a small portal it’s enough, and it’s always current. With 5,000 searches a second it isn’t any more.","say":"An anti-join per room is correct but costs one index probe per candidate.","ask":["And a calendar with a row per night?","Twice as quick (2.0 ms), but 7.3 million rows and 600 MB for only 20,000 rooms. You take that if each night has its own price and rules."]},{"title":"365 bits per room","m":[["A night","one bit"],["The question","a mask of 4 bits"],["Check","one AND"],["P50","0.04 ms"]],"o":{"k":{"t":"lime","nm":"room 1","rows":["taken  1 1 0 0 0 0 1 0","mask   0 0 1 1 1 1 0 0","AND    0 0 0 0 0 0 0 0","= 0 → free on all nights"],"hl":{"1":"blue","3":"lime"}},"m":{"p":"=100 × quicker, 1 MB","pt":"teal"}},"f":[],"what":"Each room has a number with 365 bits, 46 bytes. The question is a number too, with ones on the nights wanted. <b>One AND<\/b>, and if the result is 0, it’s free. 20,000 rooms fit into 1 MB, 7 million into 320 MB. So every search server has everything in memory, and all three ways gave the same hits.","say":"Represent each room-year as a 365-bit mask; availability is a single AND.","ask":["How do changes get in?","Through the events. Room 77, nights 224 to 227 set to 1. That’s a change of 46 bytes, so it’s there in a second."]},{"title":"How old may it be?","m":[["10 minutes","0.3% are gone"],["1 hour","1.9%"],["12 hours","!18.2%"],["When booking","checked again"]],"o":{"r1_5":{"t":"red"},"k":{"t":"blue","nm":"clicked, but already gone","rows":["30 s          0.0%","10 min        0.3%","1 hour        1.9%","12 hours     18.2%"],"hl":{"1":"lime","3":"red"}},"m":{"p":"=ten minutes bother nobody","pt":"teal"}},"f":[],"what":"With a result that’s 10 minutes old, 3 of 1,000 people click on something that’s just gone. That’s bearable, and it means popular searches can be <b>cached<\/b>. With 12 hours it’s every fifth. As the booking checks once more anyway, nothing can break, it’s only annoying.","say":"Ten-minute-old search results mislead only 0.3% of clicks; booking re-checks anyway.","ask":["Flexible dates: “any weekend in May”?","That’s exactly where bits shine: shift the mask four times and compare. In the bookings that’d be four searches."]}],"own":1},"pr":{"vb":[420,179],"label":"Overbooking economics","mean":{"lime":"Nights, then income for so many sold","amber":"The best point"},"objects":[{"id":"s0","type":"box","x":24,"y":135,"w":0.9,"d":0.9,"h":1.2,"t":"lime","name":"100","pb":1},{"id":"s1","type":"box","x":65,"y":135,"w":0.9,"d":0.9,"h":2.2,"t":"lime","name":"103","pb":1},{"id":"s2","type":"box","x":106,"y":135,"w":0.9,"d":0.9,"h":2.9,"t":"lime","name":"105","pb":1},{"id":"s3","type":"box","x":147,"y":135,"w":0.9,"d":0.9,"h":3.3,"t":"amber","name":"107","pb":1},{"id":"s4","type":"box","x":188,"y":135,"w":0.9,"d":0.9,"h":1.2,"t":"lime","name":"112","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"sold for 100 rooms","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"The price of a stay","m":[["Per night","its own price"],["Plus","cleaning, tax"],["Shown","valid for 10 minutes"],["When booking","frozen"]],"o":{"s0":{"t":"lime","p":"=Wed","h":2.2},"s1":{"t":"lime","p":"=Thu","h":2.2},"s2":{"t":"lime","p":"=Fri","h":3.2},"s3":{"t":"lime","p":"=Sat","h":3.2},"s4":false,"k":{"t":"blue","nm":"12 – 16 August","rows":["90 + 90 + 130 + 130","+ cleaning 40, − 5%","= 458, valid until 14:20","copied, never recalculated"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=nobody pays more than this","pt":"teal"}},"f":[],"what":"Every night has its own price, weekends are more expensive, and with long stays there’s a discount. The search only knows an <b>approximate<\/b> price. The exact one is calculated on the detail page, with a number and an expiry. Whoever books within it gets exactly this price, even if the host has changed it in the meantime.","say":"Quote prices with an ID and expiry, then freeze a copy into the booking.","ask":["Where does the search price come from?","Calculated in advance for the most common stays, otherwise estimated. If it deviates from the final one, people leave. That’s measured."]},{"title":"Selling more than you have","m":[["8% never come","100 rooms"],["Sell 100","12,000 €, 8 empty"],["Sell 107","12,633 €, 2 empty"],["Trouble","!24% of nights"]],"o":{"s0":{"t":"lime","p":"=100","h":1.2},"s1":{"t":"lime","p":"=103","h":2.2},"s2":{"t":"lime","p":"=105","h":2.9},"s3":{"t":"amber","p":"=107","h":3.3},"s4":{"t":"lime","p":"=112","h":1.2,"off":0},"k":{"t":"amber","nm":"per night","rows":["sold     money   trouble","100     12,000        0%","107     12,633       24%","112     11,997       82%"],"hl":{"2":"amber","3":"red"}},"m":{"p":"=7 rooms that don’t exist","pt":"amber"}},"f":[],"what":"If 8% of guests never turn up, eight rooms are empty every night. Hotels therefore sell a few more. In the example 107 for 100 rooms brings the most money, although somebody has to be sent to the hotel next door in <b>a quarter of the nights<\/b>. That’s a setting per hotel, not something for the code.","say":"Overbook until the expected cost of walking a guest equals the empty-room loss.","ask":["Does this work for flats?","No. There’s only one, so one too many is a family in front of a locked door. There it’s strictly 0."]},{"title":"Cancelling","m":[["Until 5 days before","free"],["Later","half"],["Nights","free again at once"],["The money","a new entry, back"]],"o":{"s0":{"t":"lime","g":1,"p":"=Wed","h":2.2},"s1":{"t":"lime","g":1,"p":"=Thu","h":2.2},"s2":{"t":"lime","g":1,"p":"=Fri","h":3.2},"s3":{"t":"lime","g":1,"p":"=Sat","h":3.2},"s4":false,"k":{"t":"teal","nm":"the rules are copied too","rows":["rule stored with the booking","cancelled → nights released","→ event → search knows it","refund with a key"],"hl":{"0":"lime"}},"m":{"p":"=what applied when booking","pt":"teal"}},"f":[],"what":"The rule for cancelling is <b>copied into the booking<\/b>, just like the price. If the host becomes stricter tomorrow, that doesn’t apply to yesterday’s guests. When somebody cancels, the state changes, the nights are free immediately, and the money goes back as a new entry, never by deleting the old one.","say":"Snapshot the cancellation policy with the booking; release dates and refund as new events.","ask":["How do you prevent empty nights between two bookings?","Rules such as “at least two nights” that disappear when a gap of one night would remain. That’s a filter in the search and once more a check when booking."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Which question comes first?","a":"Single flats or room types? A calendar per listing, or a number per type and night."},{"g":"Requirements","q":"What’s the ratio of searching to booking?","a":"About 100 to 1. So two halves: a quick one that may be old, and an exact one."},{"g":"Requirements","q":"How do you store arrival and departure?","a":"As local dates of the place, half-open: arrival included, departure not."},{"g":"Build","q":"How does the search hear about bookings?","a":"By events from the booking database (outbox or CDC), after seconds."},{"g":"Build","q":"What happens in the search first?","a":"Place and filters, because they throw out the most. Then dates, then sorting."},{"g":"Build","q":"How do “request” bookings work?","a":"The dates are held for 24 hours. If the host doesn’t answer, they’re released automatically."},{"g":"Overlaps","q":"Why doesn’t FOR UPDATE help here?","a":"The booking in the way doesn’t exist yet, so there’s no row to lock (phantom)."},{"g":"Overlaps","q":"What’s the solution in PostgreSQL?","a":"EXCLUDE USING gist (room WITH =, stay WITH &&). The database refuses overlaps."},{"g":"Overlaps","q":"And in databases without it?","a":"One row per room and night with a unique key, all nights in one transaction."},{"g":"Overlaps","q":"How do you book in a hotel with 40 equal rooms?","a":"Counter per type and night, UPDATE … free − 1 WHERE free > 0 for all nights. The number of changed rows has to match."},{"g":"Search","q":"How do bits help with the search?","a":"One bit per night, 46 bytes per room and year. “Free on all nights” is one AND with a mask."},{"g":"Search","q":"What does a result that’s 10 minutes old cost?","a":"0.3% of clicks lead to something that’s just gone. When booking it’s checked again."},{"g":"Search","q":"How do you search for flexible dates?","a":"Shift the mask and compare again. That costs almost nothing."},{"g":"Price","q":"How do you prevent a different price at the end?","a":"Quote with a number and an expiry, copied into the booking. The search only shows an estimate."},{"g":"Price","q":"Why do hotels overbook?","a":"Some guests never turn up. With 8% about 107 bookings for 100 rooms bring the most money."},{"g":"Price","q":"Which cancellation rule applies?","a":"The one at the time of booking. It’s stored with it."},{"g":"Leading","q":"Double bookings: 0.05% of all stays. The support team is overloaded. What do you do?","a":"0.05 percent sounds small, but with a million stays a day it’s 500 families in front of a locked door, every day. First I’d separate where they come from, because there are at least three sources: our own system, other portals, and hosts who take guests by phone. Our own you can close completely, with a rule in the database, and that has to be done first, because it’s our fault. After that I’d expect that most of it comes from other portals, with calendars that are only compared every few hours. For that I’d ask the 200 partners with the most cases for a direct interface, and for the rest compare more often close to the arrival, because that’s when it hurts. For listings that are in several places there’s a small safety margin. The third source needs an incentive: hosts who cancel often lose visibility, and those with a well-kept calendar get a badge. At the same time I’d help support: a tool that immediately shows three similar free flats nearby, with a price that we pay. That shortens such a call from 40 to 10 minutes. The number I’d look at every week isn’t the total but the total by source, otherwise you don’t know what’s working."},{"g":"Leading","q":"You’re supposed to move the booking part out of a 12-year-old monolith while a million stays a day are booked. How?","a":"I wouldn’t start with bookings but with what’s easiest to separate: the search. It only reads, may be a little old, and it’s fed by events. This makes us build the event stream out of the old database that we’ll need later anyway. After that everybody has seen that it works. Then availability: a new service that first only listens and answers “free or not” in parallel to the old one. We compare the answers for weeks and look at every deviation. Only when it’s below one in a million does it take over the decision, for one country with few bookings first. The old system then still writes along, so that we can go back on any day. Booking itself comes last. The most important rule along the way: at any moment there’s exactly one place that decides whether a night is taken. As soon as two do, we’ve got double bookings of our own making. I’d plan twelve to eighteen months, with something useful for the business every quarter, and I’d say at the start under what circumstances we’d stop. A half-finished migration is worse than either system."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uL","uD","uS","uC","uR","uN"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(l,d,s,c,r,n,f)=>{const b=Math.ceil(d/8),mem=l*1e6*b,p=1-n/100;let best=r,bm=-1;const lg=[0];for(let i=1;i<=Math.ceil(r*1.5)+5;i++)lg[i]=lg[i-1]+Math.log(i);for(let q=r;q<=Math.ceil(r*1.4)+4;q++){let m=0;for(let k=0;k<=q;k++){const pr=p<=0?0:p>=1?(k===q?1:0):Math.exp(lg[q]-lg[k]-lg[q-k]+k*Math.log(p)+(q-k)*Math.log(1-p));m+=pr*(q*120-Math.max(0,k-r)*440)}if(m>bm){bm=m;best=q}}return [f(mem/1e6)+' MB','all calendars as bits, on every search server','One row per night would be '+f(l*1e6*d/1e6)+' million rows, about '+f(l*1e6*d*82/1e9)+' GB.','Checking dates: '+f(s*c/1e6)+' million ANDs per second, that’s <b>'+f(s*c*2e-9*100)+'% of one core</b>. With a look into an index each it’d be about '+f(s*c*4e-6)+' cores.','Overbooking: with '+n+'% no-shows sell <b>'+best+' for '+r+' rooms</b> (room 120 €, turned away 320 €).',best>r?'With a single flat always 0 too many.':'So don’t overbook.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

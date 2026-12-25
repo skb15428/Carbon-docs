@@ -1101,6 +1101,7 @@
   "C15": "pages/c15-news-feed.html",
   "C16": "pages/c16-ticket-booking.html",
   "C17": "pages/c17-ecommerce-checkout.html",
-  "C18": "pages/c18-food-delivery.html"
+  "C18": "pages/c18-food-delivery.html",
+  "C19": "pages/c19-hotel-booking.html"
  }
 };
