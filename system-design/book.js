@@ -1064,6 +1064,7 @@
   "88": "pages/88-distributed-transactions.html",
   "89": "pages/89-delivery-guarantees.html",
   "90": "pages/90-unique-ids-at-scale.html",
-  "91": "pages/91-kafka-internals.html"
+  "91": "pages/91-kafka-internals.html",
+  "92": "pages/92-kafka-consumers.html"
  }
 };
