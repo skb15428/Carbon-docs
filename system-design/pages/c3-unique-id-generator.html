@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unique ID generator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c3">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C3</p>
+  <h1>Unique ID generator</h1>
+  <p class="sub">Every order, every message, every picture needs a number that nobody else has. 100,000 a second, from many machines at once, sorted by time, in 64 bits. The formula is quickly on the board. The interview is decided by what comes next: the clock jumps back by 80 milliseconds, and a frozen server wakes up again.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The clock jumps back</h3><p>80 milliseconds. Whoever ignores it gives out 8,000 numbers twice.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Three parts in 64 bits</h3><p>When, who, and a running number. So nobody has to ask anybody.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topic 90 explains the kinds of IDs (counter, UUID, Snowflake). Here you design the service around it, as in an interview: requirements, comparison, big picture, and then the two places where duplicates arise. All of it measured or simulated.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#op">2 Four ways</a><a href="#bp">3 Bits and big picture</a><a href="#ck">4 Deep dive: the clock</a><a href="#wk">5 Deep dive: the worker number</a><a href="#op2">6 Operation and outside</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Kind</th><td>Snowflake: time, worker, sequence</td><td>64 bits, sorted, nobody has to be asked</td></tr><tr><th>Where</th><td>library in the program</td><td>2.9 M/s, no network, no single point</td></tr><tr><th>Bits</th><td>41 + 10 + 12</td><td>70 years, 1,024 workers, 4 M/s each</td></tr><tr><th>Clock jumps back</th><td>go on with the last time</td><td>0 duplicates, 0 pause</td></tr><tr><th>Worker number</th><td>lease with an expiry</td><td>0 instead of 2,328 duplicates</td></tr><tr><th>Outside</th><td>encrypt or a separate public ID</td><td>time and amount can be read off</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ask first: how many bits, sorted or not, how exactly, who sees the ID?</li><li>Snowflake = time + worker + sequence. No question to anybody per ID.</li><li>Duplicates arise in two places: the clock and the worker number.</li><li>Clock goes back: never below the highest time you’ve already used.</li><li>Worker number: a lease, and look at your own clock before each use.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>what does “unique, sorted, 64 bits” mean?</span></div><div><b>2. 8–15</b><span>four ways compared</span></div><div><b>3. 15–25</b><span>bits and big picture</span></div><div><b>4. 25–45</b><span>clock, worker number, failure</span></div></div>
+  <p class="trap"><b>Common trap:</b> Drawing Snowflake and being finished after ten minutes. “41 bits of time, 10 of machine, 12 of sequence” <b>everybody</b> knows by heart. The interviewer is waiting for: where does a machine get its number from? What if two have the same one? What if the clock goes back? If you raise that yourself, you’ve got the point.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements: what does “unique” mean here?</h2>
+  <p class="lede">A number plate, a serial number and a cloakroom ticket are all “unique”. But one has to be valid for the whole world, one for a hundred years, and one only for this evening.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>128 bits allowed? <b>UUID v7, done.</b></li><li>64 bits + sorted → Snowflake.</li><li>Sorted roughly, not exactly.</li><li>Gaps are fine. Invoices are a separate matter.</li><li>In JSON as text (2⁵³).</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="op">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Four ways, compared in three minutes</h2>
+  <p class="lede">Tickets from one machine at the entrance. Ten machines, each with a roll of its own. Or everybody makes up a number so long that nobody else hits it.</p>
+  <div class="scene" data-scene="op"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Compared</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Bits</th><th>By time?</th><th>Needs</th><th>Weak point</th></tr></thead><tbody><tr><th>Database counter</th><td>64</td><td>yes</td><td>one database</td><td>slow, one place</td></tr><tr><th>Blocks of 1,000</th><td>64</td><td>no</td><td>a database, rarely</td><td>order is lost</td></tr><tr><th>UUID v7</th><td>128</td><td>yes, to the ms</td><td>nothing</td><td>twice as long</td></tr><tr><th>Snowflake</th><td>64</td><td>yes, to the ms</td><td>clock + worker number</td><td>those two</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Have the table on the board in three minutes.</li><li>bigserial is a legitimate answer.</li><li>Library: 2.9 M/s. Service: 74 k/s singly.</li><li>If a service: 1,000 at a time.</li><li>Choose with a reason: “64 bits, so …”</li></ul></div>
+  <details class="code"><summary>Go: service singly, in batches, and as a library</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a service that gives out IDs, or a small library in every program? How many IDs per second, one at a time over the network, 1,000 at a time, and directly in the program.</span>
+package main
+
+import ("fmt"; "io"; "net/http"; "runtime"; "strconv"; "sync"; "time")
+
+type Gen struct { mu sync.Mutex; last, worker, seq int64 }
+const epoch = 1767225600000
+func (g *Gen) Next() int64 {
+	g.mu.Lock(); defer g.mu.Unlock()
+	now := time.Now().UnixMilli()
+	if now &lt; g.last { now = g.last }                       <span class="c">// clock went back: stay at the highest time seen</span>
+	if now == g.last { g.seq = (g.seq + 1) &amp; 4095; if g.seq == 0 { now = g.last + 1; for time.Now().UnixMilli() &lt; now { time.Sleep(50 * time.Microsecond) } } } else { g.seq = 0 }
+	g.last = now
+	return (now-epoch)&lt;&lt;22 | g.worker&lt;&lt;12 | g.seq
+}
+
+func main() {
+	g := &amp;Gen{worker: 7}
+	http.HandleFunc("/id", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("n")); b := make([]byte, 0, n*20)
+		for i := 0; i &lt; n; i++ { b = strconv.AppendInt(b, g.Next(), 10); b = append(b, '\n') }
+		w.Write(b)
+	})
+	go http.ListenAndServe("127.0.0.1:8431", nil); time.Sleep(100 * time.Millisecond)
+	run := func(name string, per int, f func()) {
+		var wg sync.WaitGroup; var mu sync.Mutex; total, end := 0, time.Now().Add(2*time.Second)
+		for i := 0; i &lt; 32; i++ { wg.Add(1); go func() { defer wg.Done(); n := 0; for time.Now().Before(end) { f(); n += per }; mu.Lock(); total += n; mu.Unlock() }() }
+		wg.Wait(); fmt.Printf("%-44s %12s IDs per second\n", name, comma(total/2))
+	}
+	c := &amp;http.Client{Transport: &amp;http.Transport{MaxIdleConnsPerHost: 64}}
+	get := func(n int) func() { u := fmt.Sprintf("http://127.0.0.1:8431/id?n=%d", n); return func() { r, e := c.Get(u); if e == nil { io.Copy(io.Discard, r.Body); r.Body.Close() } } }
+	run("service, one ID per call", 1, get(1)); run("service, 1,000 IDs per call", 1000, get(1000)); run("library in the program, one worker number", 1, func() { g.Next() })
+	seen := make(map[int64]bool, 1&lt;&lt;20); last, bad := int64(0), 0; for i := 0; i &lt; 1_000_000; i++ { x := g.Next(); if seen[x] || x &lt;= last { bad++ }; seen[x] = true; last = x }
+	fmt.Printf("check: 1,000,000 IDs, duplicates or out of order: %d, on %d cores\n", bad, runtime.NumCPU())
+}
+func comma(n int) string { s := strconv.Itoa(n); for i := len(s) - 3; i &gt; 0; i -= 3 { s = s[:i] + "," + s[i:] }; return s }
+
+<span class="c">// Output:</span>
+<span class="c">// service, one ID per call                           73,781 IDs per second</span>
+<span class="c">// service, 1,000 IDs per call                     2,768,500 IDs per second</span>
+<span class="c">// library in the program, one worker number       2,880,353 IDs per second</span>
+<span class="c">// check: 1,000,000 IDs, duplicates or out of order: 0, on 2 cores</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Bits and big picture: when, who, and a running number</h2>
+  <p class="lede">A postmark says when and where a letter was stamped. If the post office also counts how many it has stamped in this minute, no two are alike, without the post offices ringing each other up.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Three ways of dividing up</h3><div class="scroll"><table class="stack"><thead><tr><th>Time</th><th>Worker</th><th>Sequence</th><th>Good for</th></tr></thead><tbody><tr><th>41 (70 years)</th><td>10 (1,024)</td><td>12 (4.1 M/s)</td><td>the usual case</td></tr><tr><th>39 (17 years)</th><td>16 (65,536)</td><td>8 (256 k/s)</td><td>many small pods</td></tr><tr><th>42 (139 years)</th><td>5 (32)</td><td>16 (65 M/s)</td><td>few very busy ones</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Time in front = sorted.</li><li><b>Start date 2026</b>, never change it.</li><li>4,096 per ms and worker.</li><li>Asked only once at the start.</li><li>More pods → more worker bits.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ck">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 1: the clock jumps back</h2>
+  <p class="lede">You stamp letters, and somebody puts the clock back by five minutes. If you simply go on, there are two letters with the same stamp. If you wait for five minutes, there’s a queue. Or you just leave the old time on the stamp until the clock has caught up.</p>
+  <div class="scene" data-scene="ck"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Time servers put clocks <b>back</b>. It happens.</li><li>Ignored: 8,000 duplicates.</li><li>max(clock, last): 0 duplicates, 0 pause.</li><li>Restart: begin above the stored time.</li><li>Alarm if the difference is over 100 ms.</li></ul></div>
+  <details class="code"><summary>Python: a clock jumps back, four ways of reacting</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the clock jumps back (time server corrects it by 80 ms). Four ways of dealing with it, in a Snowflake generator with 41 bits of time, 10 bits of worker, 12 bits of sequence.</span>
+import random
+EPOCH = 1_767_225_600_000                                         <span class="c"># 1 Jan 2026: counting from here makes 41 bits last until 2095</span>
+class ClockBack(Exception): ...
+class Snowflake:
+    def __init__(s, worker, clock, rule): s.w, s.clock, s.rule, s.last, s.seq, s.waited, s.worst = worker, clock, rule, -1, 0, 0, 0
+    def next(s):
+        now = s.clock.ms()
+        if now &lt; s.last:
+            back = s.last - now
+            if s.rule == "refuse": raise ClockBack(back)
+            if s.rule == "wait":
+                while (now := s.clock.ms()) &lt;= s.last: s.clock.sleep(1); s.waited += 1
+                s.worst = max(s.worst, back)
+            if s.rule == "go on with the last time": now = s.last          <span class="c"># simply stays at the highest time seen, until the clock has caught up</span>
+        if now == s.last:
+            s.seq = (s.seq + 1) &amp; 4095
+            if s.seq == 0:                                                 <span class="c"># 4,096 used up in this millisecond</span>
+                if s.rule == "go on with the last time": now = s.last + 1
+                else:
+                    while (now := s.clock.ms()) &lt;= s.last: s.clock.sleep(1)
+        else: s.seq = 0
+        s.last = now; return (now - EPOCH) &lt;&lt; 22 | s.w &lt;&lt; 12 | s.seq
+class Clock:                                                      <span class="c"># simulated: 100 IDs per millisecond, jumps back by 80 ms after one second</span>
+    def __init__(s): s.t, s.off, s.n = 0, 0, 0
+    def ms(s): return EPOCH + 10_000 + s.t + s.off
+    def sleep(s, d): s.t += d
+    def tick(s):
+        s.n += 1
+        if s.n % 100 == 0: s.t += 1
+        if s.n == 100_000: s.off = -80
+print(f"{'when the clock goes back':34}{'duplicates':&gt;11}{'not sorted':&gt;12}{'refused':&gt;9}{'longest pause':&gt;15}")
+for rule in ("ignore it", "refuse", "wait", "go on with the last time"):
+    c = Clock(); g = Snowflake(7, c, rule); ids, no = [], 0
+    for _ in range(200_000):
+        c.tick()
+        try: ids.append(g.next())
+        except ClockBack: no += 1
+    print(f"{rule:34}{len(ids) - len(set(ids)):11,}{sum(b &lt;= a for a, b in zip(ids, ids[1:])):12,}{no:9,}{g.worst:12} ms")
+t = lambda bits: 2 ** bits / 1000 / 86400 / 365.25
+print("\n64 bits, how to divide them up (1 bit stays 0):"); [print(f"  time {a} ({t(a):4.0f} years)  worker {b:2} ({2 ** b:6,})  sequence {c:2}: {2 ** c * 1000:12,} per second and worker") for a, b, c in ((41, 10, 12), (39, 16, 8), (42, 5, 16))]
+
+<span class="c"># Output:</span>
+<span class="c"># when the clock goes back           duplicates  not sorted  refused  longest pause</span>
+<span class="c"># ignore it                               8,000           1        0           0 ms</span>
+<span class="c"># refuse                                      0           0    7,900           0 ms</span>
+<span class="c"># wait                                        0           0        0          79 ms</span>
+<span class="c"># go on with the last time                    0           0        0           0 ms</span>
+<span class="c"># </span>
+<span class="c"># 64 bits, how to divide them up (1 bit stays 0):</span>
+<span class="c">#   time 41 (  70 years)  worker 10 ( 1,024)  sequence 12:    4,096,000 per second and worker</span>
+<span class="c">#   time 39 (  17 years)  worker 16 (65,536)  sequence  8:      256,000 per second and worker</span>
+<span class="c">#   time 42 ( 139 years)  worker  5 (    32)  sequence 16:   65,536,000 per second and worker</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wk">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 2: who gets which number?</h2>
+  <p class="lede">Hotel keys: whoever checks in gets a room. If somebody doesn’t get in touch for three days, the room’s given to another guest. It gets unpleasant if the first one then comes back and still has his key.</p>
+  <div class="scene" data-scene="wk"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Never configure worker numbers by hand.</li><li>Lease: runs out by itself.</li><li>A frozen server: <b>2,328 duplicates</b>.</li><li>Check your own deadline before each ID.</li><li>etcd or ZooKeeper rather than a single Redis.</li></ul></div>
+  <details class="code"><summary>Python + Redis: a server freezes and wakes up</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: who gets which worker number? A lease in real Redis. Then a server freezes for 3 seconds, its number is given to somebody else, and it wakes up again.</span>
+import threading, time, uuid, redis
+R = redis.Redis(port=6399, decode_responses=True); TTL = 1.0; EPOCH = 1_767_225_600_000
+def claim(me):                                                    <span class="c"># the first free number, for one second</span>
+    for n in range(1024):
+        if R.set(f"worker:{n}", me, nx=True, px=int(TTL * 1000)): return n
+    raise RuntimeError("no number free")
+RENEW = R.register_script("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0")
+class Generator:
+    def __init__(s, careful): s.me, s.careful, s.last, s.seq = uuid.uuid4().hex, careful, 0, 0; s.n = claim(s.me); s.until = time.monotonic() + TTL * .8; s.changes = 0
+    def renew(s):
+        t = time.monotonic()
+        if RENEW(keys=[f"worker:{s.n}"], args=[s.me, int(TTL * 1000)]): s.until = t + TTL * .8              <span class="c"># counted from BEFORE the question, with a margin</span>
+        elif s.careful: s.n = claim(s.me); s.until = t + TTL * .8; s.changes += 1
+    def next(s):
+        if s.careful and time.monotonic() &gt; s.until: s.renew()                                              <span class="c"># own clock says: I can no longer be sure</span>
+        now = int(time.time() * 1000); s.seq = s.seq + 1 if now == s.last else 0; s.last = now; return now - EPOCH &lt;&lt; 22 | s.n &lt;&lt; 12 | s.seq
+def trial(careful):
+    for k in R.scan_iter("worker:*"): R.delete(k)
+    a = Generator(careful); ids = [a.next()]; time.sleep(3)                                                 <span class="c"># A is frozen (garbage collection, virtual machine moved)</span>
+    b = Generator(careful); same = b.n == a.n; end = time.time() + .7; out = {1: [], 2: []}
+    def work(g, k):
+        while time.time() &lt; end: out[k].append(g.next()); time.sleep(.0002)
+    ts = [threading.Thread(target=work, args=(g, k)) for k, g in ((1, a), (2, b))]; [t.start() for t in ts]; [t.join() for t in ts]; return same, a.n, b.n, len(set(out[1]) &amp; set(out[2])), len(out[1]) + len(out[2])
+for name, careful in (("A simply goes on after waking up", False), ("A looks at its own clock first", True)): same, na, nb, dup, n = trial(careful); print(f"{name:36} A has number {na}, B has number {nb}: {dup:5,} duplicates among {n:,} IDs")
+
+<span class="c"># Output:</span>
+<span class="c"># A simply goes on after waking up     A has number 0, B has number 0: 2,328 duplicates among 5,015 IDs</span>
+<span class="c"># A looks at its own clock first       A has number 1, B has number 0:     0 duplicates among 5,001 IDs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="op2">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>In operation: what the ID gives away, and how you find duplicates</h2>
+  <p class="lede">The serial numbers of captured tanks told the Allies in the war how many were being built per month. An ID talks more than you think.</p>
+  <div class="scene" data-scene="op2"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The ID gives away <b>time and machine</b>.</li><li>Outside: encrypted or random.</li><li>An ID is never a permission.</li><li>PRIMARY KEY stays as the last net.</li><li>Alarm on clock jumps and the first duplicate.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design a generator for unique IDs: 64 bits, sortable by time, 100,000 per second.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>64 bits, roughly sorted, gaps are fine</span></div><div><b>2. Compare</b><span>counter, blocks, UUID v7, Snowflake</span></div><div><b>3. Build</b><span>library, 41 + 10 + 12, lease</span></div><div><b>4. Harden</b><span>clock, zombie, unique index</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First: does it have to be 64 bits? With 128 I’d take UUID version 7 and be finished. Does it have to be sorted exactly, or is a few milliseconds enough? Are gaps allowed? I assume 64 bits, roughly sorted, gaps are fine, 100,000 per second, and it must never fail. A counter in the database would hang everything on one place. Blocks lose the order in time. So Snowflake: 41 bits of time from 2026, 10 bits of worker, 12 bits of sequence. That lasts for 70 years, 1,024 workers with 4 million per second each. I build it as a library and not as a service: one ID per network call gave 74,000 per second in my test, directly in the program almost 3 million, and there’s no place on which everything hangs. Then there are two places where duplicates arise. The clock can be put back. If you ignore that, there were 8,000 duplicates after a jump of 80 milliseconds. I remember the highest time I’ve used and never go below it, and go on counting in the sequence: no duplicates and no pause. The second is the worker number. Everyone gets it as a lease. But if a server freezes for three seconds, its number is given away, and it goes on as if nothing had happened. So before every ID it looks at its own monotonic clock whether the lease is still certain, with a margin. And as a last net the ID stays the primary key, with an alarm if a duplicate ever appears. Outside I wouldn’t show the ID as it is, because time and volume can be read from it.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not simply UUID?</li><li>What do you do when the clock jumps back?</li><li>Where does a machine get its number from?</li><li>What happens with more than 1,024 pods?</li><li>Can somebody guess the next ID?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>First ask whether it’s needed</th><td>One database: bigserial. 128 bits allowed: UUID v7 with no infrastructure at all. Snowflake costs a lease service and somebody who understands it. Say that, it’s a plus point.</td></tr><tr><th>More pods than numbers</th><td>Number per machine and not per pod, a small agent hands them out. Or 16 bits. Or random bits instead of a number, if a tiny collision risk plus a unique index is acceptable.</td></tr><tr><th>Restart just after a jump</th><td>Store “used up to T + 3 s” every second (in the lease). On a restart begin above it. That’s how Leaf by Meituan does it.</td></tr><tr><th>Smooth instead of jumping</th><td>Configure time servers so that clocks are only slowed down (chrony, slew) and spread out leap seconds. Take machines out of service if they’re over 100 ms wrong.</td></tr><tr><th>Migrating to 64 bits</th><td>From int to bigint in a table with billions of rows: new column, write both, copy in batches, swap over. Months, not days. So bigint from the start.</td></tr><tr><th>Hotspots</th><td>Sorted IDs always write to the last page or the last shard. In one database that’s good, in range-split ones (Spanner, HBase) bad: turn the bits round or put a hash in front.</td></tr><tr><th>Who owns it</th><td>A library in five languages is five implementations. One specification with test vectors (this time, this number, this sequence → this ID), run in every pipeline.</td></tr><tr><th>End of the time</th><td>41 bits from 2026 end in 2095. Write it down somewhere people will look. In 2038 many who thought like that will be having a bad day.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Divide up your 64 bits</h2>
+  <p class="lede">Workers, IDs per second, years → bits.</p>
+  <div class="calc">
+   <div>
+    <label for="uW">Workers at most<input id="uW" type="number" inputmode="decimal" min="1" step="any" value="1024"></label>
+    <label for="uR">IDs per second and worker at the peak<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="uY">Has to last (years)<input id="uY" type="number" inputmode="decimal" min="1" step="any" value="70"></label>
+    <label for="uU">Time step (ms)<input id="uU" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="uJ">Clock jump to survive (ms)<input id="uJ" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1024,10000,70,1,80">The usual</button><button class="chip" type="button" data-p="20000,500,30,10,80">20,000 pods</button><button class="chip" type="button" data-p="16,5000000,50,1,80">Few, very busy</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>128 bits OK?</b><span>Then UUID v7</span></div><div><b>41 + 10 + 12</b><span>Time, worker, sequence</span></div><div><b>70 years</b><span>From 2026</span></div><div><b>4,096 per ms</b><span>And worker</span></div><div><b>74 k vs 2.9 M/s</b><span>Service vs library</span></div><div><b>8,000</b><span>Duplicates after −80 ms</span></div><div><b>max(clock, last)</b><span>0 duplicates, 0 pause</span></div><div><b>Lease</b><span>For the worker number</span></div><div><b>2,328</b><span>Duplicates by a zombie</span></div><div><b>Own deadline</b><span>Before every ID</span></div><div><b>2⁵³</b><span>JSON: as text</span></div><div><b>PRIMARY KEY</b><span>The last net</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C3 in System Design, Volume 3. Next: C4, a distributed rate limiter: one limit, many servers, and Redis in between.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Clock moves backwards","objects":[{"id":"t0","type":"box","x":46,"y":92,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"t1","type":"box","x":81,"y":92,"w":1,"d":1,"h":0.75,"t":"blue","name":""},{"id":"t2","type":"box","x":116,"y":92,"w":1,"d":1,"h":1,"t":"blue","name":""},{"id":"t3","type":"box","x":151,"y":92,"w":1,"d":1,"h":1.4,"t":"red","name":""},{"id":"t4","type":"box","x":186,"y":92,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"t5","type":"box","x":221,"y":92,"w":1,"d":1,"h":1.75,"t":"blue","name":""},{"id":"t6","type":"box","x":256,"y":92,"w":1,"d":1,"h":2,"t":"blue","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Snowflake bit layout","objects":[{"id":"a","type":"box","x":92,"y":91.2,"w":4.4,"d":1.2,"h":0.7,"t":"blue","name":"time 41"},{"id":"b","type":"box","x":186,"y":91.2,"w":1.5,"d":1.2,"h":0.7,"t":"purple","name":"who 10"},{"id":"c","type":"box","x":252,"y":91.2,"w":1.7,"d":1.2,"h":0.7,"t":"lime","name":"no. 12"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,170],"label":"Clarifying requirements","mean":{"blue":"Asked for","purple":"Decides the design","gray":"Not needed"},"objects":[{"id":"r0","type":"box","x":40,"y":59,"w":1,"d":1,"h":0.6,"t":"blue","name":"unique"},{"id":"r1","type":"box","x":106,"y":59,"w":1,"d":1,"h":0.6,"t":"blue","name":"64 bit"},{"id":"r2","type":"box","x":172,"y":59,"w":1,"d":1,"h":0.6,"t":"blue","name":"sorted"},{"id":"r3","type":"box","x":40,"y":143,"w":1,"d":1,"h":0.6,"t":"blue","name":"100 k/s"},{"id":"r4","type":"box","x":106,"y":143,"w":1,"d":1,"h":0.6,"t":"blue","name":"no gaps"},{"id":"r5","type":"box","x":172,"y":143,"w":1,"d":1,"h":0.6,"t":"blue","name":"secret"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Four questions","m":[["How many bits?","64: fits a bigint"],["Sorted?","by time, roughly"],["How many?","100,000 per second"],["Gaps allowed?","yes"]],"o":{"r1":{"t":"purple"},"r2":{"t":"purple"},"k":{"t":"blue","rows":["how many bits? digits only?","exactly sorted or roughly?","may there be gaps?","who gets to see it?"],"hl":{"0":"purple","1":"purple"}},"m":{"p":"=two answers decide it","pt":"purple"}},"f":[],"what":"If 128 bits are allowed, you’re finished: UUID v7, no service, no worker number. Only “64 bits <b>and<\/b> sorted by time” makes it interesting. So ask why 64: usually because existing tables, protocols or JavaScript are waiting for it.","say":"If 128 bits are fine, use UUIDv7 and stop; 64 bits plus ordering drives the design.","ask":["Is it right that JavaScript only manages 53 bits?","Yes, numbers above 2⁵³ get rounded. So hand IDs out as text in JSON. Twitter had to add id_str because of that."]},{"title":"“Sorted” doesn’t mean exact","m":[["Within one server","strictly rising"],["Between servers","± clock difference"],["So roughly","to a few ms"],["Exact?","needs one place"]],"o":{"r2":{"t":"purple"},"r0":{"t":"gray"},"r1":{"t":"gray"},"r3":{"t":"gray"},"k":{"t":"purple","nm":"sorted by time","rows":["A 12:00:00.005  id …81","B 12:00:00.003  id …79","B’s clock may run behind","→ order: roughly"],"hl":{"2":"purple"}},"m":{"p":"=k-sorted","pt":"purple"}},"f":[],"what":"Two servers never have exactly the same clock (topic 84). So the order is right to a few <b>milliseconds<\/b>, no better. That’s enough for “newest first”. If somebody needs an exact order, such as a bank account, he needs a sequence per account and not a better ID.","say":"IDs are k-sorted: strictly monotonic per node, approximate across nodes.","ask":["Isn’t that a bug, then?","No, a property. Say it, and ask whether it’s enough. In 95% of cases it is."]},{"title":"What doesn’t have to be","m":[["Gaps","are allowed"],["Secret","only for outside"],["Checking","nobody asks a list"],["Available","above all"]],"o":{"r2":{"t":"blue"},"r0":{"t":"blue"},"r1":{"t":"blue"},"r3":{"t":"blue"},"r4":{"t":"gray","g":1},"r5":{"t":"gray","g":1},"k":{"t":"gray","nm":"left out","rows":["no gaps      → invoices","secret       → public ID","               separately","no ID = no order !"],"hl":{"0":"amber","3":"red"}},"m":{"p":"=it must never fail","pt":"red"}},"f":[],"what":"“Without gaps” is expensive, because then somebody has to wait for everyone else. Only <b>invoice numbers<\/b> need that by law, and those get their own counter. More important: without an ID there’s no order, so generating must never fail.","say":"Drop gapless numbering; availability is the top non-functional requirement.","ask":["How do you make gapless invoice numbers?","A counter in the same transaction as the invoice, per company and year. Slow, but there are only a few per second."]}],"own":1},"op":{"vb":[420,177],"label":"Service versus library throughput","mean":{"red":"Slow","amber":"Better","lime":"Quick"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":0.15,"t":"red","name":"1 each","pb":1},{"id":"b","type":"box","x":100,"y":131,"w":1.1,"d":1.1,"h":3.2,"t":"amber","name":"1,000","pb":1},{"id":"c","type":"box","x":166,"y":131,"w":1.1,"d":1.1,"h":3.35,"t":"lime","name":"library","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"the ways","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Who can do what?","m":[["Database counter","sorted, one place"],["UUID v7","128 bits, no service"],["Blocks","1,000 per server"],["Snowflake","64 bits, no question"]],"o":{"k":{"t":"blue","rows":["counter    64 · one place !","blocks     64 · not by time","UUID v7   128 · by itself ✓","Snowflake  64 · by itself ✓"],"hl":{"0":"red","2":"lime","3":"lime"}},"m":{"p":"=in one table on the board","pt":"teal"}},"f":[],"what":"A counter in the database is simple, but everybody hangs on <b>one<\/b> place. With blocks of 1,000 it’s rarely asked, but the numbers are no longer sorted by time across servers. UUID v7 can do everything, but is 128 bits long. What remains is Snowflake.","say":"Compare counter, blocks, UUIDv7 and Snowflake on size, order and coordination.","ask":["When do you still take the counter?","If one database is enough anyway: bigserial, done. Nobody needs Snowflake for a shop with ten orders a minute."]},{"title":"Service or library?","m":[["One ID per call","!73,781 per second"],["1,000 per call","2.77 M"],["In the program","2.88 M, no network"],["Service down?","!nothing works"]],"o":{"k":{"t":"lime","nm":"measured, 2 cores","rows":["1 per call       73,781/s","1,000 per call 2,768,500/s","library        2,880,353/s"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=don’t ask, do it yourself","pt":"teal"}},"f":[],"what":"One network call per ID costs forty times as much as making it <b>yourself<\/b>, and creates a place on which everything hangs. So a small library in every program. A service only if there are many languages, and then give out a thousand at a time.","say":"Embed the generator; if you must run a service, batch.","ask":["What speaks for a service all the same?","Only one place looks after worker numbers and clocks. Twitter began that way. With 40 languages or unreliable machines it’s sensible."]}],"own":1},"bp":{"vb":[420,181],"label":"Snowflake layout and architecture","mean":{"blue":"Time","purple":"Worker number","lime":"Sequence","teal":"Gives out worker numbers","amber":"Program with the library","cream":"Asks once at the start"},"objects":[{"id":"a","type":"box","x":84,"y":138.7,"w":4.2,"d":1.2,"h":0.7,"t":"blue","name":"time 41"},{"id":"b","type":"box","x":174,"y":138.7,"w":1.4,"d":1.2,"h":0.7,"t":"purple","name":"who 10"},{"id":"c","type":"box","x":238,"y":138.7,"w":1.7,"d":1.2,"h":0.7,"t":"lime","name":"no. 12"},{"id":"s0","type":"server","x":60,"y":60.7,"w":1,"d":1,"h":0.9,"t":"amber","name":"shop 1","off":1},{"id":"s1","type":"server","x":142,"y":60.7,"w":1,"d":1,"h":0.9,"t":"amber","name":"shop 2","off":1},{"id":"s2","type":"server","x":224,"y":60.7,"w":1,"d":1,"h":0.9,"t":"amber","name":"shop 3","off":1},{"id":"e","type":"cyl","x":360,"y":60.7,"r":0.95,"h":0.9,"t":"teal","name":"leases","w":1.1,"off":1},{"id":"t","type":"box","x":360,"y":158.7,"w":1,"d":1,"h":0.5,"t":"gray","name":"time server","off":1}],"steps":[{"title":"41 + 10 + 12","m":[["Time","ms since 1 Jan 2026"],["Worker","1,024 of them"],["Sequence","4,096 per ms"],["First bit","0, never negative"]],"o":{},"f":[],"what":"The time stands in <b>front<\/b>, so sorting by number is sorting by time. Then who made it, then a running number within this millisecond. 4,096 per millisecond and worker makes 4 million a second. We need 100,000. That’s enough for all time.","say":"Time first for ordering, then worker ID, then a per-millisecond sequence.","ask":["Why not start counting in 1970?","That would give away 56 of the 70 years. With a start in 2026, 41 bits last until 2095. Write the start date down: it may never be changed."]},{"title":"Every program makes its own","m":[["At the start","fetch a number"],["Then","nobody is asked"],["List of leases","may be down"],["Clock","kept by NTP"]],"o":{"s0":{"t":"amber"},"s1":{"t":"amber"},"s2":{"t":"amber"},"e":{"t":"teal"},"t":{"t":"gray"}},"f":[{"p":["s0","e"],"t":"cream","r":1},{"p":["s1","e"],"t":"cream","r":1},{"p":["s2","e"],"t":"cream","r":1},{"p":["t","s2"],"t":"blue","r":1}],"what":"Each program fetches a worker number once at the <b>start<\/b> and then makes IDs without asking anybody. The place that gives out numbers may be down for a while, and nobody notices. So there are no bottlenecks and nothing that stops everything.","say":"Coordinate once at startup for a worker lease; generate locally afterwards.","ask":["What does it hang on, then?","On two things: that the clock never runs back, and that no two have the same number. Exactly these are the two deep dives."]},{"title":"Divide the bits differently","m":[["More machines","39 + 16 + 8"],["17 years","65,536 workers"],["More per second","42 + 5 + 16"],["Choose","by your own numbers"]],"o":{"a":{"w":3.9},"b":{"w":2.2},"c":{"w":1.2}},"f":[],"what":"The division isn’t a law of nature. In Kubernetes there are quickly more than 1,024 <b>pods<\/b>, so 16 bits for the worker and 8 for the sequence. In return, the time is counted in 10 ms steps, or only lasts 17 years. Sony did it like that.","say":"Tune the split: more worker bits for pods, fewer sequence bits.","ask":["Why not simply data centre + machine?","Twitter had 5 + 5 bits. That makes sense if data centres give out numbers on their own. With one common place for leases you don’t need it."]}],"own":1},"ck":{"vb":[420,170],"label":"Strategies for backwards clocks","mean":{"blue":"Time on the clock","red":"Duplicates","lime":"Time in the ID","amber":"Pause"},"objects":[{"id":"t0","type":"box","x":24,"y":127,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t1","type":"box","x":47,"y":127,"w":0.8,"d":0.8,"h":0.9,"t":"blue","name":""},{"id":"t2","type":"box","x":70,"y":127,"w":0.8,"d":0.8,"h":1.2,"t":"blue","name":""},{"id":"t3","type":"box","x":93,"y":127,"w":0.8,"d":0.8,"h":1.5,"t":"blue","name":""},{"id":"t4","type":"box","x":116,"y":127,"w":0.8,"d":0.8,"h":0.9,"t":"blue","name":""},{"id":"t5","type":"box","x":139,"y":127,"w":0.8,"d":0.8,"h":1.2,"t":"blue","name":""},{"id":"t6","type":"box","x":162,"y":127,"w":0.8,"d":0.8,"h":1.5,"t":"blue","name":""},{"id":"t7","type":"box","x":185,"y":127,"w":0.8,"d":0.8,"h":1.8,"t":"blue","name":""},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"−80 ms","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Ignore it: 8,000 duplicates","m":[["Clock","corrected by −80 ms"],["IDs in 80 ms","8,000"],["Given out twice","!8,000"],["Noticed","!much later"]],"o":{"t4":{"t":"red"},"t5":{"t":"red"},"t6":{"t":"red"},"k":{"t":"red","nm":"ignore it","rows":["clock: 100, 101 … 180","jump:  100 again !","same time, same worker,","same sequence = twice"],"hl":{"1":"red","3":"red"}},"m":{"p":"=same stamp twice","pt":"red"}},"f":[],"what":"The time server notices that the clock is running fast, and puts it back by 80 ms. The generator goes through the same milliseconds <b>again<\/b> and gives out 8,000 numbers a second time. Perhaps you notice from an error in the database, perhaps never.","say":"A backwards step replays old milliseconds and duplicates IDs.","ask":["Does that really happen?","Yes: leap seconds, NTP corrections, virtual machines that have been moved. Rarely, but with 1,000 servers every day somewhere."]},{"title":"Refuse or wait?","m":[["Refuse","!7,900 errors"],["Wait","!a pause of 79 ms"],["Correct?","both 0 duplicates"],["Jump of 1 min","!1 min standstill"]],"o":{"t4":{"t":"amber"},"t5":{"t":"amber"},"t6":{"t":"amber"},"k":{"t":"amber","nm":"refuse / wait","rows":["refuse  7,900 errors","wait    79 ms pause","both    0 duplicates","jump of 1 min → 1 min !"],"hl":{"0":"red","1":"amber","2":"lime","3":"red"}},"m":{"p":"=right, but unavailable","pt":"amber"}},"f":[],"what":"Both avoid duplicates. But refusing means 7,900 orders with an error, and waiting means standing still for as long as the jump was <b>large<\/b>. For 80 ms that’s all right, for a minute it isn’t.","say":"Refusing or waiting is safe but costs availability proportional to the jump.","ask":["What did Twitter do?","Refused to generate until the clock had caught up. Simple, and all right if you run many generators and ask another one."]},{"title":"Go on with the last time","m":[["Never below","the highest time"],["Counts on","in the sequence"],["Duplicates, errors","0 and 0"],["Pause","0 ms"]],"o":{"t4":{"t":"lime","h":1.5},"t5":{"t":"lime","h":1.5},"t6":{"t":"lime","h":1.5},"k":{"t":"lime","nm":"max(clock, last)","rows":["now = max(clock, last)","sequence goes on","full? last + 1","until the clock catches up"],"hl":{"0":"lime"}},"m":{"p":"=0 duplicates, 0 pause","pt":"teal"}},"f":[],"what":"The generator remembers the <b>highest<\/b> time it has used, and never goes below it. If the clock is behind, it stays there and goes on counting. If the sequence is full, it moves the time ahead by one itself. After 80 ms the clock has caught up. Nobody has noticed.","say":"Keep a monotonic logical time: max(clock, last), advancing it when the sequence fills.","ask":["What if the program is restarted just then?","Then it no longer knows the highest time. So: wait a second at the start, or store “used up to …” every few seconds and begin above it."]}],"own":1},"wk":{"vb":[420,185],"label":"Worker ID leases and zombies","mean":{"amber":"Server A","blue":"Server B","teal":"List of leases","red":"Duplicate"},"objects":[{"id":"a","type":"server","x":34,"y":59.5,"w":1,"d":1,"h":1,"t":"amber","name":"A"},{"id":"b","type":"server","x":34,"y":159.5,"w":1,"d":1,"h":1,"t":"blue","name":"B","off":1},{"id":"e","type":"cyl","x":150,"y":107.5,"r":0.95,"h":1,"t":"teal","name":"leases","w":1.1},{"id":"k","type":"card","x":212,"y":11.5,"w":200,"name":"SET worker:0 A NX PX","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":163.5,"name":""}],"steps":[{"title":"A number on loan","m":[["First free one","SET NX + expiry"],["Extend","every few hundred ms"],["Server dies","free after 1 s"],["No list","written by hand"]],"o":{"k":{"t":"teal","rows":["SET worker:0 A NX PX 1000","→ OK: I’m number 0","extend if it’s still mine","dead → free by itself"],"hl":{"1":"amber"}},"m":{"p":"=a lease","pt":"teal"}},"f":[{"p":["a","e"],"t":"cream","r":3}],"what":"Configured numbers go wrong at the latest when somebody copies a configuration. So everyone fetches the first <b>free<\/b> number, on loan. If the server dies, it’s free again by itself. In Kubernetes a StatefulSet does something similar: pod-0, pod-1 …","say":"Lease worker IDs with expiry instead of configuring them by hand.","ask":["Why not take the last part of the IP address?","Often done and usually works. But with overlapping networks, containers and several clusters two have the same one at some point, and you don’t notice."]},{"title":"The one who comes back","m":[["A freezes","for 3 s"],["Number 0","is given to B"],["A wakes up","goes on with 0"],["Duplicates","!2,328 of 5,015"]],"o":{"a":{"t":"red"},"b":{"t":"red"},"k":{"t":"red","nm":"both are number 0","rows":["A: garbage collection, 3 s","B: number 0 is free!","A: “I’m number 0” …","2,328 duplicates in 0.7 s"],"hl":{"3":"red"}},"m":{"p":"=a zombie","pt":"red"}},"f":[{"p":["a","e"],"t":"red","r":2,"x":1},{"p":["b","e"],"t":"blue","r":2}],"what":"A stands still for three seconds: garbage collection, or the machine is being moved. The lease runs out, B gets the number. A wakes up, <b>knows nothing<\/b> about it and goes on. Two with the same number at the same time: almost half of the IDs were duplicates.","say":"A paused holder outlives its lease and duplicates the new holder’s IDs.","ask":["That’s the same problem as with locks, isn’t it?","Exactly, topic 87. There a fencing number helped. Here nobody checks afterwards, so A has to notice it himself."]},{"title":"Look at your own clock first","m":[["Before every ID","lease still safe?"],["With a margin","only 80% of the time"],["In doubt","ask, or a new number"],["Duplicates","0 of 5,001"]],"o":{"a":{"t":"amber"},"b":{"t":"blue"},"k":{"t":"lime","nm":"if monotonic() > until:","rows":["A wakes up, looks: too late","asks: no longer mine","fetches number 1","0 duplicates"],"hl":{"3":"lime"}},"m":{"p":"=his own watchdog","pt":"teal"}},"f":[{"p":["a","e"],"t":"lime","r":3},{"p":["b","e"],"t":"blue","r":2}],"what":"A remembers until when he may be <b>sure<\/b>, with a margin, on his own monotonic clock. Before every ID he looks: a comparison, a nanosecond. If it’s too late, he asks, finds out that somebody else has the number, and fetches a new one. 0 duplicates.","say":"Check a local monotonic deadline before each ID; re-lease when it has passed.","ask":["What if Redis fails?","Whoever has a number keeps it, if nobody else can get one either: extend it for a longer time in the design, for example an hour. New servers can’t start then, so etcd with three nodes is better than one Redis."]}],"own":1},"op2":{"vb":[420,175],"label":"What the ID reveals and safety nets","mean":{"blue":"ID","purple":"Encrypted outside","teal":"Unique index","red":"Gives something away"},"objects":[{"id":"i","type":"box","x":34,"y":103.3,"w":1,"d":1,"h":0.8,"t":"blue","name":"id"},{"id":"p","type":"box","x":104,"y":55.3,"w":1.1,"d":1.1,"h":0.7,"t":"purple","name":"public","off":1},{"id":"d","type":"cyl","x":170,"y":131.3,"r":0.95,"h":1,"t":"teal","name":"UNIQUE","w":1.1,"off":1},{"id":"k","type":"card","x":212,"y":15.3,"w":200,"name":"id >> 22","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":153.3,"name":""}],"steps":[{"title":"It can be read","m":[["Time","to the millisecond"],["Worker","which machine"],["Two IDs","how much you sell"],["Guessable?","!almost"]],"o":{"k":{"t":"red","nm":"from the outside","rows":["id >> 22 → 14:03:07.512","(id >> 12) & 1023 → 7","sequence → how busy","next customer’s ID?"],"hl":{"0":"red","2":"red"}},"m":{"p":"=it talks","pt":"red"}},"f":[{"p":["i","k"],"t":"red","r":2}],"what":"From a Snowflake ID <b>anybody<\/b> can read when it was created and on which machine. From two orders on two days a competitor estimates your sales. For internal things that doesn’t matter. Outside perhaps it does.","say":"Snowflake IDs leak creation time, node and volume.","ask":["Is that a security hole?","Not in itself. But never use an ID as protection: whoever knows it must still not be allowed in without permission (topic 46)."]},{"title":"Give out something else","m":[["Encrypted","the same 64 bits"],["Or beside it","a random public ID"],["Inside","Snowflake stays"],["Costs","one step at the edge"]],"o":{"p":{"t":"purple"},"k":{"t":"purple","nm":"two names, one thing","rows":["inside:  7213849…","outside: ord_8fKx2…","encrypted = no 2nd column","random = 2nd index"],"hl":{"1":"purple"}},"m":{"p":"=translate at the edge","pt":"teal"}},"f":[{"p":["i","p"],"t":"cream","r":2}],"what":"Inside, the sorted number, because databases love it (topic 90). Outside, an <b>encrypted<\/b> version of it or a second, random ID. Many APIs put a short word in front (ord_, cus_), then people see at once what they have in front of them.","say":"Keep the sortable ID internal; expose an encrypted or random alias.","ask":["Which do you prefer?","Encrypted, if 64 bits have to be enough: no second index. Random, if the key could ever leak."]},{"title":"The last net","m":[["UNIQUE","catches duplicates"],["Retry","with the next ID"],["Measure","clock jumps"],["Alarm","at the first one"]],"o":{"d":{"t":"teal"},"k":{"t":"teal","nm":"three nets","rows":["1 max(clock, last)","2 lease with own deadline","3 PRIMARY KEY","→ error 23505? alarm!"],"hl":{"2":"teal","3":"red"}},"m":{"p":"=notice it, don’t hope","pt":"teal"}},"f":[{"p":["i","d"],"t":"teal","r":3}],"what":"Despite everything the ID stays the <b>primary key<\/b>. If a duplicate turns up, the database refuses, the program takes the next one, and somebody gets an alarm. Then you know that a net has been torn before customers do.","say":"Keep a unique constraint as the final safety net, and alert when it fires.","ask":["And in systems without a unique check?","Kafka or S3 overwrite or keep both. There duplicates are particularly nasty, so the two nets before that have to hold."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you clarify first?","a":"How many bits, sorted exactly or roughly, are gaps allowed, how many per second, who sees the ID?"},{"g":"Requirements","q":"When is a UUID v7 enough?","a":"Whenever 128 bits are all right. Sorted by time, no service, no worker number."},{"g":"Requirements","q":"What does “k-sorted” mean?","a":"Strictly rising within one generator, between generators only as exact as their clocks agree."},{"g":"Requirements","q":"What about IDs without gaps?","a":"Expensive, because everybody has to wait for each other. Only for invoices, with a counter in the same transaction."},{"g":"Design","q":"How is a Snowflake ID built?","a":"1 bit 0, 41 bits milliseconds since a start date, 10 bits worker, 12 bits sequence."},{"g":"Design","q":"How many IDs does that give?","a":"4,096 per millisecond and worker, about 4 million a second. For 1,024 workers."},{"g":"Design","q":"Service or library?","a":"Library: no network, no central point. A service only for many languages, and then batches of 1,000."},{"g":"Design","q":"Why a start date of one’s own?","a":"41 bits last for 70 years. From 1970 most would already be used up. It may never be changed."},{"g":"Design","q":"What happens if the sequence is full?","a":"Wait for the next millisecond, or move the time ahead by one."},{"g":"Clock","q":"What do you do if the clock goes back?","a":"Never go below the highest time used: max(clock, last), and go on counting in the sequence."},{"g":"Clock","q":"Why not simply wait?","a":"The pause is as long as the jump. 80 ms are all right, a minute isn’t."},{"g":"Clock","q":"And after a restart?","a":"The highest time is stored regularly, and one begins above it. Or wait for a moment."},{"g":"Worker number","q":"Where does a worker get its number from?","a":"As a lease with an expiry from etcd, ZooKeeper or Redis. Not from a configuration file."},{"g":"Worker number","q":"What’s the zombie problem?","a":"A frozen server loses its lease without noticing and goes on: two with the same number. In the test almost half were duplicates."},{"g":"Worker number","q":"How do you prevent that?","a":"Before every ID look at your own monotonic clock whether the lease is certainly still valid."},{"g":"Worker number","q":"What if there are more than 1,024 pods?","a":"Numbers per machine, or divide the bits differently (16 worker, 8 sequence, 10 ms steps)."},{"g":"Leading","q":"Three teams have each built their own ID generator. One produced duplicates last week. What do you do?","a":"First the damage: which IDs exist twice, and what was overwritten or mixed up because of it? I look for them in the primary keys and in everything without a unique check, that is, files, Kafka, caches. Then the cause: in nine out of ten cases two instances have the same number, usually because of a copied configuration. As an immediate measure give out the numbers by a lease and add a start check. After that I ask the uncomfortable question of whether anybody needs 64 bits at all. If two of the three teams can take UUID v7, two generators disappear for good. For the third a library with a specification and test vectors, one owner, and an alarm on clock jumps and duplicates. I wouldn’t order a move of old data: old IDs stay, only new ones come from the new source. The main thing is that the number ranges don’t overlap, for example through a fixed worker range per system."},{"g":"Leading","q":"Would you introduce Snowflake IDs in a new company?","a":"In most cases no. At the beginning there’s one database, and bigserial is unbeatable there. For IDs that arise in several places or have to be given out before saving, UUID v7 is enough: 16 bytes instead of 8, in return no infrastructure and nobody who has to be woken up at night. With a billion rows that’s 8 GB more per index, and that’s cheaper than a week of work. I’d think about Snowflake if there are several billions of rows with many indexes, or if partners demand 64 bits. What I’d decide from the start: bigint and never int, IDs as text in the API, and outside an ID of its own with a prefix. These three things cost nothing now, and changing them later costs months."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uW","uR","uY","uU","uJ"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(w,r,y,u,j,f)=>{const bw=Math.ceil(Math.log2(Math.max(2,w))),perstep=r*u/1000,bs=Math.max(1,Math.ceil(Math.log2(Math.max(2,perstep*4)))),bt=Math.ceil(Math.log2(y*365.25*86400*1000/u)),sum=bw+bs+bt;const left=63-sum;return [bt+' + '+bw+' + '+bs+' = '+sum+' of 63 bits',left>=0?left+' bits left over':Math.abs(left)+' bits too many','Time '+bt+' bits, worker '+bw+' bits ('+f(Math.pow(2,bw))+'), sequence '+bs+' bits ('+f(Math.pow(2,bs)*1000/u)+' per second).',left<0?'<b>Doesn’t fit. Coarser time step (10 ms), fewer years, numbers per machine instead of per pod – or 128 bits.</b>':'Give the '+left+' bits left over to the sequence: that helps when the clock goes back.','During a jump of '+f(j)+' ms '+f(r*j/1000)+' IDs per worker have to come out of one time step: '+(Math.pow(2,bs+Math.max(0,left))>=r*j/1000?'they fit.':'the generator moves the time ahead by itself.')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
