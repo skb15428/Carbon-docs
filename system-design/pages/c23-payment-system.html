@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payment system (Stripe, Razorpay, UPI)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c23">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C23</p>
+  <h1>Payment system (Stripe, Razorpay, UPI)</h1>
+  <p class="sub">You send 500 rupees. The bank doesn’t answer. Has it worked? If you say no and it was yes, the money’s gone and there are no goods. If you try again, it’s gone twice. A payment system is the art of dealing with “I don’t know”.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>No answer isn’t “no”</h3><p>Whoever tries again without a key: 517 people pay twice.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The sum of everything is 0</h3><p>Money never appears and never disappears. It only moves. 14,715 entries, sum 0.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Brings together idempotency (16, 110), exactly once (89) and sagas (88). Measured with real PostgreSQL: a ledger that no careless program can break, 20,000 payments with an unreliable bank, and 50,000 payments compared with the bank’s file in the evening.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#le">3 Deep dive: the ledger</a><a href="#ba">4 Deep dive: unknown</a><a href="#re">5 Deep dive: reconciliation</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Storing money</th><td>double-entry ledger, only adding</td><td>sum always 0, every cent explainable</td></tr><tr><th>Amounts</th><td>whole numbers of cents</td><td>a million × 0.10 is exact</td></tr><tr><th>No answer from the bank</th><td>state “open”, ask, same key</td><td>0 instead of 517 double, 0 unclear</td></tr><tr><th>Account of our fees</th><td>only entries, sum later</td><td>1,343 instead of 315 payments/s</td></tr><tr><th>Every evening</th><td>compare with the bank’s file</td><td>41 of 50,000 left over for people</td></tr><tr><th>Consistency</th><td>right before available</td><td>better “try later” than wrong</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>There are three results: yes, no and <b>unknown</b>. The third is the task.</li><li>A key goes along all the way: button, server, bank.</li><li>Never overwrite a balance. Add entries that sum to zero.</li><li>The bank is right. So compare every day.</li><li>Nothing’s deleted. A mistake is corrected with a counter-entry.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>who pays whom, how, how many?</span></div><div><b>2. 8–18</b><span>payment, bank, ledger, payout</span></div><div><b>3. 18–33</b><span>unknown, key, ledger</span></div><div><b>4. 33–45</b><span>reconciliation, hot accounts, failures</span></div></div>
+  <p class="trap"><b>Common trap:</b> “UPDATE account SET balance = balance − 500.” Next month there are 500 missing somewhere, and nobody can say why. A balance is a <b>result</b>, not a fact. The facts are the entries, and the balance is their sum.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: rather slow than wrong</h2>
+  <p class="lede">In a shop the till may jam. It may be slow. What it mustn’t do: take money and forget it, or charge you twice. That’s why there’s a paper roll in it on which nothing’s ever rubbed out.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Yes, no, <b>unknown</b>.</li><li>580/s are few, so be careful.</li><li>Card numbers stay with a specialist.</li><li>Split up by shop.</li><li>Rather “being checked” than wrong.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: a payment on its way</h2>
+  <p class="lede">A notary: he listens to both sides, writes everything into a book that nobody may change, and only calls the bank when it’s written down. If he faints, his colleague opens the book and carries on.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Store first</b>, then call the bank.</li><li>State and ledger in one transaction.</li><li>An adapter per bank, the core knows none.</li><li>Payout is a payment too.</li><li>The bank’s file is the last word.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="le">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: a book in which nothing’s ever rubbed out</h2>
+  <p class="lede">Merchants in Venice did it 500 years ago: everything that goes out here comes in somewhere else. Add up the whole book and it has to be zero. If it isn’t, somebody’s made a mistake, and you know on which page.</p>
+  <div class="scene" data-scene="le"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Entries are facts, a balance is their <b>sum</b>.</li><li>Whole cents. The remainder goes to someone laid down.</li><li>The database refuses what isn’t 0.</li><li>Never change, only a counter-entry.</li><li>Hot account: 315 → 1,343/s.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: a ledger that refuses mistakes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a ledger. Every payment is several entries that add up to zero, and the database checks it. Real PostgreSQL: what happens to a careless program, and what if every payment has to go through one account (our fees)?</span>
+import random, threading, time, psycopg
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True); q = lambda s, *a: A.execute(s, a or None)
+q("DROP TABLE IF EXISTS entry, saldo, hot CASCADE; CREATE TABLE entry(id bigserial, tx text, acc int, cents bigint NOT NULL, at timestamptz DEFAULT now(), PRIMARY KEY (tx, acc)); CREATE INDEX ON entry(acc, id) INCLUDE (cents)")
+q("""CREATE OR REPLACE FUNCTION zero() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+     IF (SELECT sum(cents) FROM entry WHERE tx = NEW.tx) &lt;&gt; 0 THEN RAISE EXCEPTION 'transaction % does not add up to zero', NEW.tx; END IF; RETURN NULL; END $$""")
+q("CREATE CONSTRAINT TRIGGER z AFTER INSERT ON entry DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION zero()")    <span class="c"># checked at COMMIT</span>
+q("CREATE RULE no_update AS ON UPDATE TO entry DO INSTEAD NOTHING; CREATE RULE no_delete AS ON DELETE TO entry DO INSTEAD NOTHING")             <span class="c"># nothing's ever changed or deleted</span>
+def pay(c, tx, customer, shop, cents, r):                         <span class="c"># 100.00 from the customer, 97.10 to the shop, 2.90 fee to us</span>
+    fee = cents * 29 // 1000; rows = [(tx, customer, -cents), (tx, shop, cents - fee), (tx, 1, fee)]; m = r.random()
+    if m &lt; .02: rows.pop()                                        <span class="c"># a careless program: forgets one entry …</span>
+    elif m &lt; .04: rows[1] = (tx, shop, round(cents * .971 + .5))  <span class="c"># … or rounds twice</span>
+    c.cursor().executemany("INSERT INTO entry(tx, acc, cents) VALUES (%s, %s, %s)", rows); c.commit()
+c = psycopg.connect(D); r = random.Random(1); bad = twice = again = 0
+for i in range(5000):
+    try: pay(c, f"pay-{i}", 100 + r.randrange(500), 1000 + r.randrange(50), r.randrange(100, 50_000), r)
+    except psycopg.errors.RaiseException: c.rollback(); bad += 1; continue
+    if i % 50 == 0:                                               <span class="c"># the same order comes once more</span>
+        again += 1
+        try: pay(c, f"pay-{i}", 100, 1000, 500, r)
+        except (psycopg.errors.UniqueViolation, psycopg.errors.RaiseException): c.rollback(); twice += 1
+q("DELETE FROM entry WHERE acc = 1"); q("UPDATE entry SET cents = 0 WHERE acc = 100"); s, n, t = q("SELECT sum(cents), count(*), count(DISTINCT tx) FROM entry").fetchone()
+print(f"5,000 payments: {bad} wrong ones refused at COMMIT, {twice} of {again} repeated ones refused. {t:,} booked, {n:,} entries, sum of ALL entries: {s}\nA DELETE and an UPDATE by hand changed nothing")
+q("CREATE TABLE saldo(acc int PRIMARY KEY, cents bigint); INSERT INTO saldo SELECT i, 0 FROM generate_series(1, 2000) i; CREATE TABLE hot(id bigserial PRIMARY KEY, tx text, acc int, cents bigint)")
+def run(with_saldo, P=40, K=50):
+    def w(k):
+        c = psycopg.connect(D); r = random.Random(k)
+        for i in range(K):
+            shop, m = 1000 + r.randrange(900), r.randrange(100, 9999); rows = [(f"{k}-{i}", 100 + r.randrange(800), -m), (f"{k}-{i}", shop, m - 3), (f"{k}-{i}", 1, 3)]
+            c.cursor().executemany("INSERT INTO hot(tx, acc, cents) VALUES (%s, %s, %s)", rows)
+            if with_saldo: [c.execute("UPDATE saldo SET cents = cents + %s WHERE acc = %s", (z, a)) for _, a, z in sorted(rows, key=lambda x: x[1]) if with_saldo == "all" or a != 1]
+            c.execute("SELECT pg_sleep(0.002)"); c.commit()       <span class="c"># log to a second server: 2 ms</span>
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(P)]; t = time.perf_counter(); [x.start() for x in th]; [x.join() for x in th]; return P * K / (time.perf_counter() - t)
+a = run("all"); q("TRUNCATE hot"); b = run("some"); n, s = q("SELECT count(*), sum(cents) FROM hot WHERE acc = 1").fetchone()
+print(f"\n{'payments per second, everyone pays a fee into account 1':62}\n  {'balance of every account in the same transaction':58}{a:8,.0f}\n  {'account 1 only gets entries, added up once a second':58}{b:8,.0f}   (nothing lost: {n:,} entries, {s:,} cents)")
+f = 0.0
+for _ in range(1_000_000): f += 0.10
+print(f"\n1 million × 0.10 as float: {f:.8f}   as whole cents: {sum([10] * 1_000_000) / 100:.2f}   |  100.00 for three: {[3334, 3333, 3333]}, never 3 × 33.33")
+
+<span class="c"># Output:</span>
+<span class="c"># 5,000 payments: 95 wrong ones refused at COMMIT, 99 of 99 repeated ones refused. 4,905 booked, 14,715 entries, sum of ALL entries: 0</span>
+<span class="c"># A DELETE and an UPDATE by hand changed nothing</span>
+<span class="c"># </span>
+<span class="c"># payments per second, everyone pays a fee into account 1       </span>
+<span class="c">#   balance of every account in the same transaction               315</span>
+<span class="c">#   account 1 only gets entries, added up once a second          1,343   (nothing lost: 2,000 entries, 6,000 cents)</span>
+<span class="c"># </span>
+<span class="c"># 1 million × 0.10 as float: 100000.00000133   as whole cents: 100000.00   |  100.00 for three: [3334, 3333, 3333], never 3 × 33.33</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ba">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: the bank doesn’t answer</h2>
+  <p class="lede">You call through a door: “Can you hear me?” Silence. Nobody’s there? Or he said yes and you didn’t hear it? Whoever now simply pushes a second envelope of money under the door has perhaps paid twice.</p>
+  <div class="scene" data-scene="ba"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>No answer = <b>unknown</b>, never “no”.</li><li>Again without a key: 517 double.</li><li>The same key: 0 double, 58 open.</li><li>Asking until it’s clear: 0 and 0.</li><li>Webhooks: helpful, but not reliable.</li></ul></div>
+  <details class="code"><summary>Python: 20,000 payments and an unreliable bank</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a bank that behaves like a real one: 4% of the answers never arrive although the money has moved, reports come late, twice or not at all. 20,000 orders, and for a few minutes it's almost completely down. Four ways of dealing with it. Who pays twice, who gets nothing?</span>
+import collections, random
+class Bank:
+    def __init__(s): s.r = random.Random(1); s.paid = collections.Counter(); s.by_key = {}; s.inbox = []; s.calls = 0; s.lost = .04
+    def charge(s, order, key=None):                               <span class="c"># answer: "ok", "no", or no answer at all</span>
+        s.calls += 1; x = s.r.random(); L = s.lost = .7 if 9000 &lt;= order &lt; 9300 else .04          <span class="c"># 300 orders fall into the outage</span>
+        if key and key in s.by_key: return s.by_key[key] if x &gt; L else None                       <span class="c"># the bank recognises the key: no second payment</span>
+        if x &lt; L / 2: return None                                   <span class="c"># the request didn't even get there</span>
+        res = "no" if s.r.random() &lt; .05 else "ok"
+        if res == "ok": s.paid[order] += 1
+        if key: s.by_key[key] = res
+        for _ in range(s.r.choices((0, 1, 2), (3, 90, 7))[0]): s.inbox.append((order, res))          <span class="c"># the report afterwards: missing in 3%, double in 7%</span>
+        return None if x &lt; L else res                           <span class="c"># payment made, but the answer got lost</span>
+    def ask(s, key): s.calls += 1; return s.by_key.get(key, "unknown") if s.r.random() &gt; .04 else None      <span class="c"># asked later, when the bank's back</span>
+def simple(b, o):                                                 <span class="c"># no answer = didn't work</span>
+    return "paid" if b.charge(o) == "ok" else "failed"
+def again(b, o):                                                  <span class="c"># no answer = try again</span>
+    for _ in range(4):
+        x = b.charge(o)
+        if x: return "paid" if x == "ok" else "failed"
+    return "failed"
+def key(b, o):                                                    <span class="c"># the same key with every attempt</span>
+    for _ in range(4):
+        x = b.charge(o, f"order-{o}")
+        if x: return "paid" if x == "ok" else "failed"
+    return "open"
+def full(b, o):                                                   <span class="c"># with a third state “open”, and a job that asks until it's clear</span>
+    s = key(b, o)
+    while s == "open": x = b.ask(f"order-{o}"); s = {"ok": "paid", "no": "failed", "unknown": "failed"}.get(x, "open")
+    return s
+print(f"{'20,000 orders':46}{'charged twice':&gt;14}{'paid, no goods':&gt;16}{'goods, not paid':&gt;17}{'calls':&gt;9}")
+for n, f in (("no answer means: failed", simple), ("no answer means: try again", again), ("try again with the same key", key), ("+ state “open”, ask the bank later", full)):
+    b = Bank(); st = {o: f(b, o) for o in range(20_000)}; print(f"{n:46}{sum(v &gt; 1 for v in b.paid.values()):14}{sum(b.paid[o] &gt; 0 and s != 'paid' for o, s in st.items()):16}{sum(b.paid[o] == 0 and s == 'paid' for o, s in st.items()):17}{b.calls:9,}")
+b = Bank(); [b.charge(o) for o in range(20_000)]; got = {o for o, _ in b.inbox}; print(f"\nreports afterwards (webhooks): {sum(1 for o in b.paid if o not in got):,} paid orders are never reported, {len(b.inbox) - len(got):,} reports come twice")
+
+<span class="c"># Output:</span>
+<span class="c"># 20,000 orders                                  charged twice  paid, no goods  goods, not paid    calls</span>
+<span class="c"># no answer means: failed                                    0             479                0   20,000</span>
+<span class="c"># no answer means: try again                               517              85                0   21,311</span>
+<span class="c"># try again with the same key                                0              58                0   21,284</span>
+<span class="c"># + state “open”, ask the bank later                         0               0                0   21,343</span>
+<span class="c"># </span>
+<span class="c"># reports afterwards (webhooks): 545 paid orders are never reported, 1,360 reports come twice</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="re">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: does the book match the bank?</h2>
+  <p class="lede">In the evening the shopkeeper counts the till and compares it with the receipts. Almost always it matches. If something’s missing, he doesn’t look at 50,000 receipts but at the four that don’t fit.</p>
+  <div class="scene" data-scene="re"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Exact → almost → bulk → <b>people</b>.</li><li>49,959 of 50,000 without anybody looking.</li><li>Only match if there’s exactly one possibility.</li><li>Every remaining one is a case with a deadline.</li><li>The best test of the whole system.</li></ul></div>
+  <details class="code"><summary>Python: 50,000 payments against the bank’s file</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: reconciliation. In the evening the bank sends a file. Does it match our ledger? 50,000 payments with everything that really happens: fees deducted, bulk transfers, day changes, typing mistakes. Match in stages, and what's left goes to people.</span>
+import collections, random
+r = random.Random(1); book = [(f"P{i:06d}", r.randrange(100, 90_000), r.randrange(10), r.randrange(300)) for i in range(50_000)]        <span class="c"># reference, cents, day, shop</span>
+file, truth, bulk = [], collections.Counter(), collections.defaultdict(list)
+for ref, c, d, s in book:
+    x = r.random()
+    if x &lt; .0008: truth["missing at the bank"] += 1; continue
+    if x &lt; .0012: truth["different amount"] += 1; file.append((ref, c + r.choice((-900, 900, 90)), d)); continue
+    if x &lt; .0014: truth["double at the bank"] += 1; file += [(ref, c, d)] * 2; continue
+    if x &lt; .02: file.append((ref[:3] + ref[4:], c, d)); continue                                    <span class="c"># reference typed wrongly, one digit missing</span>
+    if x &lt; .06: file.append((ref, c, min(9, d + 1))); continue                                       <span class="c"># booked on the next day</span>
+    if s &lt; 30: bulk[(s, d)].append((ref, c)); continue                                              <span class="c"># these shops are paid out in one sum</span>
+    file.append((ref, c, d))
+file += [(f"BULK-{s}-{d}", sum(c for _, c in v), d) for (s, d), v in bulk.items()]; file += [(f"X{i}", r.randrange(100, 9000), 3) for i in range(9)]; truth["unknown to us"] = 9; r.shuffle(file)
+ours = {ref: (c, d, s) for ref, c, d, s in book}; left, odd = [], collections.Counter(); seen = set(); n0 = len(ours); print(f"{len(book):,} payments in the ledger, {len(file):,} lines in the bank's file\n")
+def show(t): print(f"  {t:58}{n0 - len(ours):8,} done{len(ours):8,} open")
+for ref, c, d in file:                                            <span class="c"># stage 1: same reference, same amount</span>
+    if ref in ours and ours[ref][0] == c: del ours[ref]; seen.add(ref)
+    elif ref in seen: odd["double at the bank"] += 1
+    elif ref in ours: odd["different amount"] += 1; del ours[ref]
+    else: left.append((ref, c, d))
+show("1. same reference, same amount (day may differ)")
+by, rest = collections.defaultdict(list), []; [by[(c, d)].append(ref) for ref, (c, d, s) in ours.items()]
+for ref, c, d in left:                                            <span class="c"># stage 2: same amount, same day, and one digit of the reference is missing</span>
+    hit = [x for x in by[(c, d)] if x in ours and any(x[:i] + x[i + 1:] == ref for i in range(len(x)))]
+    if len(hit) == 1: del ours[hit[0]]
+    else: rest.append((ref, c, d))
+show("2. same amount and day, reference almost the same")
+groups, last = collections.defaultdict(list), []; [groups[(s, d)].append(ref) for ref, (c, d, s) in ours.items()]
+for ref, c, d in rest:                                            <span class="c"># stage 3: one line for many payments. Fits exactly, or exactly one doesn't belong to it</span>
+    g = groups[(int(ref.split("-")[1]), d)] if ref.startswith("BULK") else []; t = sum(ours[x][0] for x in g)
+    ok = g if g and t == c else next(([y for y in g if y != x] for x in g if t - ours[x][0] == c), None)
+    if ok: [ours.pop(x) for x in ok]
+    else: last.append((ref, c, d))
+show("3. bulk transfers: sum of a shop on one day"); odd["missing at the bank"] = len(ours); odd["unknown to us"] = len(last)
+print("\nleft for people:                 found   really built in"); [print(f"  {k:28}{odd[k]:8}{truth[k]:14}") for k in truth]
+
+<span class="c"># Output:</span>
+<span class="c"># 50,000 payments in the ledger, 45,569 lines in the bank's file</span>
+<span class="c"># </span>
+<span class="c">#   1. same reference, same amount (day may differ)             44,331 done   5,669 open</span>
+<span class="c">#   2. same amount and day, reference almost the same           45,251 done   4,749 open</span>
+<span class="c">#   3. bulk transfers: sum of a shop on one day                 49,959 done      41 open</span>
+<span class="c"># </span>
+<span class="c"># left for people:                 found   really built in</span>
+<span class="c">#   missing at the bank               41            41</span>
+<span class="c">#   different amount                  17            17</span>
+<span class="c">#   double at the bank                 9             9</span>
+<span class="c">#   unknown to us                      9             9</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a payment system like Stripe.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>methods, payouts, card data</span></div><div><b>2. Build</b><span>store, call the bank, ledger, payout</span></div><div><b>3. Correct</b><span>key, “open”, double entry</span></div><div><b>4. Prove</b><span>reconciliation every day</span></div></div>
+  <div class="say"><b>Say it in the interview</b>There are few payments, maybe 600 a second, so I can afford care, and I choose consistent over available. Every payment is stored with a key before the bank is called. The most important point: the bank has three answers, yes, no and nothing at all. If nothing comes, I don’t know. In my simulation with 20,000 orders and an unreliable bank, “no answer means failed” left 479 people who’d paid for nothing. Trying again without a key charged 517 twice. With the same key nobody’s charged twice, but if the bank’s down for a while, some stay unclear. So there’s a third state, “open”, and a job asks the bank until it knows. Webhooks help but aren’t reliable, 545 never came. The money itself is in a ledger with double entries: customer minus 100, shop plus 97.10, our fee plus 2.90, sum zero. The database refuses everything that doesn’t add up, and nothing’s ever changed or deleted, a mistake gets a counter-entry. Amounts are whole cents. Our fee account is part of every payment, so I only add entries there and sum them up once a second, that was four times as quick. Card numbers stay with a specialist. And every evening I compare the ledger with the bank’s file: first exact matches, then almost exact ones, then bulk transfers, and only 41 of 50,000 payments were left for people. That’s how I can prove where every cent is.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What do you do on a timeout?</li><li>Why not simply a balance column?</li><li>How do you prevent double charges?</li><li>What does reconciliation do?</li><li>What do you do with an account that’s in every payment?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Buy as much as possible</th><td>A provider for cards, a finished ledger, a finished reconciliation tool. What you build yourself is what your business does differently. A payment core of your own costs a team, permanently.</td></tr><tr><th>Licence and rules</th><td>Whoever holds other people’s money for more than a moment usually needs a licence. Talk to the lawyers before the architecture, it decides which account the money’s on.</td></tr><tr><th>Changing the bank</th><td>Two banks from the start, even if one is enough. Then a price increase or an outage is a rule in the configuration and not a project.</td></tr><tr><th>Chargeback</th><td>Weeks later the customer gets his money back from the bank, the goods are gone, and there’s a fee on top. New shops therefore have a reserve that’s held back.</td></tr><tr><th>Fraud</th><td>A score within 100 ms before the payment, with rules plus a model. Every rejected honest customer costs too, so measure both. If the check fails: let small amounts through, hold large ones.</td></tr><tr><th>Four eyes</th><td>Nobody can book manually on his own. A correction needs a reason, a case number and a second person. That also protects your own people.</td></tr><tr><th>Migrating a ledger</th><td>New one alongside, write into both, compare the balances every night for weeks. Only switch when the difference has been zero for a month. Never on the last day of the month.</td></tr><tr><th>The number for the management</th><td>Open cases in euros and their age. Not availability. A system that’s 100% available and has 200,000 euros unexplained is broken.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many go wrong?</h2>
+  <p class="lede">Payments, timeouts, attempts → double, unclear, for people.</p>
+  <div class="calc">
+   <div>
+    <label for="uN">Payments a day<input id="uN" type="number" inputmode="decimal" min="1" step="any" value="50000000"></label>
+    <label for="uT">No answer (%)<input id="uT" type="number" inputmode="decimal" min="0" step="any" value="0.5"></label>
+    <label for="uH">Of these charged anyway (%)<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <label for="uA">Attempts<input id="uA" type="number" inputmode="decimal" min="1" step="any" value="4"></label>
+    <label for="uM">Not matched automatically (%)<input id="uM" type="number" inputmode="decimal" min="0" step="any" value="0.08"></label>
+    <label for="uP">Cases per person and day<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="60"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="50000000,0.5,50,4,0.08,60">Large provider</button><button class="chip" type="button" data-p="2000,1,50,3,0.5,60">Small shop</button><button class="chip" type="button" data-p="50000000,70,50,4,0.08,60">Bank is down</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Yes, no, unknown</b><span>The third is the task</span></div><div><b>517 → 0</b><span>Double, with the same key</span></div><div><b>479 → 0</b><span>Paid without goods</span></div><div><b>“Open”</b><span>A state in the database</span></div><div><b>545</b><span>Webhooks that never came</span></div><div><b>Sum = 0</b><span>Checked by the database</span></div><div><b>Whole cents</b><span>Never float</span></div><div><b>Counter-entry</b><span>Instead of UPDATE, DELETE</span></div><div><b>315 → 1,343/s</b><span>Hot account, only entries</span></div><div><b>49,959 of 50,000</b><span>Matched automatically</span></div><div><b>Store first</b><span>Then call the bank</span></div><div><b>The bank</b><span>Is right, every evening</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C23 in System Design, Volume 3. Next: C24, cloud storage: a file of 4 GB, one letter changed, and three devices that want it.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Lost bank response","objects":[{"id":"s","type":"server","x":70,"y":90.7,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"you"},{"id":"b","type":"box","x":230,"y":94.7,"w":1.4,"d":1.4,"h":0.9,"t":"purple","name":"bank"}],"steps":[{"o":{},"f":[{"p":["s","b"],"t":"blue","r":3},{"p":["b","s"],"t":"red","r":2,"x":1}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Double-entry ledger","objects":[{"id":"a","type":"box","x":70,"y":100.4,"w":1.1,"d":1.1,"h":1.8,"t":"red","name":"− 100.00"},{"id":"b","type":"box","x":160,"y":100.4,"w":1.1,"d":1.1,"h":1.7,"t":"lime","name":"+ 97.10"},{"id":"c","type":"box","x":244,"y":100.4,"w":1.1,"d":1.1,"h":0.2,"t":"amber","name":"+ 2.90"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,182],"label":"Payment requirements","mean":{"lime":"Worked","red":"Refused","amber":"Unknown"},"objects":[{"id":"y","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":4,"t":"lime","name":"yes","pb":1},{"id":"n","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":0.5,"t":"red","name":"no","pb":1},{"id":"u","type":"box","x":172,"y":135,"w":1.2,"d":1.2,"h":0.35,"t":"amber","name":"unknown","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Take in","card, UPI, transfer"],["Pay out","to shops, daily"],["Give back","fully or partly"],["Prove","every cent"]],"o":{"k":{"t":"blue","rows":["customer pays shop","shop gets money the next day","refund, chargeback","“where are my 97.10?”"],"hl":{"3":"red"}},"m":{"p":"=the last question decides","pt":"amber"}},"f":[],"what":"We’re <b>between<\/b> the customer, the shop and the banks. Money comes in, our fee stays, the rest goes out. Ask: only take in, or pay out too? Which methods? Several currencies? And are card numbers stored with us, or does a specialist do that? The answer should be: a specialist.","say":"We sit between payers, merchants and banks; ask about payouts, methods and card data.","ask":["Why no card numbers with us?","Because then all our systems fall under strict checks (PCI DSS). The card field comes from the provider, and we only see a token."]},{"title":"Numbers on the board","m":[["Payments","50 M/day = 580/s"],["Peak","5,000/s at a sale"],["Entries","4 per payment"],["Kept","10 years"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["50 M ÷ 86,400 = 580/s","peak 5,000/s","200 M entries a day × 100 B","= 20 GB a day, 70 TB in 10 y"],"hl":{"1":"amber"}},"m":{"p":"=few, but each one counts","pt":"teal"}},"f":[],"what":"580 a second isn’t a lot. That’s good news, because then you can afford <b>care<\/b>: real transactions, two copies before the answer, checks. If 1 in 100,000 goes wrong, that’s still 500 angry people every day, so the target has to be zero and not “rarely”.","say":"Low throughput buys strong guarantees; even 1-in-100k errors are 500 a day.","ask":["How do you split it up?","By shop (merchant). All its payments, balances and payouts are together. The customer usually has only a few."]},{"title":"What it promises","m":[["Charged","at most once"],["Goods","only if paid"],["Every cent","can be found"],["In doubt","wait, don’t guess"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["1 order = 1 payment","unknown is a state too","sum of all entries = 0","rather “being checked”"],"hl":{"1":"amber","2":"lime"}},"m":{"p":"=consistent before available","pt":"teal"}},"f":[],"what":"With a feed it was “rather old than empty”. Here it’s the other way round: <b>rather no answer than a wrong one<\/b>. That’s why there’s a third state between paid and refused, and the user sees it as well: “We’re checking your payment.” That’s honest, and people accept it.","say":"Prefer pending over wrong; expose the unknown state explicitly.","ask":["How long may “being checked” last?","Usually seconds, with transfers days. After 15 minutes the shop decides: wait or cancel. If it still arrives, there’s a refund."]}],"own":1},"bp":{"vb":[420,214],"label":"Payment platform architecture","mean":{"blue":"Payment service","purple":"Banks and providers","teal":"Payments and ledger","amber":"Events","lime":"Payout","pink":"Reconciliation"},"objects":[{"id":"u","type":"crowd","x":30,"y":84.7,"size":1.5,"n":1,"name":"customer"},{"id":"p","type":"server","x":112,"y":84.7,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"payment"},{"id":"a","type":"server","x":216,"y":76.7,"w":1,"d":1,"h":0.9,"t":"purple","name":"adapter"},{"id":"b1","type":"box","x":312,"y":52.7,"w":1,"d":1,"h":0.6,"t":"purple","name":"card"},{"id":"b2","type":"box","x":312,"y":116.7,"w":1,"d":1,"h":0.6,"t":"purple","name":"UPI"},{"id":"d","type":"cyl","x":112,"y":188.7,"r":0.95,"h":0.9,"t":"teal","name":"payments","w":1.2},{"id":"l","type":"cyl","x":216,"y":188.7,"r":0.95,"h":0.9,"t":"teal","name":"ledger","w":1.2},{"id":"o","type":"server","x":312,"y":188.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"payout"},{"id":"r","type":"box","x":384,"y":188.7,"w":1,"d":1,"h":0.6,"t":"pink","name":"compare"}],"steps":[{"title":"Write down first, then call","m":[["Payment","“new”, with a key"],["Stored","before the call"],["Then","call the bank"],["Result","yes, no, open"]],"o":{},"f":[{"p":["u","p"],"t":"blue","r":2},{"p":["p","d"],"t":"teal","r":2},{"p":["p","a"],"t":"blue","r":2},{"p":["a","b1"],"t":"purple","r":2}],"what":"The payment is <b>stored<\/b> before the bank is called, with a key made from the order. If the server crashes now, a job finds the open payment and carries on. An adapter for each bank translates: every one speaks differently, and none of that belongs in the core.","say":"Persist intent before calling the bank; adapters isolate each provider’s protocol.","ask":["Why several banks?","For reliability and price. A rule chooses: cards from India to A, if A is slow to B. But never both for one payment without having the result of the first."]},{"title":"Booking","m":[["Bank says yes","payment “paid”"],["In the same","transaction: ledger"],["3 entries","sum 0"],["Event","“paid” → shop"]],"o":{},"f":[{"p":["a","p"],"t":"lime","r":2},{"p":["p","d"],"t":"teal","r":2},{"p":["p","l"],"t":"teal","r":3}],"what":"If the bank says yes, the state changes and the <b>ledger<\/b> is written, in one transaction: customer −100.00, shop +97.10, our fee +2.90. If one of the three is missing, nothing at all is stored. Then an event goes to the shop, with a signature and with repeats until it’s answered.","say":"State change and balanced ledger entries commit atomically, then a signed webhook fires.","ask":["Is the money already there now?","No. The bank has only promised it. It arrives after one to three days, in one sum for all. That’s why there’s an account “owed by the bank”."]},{"title":"Paying out and comparing","m":[["Payout","balance of the shop"],["Every day","one transfer"],["Bank’s file","in the evening"],["Compared","line by line"]],"o":{},"f":[{"p":["l","o"],"t":"lime","r":3},{"p":["o","b2"],"t":"lime","r":2},{"p":["l","r"],"t":"pink","r":2},{"p":["b1","r"],"t":"pink","r":2}],"what":"Once a day the shop’s balance is transferred. That’s a payment too, only outwards, with a key and the state “open”. In the evening the banks send files with everything that <b>really<\/b> happened. They’re compared with our ledger, and differences go to people.","say":"Daily payouts drain merchant balances; bank files are reconciled against the ledger.","ask":["Who’s right if they differ?","As far as the money’s concerned, the bank. But you don’t change old entries, you add a correction with a reference to the case."]}],"own":1},"le":{"vb":[420,182],"label":"Double-entry ledger","mean":{"red":"Money goes out","lime":"Money comes in","amber":"Our fee","gray":"Refused"},"objects":[{"id":"a","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":3.4,"t":"red","name":"customer","pb":1},{"id":"b","type":"box","x":106,"y":135,"w":1.2,"d":1.2,"h":3.3,"t":"lime","name":"shop","pb":1},{"id":"c","type":"box","x":172,"y":135,"w":1.2,"d":1.2,"h":0.2,"t":"amber","name":"fee","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"payment 881","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Three entries, sum 0","m":[["Customer","−10,000 cents"],["Shop","+9,710"],["Fee","+290"],["Sum","0"]],"o":{"k":{"t":"teal","rows":["pay-881  customer  −10,000","pay-881  shop       +9,710","pay-881  fee          +290","                         0"],"hl":{"3":"lime"}},"m":{"p":"=money only moves","pt":"teal"}},"f":[],"what":"Every movement is several entries under <b>one number<\/b>, and they add up to zero. Whole cents, no decimal numbers: a million times 0.10 gives 100000.00000133 as float. If you split 100.00 between three, one of them gets 33.34, and who that is is laid down.","say":"Each transaction is a set of integer entries that must sum to zero.","ask":["What about several currencies?","Each currency adds up to zero on its own. An exchange has four entries over an account “currency exchange”."]},{"title":"The database checks it","m":[["At COMMIT","sum ≠ 0 → refused"],["Wrong ones","95 of 5,000 refused"],["Repeated ones","99 of 99 refused"],["DELETE by hand","no effect"]],"o":{"b":{"t":"gray","g":1},"k":{"t":"red","nm":"a careless program","rows":["forgets one entry → no","rounds twice → no","the same payment again → no","UPDATE, DELETE → no"],"hl":{"0":"red","2":"red"}},"m":{"p":"=14,715 entries, sum 0","pt":"teal"}},"f":[],"what":"Don’t rely on all programs being careful. A check when committing: entries of a payment ≠ 0? <b>Refused<\/b>. The payment number is unique, so repeating doesn’t book twice. Changing and deleting is forbidden, even for administrators. A mistake is corrected with a counter-entry.","say":"Deferred constraints, unique transaction IDs and append-only rules enforce the invariant.","ask":["Is that not slow?","A bit. With 580 payments a second it’s well worth it. At 100,000 you’d take a specialised ledger such as TigerBeetle."]},{"title":"Everyone pays into one account","m":[["Balance always exact","!315/s"],["Only entries","1,343/s"],["Lost","nothing"],["Exact balance","customers only"]],"o":{"b":{"t":"lime","g":0},"c":{"h":4,"t":"amber"},"k":{"t":"amber","nm":"account 1: our fees","rows":["40 payments want to change","the same balance → they wait","→ only add an entry","every second: balance += sum"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=4 × more","pt":"teal"}},"f":[],"what":"Our fee account is part of <b>every<\/b> payment. If its balance is changed each time, all of them stand in a queue. But nobody has to know its exact balance at this moment. So only add entries, and add them up once a second. With customers it’s different: before taking money out you need the exact balance and a lock.","say":"Hot accounts get append-only entries with batched balances; spending accounts stay strict.","ask":["How do you know a balance quickly?","A stored balance up to entry number n, plus the entries after it. Every night a new one, and compare it with the sum of all."]}],"own":1},"ba":{"vb":[420,184],"label":"Handling unknown bank outcomes","mean":{"blue":"Our service","purple":"Bank","red":"Answer got lost","amber":"State: open","lime":"Clear"},"objects":[{"id":"s","type":"server","x":34,"y":91,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"payment"},{"id":"b","type":"box","x":172,"y":91,"w":1.4,"d":1.4,"h":0.9,"t":"purple","name":"bank"},{"id":"st","type":"box","x":34,"y":163,"w":0.9,"d":0.9,"h":0.4,"t":"gray","name":"state"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"silence = no?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Silence means no","m":[["The money","has already gone"],["The customer sees","“failed”"],["Paid, no goods","!479"],["He tries","once more"]],"o":{"st":{"t":"red"},"k":{"t":"red","rows":["→ charge 500","bank: takes 500","← “ok”   lost on the way","we: “failed”"],"hl":{"2":"red","3":"red"}},"m":{"p":"=479 paid for nothing","pt":"red"}},"f":[{"p":["s","b"],"t":"blue","r":2},{"p":["b","s"],"t":"red","r":2,"x":1}],"what":"4% of the answers don’t arrive, and during an outage of a few minutes it’s 70%. In half of these cases the bank had <b>already<\/b> taken the money. Whoever writes “failed” now has 479 customers who’ve paid and get nothing.","say":"Treating a timeout as failure strands customers who were actually charged.","ask":["How many does that hit in reality?","With 50 million payments a day even 0.1% timeouts are 50,000 cases daily. This isn’t an edge case but everyday business."]},{"title":"Trying again","m":[["Without a key","!517 pay twice"],["With the same key","0"],["But after 4 attempts","!58 unclear"],["Key","= order number"]],"o":{"st":{"t":"amber"},"k":{"t":"amber","nm":"attempt 2","rows":["without: → charge 500 again","         517 pay twice","with: → charge 500, key 881","      “881 is done: ok”"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=the key makes it harmless","pt":"teal"}},"f":[{"p":["s","b"],"t":"blue","r":3},{"p":["b","s"],"t":"lime","r":1}],"what":"Trying again without a key charged <b>517 people twice<\/b>. With the same key every time the bank recognises it and only repeats the old answer. That solves almost everything. But if the bank’s down for a few minutes, four attempts bring nothing, and 58 remain unclear.","say":"Retry with the same idempotency key; without one, retries double-charge.","ask":["What if the bank doesn’t know any keys?","Then look before every repeat: “is there a payment with reference 881?” And only if it’s certainly not there, a new one. Old bank interfaces are like that."]},{"title":"A third state","m":[["After 4 attempts","“open”, not “no”"],["A job asks","10 s, 1 min, 10 min"],["Double / unclear","0 / 0"],["Report arrives","does the same"]],"o":{"st":{"t":"lime"},"k":{"t":"lime","nm":"open → clear","rows":["10 s: “881?” … silence","1 min: “881?” → ok","→ paid, booked, goods","reports: 545 never come"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=ask, don’t guess","pt":"teal"}},"f":[{"p":["s","b"],"t":"amber","r":1},{"p":["b","s"],"t":"lime","r":1}],"what":"“Open” is a real state in the database. A job <b>asks<\/b> with growing intervals until it’s clear. In the test nobody was charged twice, and nothing remained unclear. The bank’s reports (webhooks) do the same thing quicker, but don’t rely on them: 545 never came, 1,360 came twice.","say":"Persist pending, poll the provider until resolved, and treat webhooks as hints only.","ask":["What does the customer see?","“Your payment is being checked, you don’t have to do anything.” And above all no button “try again”, as long as it isn’t clear."]}],"own":1},"re":{"vb":[420,182],"label":"Bank reconciliation funnel","mean":{"teal":"Our ledger","purple":"The bank’s file","lime":"Matched","red":"For people"},"objects":[{"id":"a","type":"box","x":30,"y":135,"w":1.2,"d":1.2,"h":3.8,"t":"teal","name":"ledger","pb":1},{"id":"b","type":"box","x":88,"y":135,"w":1.2,"d":1.2,"h":3.4,"t":"purple","name":"bank","pb":1},{"id":"c","type":"box","x":136,"y":135,"w":1.2,"d":1.2,"h":0.1,"t":"lime","name":"fits","pb":1},{"id":"d","type":"box","x":182,"y":135,"w":1.2,"d":1.2,"h":0.1,"t":"red","name":"left","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"the easy ones","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"First the easy ones","m":[["50,000 payments","45,569 lines"],["Reference + amount","44,331 fit"],["Day","may be different"],["Left","5,669"]],"o":{"c":{"h":3.3},"d":{"h":0.45},"k":{"t":"lime","rows":["P004711   89.90   ✓","P004712  120.00   ✓","P004713   45.00   ✓ day + 1","…  44,331 of 50,000"],"hl":{"3":"lime"}},"m":{"p":"=89% in the first go","pt":"teal"}},"f":[],"what":"The bank’s file has <b>fewer lines<\/b> than our ledger, and that isn’t yet a mistake. First everything with the same reference and the same amount. The day may be off by one, because the bank closes its books at a different hour.","say":"Stage one matches exact reference and amount, tolerating cut-off differences.","ask":["Why don’t you do this live?","Some do. But the file is the final truth, including fees and chargebacks, and it only comes in the evening."]},{"title":"Then the strange ones","m":[["Typed wrongly","920 fit"],["Bulk transfers","4,708 in 300 lines"],["Together","49,959"],["Left","41"]],"o":{"c":{"h":3.78},"d":{"h":0.1},"k":{"t":"purple","nm":"stages 2 and 3","rows":["P00471 ≈ P004713? amount, day","BULK-17: 1,234.50 =","  sum of 16 payments ✓","49,959 of 50,000"],"hl":{"3":"lime"}},"m":{"p":"=rules, not intelligence","pt":"teal"}},"f":[],"what":"In stage 2 the amount and day are right, and one digit of the reference is missing. In stage 3 <b>one line stands for many<\/b>: the bank transfers a shop’s whole day in one sum. Add up our open ones for this shop and day, and compare. If exactly one of them doesn’t belong to it, you’ve found it at the same time.","say":"Later stages fuzzy-match references and sum many-to-one bulk settlements.","ask":["Is it all right for a computer to guess?","Only if there’s exactly one possibility. With two that fit it goes to a person. Being wrong costs more here than being slow."]},{"title":"41 for people","m":[["Missing at the bank","41"],["Different amount","17"],["Double / unknown","9 / 9"],["All found","76 of 76"]],"o":{"d":{"h":0.6},"k":{"t":"red","nm":"left for people","rows":["missing at the bank     41","different amount        17","double                   9","unknown to us            9"],"hl":{"0":"red"}},"m":{"p":"=1.5 of 1,000 need a look","pt":"teal"}},"f":[],"what":"All 76 built-in mistakes were found, not one too many. Each becomes a <b>case<\/b> with an owner and a deadline, and ends with a correcting entry. Watch the number of open cases and their total in euros. If it suddenly rises, something was changed today, by you or by the bank.","say":"Residuals become owned cases with SLAs; a jump signals a regression.","ask":["What’s the most common cause?","A new version of your own with changed rounding or a missing fee. That’s why reconciliation is your best end-to-end test."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Consistent or available?","a":"Consistent. Rather “being checked” or “later” than a wrong booking."},{"g":"Requirements","q":"Do you store card numbers?","a":"No. The field comes from a specialist and we only get a token. That keeps our systems out of PCI DSS."},{"g":"Requirements","q":"Why are 580 payments a second good news?","a":"You can afford real transactions, checks and a second copy before the answer."},{"g":"Build","q":"Why store the payment before calling the bank?","a":"If the server crashes in between, the open payment is there, and somebody can ask what became of it."},{"g":"Build","q":"What’s in the transaction when the bank says yes?","a":"The new state and the ledger entries together. Plus the event in the outbox."},{"g":"Build","q":"What’s an adapter for?","a":"Every bank speaks differently. The core only knows “charge, refund, ask”, and banks can be exchanged."},{"g":"Ledger","q":"What’s double-entry bookkeeping?","a":"Every movement is several entries under one number that add up to zero. Money moves, it doesn’t appear."},{"g":"Ledger","q":"Why no balance that’s overwritten?","a":"It doesn’t explain how it came about, and lost updates aren’t noticed. The balance is the sum of the entries."},{"g":"Ledger","q":"How do you correct a mistake?","a":"With a counter-entry and a reference to the case. Nothing’s changed or deleted."},{"g":"Ledger","q":"What do you do with a hot account?","a":"Only add entries and sum them up in batches. Only accounts from which money’s taken need an exact balance."},{"g":"Unknown","q":"The bank doesn’t answer. What does that mean?","a":"Nothing. It may have worked or not. State “open”, same key, ask."},{"g":"Unknown","q":"What’s the key, and where does it go?","a":"Order number or payment number, from the button to the bank. The same one with every attempt."},{"g":"Unknown","q":"Are webhooks enough?","a":"No. Some never come, some come twice or late. Ask actively in addition."},{"g":"Reconciliation","q":"What’s compared?","a":"Our ledger with the bank’s file, every day: missing, double, a different amount, unknown."},{"g":"Reconciliation","q":"How do you deal with bulk transfers?","a":"Add up our open payments for this shop and day and compare the total with the one line."},{"g":"Reconciliation","q":"When do you give a case to people?","a":"If nothing or more than one thing fits. Guessing is more expensive than waiting."},{"g":"Leading","q":"On Monday morning finance reports: 180,000 euros are missing in the reconciliation. How do you proceed?","a":"Keep calm first: “missing” in a reconciliation almost never means the money’s gone, but that two books tell different stories. I’d stop two things immediately: payouts above a certain amount, so that it can’t get worse, and all releases to the payment system. Then the question: since when? The difference per day over the last two weeks usually shows a jump, and on this day something was changed, by us or by the bank. Next, what kind of difference is it: lots of small ones of the same size, then it’s rounding or a fee. One large one, then it’s probably a file that wasn’t read in or was read twice. With the ledger you can go through this at the level of individual payments, that’s what it’s for. I’d put two people on it, one from finance and one from development, at the same table. Finance gets a status from me twice a day, even if it only says “no result yet”. If it’s clear, it’s corrected with counter-entries, with two people signing, and customers who are affected are told before they notice it. Afterwards I’d ask why we only saw it on Monday. An alarm on the daily difference, with a limit of for example 1,000 euros, costs one afternoon."},{"g":"Leading","q":"The CTO wants to replace the bought ledger with one of our own, because the provider costs 400,000 a year. Your opinion?","a":"I’d calculate honestly. A ledger of our own is three to four good people for a year and then two permanently, that’s more than 400,000 in the first two years already. Plus the risk: a mistake here isn’t an error message, it’s money. On the other side there may be reasons beyond the price: the provider’s too slow, a product we need isn’t possible, or we’re tied to him and he knows it. If it’s one of those, I’d take it seriously. My suggestion would be steps in between. First renegotiate, with a real alternative in hand, that often brings 20 to 30 percent. Second, put our own interface in front of the provider so that the rest of the system doesn’t know him. That’s a good idea in any case and takes a few weeks. Third, if we still want to do it, start with one part that’s internal and small, for example bonus points, and let it run beside the old one for half a year, with a nightly comparison. If that runs for six months without a difference, we’ve got the experience and can decide about the rest with real figures. What I wouldn’t support is a replacement by a deadline, because the last 2 percent of a ledger, chargebacks, currencies, the turn of the year, take longer than the first 98."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uT","uH","uA","uM","uP"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,t,h,a,m,c,f)=>{const lost=n*t/100,paid=lost*h/100,un=n*Math.pow(t/100,a);return [f(paid)+' a day','charged, although no answer came','“No answer = failed”: '+f(paid)+' people have paid and get nothing.','Trying again without a key: about <b>'+f(paid)+' pay twice</b>.','The same key, '+f(a)+' attempts: 0 double, '+f(un)+' still unclear → state “open”, a job asks.','In the evening '+f(n*m/100)+' payments don’t match by themselves = '+f(Math.ceil(n*m/100/c))+' people. '+(n*m/100/c>20?'<b>Write another matching rule before you hire anybody.</b>':'That’s bearable.')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
