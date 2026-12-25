@@ -1071,6 +1071,7 @@
   "95": "pages/95-stream-and-batch-depth.html",
   "96": "pages/96-microservice-patterns.html",
   "97": "pages/97-fault-tolerance.html",
-  "98": "pages/98-multi-region-disaster-recovery.html"
+  "98": "pages/98-multi-region-disaster-recovery.html",
+  "99": "pages/99-observability-depth.html"
  }
 };
