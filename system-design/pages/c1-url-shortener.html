@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>URL shortener (TinyURL)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c1">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C1</p>
+  <h1>URL shortener (TinyURL)</h1>
+  <p class="sub">A long address goes in, seven characters come out, and whoever types them in is forwarded. That sounds like an afternoon’s work. Then come 6 billion links, 20,000 clicks per second, a link that goes viral, and the question whether anybody can leaf through your customers’ links.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Seven characters are enough</h3><p>62⁷ = 3.5 trillion codes. The question is only how you hand them out.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>100 readers for 1 writer</h3><p>Almost everything is reading. So the answer should be waiting near the user.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The first case study, carried through the way a 45-minute interview runs: requirements, numbers, API, data model, big picture, then three deep dives with measurements in real PostgreSQL and Redis. It builds on topics 17 (estimation), 22 (caching), 23 (CDN) and 90 (IDs).</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements and numbers</a><a href="#ap">2 API and data</a><a href="#bp">3 The big picture</a><a href="#id">4 Deep dive: the code</a><a href="#rd">5 Deep dive: reading</a><a href="#cl">6 Clicks, growth, abuse</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Short code</th><td>counter + scrambling, base62</td><td>no collisions, can’t be guessed</td></tr><tr><th>Storage</th><td>key-value or SQL, sharded by code</td><td>always one row by its key</td></tr><tr><th>Redirect</th><td>302, 5 min at the edge</td><td>countable, still quick</td></tr><tr><th>Reads</th><td>CDN → Redis → database</td><td>76.6% hits with 10% of the links</td></tr><tr><th>Counting clicks</th><td>collect, write once a second</td><td>3 instead of 33,183 UPDATEs</td></tr><tr><th>Weakest point</th><td>the counter for new codes</td><td>blocks of 1,000 per server</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ask first: how many links, how many clicks, do they expire, are clicks counted?</li><li>Reading 100 : 1. The design turns around the redirect, not around creating.</li><li>Code = counter + scrambling. Random needs a check, a hash isn’t unique.</li><li>301 is remembered by the browser for ever. 302 comes back, so you can count and switch off.</li><li>Don’t count in the redirect. Collect and add up later.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–10</b><span>requirements, numbers, API</span></div><div><b>2. 10–20</b><span>big picture, read and write path</span></div><div><b>3. 20–40</b><span>code, cache, clicks</span></div><div><b>4. 40–45</b><span>×10, failure, abuse</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I hash the address with MD5 and take the first seven characters.” Interviewers wait for exactly this sentence. Two <b>different</b> addresses can get the same code, so you have to look every time. And two <b>different customers</b> with the same address get the same link, with common statistics, and if one deletes it, it’s gone for the other.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Requirements and numbers: how large is it?</h2>
+  <p class="lede">Before you build a bridge you ask: footpath or motorway? Here it’s a motorway in one direction and a footpath in the other.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Average</th><th>Peak</th></tr></thead><tbody><tr><th>Create</th><td>40/s</td><td>200/s</td></tr><tr><th>Redirect</th><td>4,000/s</td><td>20,000/s</td></tr><tr><th>Storage after 5 years</th><td>3 TB</td><td>—</td></tr><tr><th>Data out</th><td>4,000 × 500 B = 2 MB/s</td><td>10 MB/s</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>100 : 1</b> reading. Say it.</li><li>40/s new, 20,000/s at the peak.</li><li>3 TB in 5 years.</li><li>7 characters base62.</li><li>Name assumptions as assumptions.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ap">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>API and data model: two calls, one table</h2>
+  <p class="lede">A dictionary: look something up under one word. Nobody asks “which words end in -ing?”. So the simplest book in the world is enough.</p>
+  <div class="scene" data-scene="ap"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Two calls: POST /links, GET /:code.</li><li>302 + short cache time.</li><li>404 unknown, 410 expired.</li><li>One table, key = <b>code</b>.</li><li>Only http/https, not our own domain.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>The big picture: two separate ways</h2>
+  <p class="lede">A library has a small desk for new books and a large reading room. If the desk is closed, everybody goes on reading.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Reading and writing <b>separate</b>.</li><li>Edge → Redis → database.</li><li>Numbers in blocks, so nobody has to ask.</li><li>Clicks aside, through a queue.</li><li>Creating may fail, forwarding mustn’t.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="id">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Deep dive 1: where do the seven characters come from?</h2>
+  <p class="lede">Numbers at the bakery: one after another, nobody gets the same one. But everybody can see how many customers were there today. If you shuffle the tickets before handing them out, there’s neither.</p>
+  <div class="scene" data-scene="id"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The three ways compared</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Collisions</th><th>Guessable?</th><th>Needs</th></tr></thead><tbody><tr><th>Random / hash</th><td>1 in 587 after 5 years</td><td>no</td><td>a check when inserting</td></tr><tr><th>Counter</th><td>none</td><td>yes</td><td>a counter</td></tr><tr><th>Counter + scrambling</th><td>none</td><td>no</td><td>counter in blocks, a secret key</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Random: OK <b>with a check</b>.</li><li>Counter alone: anyone can leaf through.</li><li>Counter + Feistel: neither.</li><li>Blocks of 1,000 per server.</li><li>Alias: another length.</li></ul></div>
+  <details class="code"><summary>Python: collisions, base62, scrambling, blocks</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: where does the short code come from? Three ways, and what goes wrong with each: random or hash (collisions), counting (guessable), counting with a scrambled number (neither).</span>
+import hashlib, secrets, time
+import numpy as np
+A = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+def b62(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 62); s = A[r] + s
+        if n == 0: return s
+def back(s):
+    n = 0
+    for c in s: n = n * 62 + A.index(c)
+    return n
+print("how many codes:", ", ".join(f"{k} characters {62 ** k:,}" for k in (6, 7, 8)))
+print("base62:", 125, "-&gt;", b62(125), "|", 10 ** 12, "-&gt;", b62(10 ** 12), "-&gt;", back(b62(10 ** 12)))
+
+<span class="c"># (1) random number or cut-off hash: how many of the next links hit a code that's already taken?</span>
+r = np.random.default_rng(1)
+for k, space in ((6, 62 ** 6), (7, 62 ** 7)):
+    n = 50_000_000; dup = n - len(np.unique(r.integers(0, space, n))); print(f"(1) random, {k} characters: {dup:,} collisions among {n:,} links (expected {n * n / 2 / space:,.0f}); at 6 billion links every {space / 6e9:,.0f}th attempt" + (" fails" if space / 6e9 &gt; 9 else ""))
+print("    hash of the address, cut off:", b62(int(hashlib.sha256(b"https://a.de/1").hexdigest(), 16) % 62 ** 7), "  the same address always gets the same code, even for two different customers")
+
+<span class="c"># (2) counting: no collisions, but everybody can leaf through your links</span>
+print("(2) counting:               ", [b62(10 ** 11 + i) for i in range(4)])
+
+<span class="c"># (3) counting + scrambling: a Feistel network turns every number into another one, reversibly, without duplicates. The key stays secret</span>
+KEYS = [0x9E37, 0x7F4A, 0x7C15, 0xF39C]; HALF = 21                 <span class="c"># 2 × 21 = 42 bits: 4.4 trillion, slightly more than 62^7</span>
+def F(x, k): return int.from_bytes(hashlib.blake2b(x.to_bytes(4, "big") + k.to_bytes(4, "big"), digest_size=4).digest(), "big") &amp; ((1 &lt;&lt; HALF) - 1)
+def scramble(n):
+    while True:
+        a, b = n &gt;&gt; HALF, n &amp; ((1 &lt;&lt; HALF) - 1)
+        for k in KEYS: a, b = b, a ^ F(b, k)
+        n = a &lt;&lt; HALF | b
+        if n &lt; 62 ** 7: return n                                   <span class="c"># too large for 7 characters? once more (still without duplicates)</span>
+codes = [b62(scramble(10 ** 11 + i)).rjust(7, "0") for i in range(200_000)]; print("(3) counting + scrambling:  ", codes[:4], "  duplicates among 200,000:", len(codes) - len(set(codes)))
+
+<span class="c"># several servers: each fetches a block of 1,000 numbers, so nobody has to ask for every link</span>
+class Blocks:
+    def __init__(self): self.next, self.trips = 0, 0
+    def fetch(self, n=1000): self.trips += 1; self.next += n; return range(self.next - n, self.next)      <span class="c"># in reality: UPDATE counter SET n = n + 1000 RETURNING n</span>
+c = Blocks(); server = [iter(c.fetch()) for _ in range(4)]; got = []
+for i in range(20_000):
+    try: got.append(next(server[i % 4]))
+    except StopIteration: server[i % 4] = iter(c.fetch()); got.append(next(server[i % 4]))
+print(f"4 servers, 20,000 links: {c.trips} trips to the counter instead of 20,000, duplicates {len(got) - len(set(got))}. A server crashes: at most 1,000 numbers are lost, that's fine")
+
+<span class="c"># Output:</span>
+<span class="c"># how many codes: 6 characters 56,800,235,584, 7 characters 3,521,614,606,208, 8 characters 218,340,105,584,896</span>
+<span class="c"># base62: 125 -&gt; 21 | 1000000000000 -&gt; HbXm5a4 -&gt; 1000000000000</span>
+<span class="c"># (1) random, 6 characters: 22,053 collisions among 50,000,000 links (expected 22,007); at 6 billion links every 9th attempt fails</span>
+<span class="c"># (1) random, 7 characters: 350 collisions among 50,000,000 links (expected 355); at 6 billion links every 587th attempt fails</span>
+<span class="c">#     hash of the address, cut off: hfyC7NY   the same address always gets the same code, even for two different customers</span>
+<span class="c"># (2) counting:                ['1l9Zo9o', '1l9Zo9p', '1l9Zo9q', '1l9Zo9r']</span>
+<span class="c"># (3) counting + scrambling:   ['0upuW5P', '1ebAWaL', 'Ah63MDS', 'tcJeE3T']   duplicates among 200,000: 0</span>
+<span class="c"># 4 servers, 20,000 links: 20 trips to the counter instead of 20,000, duplicates 0. A server crashes: at most 1,000 numbers are lost, that's fine</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rd">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deep dive 2: 20,000 clicks per second</h2>
+  <p class="lede">The baker puts the rolls out on the counter and not in the cellar. And he doesn’t put out every kind, only the ones that everybody buys.</p>
+  <div class="scene" data-scene="rd"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>10% of the links → 76.6% of the clicks.</li><li>Cache = <b>relief</b>. Speed = nearness.</li><li>302, not 301.</li><li>Remember “doesn’t exist” for 60 s.</li><li>Expired: shorten the cache time to match.</li></ul></div>
+  <details class="code"><summary>Python: hit rate, lookups, unknown codes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the read path. 1 million links in real PostgreSQL, Redis in front, and a small cache in the program itself. Some links are clicked much more often than others. How large does the cache have to be?</span>
+import time
+from collections import OrderedDict
+import numpy as np, psycopg, redis
+N, REQ = 1_000_000, 2_000_000; r = np.random.default_rng(3)
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); R = redis.Redis(port=6399, decode_responses=True)
+db.execute("DROP TABLE IF EXISTS link"); db.execute("CREATE TABLE link(code text PRIMARY KEY, url text NOT NULL, owner int, created timestamptz DEFAULT now(), expires timestamptz)")
+db.execute(f"INSERT INTO link(code, url, owner) SELECT lpad(i::text, 7, '0'), 'https://example.com/a/fairly/long/path?article=' || i || '&amp;campaign=spring', i % 1000 FROM generate_series(0, {N - 1}) i"); db.execute("ANALYZE link")
+print(f"one link in the table: {db.execute('SELECT pg_total_relation_size(%s)', ('link',)).fetchone()[0] / N:.0f} bytes with index -&gt; 6 billion links = {db.execute('SELECT pg_total_relation_size(%s)', ('link',)).fetchone()[0] / N * 6e9 / 1e12:.1f} TB")
+p = 1 / np.arange(1, N + 1) ** 0.99; asked = r.permutation(N)[np.searchsorted(np.cumsum(p / p.sum()), r.random(REQ))].tolist()                <span class="c"># Zipf: a few are asked for very often</span>
+def lru(size):
+    c, hit = OrderedDict(), 0
+    for i, k in enumerate(asked):
+        if k in c: c.move_to_end(k); hit += i &gt;= REQ // 2                                 <span class="c"># only the second half counts: the cache is warm by then</span>
+        else:
+            c[k] = 1
+            if len(c) &gt; size: c.popitem(last=False)
+    return hit / (REQ / 2)
+print("\ncache holds      hits      left for the database at 20,000/s")
+for share in (.0001, .001, .01, .1, .3): h = lru(int(N * share)); print(f"  {share:6.2%} of links {h:7.1%}{20_000 * (1 - h):14,.0f} per second   ({6e9 * share * 500 / 1e9:,.0f} GB for 6 billion links)")
+def us(f, n=5000):
+    v = []
+    for k in asked[:n]: t = time.perf_counter(); f(f"{k:07d}"); v.append((time.perf_counter() - t) * 1e6)
+    v.sort(); return f"P50 {v[n // 2]:6.1f} µs   P99 {v[int(n * .99)]:6.0f} µs"
+get = lambda c: db.execute("SELECT url FROM link WHERE code = %s", (c,)).fetchone()[0]; pipe = R.pipeline(); [pipe.set(f"l:{k:07d}", "https://example.com/a/fairly/long/path?article=1") for k in set(asked[:5000])]; pipe.execute(); mem = {f"{k:07d}": "x" for k in asked[:5000]}
+print("\none lookup:  in the program ", us(mem.get)); print("             Redis          ", us(lambda c: R.get("l:" + c))); print("             PostgreSQL     ", us(get))
+R.delete("none"); t = time.perf_counter(); q = 0
+for i in range(5000):                                             <span class="c"># somebody tries out codes that don't exist</span>
+    c = f"x{i % 50}"
+    if R.get("no:" + c) is None: q += 1; db.execute("SELECT url FROM link WHERE code = %s", (c,)).fetchone(); R.set("no:" + c, 1, ex=60)
+print(f"\n5,000 requests for 50 codes that don't exist: {q} database queries, because “not there” is cached, too")
+
+<span class="c"># Output:</span>
+<span class="c"># one link in the table: 148 bytes with index -&gt; 6 billion links = 0.9 TB</span>
+<span class="c"># </span>
+<span class="c"># cache holds      hits      left for the database at 20,000/s</span>
+<span class="c">#    0.01% of links   21.2%        15,767 per second   (0 GB for 6 billion links)</span>
+<span class="c">#    0.10% of links   38.4%        12,329 per second   (3 GB for 6 billion links)</span>
+<span class="c">#    1.00% of links   56.6%         8,672 per second   (30 GB for 6 billion links)</span>
+<span class="c">#   10.00% of links   76.6%         4,679 per second   (300 GB for 6 billion links)</span>
+<span class="c">#   30.00% of links   86.6%         2,686 per second   (900 GB for 6 billion links)</span>
+<span class="c"># </span>
+<span class="c"># one lookup:  in the program  P50    0.2 µs   P99      1 µs</span>
+<span class="c">#              Redis           P50   61.3 µs   P99    100 µs</span>
+<span class="c">#              PostgreSQL      P50   67.6 µs   P99    108 µs</span>
+<span class="c"># </span>
+<span class="c"># 5,000 requests for 50 codes that don't exist: 50 database queries, because “not there” is cached, too</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Deep dive 3: counting clicks, and what else can go wrong</h2>
+  <p class="lede">At the stadium entrance nobody runs to the office with every visitor to raise a number on the board. The turnstile counts, and once in a while somebody reads it off.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Never count in the redirect.</li><li><b>3 instead of 33,183</b> writes.</li><li>One second of loss is fine for statistics.</li><li>Phishing: check, block, 410.</li><li>If creating fails: links go on working.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL + Redis: counting a viral link</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: counting clicks. One link goes viral, 40 people click at the same time, all the time. Updating the counter in the redirect itself, or writing it down and adding it up later?</span>
+import queue, threading, time, psycopg, redis
+DSN = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(DSN, autocommit=True); R = redis.Redis(port=6399)
+A.execute("DROP TABLE IF EXISTS clicks"); A.execute("CREATE TABLE clicks(code text PRIMARY KEY, n bigint)")
+def run(click, people=40, sec=3, setup=lambda: None):
+    A.execute("DELETE FROM clicks"); A.execute("INSERT INTO clicks SELECT 'c' || i, 0 FROM generate_series(1, 1000) i"); setup(); ms, end = [], time.time() + sec
+    def person():
+        c = psycopg.connect(DSN, autocommit=True); mine = []
+        while time.time() &lt; end: t = time.perf_counter(); c.execute("SELECT code FROM clicks WHERE code = 'c7'").fetchone(); click(c); mine.append((time.perf_counter() - t) * 1e3)
+        ms.extend(mine); c.close()
+    ts = [threading.Thread(target=person) for _ in range(people)]; [t.start() for t in ts]; [t.join() for t in ts]; ms.sort(); return len(ms) / sec, ms[len(ms) // 2], ms[int(len(ms) * .99)], len(ms)
+def show(name, r, counted): print(f"  {name:46}{r[0]:8,.0f} redirects/s   P50 {r[1]:5.1f} ms   P99 {r[2]:5.0f} ms   counted {counted:,} of {r[3]:,}")
+r = run(lambda c: c.execute("UPDATE clicks SET n = n + 1 WHERE code = 'c7'")); show("UPDATE in the redirect", r, A.execute("SELECT n FROM clicks WHERE code = 'c7'").fetchone()[0])
+buf, lock = {}, threading.Lock(); stop = threading.Event()
+def note(c):
+    with lock: buf["c7"] = buf.get("c7", 0) + 1
+def flush():
+    global buf
+    with lock: old, buf = buf, {}
+    if old: A.cursor().executemany("UPDATE clicks SET n = n + %s WHERE code = %s", [(n, k) for k, n in old.items()])
+    return sum(old.values())
+writes = [0]
+def flusher():
+    while not stop.wait(1): writes[0] += flush() &gt; 0
+t = threading.Thread(target=flusher); t.start(); r = run(note); stop.set(); t.join(); writes[0] += flush() &gt; 0; show("collected, written once a second", r, A.execute("SELECT n FROM clicks WHERE code = 'c7'").fetchone()[0]); print(f"      {writes[0]} UPDATEs instead of {r[3]:,}. If the server crashes, at most 1 second of clicks is missing")
+R.delete("clicks:c7"); show("Redis INCR", run(lambda c: R.incr("clicks:c7")), int(R.get("clicks:c7")))
+
+<span class="c"># Output:</span>
+<span class="c">#   UPDATE in the redirect                           3,920 redirects/s   P50   8.7 ms   P99    34 ms   counted 11,760 of 11,760</span>
+<span class="c">#   collected, written once a second                11,061 redirects/s   P50   2.9 ms   P99    13 ms   counted 33,183 of 33,183</span>
+<span class="c">#       3 UPDATEs instead of 33,183. If the server crashes, at most 1 second of clicks is missing</span>
+<span class="c">#   Redis INCR                                       4,652 redirects/s   P50   7.8 ms   P99    22 ms   counted 13,955 of 13,955</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “design a URL shortener like TinyURL.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Requirements</b><span>shorten, forward, 100 : 1</span></div><div><b>2. Big picture</b><span>two ways: read and write</span></div><div><b>3. Deep dives</b><span>code, cache, clicks</span></div><div><b>4. Harden</b><span>failure, ×10, abuse</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Two functions: shorten an address and forward. In addition expiry, an alias and a click counter. I assume 100 million new links a month. That’s only 40 per second, but with 100 clicks each 4,000 redirects, at the peak 20,000. So it’s a reading system. In five years 6 billion links, about 3 terabytes, and seven characters in base62 are enough. The API is a POST that creates and a GET that answers with 302. One table with the code as its key, split by code. For the big picture I separate the two ways. Reading: edge, then a small service without state, Redis, database. Writing: the service takes a number from a block of 1,000 that it has fetched, scrambles it and saves. I scramble because a plain counter could be leafed through, and random codes would need a check: with 50 million links I counted 350 collisions. For reading, a cache with 10% of the links gives about three quarters of hits. I take 302 and not 301, because otherwise the browser never comes back, and I could neither count clicks nor block a phishing link. The edge keeps it for five minutes. I don’t count clicks in the redirect: on a viral link everybody would wait for the same row. Collected and written once a second it was three updates instead of 33,000. If the creating part fails, all existing links go on working. And because shorteners attract spam, I check the targets and limit new links per customer.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why 302 and not 301?</li><li>What happens if two servers create the same code?</li><li>How would you do it in several regions?</li><li>How do you handle a link that goes viral?</li><li>What do you do about phishing?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Name the asymmetry</th><td>The most important sentence comes in minute five: “Forwarding must never fail, creating may.” From this follow separate services, separate databases copies and separate alarms.</td></tr><tr><th>Several regions</th><td>Reading everywhere from local copies, creating anywhere: each region gets its own number range, so nobody has to ask across the ocean. A new link not yet copied: ask the home region once.</td></tr><tr><th>The key for the scrambling</th><td>Kept in the KMS and never changed, otherwise codes would repeat. If it leaks, the codes can be guessed again: put a version bit into the number, so that new ones can use a new key.</td></tr><tr><th>Costs</th><td>20,000 redirects per second × 500 bytes = 26 TB a month: at the edge about $1,000 to $2,000. The database for 3 TB with copies is about as much. The team costs more than both.</td></tr><tr><th>Buy or build</th><td>For your own short links Bitly or a CDN worker with a KV store is enough: a day instead of a quarter. Building pays if it’s the product or data mustn’t leave the house.</td></tr><tr><th>Edge worker instead of a service</th><td>Today you can put the whole reading way into the CDN: code and KV at 300 locations. Then only creating and counting remain with you. Changes take up to a minute to arrive everywhere.</td></tr><tr><th>Data protection</th><td>Clicks with IP and time are personal data. Shorten the IP, keep the country, delete raw data after 30 days. Ask about it before somebody wants “all the data”.</td></tr><tr><th>Migration</th><td>Taking over an old shortener: import old codes as aliases, both systems in parallel, redirect by “not found with us → ask the old one”. After 90 days look at what’s still being asked for.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Work it out for your numbers</h2>
+  <p class="lede">New links, clicks, years → load, storage, code length.</p>
+  <div class="calc">
+   <div>
+    <label for="uN">New links per month (million)<input id="uN" type="number" inputmode="decimal" min="0.01" step="any" value="100"></label>
+    <label for="uR">Clicks per link<input id="uR" type="number" inputmode="decimal" min="0" step="any" value="100"></label>
+    <label for="uP">Peak factor<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="5"></label>
+    <label for="uY">Years<input id="uY" type="number" inputmode="decimal" min="0.1" step="any" value="5"></label>
+    <label for="uB">Bytes per link<input id="uB" type="number" inputmode="decimal" min="50" step="any" value="500"></label>
+    <label for="uH">Hit rate of all caches (%)<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="85"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100,100,5,5,500,85">This page</button><button class="chip" type="button" data-p="0.1,20,10,5,500,70">Internal, small</button><button class="chip" type="button" data-p="1000,1,8,2,300,5">One link per SMS (1 : 1)</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>100 : 1</b><span>Reading to writing</span></div><div><b>40/s, 20,000/s</b><span>New, clicks at peak</span></div><div><b>3 TB</b><span>In 5 years</span></div><div><b>62⁷</b><span>3.5 trillion codes</span></div><div><b>350</b><span>Collisions among 50 M</span></div><div><b>0upuW5P</b><span>Counter, scrambled</span></div><div><b>1,000</b><span>Numbers per block</span></div><div><b>302</b><span>Not 301</span></div><div><b>10% → 76.6%</b><span>Cache, hits</span></div><div><b>61 vs 68 µs</b><span>Redis vs Postgres</span></div><div><b>3 vs 33,183</b><span>UPDATEs for clicks</span></div><div><b>410</b><span>Expired or blocked</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C1 in System Design, Volume 3. Next: C2, Pastebin: large texts, object storage or database, and clearing up what has expired.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Long URL to short code","objects":[{"id":"l","type":"box","x":56,"y":91.4,"w":2.4,"d":1,"h":0.7,"t":"gray","name":"long URL"},{"id":"s","type":"box","x":158,"y":91.4,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"service"},{"id":"c","type":"box","x":252,"y":91.4,"w":1,"d":1,"h":0.5,"t":"lime","name":"0upuW5P"}],"steps":[{"o":{},"f":[{"p":["l","s"],"t":"cream","r":3},{"p":["s","c"],"t":"lime","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Read-heavy traffic","objects":[{"id":"u","type":"crowd","x":46,"y":97.8,"size":1.5,"n":5,"name":"clicks"},{"id":"e","type":"box","x":150,"y":93.8,"w":1.3,"d":1.3,"h":0.7,"t":"amber","name":"cache"},{"id":"d","type":"cyl","x":252,"y":93.8,"r":0.95,"h":1.2,"t":"teal","name":"links"}],"steps":[{"o":{},"f":[{"p":["u","e"],"t":"lime","r":9},{"p":["e","d"],"t":"teal","r":1}]}]},"rq":{"vb":[420,174],"label":"Read and write load","mean":{"lime":"Clicks (reading)","coral":"New links (writing)","teal":"Storage"},"objects":[{"id":"w","type":"box","x":46,"y":127,"w":1.2,"d":1.2,"h":0.25,"t":"coral","name":"new","pb":1},{"id":"r","type":"box","x":110,"y":127,"w":1.2,"d":1.2,"h":3.4,"t":"lime","name":"clicks","pb":1},{"id":"d","type":"cyl","x":172,"y":127,"r":0.95,"h":1.4,"t":"teal","name":"5 years","w":1.2,"off":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what must it do?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What it must do","m":[["Create","long → short"],["Redirect","short → long"],["Also","expiry, own name"],["Left out","login, teams, QR"]],"o":{"k":{"t":"blue","rows":["1 shorten an address","2 forward quickly","3 expiry date, own alias","4 number of clicks"],"hl":{"0":"coral","1":"lime"}},"m":{"p":"=four things, no more","pt":"teal"}},"f":[],"what":"Two functions carry everything: shorten and forward. Expiry, a name of one’s own and a click counter we take along, everything else we <b>leave out<\/b> and say so. Ask about the clicks: they later change the design.","say":"Core: shorten and redirect; include expiry, aliases and click counts; exclude the rest.","ask":["And the non-functional ones?","Redirect in under 100 ms worldwide, 99.99% available (a dead link is worse than one that can’t be created), codes that can’t be guessed."]},{"title":"How much of it?","m":[["New","100 M a month = 40/s"],["Clicks","100 × = 4,000/s"],["Peak × 5","20,000/s"],["Ratio","100 : 1 reading"]],"o":{"k":{"t":"lime","nm":"per second","rows":["100 M ÷ 2.6 M s = 40/s","× 100          = 4,000/s","peak × 5       = 20,000/s"],"hl":{"0":"coral","2":"lime"}},"m":{"p":"=a reading system","pt":"lime"}},"f":[],"what":"100 million new links a month are just <b>40<\/b> per second, any laptop can do that. But each is clicked 100 times on average. So the whole design turns around the redirect. You say this sentence aloud.","say":"40 writes per second, 4,000 reads, 20,000 at peak: optimize the redirect.","ask":["Where does the factor of 100 come from?","An assumption, and you say so. If it were 1 : 1 (every customer gets a link of his own by SMS), the cache would be nearly useless."]},{"title":"How much storage?","m":[["5 years","6 billion links"],["Per link","500 bytes"],["Together","3 TB"],["Characters","62⁷ = 3.5 trillion"]],"o":{"d":{"t":"teal"},"k":{"t":"teal","nm":"5 years","rows":["100 M × 60 = 6 billion","× 500 B    = 3 TB","measured, bare: 148 B","62⁶ = 57 billion: tight"],"hl":{"1":"teal","3":"amber"}},"m":{"p":"=7 characters","pt":"teal"}},"f":[],"what":"3 terabytes fit on one large machine, but we want several, because of failure and distance. <b>Seven<\/b> characters: 62⁶ would be 57 billion, so every ninth random code would already be taken. 62⁷ is enough for 580 times as many.","say":"6 billion links, about 3 TB; 7 base62 characters leave ample headroom.","ask":["Why base62 and not base64?","Base64 also has + and /, and those have a meaning in addresses. Some leave out 0/O and l/1 as well, if codes are read out aloud."]}]},"ap":{"vb":[420,178],"label":"API and table","mean":{"coral":"Create","lime":"Redirect","teal":"Table"},"objects":[{"id":"c","type":"box","x":34,"y":54.4,"w":1,"d":1,"h":0.7,"t":"coral","name":"POST"},{"id":"g","type":"box","x":34,"y":154.4,"w":1,"d":1,"h":0.7,"t":"lime","name":"GET"},{"id":"s","type":"server","x":104,"y":106.4,"w":1,"d":1,"h":1,"t":"blue","name":"service"},{"id":"d","type":"cyl","x":176,"y":106.4,"r":0.95,"h":1.2,"t":"teal","name":"link"},{"id":"k","type":"card","x":212,"y":18.4,"w":200,"name":"POST /links","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":156.4,"name":""}],"steps":[{"title":"Create","m":[["POST /links","url, alias, expires"],["Answer","201, short address"],["Alias taken","!409"],["Sent twice","Idempotency-Key"]],"o":{"k":{"t":"coral","rows":["{\"url\": \"https://…\","," \"expires\": \"2027-01-01\"}","→ 201","{\"short\": \"sho.rt/0upuW5P\"}"],"hl":{"3":"lime"}},"m":{"p":"=needs a login","pt":"coral"}},"f":[{"p":["c","s"],"t":"coral","r":2},{"p":["s","d"],"t":"teal","r":1}],"what":"One call for creating. Whoever sends it <b>twice<\/b> (bad network) mustn’t get two links: idempotency key as in topic 16. If the desired name is taken, 409. The address is checked: only http and https, and not on our own domain, otherwise links go round in circles.","say":"POST creates a link; validate the scheme, honour an idempotency key, 409 on alias clash.","ask":["Does the same address give the same link again?","No, every call makes a new one. Otherwise customers share statistics and expiry. Whoever wants this can do it per customer with a unique index."]},{"title":"Forward","m":[["GET /0upuW5P","no login"],["Found","302 Location: …"],["Unknown","404"],["Expired, blocked","410"]],"o":{"k":{"t":"lime","nm":"GET /0upuW5P","rows":["HTTP/1.1 302 Found","Location: https://…","Cache-Control: max-age=300"],"hl":{"0":"lime","2":"amber"}},"m":{"p":"=as short as possible","pt":"lime"}},"f":[{"p":["g","s"],"t":"lime","r":6},{"p":["s","d"],"t":"teal","r":1}],"what":"The redirect is an answer with an address in the header, no page. <b>302<\/b> means “for the moment”: the browser asks again next time. Why not 301 is the question that’s sure to come, more in deep dive 2.","say":"GET returns 302 with a Location header and a short cache lifetime.","ask":["Why 410 for expired ones?","“Gone for good”: search engines and caches remember that, and nobody tries again. 404 says “perhaps later”."]},{"title":"One table, one key","m":[["Key","code"],["Beside it","url, owner, expires"],["Question","one row by its key"],["SQL or NoSQL?","both work"]],"o":{"k":{"t":"teal","nm":"link","rows":["code     char(7)  KEY","url      text","owner    bigint","expires  timestamp"],"hl":{"0":"teal"}},"m":{"p":"=a pure key lookup","pt":"teal"}},"f":[{"p":["s","d"],"t":"teal","r":3}],"what":"The only important question is “give me the row for this code”. That’s a <b>key-value<\/b> store: DynamoDB, Cassandra, or Postgres split by code. There are no joins. A second index on the owner for “my links” may be slow.","say":"Pure lookups by key: any KV store works; shard by code.","ask":["What do you take, and why?","DynamoDB or a sharded Postgres. Reason: what the team knows. The load (20,000 per second, mostly in the cache) would be managed by either."]}]},"bp":{"vb":[420,228],"label":"High-level architecture","mean":{"lime":"Reading way","coral":"Writing way","purple":"Counter for codes","amber":"Clicks","red":"Down"},"objects":[{"id":"u","type":"crowd","x":30,"y":135.3,"size":1.5,"n":4,"name":"users"},{"id":"e","type":"lb","x":104,"y":99.3,"w":1.4,"d":1.4,"h":0.5,"t":"amber","name":"CDN edge"},{"id":"r","type":"server","x":196,"y":99.3,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"redirect"},{"id":"c","type":"box","x":286,"y":55.3,"w":1.1,"d":1.1,"h":0.7,"t":"coral","name":"Redis"},{"id":"d","type":"cyl","x":376,"y":111.3,"r":0.95,"h":1.2,"t":"teal","name":"links"},{"id":"w","type":"server","x":150,"y":205.3,"w":1.1,"d":1.1,"h":1,"t":"coral","name":"create"},{"id":"n","type":"box","x":250,"y":205.3,"w":1,"d":1,"h":0.5,"t":"purple","name":"numbers"},{"id":"q","type":"queue","x":272,"y":143.3,"dx":9,"dy":0,"t":"amber","n":0,"name":"clicks"},{"id":"a","type":"box","x":376,"y":205.3,"w":1,"d":1,"h":0.6,"t":"amber","name":"counts"}],"steps":[{"title":"The reading way","m":[["Edge answers","most of it"],["Then Redis","then the database"],["Service","no state of its own"],["Goal","under 100 ms"]],"o":{},"f":[{"p":["u","e"],"t":"lime","r":9},{"p":["e","r"],"t":"lime","r":4},{"p":["r","c"],"t":"lime","r":4},{"p":["r","d"],"t":"teal","r":1}],"what":"A click first meets the <b>edge<\/b>, a CDN near the user. Only if it doesn’t know the code does it go on to the redirect service, which asks Redis and only then the database. Each stage takes away most of the next one’s work.","say":"Reads: edge, then stateless redirect service, Redis, database.","ask":["Why a service of its own for redirects?","It’s tiny, has to be available all the time, and grows differently from creating. If creating fails, all existing links go on working."]},{"title":"The writing way","m":[["Create","40 per second"],["Number","from its block"],["Scrambled","→ code"],["Saved","then into the cache"]],"o":{},"f":[{"p":["u","w"],"t":"coral","r":2},{"p":["w","n"],"t":"purple","r":1},{"p":["w","d"],"t":"coral","r":2}],"what":"Creating fetches a <b>block<\/b> of numbers from time to time, scrambles one, and saves the row. If the number service is down, every server still has up to 1,000 numbers in stock. At 40 links per second that’s enough for a good while.","say":"Writes: take an ID from a pre-allocated block, scramble, insert.","ask":["Does the new link have to be visible everywhere at once?","Yes for the one who’s just made it: he clicks at once. With copies far away, on “not found” ask the main database once more, and only then answer 404."]},{"title":"Clicks go aside","m":[["Redirect","doesn’t wait"],["Queue","time, code, country"],["Added up","per minute"],["Shown","a minute later"]],"o":{"q":{"n":5}},"f":[{"p":["u","e"],"t":"lime","r":6},{"p":["e","r"],"t":"lime","r":4},{"p":["r","q"],"t":"amber","r":3},{"p":["q","a"],"t":"amber","r":2}],"what":"For every click the service throws a small note into a <b>queue<\/b> and answers straight away. Behind it somebody adds up per link and minute. If that part is down, links still work, and the numbers come later.","say":"Emit click events asynchronously; aggregate downstream.","ask":["And clicks answered at the edge?","They don’t reach the service. So the edge writes its own log lines, and they go into the same queue. All large CDNs can do that."]}]},"id":{"vb":[420,170],"label":"Three ways to generate codes","mean":{"red":"Collision or guessable","purple":"Counter","lime":"Good code"},"objects":[{"id":"a","type":"box","x":34,"y":99,"w":1.1,"d":1.1,"h":0.7,"t":"purple","name":"1, 2, 3"},{"id":"s","type":"box","x":106,"y":99,"w":1.1,"d":1.1,"h":0.8,"t":"blue","name":"scramble","off":1},{"id":"c","type":"box","x":176,"y":99,"w":1,"d":1,"h":0.5,"t":"lime","name":"code"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"random or hash","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Random or a hash: hits","m":[["50 million links","350 hit a taken one"],["After 5 years","1 in 587"],["So","always check"],["Hash","!same for everybody"]],"o":{"a":{"t":"red","p":"=random"},"c":{"t":"red"},"k":{"t":"amber","nm":"62⁷, 50 M links","rows":["expected  355","counted   350","6 characters: 22,053","→ INSERT, if taken: again"],"hl":{"1":"amber","2":"red"}},"m":{"p":"=works, with a check","pt":"amber"}},"f":[{"p":["a","c"],"t":"cream","r":3}],"what":"Random is <b>fine<\/b> if the database checks it: insert, and if the key is taken, roll again. With seven characters that happens to one in 587 after five years. With six it would be every ninth. A cut-off hash has the same problem and one more.","say":"Random codes work with a unique check; collision odds follow n over 62⁷.","ask":["And why not a hash?","The same address gives everybody the same code. With a salt per customer it becomes random again, so then take random straight away."]},{"title":"Counting: anyone can leaf through","m":[["Collisions","0"],["Next to each other","!…o9o, …o9p, …o9q"],["Competitor sees","!how many you have"],["Private links","!are found"]],"o":{"a":{"t":"purple","p":""},"c":{"t":"red"},"k":{"t":"red","nm":"number → base62","rows":["1l9Zo9o","1l9Zo9p","1l9Zo9q   ← next customer"],"hl":{"2":"red"}},"m":{"p":"=can be guessed","pt":"red"}},"f":[{"p":["a","c"],"t":"purple","r":3}],"what":"A counter never gives anything twice, and nobody has to check. But the codes are <b>next to each other<\/b>. Whoever has one tries the next, and finds other people’s documents. In 2016 researchers did exactly that with short links to cloud folders.","say":"Sequential codes leak volume and let strangers enumerate private links.","ask":["Isn’t a secret link insecure anyway?","Yes. Seven characters are no password: for something private you need a login or an additional long random part."]},{"title":"Counting, then scrambling","m":[["Feistel network","number ↔ number"],["Duplicates","0 of 200,000"],["Looks like","0upuW5P, 1ebAWaL"],["Trips to the counter","20, not 20,000"]],"o":{"a":{"t":"purple"},"s":{"t":"blue"},"c":{"t":"lime"},"k":{"t":"lime","nm":"scramble(n) → base62","rows":["…000 → 0upuW5P","…001 → 1ebAWaL","…002 → Ah63MDS","no check needed"],"hl":{"3":"lime"}},"m":{"p":"=the best of both","pt":"teal"}},"f":[{"p":["a","s"],"t":"purple","r":3},{"p":["s","c"],"t":"lime","r":3}],"what":"A small encryption turns every number into <b>exactly one<\/b> other one. So no duplicates and no pattern, and without a query to the database. Each server fetches 1,000 numbers at once: 20 trips instead of 20,000. If it crashes, a few numbers are lost, that doesn’t matter.","say":"Block-allocated counter plus a keyed permutation: unique, unguessable, no lookup.","ask":["What about an alias of one’s own?","Same table, same key. Allow only other lengths (not exactly 7 characters), then the two can never collide."]}]},"rd":{"vb":[420,182],"label":"Cache size versus hit rate","mean":{"lime":"Hit","teal":"Database","amber":"Edge, Redis","red":"Trouble"},"objects":[{"id":"b0","type":"box","x":24,"y":137,"w":1,"d":1,"h":0.7851851851851852,"t":"lime","name":".01","pb":1},{"id":"b1","type":"box","x":62,"y":137,"w":1,"d":1,"h":1.4222222222222223,"t":"lime","name":".1","pb":1},{"id":"b2","type":"box","x":100,"y":137,"w":1,"d":1,"h":2.0962962962962965,"t":"lime","name":"1","pb":1},{"id":"b3","type":"box","x":138,"y":137,"w":1,"d":1,"h":2.837037037037037,"t":"lime","name":"10","pb":1},{"id":"b4","type":"box","x":176,"y":137,"w":1,"d":1,"h":3.2074074074074073,"t":"lime","name":"30","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"cache holds (%) → hits","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"How large must the cache be?","m":[["1% of the links","56.6% hits"],["10%","76.6%"],["Left for the DB","4,679 of 20,000/s"],["Memory for 10%","300 GB"]],"o":{"k":{"t":"lime","rows":[" 1%   56.6%   30 GB","10%   76.6%  300 GB","30%   86.6%  900 GB","(only keep the last month!)"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=few links, many clicks","pt":"teal"}},"f":[],"what":"Clicks are distributed very unevenly. With 10% of all links in the cache, three quarters of all clicks are answered. In reality it’s even better, because people click <b>new<\/b> links: what’s older than a month hardly anyone needs. So the cache only has to cover a month.","say":"Zipf traffic: 10 percent of links serve about three quarters of clicks.","ask":["What does the remaining quarter mean?","4,679 per second by key: four shards with two copies each manage that with ease. The edge takes a lot of it away beforehand."]},{"title":"What the cache really brings","m":[["In the program","0.2 µs"],["Redis","61 µs"],["Postgres","68 µs, in memory"],["So","relief, not speed"]],"o":{"b0":{"t":"gray"},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"b4":{"t":"gray"},"k":{"t":"amber","nm":"one lookup (same host)","rows":["in the program   0.2 µs","Redis             61 µs","PostgreSQL        68 µs"],"hl":{"0":"lime","1":"amber","2":"teal"}},"m":{"p":"=surprising, but true","pt":"amber"}},"f":[],"what":"Surprising: Postgres is almost as quick as Redis as long as the row is in memory. The cache isn’t there to make <b>one<\/b> query quicker, but so that 15,000 of them never arrive. Really quick is only what’s in the program itself or near the user.","say":"For key lookups Redis mainly offloads the database; latency wins come from the edge.","ask":["What helps against 150 ms to Asia, then?","Only nearness: the edge with 5 minutes of cache time, and copies of the database in three regions."]},{"title":"301, 302 and codes that don’t exist","m":[["301","!browser: for ever"],["302 + 5 min","can be blocked"],["Unknown codes","cached: 50 queries"],["Not","5,000 queries"]],"o":{"b0":{"t":"lime"},"b1":{"t":"lime"},"b2":{"t":"lime"},"b3":{"t":"lime"},"b4":{"t":"lime"},"k":{"t":"red","nm":"301 or 302?","rows":["301  no 2nd click seen","     can’t switch it off","302  every click countable","     5 min at the edge"],"hl":{"0":"red","1":"red","2":"lime"}},"m":{"p":"=302, almost always","pt":"teal"}},"f":[],"what":"With <b>301<\/b> the browser never comes back: no click is counted, and a link to a phishing page can no longer be switched off. 302 with five minutes at the edge is the middle way. And “doesn’t exist” is stored too, otherwise everybody who tries codes hits the database (topic 81).","say":"Use 302 with short edge TTL; cache negative lookups too.","ask":["When is 301 right?","If somebody wants search engines to credit the target, and clicks and blocking don’t matter. Then offer it as an option."]}]},"cl":{"vb":[420,170],"label":"Hot counter and buffering","mean":{"lime":"Click","red":"Queue at one row","amber":"Collected","teal":"Database"},"objects":[{"id":"u","type":"crowd","x":34,"y":107,"size":1.5,"n":5,"name":"clicks"},{"id":"s","type":"server","x":108,"y":99,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"redirect"},{"id":"d","type":"cyl","x":180,"y":99,"r":0.95,"h":1,"t":"teal","name":"counts","w":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"UPDATE n = n + 1","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Everyone wants the same row","m":[["40 at once","one viral link"],["Redirects","!3,920 per second"],["P99","!34 ms"],["Reason","lock on one row"]],"o":{"d":{"t":"red"},"k":{"t":"red","rows":["UPDATE clicks","SET n = n + 1","WHERE code = 'c7'","3,920/s · P99 34 ms"],"hl":{"3":"red"}},"m":{"p":"=reading becomes writing","pt":"red"}},"f":[{"p":["u","s"],"t":"lime","r":8},{"p":["s","d"],"t":"red","r":4,"x":0.5}],"what":"If every click raises a number, a reading system becomes a <b>writing<\/b> one, and all of it on the same row. The lock lets only one through at a time, and all the others wait, although they only want to be forwarded.","say":"Incrementing in the redirect serializes all traffic on a hot row.","ask":["Isn’t that enough, 3,920 per second?","For one link, perhaps. But with other clicks waiting behind it and four times the load it’s over, and the redirect waits for something the user doesn’t care about."]},{"title":"Collect, write once a second","m":[["Redirects","11,061 per second"],["UPDATEs","3 instead of 33,183"],["Lost","none (of 33,183)"],["If it crashes","1 s of clicks"]],"o":{"d":{"t":"teal"},"s":{"t":"amber"},"k":{"t":"lime","nm":"in memory, 1 × per s","rows":["11,061/s · P99 13 ms","3 UPDATEs, not 33,183","counted 33,183 ✓"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=2.8 × as many","pt":"teal"}},"f":[{"p":["u","s"],"t":"lime","r":9},{"p":["s","d"],"t":"amber","r":1}],"what":"Each server counts in memory and writes the <b>sum<\/b> once a second. Three times as many redirects, and the database hardly notices. If a server crashes, a second of clicks is missing. For statistics that’s fine, for billing it isn’t: then through a queue.","say":"Batch increments in memory or a stream; accept bounded loss for analytics.","ask":["What if clicks are paid for?","Then every click goes as an event into Kafka, with an ID, and is counted exactly once (case study C31, ad clicks)."]},{"title":"×10, failure, abuse","m":[["×10","more edge and shards"],["Database down","cache carries most"],["Phishing","check when creating"],["Too many new ones","limit per customer"]],"o":{"s":{"t":"blue"},"k":{"t":"blue","nm":"the last five minutes","rows":["region fails → DNS, copy","bad targets → list, 410","spammers   → rate limit","expired    → job, partitions"],"hl":{"1":"red"}},"m":{"p":"=bring it up yourself","pt":"teal"}},"f":[{"p":["u","s"],"t":"lime","r":9},{"p":["s","d"],"t":"teal","r":2}],"what":"Shorteners attract <b>spammers<\/b>, because they hide the target. So check addresses against lists when creating and again later, and block with 410. That’s why 302 is so important: blocking takes effect after five minutes at the latest.","say":"Abuse control is core: scan targets, rate-limit creation, block within minutes.","ask":["How do you delete expired ones?","Don’t look for them all the time: check “expires” when reading, and once a day a job clears up by date (topic 65, C2)."]}]}};
+const QA=[{"g":"Requirements","q":"What do you ask at the beginning?","a":"How many links and clicks, do they expire, own names, are clicks counted, must codes be hard to guess, is it public?"},{"g":"Requirements","q":"Which number shapes the design?","a":"The ratio of clicks to new links, about 100 : 1. So the redirect is optimized."},{"g":"Requirements","q":"How long does the code have to be?","a":"Seven characters base62 = 3.5 trillion. Six (57 billion) would be too tight for 6 billion links."},{"g":"Code","q":"Why not MD5 cut off?","a":"Collisions have to be checked, and the same address gives different customers the same code."},{"g":"Code","q":"What’s wrong with a simple counter?","a":"Codes are next to each other: one can leaf through other people’s links and see how many there are."},{"g":"Code","q":"How does counter + scrambling work?","a":"A reversible permutation (Feistel) with a secret key turns every number into exactly one other: unique, no pattern, no check."},{"g":"Code","q":"How do several servers get numbers without duplicates?","a":"Each fetches a block of 1,000 with one UPDATE. After a crash the rest is lost, which doesn’t matter."},{"g":"Code","q":"What if two people want the same alias?","a":"The primary key decides: INSERT, and the second gets 409."},{"g":"Reading","q":"301 or 302?","a":"302. With 301 the browser remembers it for ever: clicks aren’t counted, and the link can’t be blocked any more."},{"g":"Reading","q":"How large does the cache have to be?","a":"About 10% of the links for three quarters of the clicks, in practice links of the last month."},{"g":"Reading","q":"Is Redis quicker than Postgres here?","a":"Hardly, for a lookup by key in memory. The gain is relief. Speed comes from nearness (edge)."},{"g":"Reading","q":"What do you do about codes that don’t exist?","a":"Cache “not there” briefly, plus a limit per address against trying out codes."},{"g":"Operation","q":"How do you count clicks on a viral link?","a":"Not in the redirect. Collect in memory or through a queue and write sums."},{"g":"Operation","q":"What happens if the database fails?","a":"Edge and Redis go on answering for most clicks, a copy takes over. Creating pauses."},{"g":"Operation","q":"How do you keep out phishing?","a":"Check targets when creating and regularly later, block with 410, limit per customer. 302 makes blocking possible."},{"g":"Operation","q":"How do expired links disappear?","a":"“expires” is checked when reading, and a job clears up later, by date in partitions."},{"g":"Leading","q":"Your shortener is to go from 20,000 to 500,000 redirects per second, because a messenger wants to use it. What changes?","a":"First I look at what kind of links they are. If each is only opened by one or two people, caches bring almost nothing, and that changes everything: then the 500,000 hit the database. In that case I’d check whether the target can be put into the code or whether the messenger can resolve it itself. If they’re normal links, the edge carries most of it: I’d move the whole reading way into workers at the CDN with a KV store. For the rest I’d calculate at 85% hits 75,000 per second, that’s 15 to 20 shards with copies, and I’d test that beforehand with real data. More important are two other things: the messenger mustn’t bring down the old customers, so its own pool and its own limits. And the contract, because half a million per second times 500 bytes is 650 terabytes a month, so somebody has to pay for traffic."},{"g":"Leading","q":"Marketing wants clicks in real time and exact to the last one. How do you react?","a":"I ask what they do with it. Usually: “We want to see whether the campaign’s running.” For that a view with a delay of a minute and an accuracy of 99.9% is enough, and I can offer it at once. If clicks are billed, it’s a different product: every click as an event with an ID, exactly-once counting, fraud detection, reconciliation. That costs a team a quarter. I’d put both side by side with a price. And I’d explain that “exact” has a limit anyway: bots, link previews in messengers and double clicks make up 20 to 40% of the raw numbers. Filtering those brings marketing more than the last tenth of a percent. In the end it’s usually the first variant plus a good bot filter."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uR","uP","uY","uB","uH"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,r,p,y,b,h,f)=>{const w=n*1e6/2.628e6,rd=w*r,links=n*1e6*12*y,tb=links*b/1e12;let k=1;while(Math.pow(62,k)<links*100)k++;const dbr=rd*p*(1-h/100);return [f(rd*p)+' redirects/s at the peak','and '+f(w*p)+' new links per second','Average: '+f(w)+' new/s, '+f(rd)+' clicks/s. Ratio <b>'+f(r)+' : 1</b>.','After '+f(y)+' years '+f(links/1e9)+' billion links, <b>'+f(tb)+' TB</b> (× 3 with copies).','Code length for 100 times the reserve: <b>'+k+' characters</b>.','Left for the database: '+f(dbr)+' reads per second, that’s '+f(Math.max(1,Math.ceil(dbr/5000)))+' shard(s) at 5,000 each.',r<5?'<b>Hardly any repeated reading: the cache brings little. Make the database quick instead.</b>':'Reading dominates: edge and cache are worth it.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
