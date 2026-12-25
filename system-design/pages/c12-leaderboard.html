@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gaming leaderboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c12">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C12</p>
+  <h1>Gaming leaderboard</h1>
+  <p class="sub">“You’re number 612,344.” One sentence in a game, and a database counts 600,000 rows for it. For every player, after every round. A leaderboard is a small task in which one well-chosen data structure replaces a whole server farm.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>My rank: 0.03 ms or 19 ms</h3><p>A sorted set knows the number. A database counts.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>10 million players = 1.1 GB</h3><p>It fits into one single Redis. Splitting up comes much later.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The shortest of the case studies, and popular as a warm-up. Measured with real Redis and real PostgreSQL and 2 million players: what a rank costs, what happens when you split the board up, and three traps: equal points, the end of the week and cheats.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#zs">3 Deep dive: the sorted set</a><a href="#sp">4 Deep dive: splitting up</a><a href="#de">5 Deep dive: the details</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Where’s the board?</th><td>Redis sorted set</td><td>rank in 0.03 instead of 19 ms</td></tr><tr><th>Where’s the truth?</th><td>database with every result</td><td>Redis can be rebuilt</td></tr><tr><th>One or many Redis?</th><td>one, plus a replica</td><td>10 M players = 1.1 GB</td></tr><tr><th>Over 100 M players</th><td>split by player, ask all</td><td>0.15 ms, nobody has to move</td></tr><tr><th>Rank far down</th><td>estimated: “top 34%”</td><td>2,000 counters, wrong by 0.03%</td></tr><tr><th>End of the week</th><td>a new name for each week</td><td>0.1 instead of 4,022 ms of standstill</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The top ten are easy everywhere. My own rank is the hard question.</li><li>A sorted set answers it in about ten jumps, not by counting.</li><li>Redis is only the display. Every result is also in a database.</li><li>10 million players fit into one Redis. Say this number before you split up.</li><li>Never let the game itself report the points. Somebody will send 999,999,999.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>which board, how exact, how current?</span></div><div><b>2. 8–18</b><span>game → server → database → Redis</span></div><div><b>3. 18–32</b><span>rank, memory, splitting</span></div><div><b>4. 32–45</b><span>ties, end of the week, cheats, friends</span></div></div>
+  <p class="trap"><b>Common trap:</b> “10 million players, so I split Redis into 16 parts.” That’s 1.1 GB. It fits into a phone. Whoever splits it up without calculating swaps a command of 0.03 ms for a system in which “my rank” has to ask everybody. Calculate first, then keep splitting in reserve for the follow-up question.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: which question is the expensive one?</h2>
+  <p class="lede">At a marathon everybody sees who’s in front. But “what place am I in?” in the middle of 40,000 runners nobody can say, unless somebody counted all of them in front of you.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Hard is only: <b>“what number am I?”</b></li><li>10 M × 110 bytes = 1.1 GB.</li><li>9,000 commands/s, Redis can do 100,000.</li><li>Results only from the game server.</li><li>Top ten: one second of cache.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: the truth and the display</h2>
+  <p class="lede">In the stadium the judges write every result into a book. The big board on the wall is only for looking at. If it goes out, you write it again from the book.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Truth: database. Display: Redis.</li><li>Unique <b>round ID</b> against counting twice.</li><li>ZADD … GT for best, total instead of +200.</li><li>Only ID and points on the board.</li><li>Rebuilding has to work, so practise it.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="zs">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: how do you know the rank without counting?</h2>
+  <p class="lede">On the motorway there are signs: “Berlin 340 km.” Nobody measures the distance metre by metre. You add up a few big sections, then a few small ones, and are there.</p>
+  <div class="scene" data-scene="zs"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Top 10: the database is just as quick.</li><li>Rank: <b>18.7 vs 0.03 ms</b>.</li><li>Skip list: jumps know how many they skip.</li><li>Hash map + skip list = 110 bytes.</li><li>Never fetch everything: one thread.</li></ul></div>
+  <details class="code"><summary>Python + Redis + PostgreSQL: 2 million players</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: “You're number 612,344.” 2 million players with real Redis (sorted set) and real PostgreSQL. What does a rank cost, the top ten, a new score, and how much memory?</span>
+import random, time, psycopg, redis
+R = redis.Redis(port=6399, db=8); r = random.Random(1); N = 2_000_000; R.flushdb(); time.sleep(.3); m0 = R.info("memory")["used_memory"]; score = [int(r.lognormvariate(8, 1)) for _ in range(N)]
+for i in range(0, N, 20_000): R.zadd("lb", {f"p{j:08d}": score[j] for j in range(i, i + 20_000)})
+mem = (R.info("memory")["used_memory"] - m0) / N; print(f"{N:,} players: {mem:.0f} bytes each in Redis, {mem * N / 1e6:.0f} MB → 10 million {mem * 1e7 / 1e9:.1f} GB")
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); q = lambda s, p=None: db.execute(s, p).fetchall()
+db.execute("DROP TABLE IF EXISTS lb"); db.execute("CREATE TABLE lb(player int PRIMARY KEY, score int)")
+with db.cursor().copy("COPY lb FROM STDIN") as c: [c.write_row((i, s)) for i, s in enumerate(score)]
+db.execute("CREATE INDEX ON lb(score DESC)"); db.execute("VACUUM ANALYZE lb"); who = [r.randrange(N) for _ in range(200)]
+def ms(f, n=200): v = []; [(lambda t: (f(i), v.append((time.perf_counter() - t) * 1e3)))(time.perf_counter()) for i in range(n)]; v.sort(); return f"{v[n // 2]:8.2f} / {v[int(n * .99)]:.2f} ms"
+top = lambda i: R.zrevrange("lb", 0, 9, withscores=True); rank = lambda i: R.zrevrank("lb", f"p{who[i]:08d}")
+def around(i): k = rank(i); return R.zrevrange("lb", max(0, k - 2), k + 2, withscores=True)
+print(f"\n{'P50 / P99':34}{'Redis sorted set':&gt;22}{'PostgreSQL + index':&gt;24}")
+for name, a, b in (("top ten", top, lambda i: q("SELECT player, score FROM lb ORDER BY score DESC LIMIT 10")), ("my rank", rank, lambda i: q("SELECT count(*) + 1 FROM lb WHERE score &gt; (SELECT score FROM lb WHERE player = %s)", (who[i],))), ("two above and below me", around, lambda i: q("(SELECT player, score FROM lb WHERE score &gt;= %s ORDER BY score LIMIT 3) UNION ALL (SELECT player, score FROM lb WHERE score &lt; %s ORDER BY score DESC LIMIT 2)", (score[who[i]],) * 2)), ("new score", lambda i: R.zincrby("lb", 50, f"p{who[i]:08d}"), lambda i: db.execute("UPDATE lb SET score = score + 50 WHERE player = %s", (who[i],)))): print(f"{name:34}{ms(a):&gt;22}{ms(b, 40 if name == 'my rank' else 200):&gt;24}")
+
+<span class="c"># Output:</span>
+<span class="c"># 2,000,000 players: 110 bytes each in Redis, 220 MB → 10 million 1.1 GB</span>
+<span class="c"># </span>
+<span class="c"># P50 / P99                               Redis sorted set      PostgreSQL + index</span>
+<span class="c"># top ten                                   0.05 / 1.51 ms          0.02 / 0.18 ms</span>
+<span class="c"># my rank                                   0.03 / 0.10 ms        18.70 / 36.94 ms</span>
+<span class="c"># two above and below me                    0.14 / 0.43 ms          0.09 / 0.25 ms</span>
+<span class="c"># new score                                 0.09 / 0.13 ms          0.20 / 0.74 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sp">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: 500 million players – by player, by points, or estimated</h2>
+  <p class="lede">An exam in ten halls. Either everyone sits anywhere, and for your rank you ask in all ten: “how many are better?” Or the halls are sorted by grade, and people have to change halls all the time.</p>
+  <div class="scene" data-scene="sp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>First one Redis, then a bigger one, <b>then</b> split.</li><li>By player: ask all, 0.15 ms, exact.</li><li>By points: 23% have to move.</li><li>Estimate: 16 kB, wrong by 0.03%.</li><li>Exact for the top, percent for the rest.</li></ul></div>
+  <details class="code"><summary>Python + Redis: two ways to split, and an estimate</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 100 million players don't fit into one Redis any more. Split by player or by score? Here with 2 million players in 10 parts. And how exact is an estimate?</span>
+import random, time, redis
+import numpy as np
+R = redis.Redis(port=6399, db=8); r = random.Random(1); N, P = 2_000_000, 10; score = [int(r.lognormvariate(8, 1)) for _ in range(N)]; name = lambda i: f"p{i:08d}"; [R.unlink(k) for k in R.keys("*")]
+for i in range(0, N, 20_000):
+    for s in range(P): R.zadd(f"h{s}", {name(j): score[j] for j in range(i, i + 20_000) if j % P == s})
+order = np.sort(np.array(score)); cut = [int(order[N * (k + 1) // P]) for k in range(P - 1)]; part = lambda x: next((k for k, c in enumerate(cut) if x &lt; c), P - 1)
+for i in range(0, N, 20_000):
+    d = {}; [d.setdefault(part(score[j]), {}).__setitem__(name(j), score[j]) for j in range(i, i + 20_000)]; [R.zadd(f"s{k}", v) for k, v in d.items()]
+true = lambda x: N - int(np.searchsorted(order, x, "right")) + 1
+def by_player(i):                                                 <span class="c"># ask every part: how many are better than me?</span>
+    p = R.pipeline(transaction=False); [p.zcount(f"h{s}", f"({score[i]}", "+inf") for s in range(P)]; return 1 + sum(p.execute()), P
+def by_score(i):                                                  <span class="c"># the parts above mine as a whole, then only my own one</span>
+    k = part(score[i]); p = R.pipeline(transaction=False); [p.zcard(f"s{j}") for j in range(k + 1, P)]; p.zcount(f"s{k}", f"({score[i]}", "+inf"); return 1 + sum(p.execute()), 1
+hist = np.zeros(2000, int); edge = np.unique(np.geomspace(1, max(score) + 1, 2000).astype(int)); b = np.searchsorted(edge, np.array(score), "right"); hist = np.bincount(b, minlength=len(edge) + 1); above = hist[::-1].cumsum()[::-1]
+def estimate(i):                                                  <span class="c"># 2,000 counters: how many are in the compartments above, and a share of my own</span>
+    k = int(np.searchsorted(edge, score[i], "right")); lo, hi = edge[k - 1], edge[k] if k &lt; len(edge) else edge[-1] + 1; return int((above[k + 1] if k + 1 &lt; len(above) else 0) + hist[k] * (hi - score[i]) / max(1, hi - lo)) + 1, 0
+who = [r.randrange(N) for _ in range(300)]; print(f"{'my rank among 2 million':52}{'P50':&gt;9}{'parts asked':&gt;13}{'wrong by':&gt;10}")
+for n, f in (("split by player: ask all, add up", by_player), ("split by score: count higher parts, look in mine", by_score), ("estimate from 2,000 counters (16 kB)", estimate)):
+    ms, off, a = [], [], 0
+    for i in who: t = time.perf_counter(); x, a = f(i); ms.append((time.perf_counter() - t) * 1e3); off.append(abs(x - true(score[i])) / true(score[i]))
+    ms.sort(); print(f"{n:52}{ms[150]:6.2f} ms{a:13}{100 * sorted(off)[150]:9.2f}%")
+moved = sum(part(score[i]) != part(score[i] + 200) for i in range(100_000)); print(f"\nsplit by score: after +200 points {moved / 1000:.0f}% of the players have to move to another part (delete here, insert there)")
+top = sorted((x for s in range(P) for x in R.zrevrange(f"h{s}", 0, 9, withscores=True)), key=lambda x: -x[1])[:10]; print("top ten from 10 parts, 10 each, merged:", [int(s) for _, s in top] == [int(x) for x in order[::-1][:10]])
+
+<span class="c"># Output:</span>
+<span class="c"># my rank among 2 million                                   P50  parts asked  wrong by</span>
+<span class="c"># split by player: ask all, add up                      0.15 ms           10     0.00%</span>
+<span class="c"># split by score: count higher parts, look in mine      0.09 ms            1     0.00%</span>
+<span class="c"># estimate from 2,000 counters (16 kB)                  0.00 ms            0     0.03%</span>
+<span class="c"># </span>
+<span class="c"># split by score: after +200 points 23% of the players have to move to another part (delete here, insert there)</span>
+<span class="c"># top ten from 10 parts, 10 each, merged: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="de">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: equal points, the end of the week, and 999,999,999</h2>
+  <p class="lede">Two runners finish with the same time. Who’s first? Whoever has the nicer surname? And the board for the new race: do you wipe the old one while everybody’s watching, or hang up a new one?</p>
+  <div class="scene" data-scene="de"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Equal: points × 10⁸ + remaining time.</li><li>2⁵³ is the limit.</li><li>End of the week: <b>new name</b> + EXPIRE.</li><li>Copying stopped everything for 4 s.</li><li>Points are calculated by the server.</li></ul></div>
+  <details class="code"><summary>Python + Redis: equal points and the end of the week</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three traps in the details: who's ahead when points are equal, how the week ends, and how you throw away the old board.</span>
+import threading, time, redis
+R = redis.Redis(port=6399, db=8, decode_responses=True); [R.unlink(k) for k in R.keys("*")]
+R.zadd("t", {"zoe": 500, "adam": 500, "mia": 500}); print("equal points, Redis sorts by name:           ", R.zrevrange("t", 0, -1), "  (adam reached them first, but stands at the back)")
+END = 1_800_000_000                                               <span class="c"># a moment in the future: whoever is earlier gets the larger fraction</span>
+def packed(points, sec): return points * 10 ** 8 + (END - sec)    <span class="c"># points in front, remaining time behind</span>
+R.zadd("p", {n: packed(500, 1_767_225_600 + s) for n, s in (("zoe", 30), ("adam", 10), ("mia", 20))}); print("points × 10⁸ + remaining seconds:             ", [(n, int(v) // 10 ** 8) for n, v in R.zrevrange("p", 0, -1, withscores=True)])
+big = 2 ** 53 // 10 ** 8; a, b = packed(big * 4, 1_767_225_600), packed(big * 4, 1_767_225_601); R.zadd("x", {"early": a, "late": b}); print(f"over {big:,} points the number gets too large (2⁵³): distinguishable? {R.zscore('x', 'early') != R.zscore('x', 'late')}")
+N = 2_000_000
+def fill(k):
+    for i in range(0, N, 50_000): R.zadd(k, {f"p{j:08d}": j for j in range(i, i + 50_000)})
+def others(job):                                                  <span class="c"># somebody else asks for the top ten all the time</span>
+    S = redis.Redis(port=6399, db=8); stop, w = threading.Event(), []
+    def ask():
+        while not stop.is_set(): t = time.perf_counter(); S.zrevrange("t", 0, 9); w.append((time.perf_counter() - t) * 1e3); time.sleep(.001)
+    th = threading.Thread(target=ask); th.start(); time.sleep(.1); t = time.perf_counter(); job(); d = time.perf_counter() - t; time.sleep(.1); stop.set(); th.join(); return d * 1e3, max(w)
+print("\nend of the week, 2 million entries:"); fill("w1"); fill("w2")
+for n, f in (("copy into an archive (ZUNIONSTORE)", lambda: R.zunionstore("old", ["w1"])), ("delete with DEL", lambda: R.delete("w1")), ("delete with UNLINK", lambda: R.unlink("w2")), ("new week = a new name, old one with EXPIRE", lambda: (R.zadd("w3", {"a": 1}), R.expire("old", 9999)))): d, w = others(f); print(f"  {n:44}{d:8.1f} ms   the others wait up to {w:7.1f} ms")
+R.flushdb(asynchronous=True)
+
+<span class="c"># Output:</span>
+<span class="c"># equal points, Redis sorts by name:            ['zoe', 'mia', 'adam']   (adam reached them first, but stands at the back)</span>
+<span class="c"># points × 10⁸ + remaining seconds:              [('adam', 500), ('mia', 500), ('zoe', 500)]</span>
+<span class="c"># over 90,071,992 points the number gets too large (2⁵³): distinguishable? False</span>
+<span class="c"># </span>
+<span class="c"># end of the week, 2 million entries:</span>
+<span class="c">#   copy into an archive (ZUNIONSTORE)            4022.5 ms   the others wait up to  4021.3 ms</span>
+<span class="c">#   delete with DEL                                210.8 ms   the others wait up to   210.6 ms</span>
+<span class="c">#   delete with UNLINK                               0.1 ms   the others wait up to     0.6 ms</span>
+<span class="c">#   new week = a new name, old one with EXPIRE       0.1 ms   the others wait up to     0.5 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a real-time leaderboard for a game with 10 million players.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>top 10, my rank, neighbours, periods</span></div><div><b>2. Calculate</b><span>1.1 GB, 9,000 commands/s</span></div><div><b>3. Build</b><span>result → DB → event → sorted set</span></div><div><b>4. Go deeper</b><span>split, estimate, ties, cheats</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Three of the four questions are easy: top ten, a new score, neighbours. The hard one is “what number am I?”, because for that you have to know how many are ahead. In my test PostgreSQL with an index took 19 milliseconds for it with two million players, because it counts, and a Redis sorted set 0.03, because its jumps know how many entries they skip. Let me calculate: ten million players with 110 bytes are 1.1 gigabytes, and at the peak there are about nine thousand commands a second. So one Redis with a replica is enough, and I don’t split anything up. The game server reports the results, never the phone. It writes them to a database with a unique round ID, and an event updates the boards. Redis is only the display and can be rebuilt. If it were 500 million players, I’d split by player: a new score hits one part, for the rank I ask all of them how many are better, and add up. Splitting by points looks nicer, but 23 percent of the players would have to move after a round. And for everybody beyond the top ten thousand I’d suggest an estimate: 2,000 counters are 16 kilobytes and are wrong by 0.03 percent. Then the details: with equal points Redis sorts by name, so I pack the time into the number. Every week gets a name of its own, because copying two million entries stopped Redis for four seconds. And implausible results are held back before they’re at the top.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why can’t the database do this?</li><li>How does Redis know the rank so quickly?</li><li>How would you split it up?</li><li>What do you do with equal points?</li><li>What happens if Redis loses everything?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Say no to splitting</th><td>The best sentence in this interview is a calculation: 1.1 GB, one machine. Whoever starts with 16 parts builds a system that’s more expensive and slower at once.</td></tr><tr><th>Do players even want the exact rank?</th><td>Many games show leagues of 50 players each. Then every board is tiny, splitting is trivial (league = key), and more people have fun. Suggest this to the product team.</td></tr><tr><th>Postgres is often enough</th><td>Up to about 100,000 players it counts a rank in 1 ms. No Redis, no event, no rebuilding. Only change when the measurement says so.</td></tr><tr><th>Tournament with prizes</th><td>If money’s involved: results are frozen, checked for a day, then calculated once more from the database. The live board is only “provisional”, and says so.</td></tr><tr><th>Several regions</th><td>A board per region close to the players. The world board is put together from the top 1,000 of each region, every few seconds. Nobody needs it more currently.</td></tr><tr><th>One big key can’t be split</th><td>A sorted set always lives on one node of a Redis cluster. More nodes don’t help it. That’s why splitting has to be in your own key names.</td></tr><tr><th>Live display for a million viewers</th><td>Don’t let everyone ask. One service reads the top ten once a second and pushes it out by WebSocket or CDN.</td></tr><tr><th>Deleting an account</th><td>The ID also has to go from all the boards and archives. Whoever only stores IDs without names has almost no work with this.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Does it fit into one Redis?</h2>
+  <p class="lede">Players, rounds and views → memory, commands and parts.</p>
+  <div class="calc">
+   <div>
+    <label for="uP">Players (millions)<input id="uP" type="number" inputmode="decimal" min="0.001" step="any" value="10"></label>
+    <label for="uB">Bytes per entry<input id="uB" type="number" inputmode="decimal" min="40" step="any" value="110"></label>
+    <label for="uK">Boards at the same time<input id="uK" type="number" inputmode="decimal" min="1" step="any" value="5"></label>
+    <label for="uD">Active a day (%)<input id="uD" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <label for="uR">Rounds per active player<input id="uR" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="uV">Views per active player<input id="uV" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10,110,5,50,10,20">This page</button><button class="chip" type="button" data-p="500,110,5,20,10,20">World hit</button><button class="chip" type="button" data-p="0.05,110,3,30,5,10">Small game</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>“What number am I?”</b><span>The only hard question</span></div><div><b>0.03 ms</b><span>Rank in Redis</span></div><div><b>18.7 ms</b><span>Rank by counting in SQL</span></div><div><b>110 bytes</b><span>Per player</span></div><div><b>1.1 GB</b><span>10 million players</span></div><div><b>Skip list</b><span>Jumps know their width</span></div><div><b>0.15 ms</b><span>Asking 10 parts</span></div><div><b>23%</b><span>Would have to move</span></div><div><b>16 kB</b><span>Estimate, wrong by 0.03%</span></div><div><b>points × 10⁸ + time</b><span>Fair with a tie</span></div><div><b>4,022 ms</b><span>Standstill when copying</span></div><div><b>Server</b><span>Calculates the points</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C12 in System Design, Volume 3. Next: C13, metrics and alerting: 10 million numbers a second, and one of them means “wake somebody up”.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Rank lookup cost","objects":[{"id":"r","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":0.5,"t":"lime","name":"Redis"},{"id":"p","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"PostgreSQL"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Leaderboard memory","objects":[{"id":"m","type":"box","x":150,"y":95.3,"w":2,"d":2,"h":1,"t":"amber","name":"1.1 GB"},{"id":"u0","type":"crowd","x":54,"y":91.3,"size":1.5,"n":3,"name":"players"}],"steps":[{"o":{},"f":[{"p":["u0","m"],"t":"blue","r":5}]}]},"rq":{"vb":[420,170],"label":"Leaderboard queries","mean":{"amber":"Top ten","blue":"Me and my neighbours","purple":"All the others"},"objects":[{"id":"p0","type":"box","x":24,"y":143,"w":0.8,"d":0.8,"h":3.4,"t":"amber","name":"1"},{"id":"p1","type":"box","x":50,"y":143,"w":0.8,"d":0.8,"h":2.9499999999999997,"t":"amber","name":"2"},{"id":"p2","type":"box","x":76,"y":143,"w":0.8,"d":0.8,"h":2.5,"t":"amber","name":"3"},{"id":"p3","type":"box","x":102,"y":143,"w":0.8,"d":0.8,"h":2.05,"t":"purple","name":""},{"id":"p4","type":"box","x":128,"y":143,"w":0.8,"d":0.8,"h":1.5999999999999999,"t":"blue","name":"me"},{"id":"p5","type":"box","x":154,"y":143,"w":0.8,"d":0.8,"h":1.15,"t":"purple","name":""},{"id":"p6","type":"box","x":180,"y":143,"w":0.8,"d":0.8,"h":0.6999999999999997,"t":"purple","name":""},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Top 10","for all to see"],["My rank","“612,344”"],["Around me","two above, two below"],["New score","visible at once"]],"o":{"k":{"t":"blue","rows":["top 10 / top 100","my rank","my neighbours","boards: day, week, friends"],"hl":{"1":"red"}},"m":{"p":"=“my rank” is the hard one","pt":"red"}},"f":[],"what":"Four questions. Three of them any database with an index can answer in a flash. Only “<b>what number am I?<\/b>” is hard, because for it you have to know how many are in front. Say this straight away, and the interviewer knows that you’ve understood the task.","say":"Top-N is easy anywhere; arbitrary rank is the query that shapes the design.","ask":["What do you leave out?","Matchmaking, chat, prizes. And I ask: does the rank in the middle have to be exact? Usually not."]},{"title":"Numbers on the board","m":[["Players","10 M a month"],["Daily","5 M × 10 rounds"],["Results","580/s, peak 3,000"],["Views","1,160/s, peak 6,000"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["50 M results/day = 580/s","100 M views/day = 1,160/s","board: 10 M × 110 B = 1.1 GB","history: 50 M × 60 B = 3 GB/d"],"hl":{"2":"lime","3":"amber"}},"m":{"p":"=one machine is enough","pt":"teal"}},"f":[],"what":"A Redis manages about 100,000 simple commands a second, and 9,000 are needed. A player takes <b>110 bytes<\/b> (measured), so 10 million are 1.1 GB. That decides the design: one Redis plus a replica, no splitting. Only the history of all the results is big, and it goes into the database.","say":"10M entries are ~1.1 GB and ~9k ops/s: a single Redis primary is enough.","ask":["What if there are 500 million players?","55 GB and more commands. Then split, and that’s deep dive 2."]},{"title":"The interface","m":[["Send a result","only the game server"],["Read the top","cached for 1 s"],["Read my rank","straight from Redis"],["Everything else","from the database"]],"o":{"k":{"t":"lime","nm":"API","rows":["POST /results  (server only!)","GET /boards/week?top=10","GET /boards/week/me?around=2","GET /boards/week/friends"],"hl":{"0":"red"}},"m":{"p":"=the phone reports no points","pt":"red"}},"f":[],"what":"The most important detail is in brackets: results are only reported by the <b>game server<\/b>, never by the phone of the player. The top ten are the same for all, so one second of cache is enough for them, and then it doesn’t matter how many are looking.","say":"Only trusted servers submit scores; the global top list is cacheable for all.","ask":["And if the game runs entirely on the phone?","Then have the course of the game sent along and check it afterwards, at least for everybody who gets into the top 1,000."]}],"own":1},"bp":{"vb":[420,204],"label":"Leaderboard architecture","mean":{"blue":"Game server and reading","teal":"Book: every result","purple":"Queue","lime":"Board in Redis"},"objects":[{"id":"u","type":"crowd","x":38,"y":66.8,"size":1.5,"n":1,"name":"player"},{"id":"g","type":"server","x":118,"y":66.8,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"game server"},{"id":"d","type":"cyl","x":118,"y":178.8,"r":0.95,"h":1.1,"t":"teal","name":"results","w":1.2},{"id":"q","type":"queue","x":196,"y":66.8,"dx":10,"dy":0,"t":"purple","n":3,"name":"Kafka"},{"id":"w","type":"server","x":292,"y":66.8,"w":1.1,"d":1.1,"h":1,"t":"purple","name":"counter"},{"id":"r","type":"box","x":368,"y":114.8,"w":1.4,"d":1.4,"h":0.8,"t":"lime","name":"Redis"},{"id":"a","type":"server","x":250,"y":178.8,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"API"}],"steps":[{"title":"A round is over","m":[["Game server","knows the result"],["Write down","round ID + points"],["Then","as an event"],["Answer","at once"]],"o":{},"f":[{"p":["u","g"],"t":"blue","r":2},{"p":["g","d"],"t":"teal","r":2},{"p":["g","q"],"t":"purple","r":3}],"what":"The game server knows how the round ended and stores it: round, player, points, time. The <b>round ID<\/b> is unique, so a repeated report doesn’t count twice. Then an event goes out (outbox, topic 94).","say":"Persist each result with a unique match ID, then publish an event.","ask":["Couldn’t the game server write straight to Redis?","For a small game yes. With the event several boards can follow: day, week, country, friends, without the game server knowing about them."]},{"title":"Onto the board","m":[["Counter","reads the events"],["Changes","ZINCRBY / ZADD GT"],["Several boards","day, week, country"],["Delay","below 1 s"]],"o":{"q":{"n":2}},"f":[{"p":["q","w"],"t":"purple","r":3},{"p":["w","r"],"t":"lime","r":4}],"what":"A small service reads the events and changes the boards. For “sum of all the points” it adds up, for “best round” it only takes something if it’s <b>higher<\/b> (ZADD … GT). Adding up twice would be wrong, so it remembers the round ID or stores the total from the database.","say":"Consumers update sorted sets; use set-to-max or absolute totals to stay idempotent.","ask":["Why is ZADD with the total better than ZINCRBY?","Because it can be repeated. “The total is now 5,200” is right even the second time. “+200” isn’t."]},{"title":"Somebody looks","m":[["API","asks Redis"],["Top 10","from a 1 s cache"],["Names, pictures","from another cache"],["Redis is gone?","use the replica"]],"o":{},"f":[{"p":["u","a"],"t":"blue","r":3},{"p":["a","r"],"t":"lime","r":3}],"what":"In the board there are only <b>ID and points<\/b>. Names and pictures the API fetches from its own cache, because they change independently. If Redis fails, a replica takes over, and in the worst case it’s built up again from the results: 10 million rows, a few minutes.","say":"Store only IDs and scores in Redis; hydrate profiles elsewhere and rebuild from the log.","ask":["How do you test the rebuilding?","Once a week for real, into a second name, and compare. That also finds errors in the counter."]}],"own":1},"zs":{"vb":[420,170],"label":"Skip list with spans","mean":{"purple":"All players, sorted by points","amber":"Express line: big jumps","lime":"The way to me"},"objects":[{"id":"a0","type":"box","x":22,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a1","type":"box","x":46,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a2","type":"box","x":70,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a3","type":"box","x":94,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a4","type":"box","x":118,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a5","type":"box","x":142,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a6","type":"box","x":166,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"a7","type":"box","x":190,"y":151,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"b0","type":"box","x":22,"y":105,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"b3","type":"box","x":94,"y":105,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"b6","type":"box","x":166,"y":105,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"c0","type":"box","x":22,"y":59,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"c6","type":"box","x":166,"y":59,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"the database counts","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"The database counts","m":[["Index","sorted by points"],["But","knows no positions"],["My rank","!18.7 ms"],["In 1 s","about 50 per core"]],"o":{"b0":{"g":1},"b3":{"g":1},"b6":{"g":1},"c0":{"g":1},"c6":{"g":1},"a0":{"t":"red"},"a1":{"t":"red"},"a2":{"t":"red"},"a3":{"t":"red"},"a4":{"t":"red"},"a5":{"t":"red"},"k":{"t":"red","rows":["SELECT count(*) + 1","WHERE score > mine","→ walks past everybody","18.7 ms, P99 37 ms"],"hl":{"2":"red","3":"red"}},"m":{"p":"=6,000/s would be 120 cores","pt":"red"}},"f":[],"what":"An index in a database is sorted, so the top ten are there in 0.02 ms, even faster than from Redis. But it doesn’t say at which <b>position<\/b> an entry is. So for my rank it walks past everybody who’s better. On average that’s a million entries.","say":"A B-tree is ordered but stores no positions, so rank means counting.","ask":["Couldn’t you calculate all the ranks at night?","Yes, that’s even good for a weekly report. But after the round people want to see how they’ve climbed."]},{"title":"Signs with numbers","m":[["Skip list","several storeys"],["Every jump","knows its width"],["My rank","0.03 ms"],["At 10 M","about 12 storeys"]],"o":{"b0":{"g":0},"b3":{"g":0},"b6":{"g":0,"t":"lime"},"c0":{"g":0,"t":"lime"},"c6":{"g":0,"t":"lime"},"a0":{"t":"purple"},"a1":{"t":"purple"},"a2":{"t":"purple"},"a3":{"t":"purple"},"a4":{"t":"purple"},"a5":{"t":"purple"},"a6":{"t":"lime"},"a7":{"t":"lime"},"k":{"t":"lime","nm":"Redis adds up the jumps","rows":["jump +524,288","jump +65,536 …","jump +12","= rank 612,344 in 0.03 ms"],"hl":{"3":"lime"}},"m":{"p":"=600 × faster","pt":"teal"}},"f":[{"p":["c0","c6"],"t":"lime","r":2},{"p":["c6","b6"],"t":"lime","r":2},{"p":["b6","a6"],"t":"lime","r":2},{"p":["a6","a7"],"t":"lime","r":2}],"what":"A sorted set in Redis is a list with <b>express lines<\/b> above it. Each jump has a note of how many entries it skips. You add up a few numbers and know the rank. Twice as many players mean just one jump more. In addition there’s a hash map: player → points.","say":"Redis zsets pair a hash with a skip list whose spans give O(log N) rank.","ask":["Could a tree do the same?","Yes, if every node knows how many are below it (order statistic tree). Redis takes the skip list because it’s simpler to build."]},{"title":"What’s cheap, what isn’t","m":[["Top 10","0.05 ms"],["Neighbours","0.14 ms"],["New score","0.09 ms"],["Memory","110 bytes a player"]],"o":{"k":{"t":"teal","nm":"commands","rows":["ZREVRANGE lb 0 9     0.05 ms","ZREVRANK lb me       0.03 ms","ZINCRBY lb 50 me     0.09 ms","ZREVRANGE lb 0 -1  never !"],"hl":{"3":"red"}},"m":{"p":"=Redis has only one hand","pt":"amber"}},"f":[],"what":"All of them are quick, because all only touch a few entries. The one to avoid is the last one: <b>fetching everything<\/b>. Redis carries out one command at a time, and as long as it copies 10 million entries, nobody else gets an answer.","say":"Every operation is logarithmic; never run full-range commands on a big set.","ask":["Why 110 bytes for a name of 9 characters?","Every entry is in the hash map and the skip list, plus pointers and numbers. Short IDs as numbers save a little."]}],"own":1},"sp":{"vb":[420,193],"label":"Sharding a leaderboard","mean":{"blue":"Asks for the rank","purple":"Part of the board","amber":"Has to answer","lime":"2,000 counters"},"objects":[{"id":"a","type":"server","x":26,"y":99.7,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":"API"},{"id":"p0","type":"box","x":132,"y":31.7,"w":1.4,"d":1.4,"h":0.4,"t":"purple","name":""},{"id":"p1","type":"box","x":132,"y":65.7,"w":1.4,"d":1.4,"h":0.4,"t":"purple","name":""},{"id":"p2","type":"box","x":132,"y":99.7,"w":1.4,"d":1.4,"h":0.4,"t":"purple","name":""},{"id":"p3","type":"box","x":132,"y":133.7,"w":1.4,"d":1.4,"h":0.4,"t":"purple","name":""},{"id":"p4","type":"box","x":132,"y":167.7,"w":1.4,"d":1.4,"h":0.4,"t":"purple","name":""},{"id":"c","type":"box","x":182,"y":157.7,"w":0.9,"d":0.9,"h":0.4,"t":"lime","name":"counters","off":1},{"id":"k","type":"card","x":212,"y":11.7,"w":200,"name":"by player","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149.7,"name":""}],"steps":[{"title":"By player","m":[["Part","hash(player)"],["New score","one part"],["My rank","ask all, add up"],["10 parts","0.15 ms"]],"o":{"p0":{"t":"amber"},"p1":{"t":"amber"},"p2":{"t":"amber"},"p3":{"t":"amber"},"p4":{"t":"amber"},"k":{"t":"amber","rows":["how many > 5,200 with you?","81 + 77 + 90 + …","+ 1 = my rank","top 10: 10 from each, merge"],"hl":{"2":"lime"}},"m":{"p":"=all are asked","pt":"amber"}},"f":[{"p":["a","p0"],"t":"blue","r":2},{"p":["a","p1"],"t":"blue","r":2},{"p":["a","p2"],"t":"blue","r":2},{"p":["a","p3"],"t":"blue","r":2},{"p":["a","p4"],"t":"blue","r":2}],"what":"Each player has a fixed place. For the rank you ask every part how many are better than me, and add up. That’s <b>exact<\/b> and still quick (0.15 ms with ten). The price: every rank question goes to all the parts, so more parts don’t carry more of these questions.","say":"Hash sharding: writes hit one shard, rank fans out to all and sums counts.","ask":["And the top ten?","Get ten from each part and merge. Nobody can be in the overall top ten without being in the top ten of his own part."]},{"title":"By points","m":[["Part","0–999, 1,000–4,999 …"],["My rank","only my part + sizes"],["Sizes","known in advance"],["But","!23% have to move"]],"o":{"p0":{"t":"purple"},"p1":{"t":"purple"},"p2":{"t":"amber"},"p3":{"t":"purple"},"p4":{"t":"purple"},"k":{"t":"purple","nm":"by points","rows":["parts above: 2.1 M players","in mine: number 14,022","+200 points → next part?","delete here, insert there"],"hl":{"2":"red","3":"red"}},"m":{"p":"=0.09 ms, but moving","pt":"amber"}},"f":[{"p":["a","p2"],"t":"blue","r":3},{"p":["p3","p2"],"t":"red","r":1}],"what":"Now only my own part is asked, plus the sizes of the ones above. But the limits have to fit the players, and after +200 points <b>23%<\/b> had to move to another part, in two steps on two machines. In between a player is in both or in neither. That’s usually not worth it.","say":"Range sharding makes rank cheap but forces cross-shard moves and rebalancing.","ask":["When would you take it anyway?","If there are leagues in the game anyway: bronze, silver, gold. Then the borders are fixed, and changing is an event that players even see."]},{"title":"Estimated is enough","m":[["Counters","2,000 for all points"],["Size","16 kB"],["Wrong by","0.03%"],["Exact","only the top 10,000"]],"o":{"p0":{"t":"purple","g":1},"p1":{"t":"purple","g":1},"p2":{"t":"purple","g":1},"p3":{"t":"purple","g":1},"p4":{"t":"purple","g":1},"c":{"off":0},"k":{"t":"lime","nm":"a histogram","rows":["how many have 5,000–5,020?","above: 612,150","share of my own: ~190","→ about number 612,340"],"hl":{"3":"lime"}},"m":{"p":"=“you’re in the top 34%”","pt":"teal"}},"f":[{"p":["a","c"],"t":"lime","r":2}],"what":"Nobody can check whether he’s number 612,344 or 612,520. So count how many players have <b>which points<\/b>, in 2,000 compartments. That’s 16 kB, fits into every server, and the estimate is wrong by 0.03%. Exact only for the top 10,000, for whom it matters. That scales without a limit.","say":"Exact ranks for the head, histogram-based percentiles for everyone else.","ask":["Do players accept “top 34%”?","Better than a number. “Number 6 million” is discouraging, “better than 66%” isn’t. That’s a product decision, so suggest it instead of deciding."]}],"own":1},"de":{"vb":[420,181],"label":"Leaderboard edge cases","mean":{"amber":"Equal points","purple":"Last week","lime":"This week","red":"Cheat"},"objects":[{"id":"a","type":"box","x":34,"y":135,"w":1.1,"d":1.1,"h":1.6,"t":"amber","name":"zoe","pb":1},{"id":"b","type":"box","x":102,"y":135,"w":1.1,"d":1.1,"h":1.6,"t":"amber","name":"mia","pb":1},{"id":"c","type":"box","x":170,"y":135,"w":1.1,"d":1.1,"h":1.6,"t":"amber","name":"adam","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"three times 500","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Who’s ahead with equal points?","m":[["Redis","!by name"],["Fair","whoever was first"],["Trick","points, then time"],["Limit","90 M points"]],"o":{"c":{"t":"lime"},"k":{"t":"amber","rows":["500 zoe, 500 mia, 500 adam","score = points × 10⁸","      + remaining seconds","→ adam (first), mia, zoe"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=two values in one number","pt":"teal"}},"f":[],"what":"With equal points Redis sorts by <b>name<\/b>, so Zoe always beats Adam. That’s unfair, and players notice. Pack the time into the number: points in front, and behind them the seconds that are left until a fixed end. Careful: only 2⁵³ is exact, so above 90 million points the time gets lost.","say":"Encode points and remaining time into one score; mind the 2^53 precision limit.","ask":["And if the points are larger?","Fewer digits for the time (minutes instead of seconds within a week), or the time in the name of the entry."]},{"title":"The week is over","m":[["Copying 2 M","!4.0 s of standstill"],["Deleting (DEL)","!0.2 s of standstill"],["UNLINK","0.1 ms"],["New name","0.1 ms"]],"o":{"a":{"t":"purple","p":"=w51"},"b":{"t":"lime","p":"=w52","h":0.3},"c":{"t":"purple","p":"=w50","g":1},"k":{"t":"purple","nm":"lb:2026-w51 → w52","rows":["copy + empty: all wait 4 s","new key per week: 0.1 ms","EXPIRE for the old one","prizes: read w51 in peace"],"hl":{"0":"red","1":"lime"}},"m":{"p":"=don’t wipe, begin a new one","pt":"teal"}},"f":[],"what":"Copying 2 million entries stopped Redis for <b>4 seconds<\/b>, for everybody, on Sunday evening with the most players. It’s better if each week has its own name. The new one begins empty, the old one stays readable for the prizes, and an expiry date clears it up. Results that come late still go to the right week.","say":"Use one key per period and let old ones expire instead of copying or deleting.","ask":["What about a round that began before midnight?","A rule: what counts is the time at which the server saw the end. Written down, before somebody complains."]},{"title":"999,999,999 points","m":[["Never","trust the phone"],["Game server","calculates"],["Implausible","not onto the board"],["Later","remove, recalculate"]],"o":{"a":{"t":"red","h":5,"p":"=?!","g":0},"b":{"t":"lime","h":1.2,"p":"=mia"},"c":{"t":"lime","h":1.4,"p":"=adam","g":0},"k":{"t":"red","nm":"is that possible?","rows":["max. points per minute: 900","this round: 4 M in 12 s","→ checked by a human","ZREM + reason in the log"],"hl":{"1":"red"}},"m":{"p":"=a cheat at the top ruins it","pt":"red"}},"f":[],"what":"One cheat at the top, and the board is worthless for all. The server calculates the points itself, compares them with what’s <b>possible at all<\/b>, and holds back implausible ones until somebody has looked. Because every result is in the database, you can take one out and calculate the board again.","say":"Server-side scoring, plausibility limits and quarantine protect the top ranks.","ask":["And the board of friends?","No board of its own. Fetch the points of 200 friends (ZMSCORE) and sort them in the API. That’s one command."]}],"own":1}};
+const QA=[{"g":"Basics","q":"Which question is the difficult one with a leaderboard?","a":"The rank of any player. For it you have to know how many are ahead. Top ten and neighbours are easy."},{"g":"Basics","q":"Why is PostgreSQL slow at it?","a":"The index is sorted but knows no positions. It counts all that are better, 19 ms with 2 million."},{"g":"Basics","q":"What does Redis use?","a":"A sorted set: a hash map (player → points) and a skip list (sorted, with jump widths)."},{"g":"Sorted set","q":"How does it find the rank?","a":"Every jump in the skip list knows how many entries it skips. You add up about a dozen numbers."},{"g":"Sorted set","q":"Which commands do you need?","a":"ZADD (GT), ZINCRBY, ZREVRANGE for the top, ZREVRANK for the rank, ZMSCORE for friends."},{"g":"Sorted set","q":"How much memory?","a":"About 110 bytes per player with a short name. 10 million are 1.1 GB."},{"g":"Build","q":"Where’s the truth?","a":"In the database, every result with a unique round ID. The board can be rebuilt from it."},{"g":"Build","q":"Why the total instead of “+200”?","a":"A total can be sent twice without being wrong. Adding can’t."},{"g":"Build","q":"What’s in the board besides the points?","a":"Only the ID. Names and pictures come from another cache, because they change on their own."},{"g":"Splitting","q":"Split by player: how do you get the rank?","a":"Ask all the parts how many are better than me, add up, plus one. Exact, 0.15 ms with ten parts."},{"g":"Splitting","q":"What’s against splitting by points?","a":"Players have to move, 23% after a round of +200, and the borders have to be adjusted all the time."},{"g":"Splitting","q":"How do you estimate a rank?","a":"Count how many players are in each of 2,000 ranges of points. Add up those above and a share of your own. Wrong by 0.03%."},{"g":"Details","q":"Equal points: who’s ahead?","a":"In Redis by name. Better: pack the time into the number, points × 10⁸ + remaining seconds."},{"g":"Details","q":"How does a new week begin?","a":"With a new key per week. The old one stays readable and expires. Copying would stop Redis for seconds."},{"g":"Details","q":"How do you do a board of friends?","a":"Fetch the points of the friends with one command and sort them in the API. No board of its own."},{"g":"Details","q":"What about cheats?","a":"The server calculates the points, checks what’s possible at all, and holds back implausible ones."},{"g":"Leading","q":"Product wants “every player always sees his exact rank in the world, live”. 300 million players. What do you say?","a":"First I ask what the player is supposed to feel. Usually: “I’m climbing.” For someone at place 41 million an exact number doesn’t do that, it says “you’re nobody”. Then I show three versions with prices. Exact and live for all: splitting into dozens of parts, every question asks all, several million a year, and nobody can check whether it’s right. Exact for the top 10,000 and “better than 86%” for the rest: one machine and 16 kilobytes. Leagues of 50 players that go up and down every week: also cheap, and from other games you know that people come back for it. I’d suggest building the second within two weeks and testing the third with 5% of the players. Whoever decides then compares how many come back and not how exact the number is. And if somebody still wants the first, I’ll build it, but with the price on the table."},{"g":"Leading","q":"In the final of a tournament with prize money the board shows wrong places. What do you do?","a":"Straight away: the display gets the note “provisional, being checked”, and no prize is paid out. That’s more honest than switching it off. Then calculate the places from the results in the database, on a second path that has nothing to do with Redis. If both agree, only the display was behind. If not, find the first round from which they differ. Typical causes: an event counted twice, a round after the end of the week in the wrong week, equal points sorted by name. The official result comes from the database, somebody from outside the team looks at it, and we publish how it was calculated. Afterwards three things stay: the display says “provisional” in every tournament until the check is done. A job compares the top 100 from Redis with the database every minute and raises an alarm. And the rules for equal points and late rounds are in the terms of the tournament, because that’s where the actual dispute was."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uP","uB","uK","uD","uR","uV"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(p,b,k,d,r,v,f)=>{const mem=p*1e6*b*k,act=p*1e6*d/100,w=act*r*k/86400*5,rd=act*v/86400*5,one=mem<25e9&&w+rd<60000,parts=Math.max(1,Math.ceil(mem/12e9),Math.ceil(w/50000)),pg=p*18.7/2;return [one?'one Redis':parts+' parts','plus a replica each','Memory: '+f(mem/1e9)+' GB for '+f(k)+' boards.','Peak (5 × average): '+f(w)+' changes/s and '+f(rd)+' views/s, a Redis manages about 100,000 simple commands.','Rank by counting in PostgreSQL: about '+f(pg)+' ms per question'+(pg<1.5?' – <b>that’s quick enough, you don’t need Redis at all</b>.':', at the peak '+f(rd*pg/1000)+' cores just for that.'),one?'<b>Don’t split up.</b>':'Split by player: every rank question asks all '+f(parts)+' parts, so '+f(rd*parts)+' commands/s. For the rest of the players take the estimate.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
