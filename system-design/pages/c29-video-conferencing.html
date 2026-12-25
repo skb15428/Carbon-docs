@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video conferencing (Zoom)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c29">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Advanced: specialist depth / Case study C29</p>
+  <h1>Video conferencing (Zoom)</h1>
+  <p class="sub">“Can you hear me?” Ten people, ten cameras, two bad lines and a company firewall. A film may have 30 seconds in advance. Here it’s 0.2, otherwise everybody talks at the same time. And nobody can upload his picture nine times.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>9 × upload, or once</h3><p>Everybody to everybody: 13.5 Mbit/s up. Over a server that passes on: 1.7.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>192.168.1.10 calls 192.168.1.10</h3><p>Both laptops have the same address. Neither exists on the internet.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The counterpart to streaming (C25, C26): the same kind of data, the opposite solution. Measured: two laptops behind real Linux routers that look for a direct way, a relay in Go against mixing with ffmpeg, and sound over a line with 3% losses.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#na">3 Deep dive: finding a way</a><a href="#sf">4 Deep dive: who sends to whom?</a><a href="#lo">5 Deep dive: bad lines</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Protocol</th><td>WebRTC: UDP, encrypted</td><td>a missing packet mustn’t hold up the rest</td></tr><tr><th>More than 2 people</th><td>SFU: a server that only passes on</td><td>1.7 instead of 13.5 Mbit/s of upload</td></tr><tr><th>Mixing (MCU)?</th><td>only for telephones, recording</td><td>2.5 instead of 47 meetings per core</td></tr><tr><th>Finding a way</th><td>STUN, otherwise TURN</td><td>direct if possible, relay as a fallback</td></tr><tr><th>Quality</th><td>three sizes at once (simulcast)</td><td>everyone gets what his line manages</td></tr><tr><th>Losses</th><td>a copy in the next packet, ask again</td><td>1.1% instead of 11.7% missing at 200 ms</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>200 ms in one direction is the limit. Everything follows from that.</li><li>Rather a gap than waiting. So UDP and not TCP.</li><li>The server passes on, it doesn’t look inside.</li><li>Sound before picture. Always.</li><li>The expensive thing isn’t the computing but the traffic of the relays.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>how many? recording? telephone?</span></div><div><b>2. 8–18</b><span>signalling, way, media server</span></div><div><b>3. 18–33</b><span>NAT, SFU or MCU, losses</span></div><div><b>4. 33–45</b><span>large meetings, regions, failures</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Video goes over HLS and a CDN, as with streaming.” Then the answer to a question comes after 9 seconds. The other trap: “peer to peer, then I don’t need any servers.” With two people that’s right in the best case. With five the laptops are glowing, and in a company network not even two get through.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: 200 milliseconds</h2>
+  <p class="lede">A conversation is like playing ball. If the ball’s on its way for a second, both throw at the same time, both apologise, both wait, both throw again. Nobody’s to blame, it’s only the way that’s too long.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>200 ms</b> from mouth to ear.</li><li>A meeting fits onto one server.</li><li>Traffic can’t come from a cache.</li><li>Sound before picture.</li><li>Lecture for 10,000 = streaming.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: making contact, and talking</h2>
+  <p class="lede">A telephone exchange of the old kind. First you talk to the lady: “Ben, please.” She connects you, and from then on she doesn’t listen any more. Two jobs, and only the second has to be quick.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Two jobs: <b>making contact</b> and <b>talking</b>.</li><li>Signalling: WebSocket, may take a second.</li><li>Media: UDP, encrypted, only passed on.</li><li>A server per continent, connected.</li><li>Recording = one more participant.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="na">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: two laptops with the same address</h2>
+  <p class="lede">Two people live in blocks of flats where the porter only lets in letters that answer one of their own. If both write to each other at the same moment, each porter thinks: “Ah, that’s the answer.” And both letters get through.</p>
+  <div class="scene" data-scene="na"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Laptops have <b>private</b> addresses.</li><li>STUN: “who am I from outside?”</li><li>Both knock at the same time → through.</li><li>Strict routers: TURN, everything over a relay.</li><li>ICE tries out everything by itself.</li></ul></div>
+  <details class="code"><summary>Python: STUN, knocking and relay in small</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the program that runs on both laptops and on the helper server: ask for my outer address, knock at the other one, and if nothing comes, take the relay.</span>
+import json, socket, sys, time
+HUB = ("192.0.2.1", 3478)
+def server():                                                     <span class="c"># STUN (what's your address?), exchange of addresses, and TURN (pass it on), all in one</span>
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(HUB); seen, relay = {}, {}
+    while True:
+        d, a = s.recvfrom(2000); m = json.loads(d)
+        if m["do"] == "who": seen[m["room"], m["me"]] = a; s.sendto(json.dumps({"you": a, "other": seen.get((m["room"], m["other"]))}).encode(), a)
+        if m["do"] == "relay": relay[m["room"], m["me"]] = a; t = relay.get((m["room"], m["other"])); t and s.sendto(json.dumps({"hi": m["me"], "over": "relay"}).encode(), t)
+def peer(me, room):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("", 5000 + len(room))); s.settimeout(.05); other = "b" if me == "a" else "a"; mine = you = None; t0 = time.time()
+    def ask(do): s.sendto(json.dumps({"do": do, "me": me, "other": other, "room": room}).encode(), HUB)
+    def listen():
+        try: d, a = s.recvfrom(2000); return json.loads(d), a
+        except socket.timeout: return {}, None
+    while time.time() - t0 &lt; 2 and not you: ask("who"); m, _ = listen(); mine = m.get("you") or mine; you = m.get("other")
+    t0 = time.time(); got = None
+    while time.time() - t0 &lt; 1.5:                                 <span class="c"># both knock at the other's outer address. The first knock opens my own router for the answer</span>
+        s.sendto(json.dumps({"hi": me, "over": "direct"}).encode(), tuple(you)); m, a = listen()
+        if m.get("hi"): got = got or (m["over"], a)
+    if not got:
+        t0 = time.time()
+        while time.time() - t0 &lt; 1 and not got: ask("relay"); m, a = listen(); got = (m["over"], a) if m.get("over") == "relay" else None
+        ask("relay"); ask("relay")
+    print(f"{room.split(':')[0] + ' ↔ ' + room.split(':')[1]:20}A is {mine[0]}:{mine[1]:&lt;6} from outside    connection: {got[0] if got else 'none'}")
+server() if sys.argv[1] == "server" else peer(sys.argv[2], sys.argv[3])
+
+<span class="c"># Output:</span>
+<span class="c"># (started by the script below: once on each laptop and once as the server)</span></code></pre></details>
+  <details class="code"><summary>Shell: two laptops, two real routers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: two laptops behind two real routers (Linux NAT, network namespaces). Can they talk to each other directly? First ask a STUN server “who am I from outside?”, then both knock at the same time. With two kinds of routers. And if it doesn't work: over a relay (TURN).</span>
+set -e; mount -t tmpfs none /run; for n in net ra rb a b; do ip netns add $n; done
+link() { ip link add name $1 type veth peer name $3; ip link set $1 netns $2; ip link set $3 netns $4; ip -n $2 addr add $5 dev $1; ip -n $4 addr add $6 dev $3; ip -n $2 link set $1 up; ip -n $4 link set $3 up; }
+link wan ra i1 net 203.0.113.1/30 203.0.113.2/30; link wan rb i2 net 198.51.100.1/30 198.51.100.2/30       <span class="c"># router A and router B at the internet</span>
+link lan ra eth0 a 192.168.1.1/24 192.168.1.10/24;    link lan rb eth0 b 192.168.1.1/24 192.168.1.10/24           <span class="c"># both laptops have the SAME private address</span>
+for n in net ra rb a b; do ip -n $n link set lo up; ip netns exec $n sysctl -qw net.ipv4.ip_forward=1; done
+ip -n net addr add 192.0.2.1/32 dev lo                                <span class="c"># the address of the helper server</span>
+ip -n ra route add default via 203.0.113.2; ip -n rb route add default via 198.51.100.2; ip -n a route add default via 192.168.1.1; ip -n b route add default via 192.168.1.1
+nat() { ip netns exec $1 iptables -t nat -F; ip netns exec $1 iptables -F FORWARD; ip netns exec $1 iptables -t nat -A POSTROUTING -o wan -j MASQUERADE $2; ip netns exec $1 iptables -A FORWARD -i wan -m conntrack --ctstate NEW -j DROP; ip netns exec $1 iptables -F INPUT; ip netns exec $1 iptables -A INPUT -i wan -m conntrack --ctstate NEW -j DROP; }   <span class="c"># from outside only answers get in</span>
+timeout 40 ip netns exec net python3 c29a.py server &amp; sleep .5
+echo "from the laptop:          192.168.1.10 on both sides, useless on the internet"
+for kind in "home:home" "home:company" "company:company"; do
+  for s in a b; do k=$([ $s = a ] &amp;&amp; echo ${kind%:*} || echo ${kind#*:}); [ $k = company ] &amp;&amp; nat r$s "--random-fully" || nat r$s ""; done
+  timeout 12 ip netns exec a python3 c29a.py peer a "$kind" &amp; timeout 12 ip netns exec b python3 c29a.py peer b "$kind" &gt;/dev/null; wait %2; sleep .3
+done
+kill %1 2&gt;/dev/null || true
+
+<span class="c"># Output:</span>
+<span class="c"># from the laptop:          192.168.1.10 on both sides, useless on the internet</span>
+<span class="c"># home ↔ home         A is 203.0.113.1:5009   from outside    connection: direct</span>
+<span class="c"># home ↔ company      A is 203.0.113.1:5012   from outside    connection: relay</span>
+<span class="c"># company ↔ company   A is 203.0.113.1:9692   from outside    connection: relay</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sf">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: everybody to everybody, mix, or pass on</h2>
+  <p class="lede">Ten people want to tell each other something. Either each phones nine others. Or a secretary listens to everybody and types a summary. Or a postman takes ten letters and puts copies into the right boxes, without opening them.</p>
+  <div class="scene" data-scene="sf"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Two people: direct.</li><li>Mesh: 13.5 Mbit/s up with ten.</li><li>MCU: <b>2.5</b> meetings per core. SFU: <b>47</b>.</li><li>Simulcast: several sizes, everyone gets his.</li><li>Only send what’s visible.</li></ul></div>
+  <details class="code"><summary>Go + ffmpeg: passing on or mixing</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a meeting with N people. Everybody to everybody (mesh), a server that mixes (MCU), or one that only passes on (SFU)? First what each person has to upload and download. Then, for real: how many packets does a small relay in Go pass on, and what does mixing with ffmpeg cost?</span>
+package main
+
+import (
+	"fmt"
+	"net"
+	"os/exec"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func cpu() float64 { var a syscall.Rusage; syscall.Getrusage(syscall.RUSAGE_SELF, &amp;a); return float64(a.Utime.Sec+a.Stime.Sec) + float64(a.Utime.Usec+a.Stime.Usec)/1e6 }
+func main() {
+	const BIG, SMALL = 1.5, 0.2 <span class="c">// Mbit/s: the speaker, a small picture</span>
+	fmt.Printf("%-10s%26s%26s%26s\n%-10s%26s%26s%26s\n", "people", "mesh: up / down", "MCU: up / down", "SFU: up / down", "", "", "(server decodes + mixes)", "(only passes on)")
+	for _, n := range []int{2, 4, 10, 50} { shown := min(n-1, 24); f := func(a, b float64) string { return fmt.Sprintf("%.1f / %.1f Mbit/s", a, b) }
+		fmt.Printf("%-10d%26s%26s%26s\n", n, f(float64(n-1)*BIG, float64(n-1)*BIG), f(BIG, BIG), f(BIG+SMALL, BIG+float64(shown-1)*SMALL)) }
+	srv, _ := net.ListenUDP("udp", &amp;net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}); srv.SetReadBuffer(8 &lt;&lt; 20); var got int64; var to []*net.UDPAddr
+	for i := 0; i &lt; 9; i++ { c, _ := net.ListenUDP("udp", &amp;net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}); to = append(to, c.LocalAddr().(*net.UDPAddr)); go func() { b := make([]byte, 1500); for { if _, _, e := c.ReadFromUDP(b); e != nil { return }; atomic.AddInt64(&amp;got, 1) } }() }
+	b := make([]byte, 1200); c0 := cpu(); t := time.Now(); n := 0
+	for time.Since(t) &lt; 2*time.Second { for i := 0; i &lt; 50; i++ { for _, a := range to { srv.WriteToUDP(b, a); n++ } } } <span class="c">// one packet in, nine out. No decoding, only new addresses</span>
+	d := cpu() - c0; rate := float64(n) / d; fmt.Printf("\npassing on:  %.0f packets a second per core (with receiving at the other end) = %.0f meetings with 10 people\n", rate, rate/(10*(1.7e6/9600+0)*9*.25))
+	a := []string{"-v", "error", "-nostdin", "-y"}; for i := 0; i &lt; 9; i++ { a = append(a, "-threads", "1", "-i", "/tmp/c25/small.mp4") }
+	l := "[0:v][1:v][2:v][3:v][4:v][5:v][6:v][7:v][8:v]xstack=inputs=9:layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0|0_h0+h1|w0_h0+h1|w0+w1_h0+h1[v]"
+	exec.Command("ffmpeg", "-v", "error", "-nostdin", "-y", "-i", "/tmp/c25/src.mp4", "-t", "10", "-an", "-vf", "scale=426:240", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-b:v", "300k", "/tmp/c25/small.mp4").Run()
+	c := exec.Command("ffmpeg", append(a, "-filter_complex", l, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-b:v", "1500k", "-f", "null", "-")...); if o, e := c.CombinedOutput(); e != nil { fmt.Println(string(o)) }
+	sec := c.ProcessState.UserTime().Seconds() + c.ProcessState.SystemTime().Seconds(); fmt.Printf("mixing:      10 s of a meeting with 9 pictures need %.1f s of computing = %.1f cores, for ONE layout that's the same for everybody\n", sec, sec/10)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// people               mesh: up / down            MCU: up / down            SFU: up / down</span>
+<span class="c">//                                       (server decodes + mixes)          (only passes on)</span>
+<span class="c">// 2                   1.5 / 1.5 Mbit/s          1.5 / 1.5 Mbit/s          1.7 / 1.5 Mbit/s</span>
+<span class="c">// 4                   4.5 / 4.5 Mbit/s          1.5 / 1.5 Mbit/s          1.7 / 1.9 Mbit/s</span>
+<span class="c">// 10                13.5 / 13.5 Mbit/s          1.5 / 1.5 Mbit/s          1.7 / 3.1 Mbit/s</span>
+<span class="c">// 50                73.5 / 73.5 Mbit/s          1.5 / 1.5 Mbit/s          1.7 / 6.1 Mbit/s</span>
+<span class="c">// </span>
+<span class="c">// passing on:  185927 packets a second per core (with receiving at the other end) = 47 meetings with 10 people</span>
+<span class="c">// mixing:      10 s of a meeting with 9 pictures need 3.6 s of computing = 0.4 cores, for ONE layout that's the same for everybody</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lo">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: 3% missing, and nobody may wait</h2>
+  <p class="lede">Somebody’s reading aloud from a letter, and one word is illegible. If he stops and phones the author, the evening’s spoilt. If he carries on, everybody understands the sentence anyway.</p>
+  <div class="scene" data-scene="lo"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>TCP: 3% lost → <b>12% missing</b>.</li><li>Jitter buffer: wait a little, adapted.</li><li>Ask again if the way is short.</li><li>Sound: a copy in the next packet.</li><li>Narrow line: picture smaller, sound stays.</li></ul></div>
+  <details class="code"><summary>Python: sound over a bad line</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: sound over a bad line: 3% of the packets get lost, every one takes a different time. How long does the receiver wait before playing? Four ways of dealing with losses, 10 minutes, a packet every 20 ms.</span>
+import math, random
+r = random.Random(1); N = 30_000; HALF = .05                                        <span class="c"># 50 ms per direction</span>
+way = lambda: HALF + r.expovariate(1 / .008) + (r.random() &lt; .01) * r.uniform(.03, .15)          <span class="c"># + a little trembling, and now and then a hiccup</span>
+burst = []; bad = 0
+for _ in range(N): bad = bad - 1 if bad else (r.randrange(1, 4) if r.random() &lt; .016 else 0); burst.append(bad &gt; 0)          <span class="c"># losses usually come in small groups</span>
+def arrive(mode):
+    out = []
+    for i in range(N):
+        t = i * .02; a = t + way() if not burst[i] else math.inf
+        if a == math.inf and mode == "again": x = t + .02 + way() + way() + way(); a = x if r.random() &gt; .03 else math.inf      <span class="c"># the receiver notices the gap with the next packet, asks, gets it again</span>
+        if a == math.inf and mode == "double": nxt = next((k for k in (i + 1, i + 2) if k &lt; N and not burst[k]), None); a = nxt * .02 + way() if nxt else a                      <span class="c"># every packet also carries a small copy of the last two</span>
+        out.append(a)
+    if mode == "tcp":                                             <span class="c"># in order: nobody gets past a missing one</span>
+        m = 0
+        for i in range(N): x = out[i] if out[i] &lt; math.inf else i * .02 + .2 + 2 * way(); m = max(m, x); out[i] = m
+    return out
+print(f"{'share of the sound that is missing, if you wait for …':56}{'80 ms':&gt;9}{'120 ms':&gt;9}{'200 ms':&gt;9}{'400 ms':&gt;9}")
+for n, m in (("TCP: everything in order", "tcp"), ("UDP: gone is gone", "udp"), ("UDP + ask again (NACK)", "again"), ("UDP + a small copy in the next packets (FEC)", "double")): a = arrive(m); print(f"{n:56}" + "".join(f"{sum(x &gt; i * .02 + w for i, x in enumerate(a)) / N * 100:8.2f}%" for w in (.08, .12, .2, .4)))
+print("\nabove about 150 to 200 ms in one direction people begin to interrupt one another")
+
+<span class="c"># Output:</span>
+<span class="c"># share of the sound that is missing, if you wait for …       80 ms   120 ms   200 ms   400 ms</span>
+<span class="c"># TCP: everything in order                                   24.93%   18.85%   11.66%    0.15%</span>
+<span class="c"># UDP: gone is gone                                           6.12%    3.75%    3.08%    3.01%</span>
+<span class="c"># UDP + ask again (NACK)                                      6.13%    3.68%    1.07%    0.11%</span>
+<span class="c"># UDP + a small copy in the next packets (FEC)                5.29%    1.19%    0.51%    0.45%</span>
+<span class="c"># </span>
+<span class="c"># above about 150 to 200 ms in one direction people begin to interrupt one another</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design Zoom.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>how many, who talks, recording?</span></div><div><b>2. Limit</b><span>200 ms, sound before picture</span></div><div><b>3. Build</b><span>signalling, STUN/TURN, SFU</span></div><div><b>4. Go deeper</b><span>NAT, simulcast, losses</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The most important number is 200 milliseconds from mouth to ear, above that people interrupt one another. From that it follows: no CDN, no large buffer, UDP instead of TCP. There are two parts. Signalling is an ordinary service with WebSockets: who’s in the meeting, which formats, which addresses, keys. The media run separately, with WebRTC. With two people directly, if it works. Both laptops sit behind routers and have private addresses. A STUN server tells them what they look like from outside, and then both send at the same time, so that each router takes the other one’s packet for an answer. I tried that with two real Linux routers: at home it’s direct, with a strict company router it isn’t, and then a TURN relay passes everything on. With more people a media server is needed. If everybody sent to everybody, that’d be 13.5 megabits of upload with ten people. A server that mixes everything managed two and a half meetings per core with ffmpeg. One that only passes packets on, an SFU, 47. Everybody uploads his picture once in several sizes, and the server chooses for each what fits: the speaker large, the others small. A meeting is on one server, or on one per continent that are connected. For losses: with TCP 3 percent lost became 12 percent missing. With UDP, a short jitter buffer and a small copy in the next packet it’s 1. If the line gets narrow, the picture becomes smaller, the sound stays. A lecture for 10,000 is three speakers in a call and streaming for the rest.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why UDP and not TCP?</li><li>SFU or MCU?</li><li>What do STUN and TURN do?</li><li>How do you support 1,000 participants?</li><li>How does end-to-end encryption work with an SFU?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Don’t build it yourself</th><td>mediasoup, LiveKit, Janus or Jitsi are finished SFUs. The browser contains WebRTC. Your work: regions, scaling, quality, recording.</td></tr><tr><th>Traffic decides the price</th><td>10 people × 3 Mbit/s × 1 hour = 13 GB. In the cloud with 0.08 € that’s one euro per meeting hour, at a cheap provider 10 cents. Choose the home of the SFUs by this price.</td></tr><tr><th>Scaling down is the difficult part</th><td>A server with a running meeting can’t be switched off. Take no new ones, and wait until the last one’s over, or move people, with a jolt of a second.</td></tr><tr><th>Encrypted end to end</th><td>The SFU only passes on, so it doesn’t need to see anything. The content is encrypted once more (insertable streams). Then recording on the server and telephones don’t work.</td></tr><tr><th>Measure quality</th><td>Every device reports every 10 s: losses, delay, stops, resolution. One number per meeting. “12% of the meetings from provider X are bad” is something you can act on.</td></tr><tr><th>The first minute</th><td>Half of the complaints: wrong microphone, no permission, echo. A check before entering brings more satisfaction than any codec.</td></tr><tr><th>The large hall</th><td>Up to about 1,000: SFUs in a tree, only a few may speak. Above that streaming with 3 to 5 s delay, and whoever asks a question is brought into the call.</td></tr><tr><th>Monday, 10 a.m.</th><td>Three times as many meetings within two minutes. Servers have to be running before that, by the calendar, not by a measurement.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does your meeting need?</h2>
+  <p class="lede">People, sizes, hours → lines, servers, euros.</p>
+  <div class="calc">
+   <div>
+    <label for="uN">People per meeting<input id="uN" type="number" inputmode="decimal" min="2" step="any" value="10"></label>
+    <label for="uB">Large picture (Mbit/s)<input id="uB" type="number" inputmode="decimal" min="0.1" step="any" value="1.5"></label>
+    <label for="uS">Small picture (Mbit/s)<input id="uS" type="number" inputmode="decimal" min="0.05" step="any" value="0.2"></label>
+    <label for="uV">Visible at once<input id="uV" type="number" inputmode="decimal" min="1" step="any" value="24"></label>
+    <label for="uM">Meetings at the same time<input id="uM" type="number" inputmode="decimal" min="1" step="any" value="1000"></label>
+    <label for="uC">Cents per GB<input id="uC" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10,1.5,0.2,24,1000,5">Team</button><button class="chip" type="button" data-p="2,1.5,0.2,1,10000,5">Call for two</button><button class="chip" type="button" data-p="300,1.5,0.2,24,1,5">Company meeting</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>200 ms</b><span>Mouth to ear</span></div><div><b>UDP</b><span>A gap instead of waiting</span></div><div><b>STUN</b><span>“Who am I from outside?”</span></div><div><b>Both knock</b><span>Then the routers let them in</span></div><div><b>TURN</b><span>Relay, always works</span></div><div><b>13.5 → 1.7 Mbit/s</b><span>Upload with 10 people</span></div><div><b>47 / 2.5</b><span>Meetings per core: SFU / MCU</span></div><div><b>Simulcast</b><span>Several sizes at once</span></div><div><b>3% → 12%</b><span>What TCP makes of it</span></div><div><b>0.5%</b><span>With a copy in the next packet</span></div><div><b>Sound first</b><span>Then the picture</span></div><div><b>1 € an hour</b><span>Traffic, the largest item</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C29 in System Design, Volume 3. Next: C30, a file system over 1,000 machines, of which one breaks every day.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Mesh vs SFU upload","objects":[{"id":"a","type":"box","x":92,"y":117.5,"w":1.4,"d":1.4,"h":3.8,"t":"red","name":"13.5"},{"id":"b","type":"box","x":204,"y":117.5,"w":1.4,"d":1.4,"h":0.5,"t":"lime","name":"1.7"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"NAT traversal","objects":[{"id":"a","type":"crowd","x":34,"y":95.3,"size":1.5,"n":1,"name":"Mia"},{"id":"ra","type":"box","x":104,"y":99.3,"w":1,"d":1,"h":0.6,"t":"amber","name":"router"},{"id":"rb","type":"box","x":196,"y":99.3,"w":1,"d":1,"h":0.6,"t":"amber","name":"router"},{"id":"b","type":"crowd","x":266,"y":95.3,"size":1.5,"n":1,"name":"Ben"}],"steps":[{"o":{},"f":[{"p":["ra","rb"],"t":"red","r":2,"x":0.5},{"p":["rb","ra"],"t":"red","r":2,"x":0.5}]}]},"rq":{"vb":[420,181],"label":"Latency budget of a call","mean":{"blue":"Camera, compressing","purple":"Network","amber":"Waiting for latecomers","lime":"Unpacking, showing"},"objects":[{"id":"a","type":"box","x":30,"y":135,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":"camera","pb":1},{"id":"b","type":"box","x":84,"y":135,"w":1.1,"d":1.1,"h":1.6,"t":"purple","name":"net","pb":1},{"id":"c","type":"box","x":134,"y":135,"w":1.1,"d":1.1,"h":1.3,"t":"amber","name":"wait","pb":1},{"id":"d","type":"box","x":184,"y":135,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"show","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Talk","picture and sound"],["Meetings","2 to 1,000 people"],["Share","the screen"],["Around it","recording, telephone"]],"o":{"k":{"t":"blue","rows":["call of 2, meeting of 50","share the screen","record it","dial in by telephone"],"hl":{"0":"blue"}},"m":{"p":"=talk, not watch","pt":"teal"}},"f":[],"what":"Ask about three things: how <b>many<\/b> in one meeting, how many of them talk, and does it have to be recorded? A meeting of 10 and a lecture for 10,000 are two different systems. The lecture is live streaming (C26) with three speakers in a WebRTC call.","say":"Clarify meeting size, active speakers and recording; webinars are streaming plus a small call.","ask":["What do you leave out?","Calendar, chat (C14), virtual backgrounds (that’s done by the laptop)."]},{"title":"Numbers on the board","m":[["People at once","10 M"],["Meetings","2.5 M"],["Traffic","30 Tbit/s"],["Packets","180 per second each"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["10 M people × 3 Mbit/s","= 30 Tbit/s through servers","2.5 M meetings, avg 4 people","a peak: Monday, 10 a.m."],"hl":{"1":"red","2":"lime"}},"m":{"p":"=small worlds, much traffic","pt":"amber"}},"f":[],"what":"As with the editor (C27) it’s many <b>small worlds<\/b>: a meeting fits onto one server. So splitting up is easy. What’s expensive is the traffic, because here it can’t come from any cache: every picture is new and only meant for these four.","say":"Meetings shard perfectly; uncacheable bandwidth is the cost driver.","ask":["How is it spread over the day?","Half of all meetings begin on the hour. So at 9:59 the servers have to be there."]},{"title":"What it promises","m":[["One direction","< 200 ms"],["Sound","before picture"],["Bad line","smaller picture"],["Encrypted","always"]],"o":{"k":{"t":"lime","nm":"200 ms, spent on","rows":["camera, compress      40 ms","network               70 ms","wait for latecomers   60 ms","unpack, show          30 ms"],"hl":{"1":"purple","2":"amber"}},"m":{"p":"=every step costs","pt":"red"}},"f":[],"what":"You have 200 milliseconds from mouth to ear, and each step wants its share. Above that people begin to interrupt one another. That’s why nothing may be collected, nothing stored in between, nothing repeated for a long time. And if something has to go, then the <b>picture<\/b>: without sound a meeting’s over.","say":"A 200 ms mouth-to-ear budget forbids buffering; audio outranks video.","ask":["And from India to the USA?","Light needs 60 ms, real lines 120. There’s hardly anything left, so rather a server half way."]}],"own":1},"bp":{"vb":[420,235],"label":"Conferencing architecture","mean":{"blue":"Making contact (signalling)","purple":"Media servers: pass on","amber":"STUN / TURN: find the way","teal":"Recording","lime":"Picture and sound"},"objects":[{"id":"a","type":"crowd","x":30,"y":66.8,"size":1.5,"n":1,"name":"Mia"},{"id":"b","type":"crowd","x":30,"y":138.8,"size":1.5,"n":1,"name":"Ben"},{"id":"c","type":"crowd","x":30,"y":210.8,"size":1.5,"n":1,"name":"Lea"},{"id":"g","type":"server","x":140,"y":58.8,"w":1.1,"d":1.1,"h":0.9,"t":"blue","name":"signalling"},{"id":"s","type":"server","x":212,"y":146.8,"w":1.3,"d":1.3,"h":1.2,"t":"purple","name":"SFU"},{"id":"t","type":"box","x":124,"y":210.8,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"STUN / TURN"},{"id":"s2","type":"server","x":312,"y":98.8,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"SFU, USA"},{"id":"r","type":"box","x":312,"y":198.8,"w":1.1,"d":1.1,"h":0.7,"t":"teal","name":"recording"},{"id":"d","type":"crowd","x":388,"y":98.8,"size":1.5,"n":1,"name":"Joe"}],"steps":[{"title":"Making contact","m":[["Into the meeting","over WebSocket"],["Exchange","formats, addresses"],["Find a way","STUN, TURN"],["Key","for the encryption"]],"o":{},"f":[{"p":["a","g"],"t":"blue","r":2},{"p":["g","b"],"t":"blue","r":2},{"p":["a","t"],"t":"amber","r":1},{"p":["b","t"],"t":"amber","r":1}],"what":"Before anybody hears anything, the devices exchange <b>descriptions<\/b>: which formats can you do, at which addresses can you be reached, what’s your key? That runs over an ordinary service with WebSockets. It’s small, and it may take a second.","say":"Signalling exchanges SDP offers, ICE candidates and keys over a normal web service.","ask":["Is signalling part of WebRTC?","No, that’s deliberately left open. You’ll take whatever you already have, the server from the chat (C14) for example."]},{"title":"Talking","m":[["Everyone","one connection"],["Up","his picture, once"],["Down","the others"],["The server","only passes on"]],"o":{},"f":[{"p":["a","s"],"t":"lime","r":4},{"p":["b","s"],"t":"lime","r":4},{"p":["c","s"],"t":"lime","r":4},{"p":["s","a"],"t":"lime","r":4},{"p":["s","b"],"t":"lime","r":4},{"p":["s","c"],"t":"lime","r":4}],"what":"Then picture and sound go over UDP, encrypted, to the <b>media server<\/b> of this meeting. It looks at the addresses, not at the picture, and sends each packet on to the others. It decides who gets which size. It’s the only part in which every millisecond counts.","say":"The SFU forwards encrypted RTP packets selectively without decoding.","ask":["How’s the server chosen?","The one closest to the first few people, with room. The signalling service knows how busy they all are."]},{"title":"Far away, and recording","m":[["Between continents","server to server"],["Once across","not per person"],["Recording","one more listener"],["Server fails","2 s, then new one"]],"o":{},"f":[{"p":["s","s2"],"t":"purple","r":3},{"p":["s2","d"],"t":"lime","r":3},{"p":["s","r"],"t":"teal","r":2}],"what":"If Joe’s sitting in the USA, he gets a server <b>near him<\/b>, and the two servers exchange every picture once over the good line. The recording is simply another participant that never says anything. If a server falls over, the devices connect to another one. That’s a jolt of two seconds, not an end.","say":"Cascade SFUs across regions; recording is just another subscriber.","ask":["What’s lost when a server crashes?","Nothing that anyone would miss: it has no state except who’s listening to whom, and that’s with the signalling service."]}],"own":1},"na":{"vb":[420,188],"label":"STUN, hole punching and TURN","mean":{"blue":"Laptops: 192.168.1.10","amber":"Routers","teal":"Helper server (STUN)","lime":"Direct way","purple":"Relay (TURN)","red":"Not let through"},"objects":[{"id":"a","type":"crowd","x":26,"y":164.1,"size":1.5,"n":1,"name":"Mia"},{"id":"ra","type":"box","x":80,"y":130.1,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"router"},{"id":"rb","type":"box","x":136,"y":130.1,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"router"},{"id":"b","type":"crowd","x":188,"y":164.1,"size":1.5,"n":1,"name":"Ben"},{"id":"h","type":"server","x":107,"y":56.1,"w":1,"d":1,"h":0.8,"t":"teal","name":"STUN"},{"id":"k","type":"card","x":216,"y":24.1,"w":196,"name":"who am I?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":162.1,"name":""}],"steps":[{"title":"“Who am I from outside?”","m":[["Mia at home","192.168.1.10"],["Ben at home","192.168.1.10"],["STUN","the outer address"],["Mia","203.0.113.1:5009"]],"o":{"k":{"t":"teal","rows":["Mia → STUN: who am I?","STUN → Mia:","  you are 203.0.113.1:5009","exchange it by signalling"],"hl":{"2":"lime"}},"m":{"p":"=a mirror on the internet","pt":"teal"}},"f":[{"p":["a","ra"],"t":"blue","r":2},{"p":["ra","h"],"t":"teal","r":2},{"p":["b","rb"],"t":"blue","r":2},{"p":["rb","h"],"t":"teal","r":2}],"what":"Laptops have a <b>private<\/b> address that a million others have as well. The router translates it to its own for going out (NAT). So the laptop doesn’t know itself how it can be reached. It asks a small server on the internet: “What’s written on my envelope?” That’s STUN.","say":"STUN tells a client its public mapped address behind NAT.","ask":["What does such a server cost?","Almost nothing: one packet there, one back. After that it’s out of it."]},{"title":"Both knock at the same time","m":[["Mia’s router","only lets in answers"],["Mia knocks","opens her own"],["Ben knocks","opens his"],["home ↔ home","direct"]],"o":{"h":{"g":1},"k":{"t":"lime","nm":"real Linux routers","rows":["Mia → Ben: opens A","Ben → Mia: opens B","both look like answers","home ↔ home: direct ✓"],"hl":{"3":"lime"}},"m":{"p":"=“hole punching”","pt":"teal"}},"f":[{"p":["a","ra"],"t":"lime","r":2},{"p":["ra","rb"],"t":"lime","r":2},{"p":["rb","ra"],"t":"lime","r":2},{"p":["b","rb"],"t":"lime","r":2}],"what":"A router throws away everything from outside that isn’t an <b>answer<\/b>. So both send to each other’s outer address at the same time. The own packet makes a note in the own router: “I’m expecting something from there.” When the other one’s packet comes, it goes through. Tried out here with two real Linux routers.","say":"Simultaneous sends create NAT mappings on both sides, so packets pass as replies.","ask":["Why does nobody notice that?","The library (ICE) tries out all the possibilities by itself and takes the best one: same network, direct, relay."]},{"title":"If the company says no","m":[["Company router","always a new number"],["STUN’s answer","is worthless"],["home ↔ company","relay"],["Needed by","10 to 20%"]],"o":{"h":{"t":"purple","p":"=TURN","g":0},"ra":{"t":"amber"},"rb":{"t":"red"},"k":{"t":"purple","nm":"the fallback","rows":["home ↔ home         direct","home ↔ company      relay","company ↔ company   relay","TCP 443 if UDP is blocked"],"hl":{"1":"purple","2":"purple"}},"m":{"p":"=always works, costs traffic","pt":"amber"}},"f":[{"p":["a","ra"],"t":"purple","r":2},{"p":["ra","h"],"t":"purple","r":2},{"p":["h","rb"],"t":"purple","r":2},{"p":["b","rb"],"t":"purple","r":2}],"what":"Strict routers take a <b>different<\/b> number for every destination, so the one STUN saw doesn’t apply to Ben. Then only a relay helps: TURN, to which both connect from the inside. It always works, if need be camouflaged as HTTPS on port 443. But all of the traffic goes over your server.","say":"Symmetric NATs defeat hole punching; TURN relays everything, even over TCP 443.","ask":["And with an SFU?","The SFU has a public address, so everybody reaches it. Then you only need TURN for the companies that block UDP."]}],"own":1},"sf":{"vb":[420,177],"label":"Mesh, MCU and SFU topologies","mean":{"blue":"People","red":"Too much","amber":"Mixes (MCU)","purple":"Passes on (SFU)"},"objects":[{"id":"p0","type":"box","x":100,"y":28.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p1","type":"box","x":160,"y":54.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p2","type":"box","x":176,"y":108.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p3","type":"box","x":140,"y":156.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p4","type":"box","x":60,"y":156.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p5","type":"box","x":24,"y":108.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p6","type":"box","x":40,"y":54.3,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"s","type":"server","x":100,"y":100.3,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"server","off":1},{"id":"k","type":"card","x":212,"y":12.3,"w":200,"name":"10 people","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":150.3,"name":""}],"steps":[{"title":"Everybody to everybody (mesh)","m":[["2 people","1.5 Mbit/s, ideal"],["4 people","4.5"],["10 people","!13.5 up"],["And","!compressed 9 times"]],"o":{"k":{"t":"red","rows":["2 people   1.5 Mbit/s up","4 people   4.5","10 people 13.5","50 people 73.5"],"hl":{"0":"lime","2":"red","3":"red"}},"m":{"p":"=your laptop is the server","pt":"red"}},"f":[{"p":["p0","p2"],"t":"red","r":2},{"p":["p0","p3"],"t":"red","r":2},{"p":["p0","p4"],"t":"red","r":2},{"p":["p0","p5"],"t":"red","r":2},{"p":["p2","p5"],"t":"red","r":2},{"p":["p1","p4"],"t":"red","r":2},{"p":["p3","p6"],"t":"red","r":2}],"what":"Without a server everyone sends his picture to each of the others. For two people that’s <b>ideal<\/b>: the shortest way, no costs. But with ten it’s 13.5 Mbit/s of upload, and most lines have 5 to 10. The laptop also has to compress nine times and unpack nine times.","say":"Mesh uploads N−1 copies; fine for two, hopeless beyond four.","ask":["So for two always direct?","Yes, if it works. WhatsApp and others do that, and only change to a server when a third joins."]},{"title":"A server that mixes (MCU)","m":[["Up / down","1.5 / 1.5"],["Server","unpacks, mixes"],["Per core","!2.5 meetings"],["All see","the same layout"]],"o":{"s":{"off":0,"t":"amber"},"k":{"t":"amber","nm":"mixing with ffmpeg","rows":["10 s, 9 pictures","3.6 s of computing","= 0.4 cores per layout","everyone his own? × 10"],"hl":{"2":"amber","3":"red"}},"m":{"p":"=easy for phones, expensive for you","pt":"red"}},"f":[{"p":["p0","s"],"t":"blue","r":2},{"p":["p1","s"],"t":"blue","r":2},{"p":["p2","s"],"t":"blue","r":2},{"p":["p3","s"],"t":"blue","r":2},{"p":["p4","s"],"t":"blue","r":2},{"p":["p5","s"],"t":"blue","r":2},{"p":["p6","s"],"t":"blue","r":2},{"p":["s","p0"],"t":"amber","r":2},{"p":["s","p3"],"t":"amber","r":2}],"what":"The server <b>unpacks<\/b> all the pictures, puts them together into one and compresses that again. For the devices ideal: up one, down one. But 0.4 cores per meeting, and everybody gets the same layout. In addition it can see everything, so there’s no encryption from end to end, and unpacking costs 50 to 100 ms.","say":"MCUs decode and re-encode: lightest for clients, heaviest and slowest server-side.","ask":["When do you take it anyway?","For dialling in by telephone (a single sound), for recording into one film, and for handing it over to a stream."]},{"title":"A server that passes on (SFU)","m":[["Up","1.7: large + small"],["Down","3.1, chosen"],["Per core","47 meetings"],["Everyone","gets what suits him"]],"o":{"s":{"t":"purple"},"k":{"t":"lime","nm":"passing on, in Go","rows":["186,000 packets/s per core","= 47 meetings of 10 people","speaker large, others small","bad line? only the small one"],"hl":{"1":"lime","3":"lime"}},"m":{"p":"=19 × as many per core","pt":"teal"}},"f":[{"p":["p0","s"],"t":"blue","r":2},{"p":["p1","s"],"t":"blue","r":2},{"p":["p2","s"],"t":"blue","r":2},{"p":["p3","s"],"t":"blue","r":2},{"p":["p4","s"],"t":"blue","r":2},{"p":["p5","s"],"t":"blue","r":2},{"p":["p6","s"],"t":"blue","r":2},{"p":["s","p0"],"t":"purple","r":2},{"p":["s","p1"],"t":"purple","r":2},{"p":["s","p2"],"t":"purple","r":2},{"p":["s","p3"],"t":"purple","r":2},{"p":["s","p4"],"t":"purple","r":2},{"p":["s","p5"],"t":"purple","r":2},{"p":["s","p6"],"t":"purple","r":2}],"what":"Everybody sends his picture <b>once<\/b>, but in two or three sizes at the same time (simulcast). The server doesn’t look inside, it only chooses: the large one of the speaker, the small ones of the others, and for the person in the train only the smallest. 47 meetings per core. That’s how practically all of them work today.","say":"SFU + simulcast: one upload, per-receiver layer selection, ~20× cheaper than mixing.","ask":["And with 50 people?","Only the 25 visible ones are sent, and only the three loudest are heard. With 1,000 as well: nobody sees more than fits on the screen."]}],"own":1},"lo":{"vb":[420,170],"label":"Jitter buffer, NACK and FEC","mean":{"blue":"Packet has arrived","red":"Missing","amber":"Waiting behind it","lime":"Made up from the copy"},"objects":[{"id":"p0","type":"box","x":26,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p1","type":"box","x":52,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p2","type":"box","x":78,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p3","type":"box","x":104,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p4","type":"box","x":130,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p5","type":"box","x":156,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"p6","type":"box","x":182,"y":99,"w":0.95,"d":0.95,"h":0.8,"t":"blue","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"TCP","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"TCP: in order","m":[["One is missing","the rest waits"],["Missing at 200 ms","!11.7%"],["Then","everything at once"],["You hear","a stop, then hurry"]],"o":{"p2":{"t":"red","g":1},"p3":{"t":"amber"},"p4":{"t":"amber"},"p5":{"t":"amber"},"p6":{"t":"amber"},"k":{"t":"red","rows":["1 2 _ 4 5 6 7","4 5 6 7 are here, but wait","at 200 ms missing: 11.7%","(3% were really lost)"],"hl":{"1":"amber","2":"red"}},"m":{"p":"=4 × worse than the line","pt":"red"}},"f":[],"what":"3% of the packets get lost, but with TCP <b>12%<\/b> of the sound is missing. Because everything that comes behind the gap has to wait for the repetition, even though it’s long been there. Being reliable is a disadvantage here: a word that comes a second too late is worth nothing.","say":"TCP’s in-order delivery turns 3% loss into 12% late audio.","ask":["But if UDP is blocked?","Then TURN over TCP 443. Worse, but better than nothing. You’ll notice it by the sound."]},{"title":"UDP: gone is gone","m":[["At 80 ms of waiting","6.1% missing"],["At 200 ms","3.1%"],["The receiver","waits a little"],["Ask again","1.07% at 200 ms"]],"o":{"p3":{"t":"blue"},"p4":{"t":"blue"},"p5":{"t":"blue"},"p6":{"t":"blue"},"k":{"t":"blue","nm":"waiting for …","rows":["            80   120   200","gone       6.1   3.8   3.1 %","ask again  6.1   3.7   1.1 %","TCP       24.9  18.9  11.7 %"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=waiting costs, not waiting too","pt":"amber"}},"f":[],"what":"Packets need different times, so the receiver collects them for a short while (<b>jitter buffer<\/b>). Shorter: more’s missing. Longer: more delay. It adapts itself all the time. If there are 200 ms, you can even <b>ask<\/b> for a missing one (NACK), if the round trip’s short.","say":"An adaptive jitter buffer trades delay for loss; NACK helps when RTT is small.","ask":["What do you hear with a gap of 20 ms?","Nothing: the program carries on the last sound (concealment). From about 5% on it becomes tiring."]},{"title":"A small copy along with it","m":[["In every packet","the last two, tiny"],["At 120 ms","1.19% missing"],["At 200 ms","0.51%"],["Costs","a few kbit/s"]],"o":{"p2":{"t":"lime","g":0},"k":{"t":"lime","nm":"with a copy (FEC)","rows":["packet 4: [4] + small 3, 2","→ 3 is missing? take it","120 ms   3.8 → 1.2 %","sound is cheap: do it"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=insurance instead of asking","pt":"teal"}},"f":[],"what":"Every packet also carries a <b>tiny copy<\/b> of the last two. If one’s missing, it’s in the next one, without asking and without waiting for a round trip. For sound (30 kbit/s) that’s practically free. For pictures it’s too expensive, there you rather ask again or request a new full picture.","say":"Redundant audio (FEC) repairs loss without a round trip; use NACK/keyframes for video.","ask":["What happens if the line gets narrower?","The sender measures it (delay rises → congestion) and reduces the picture within a second. Sound stays as it is."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"Which number determines the design?","a":"200 ms from mouth to ear. Above that people interrupt one another."},{"g":"Requirements","q":"Why no CDN?","a":"Every picture is new and only meant for a few people, and buffers would cost seconds."},{"g":"Requirements","q":"What’s given up first with a bad line?","a":"The size of the picture, then the picture itself. The sound stays to the end."},{"g":"Build","q":"What’s signalling?","a":"The exchange before the talking: who’s there, formats, addresses, keys. Over an ordinary service with WebSockets."},{"g":"Build","q":"How do people on two continents talk?","a":"Everyone to a server near him, and the servers exchange each picture once."},{"g":"Build","q":"What happens if a media server crashes?","a":"The devices connect to another one, a jolt of about 2 seconds. It has no state of its own that would be lost."},{"g":"Way","q":"Why can’t two laptops simply reach each other?","a":"They have private addresses behind routers, and those only let in answers."},{"g":"Way","q":"What does STUN do?","a":"It tells the laptop its outer address and port. After that it isn’t needed any more."},{"g":"Way","q":"When do you need TURN?","a":"When a router gives a different number for each destination, or a firewall blocks UDP. Then everything goes over the relay."},{"g":"Server","q":"What’s the difference between SFU and MCU?","a":"The SFU only passes packets on, the MCU unpacks, mixes and compresses. 47 against 2.5 meetings per core."},{"g":"Server","q":"What’s simulcast?","a":"Everybody sends his picture in several sizes at once. The server chooses the right one for each receiver."},{"g":"Server","q":"When do you use an MCU?","a":"For telephones, for recording into one film and for handing over to a stream."},{"g":"Losses","q":"Why is TCP bad here?","a":"Everything after a gap waits for the repetition. 3% losses became 12% missing sound."},{"g":"Losses","q":"What does the jitter buffer do?","a":"It collects packets for a short time so that latecomers still fit. Shorter means less delay but more gaps."},{"g":"Losses","q":"What does FEC do for the sound?","a":"Every packet carries a small copy of the last ones. If one’s missing, it’s taken from the next, without asking."},{"g":"Operation","q":"How do you do an event with 10,000 people?","a":"The speakers in a WebRTC call, everybody else gets it as a stream with a few seconds of delay."},{"g":"Leading","q":"Customers complain: “The sound breaks off.” Your dashboards are all green. What do you do?","a":"Then the dashboards measure the wrong thing, probably CPU and availability of the servers. What counts is what arrives at the ear, and that only the device knows. So first I’d ask three affected customers for the time of the meeting and look at what we’ve got about it, and probably that isn’t much. Then in the first week I’d build the measurement in: every device reports losses, delay and seconds without sound every ten seconds, with provider, network type and version of the app. From this one number per participant, good, medium, bad. After a week we know whether it’s one provider, one region, one version or everybody on Wi-Fi. In my experience it’s often three things: people connected to a server that’s too far away, a company network that blocks UDP so that everything goes over TCP, or laptops that are too slow and compress the picture instead of the sound. For each there’s a clear step: choose the region better, more TURN servers, stop the picture at high load. I’d take the one that affects most minutes. And I’d put “share of the minutes with good sound” at the top of the dashboard, with a target of 99 percent. The green lights for the servers may stay, further down."},{"g":"Leading","q":"Your traffic costs for video calls are higher than the income from the free plan. What are your options?","a":"I’d first look at which minutes cost the most. Calls of two people should be direct and cost nothing. If only 60 percent of them are, there’s something wrong with finding the way, and that’s the cheapest improvement of all. Next come the large meetings: how much of what we send is even seen? Many people have the window in the background. If the app reports what’s visible, and we send only that, it often saves a third. Then the size: for a picture that’s 200 pixels wide nobody needs 720p. A newer codec saves another 30 percent on devices that can do it in hardware. And where are the servers? Traffic costs up to ten times as much in a large cloud as at a provider with a flat rate, so for the SFUs, which are easy to move, that’s worth a comparison. All of this together often halves the bill in one quarter. Only after that would I talk about limits: 40 minutes or 720p for free. That’s a decision for product, but I bring the numbers: what each limit saves and how many people it affects. I wouldn’t reduce the quality of the sound under any circumstances. It’s one percent of the traffic and ninety percent of the usefulness."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uB","uS","uV","uM","uC"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,b,s,v,m,c,f)=>{const sh=Math.min(v,n-1),up=b+s,down=b+Math.max(0,sh-1)*s,mesh=(n-1)*b,gb=n*down*3600/8/1000,pk=n*down*1e6/9600,cores=m*pk/186000;const kind=n<=2?'direct':n<=1000?'SFU':'streaming';return [kind,n<=2?'and a relay if the router doesn’t allow it':n<=1000?'everybody uploads once':'plus a small call for the speakers','Upload: everybody to everybody '+f(mesh)+' Mbit/s, SFU <b>'+f(up)+'</b>. Download with an SFU: '+f(down)+' Mbit/s.','Passing on: '+f(cores)+' cores for '+f(m)+' meetings. Mixing (MCU): about '+f(m*.4*Math.min(n,25)/9)+' cores.','Traffic: '+f(gb)+' GB per meeting hour = <b>'+f(gb*c/100)+' €</b>. For all '+f(m)+': '+f(gb*c/100*m)+' € an hour.',mesh>8&&n<=4?'':mesh>8?'With mesh most home lines (5 to 10 Mbit/s up) would be finished.':'Direct would still be possible here.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
