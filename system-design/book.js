@@ -1110,6 +1110,7 @@
   "C24": "pages/c24-cloud-storage.html",
   "C25": "pages/c25-video-streaming.html",
   "C26": "pages/c26-live-streaming.html",
-  "C27": "pages/c27-collaborative-editor.html"
+  "C27": "pages/c27-collaborative-editor.html",
+  "C28": "pages/c28-maps-navigation.html"
  }
 };
