@@ -1065,6 +1065,7 @@
   "89": "pages/89-delivery-guarantees.html",
   "90": "pages/90-unique-ids-at-scale.html",
   "91": "pages/91-kafka-internals.html",
-  "92": "pages/92-kafka-consumers.html"
+  "92": "pages/92-kafka-consumers.html",
+  "93": "pages/93-cqrs-event-sourcing.html"
  }
 };
