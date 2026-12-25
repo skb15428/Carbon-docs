@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live auction and bidding</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l18">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L18</p>
+  <h1>Live auction and bidding</h1>
+  <p class="sub">“110 euros! Accepted.” And a second later the display shows 55. When 60 people bid at once, the last one to write wins, not the highest. After that come the last ten seconds, in which everything’s decided.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>110 bid, 55 on the display</h3><p>60 bids at once. A lower one overwrites the highest.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>79, or 102%</h3><p>What the seller gets: with a fixed end, or with extra time after each late bid.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The question for the observer pattern, and one of the best for races, because the damage is visible at once. Complete in Python with automatic bidding and extra time, the race in PostgreSQL in three variants, 20,000 simulated auctions.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Classes</a><a href="#co">3 Bidding with a limit</a><a href="#cc">4 60 at once</a><a href="#ex">5 Last second, rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Bid</th><td>a value that’s never changed</td><td>the price is the last bid</td></tr><tr><th>Two at once</th><td>the comparison is in the change</td><td>55 → 110, nothing’s lost</td></tr><tr><th>Automatic bidding</th><td>give a limit, pay only as much as needed</td><td>98 instead of 79% for the seller</td></tr><tr><th>The end</th><td>2 more minutes after a late bid</td><td>goes to the right one in 99%</td></tr><tr><th>Who decides on the end?</th><td>the server’s clock, when someone looks</td><td>a timer may be late</td></tr><tr><th>Telling others</th><td>through a queue, outside the lock</td><td>0.02 instead of 255 ms</td></tr><tr><th>Same limit</th><td>whoever was there first</td><td>one rule, written down</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The highest bid wins, not the last one to be written.</li><li>A bid is a value, the history is the truth.</li><li>Compare and enter in one step.</li><li>Tell the others only after letting go of the lock.</li><li>The end belongs to the server, and it may be moved.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–6</b><span>steps, limit, end, reserve?</span></div><div><b>2. 6–14</b><span>Auction, Bid, listeners</span></div><div><b>3. 14–30</b><span>bid(), automatic bidding</span></div><div><b>4. 30–45</b><span>two at once, last second, viewers</span></div></div>
+  <p class="trap"><b>Common trap:</b> <code>if bid > auction.price: auction.price = bid; notify_all()</code>. Three lines, three mistakes: between comparing and writing there’s a gap, <code>notify_all</code> stands there while 5,000 people are being told, and nobody asks whether the auction’s been over for a second.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: what counts as a bid?</h2>
+  <p class="lede">In the auction room somebody scratches his ear. Was that a bid? The auctioneer decides, at once, and in front of everybody. That’s exactly his job.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>At least: price + <b>step</b>.</li><li>The seller mustn’t bid.</li><li>Limit: pay only as much as needed.</li><li>Never give away anybody’s limit.</li><li>Ask about the secret minimum price.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The classes: one who decides, many who listen</h2>
+  <p class="lede">The auctioneer doesn’t ring up every guest. He says it once, loudly. Whoever’s interested listens. Whoever goes out misses it, and the auction goes on all the same.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">The classes on the board</h3><div class="scroll"><table class="stack"><thead><tr><th>Class</th><th>Task</th><th>Knows</th><th>Can</th></tr></thead><tbody><tr><th><code>Bid</code></th><td>a value</td><td>no., person, amount, time, auto?</td><td>nothing</td></tr><tr><th><code>Auction</code></th><td>decides on one item</td><td>bids, limits, end, reserve, state</td><td>bid, result</td></tr><tr><th><code>step</code></th><td>smallest step</td><td>–</td><td>price → step</td></tr><tr><th>Listeners</th><td>app, mail, display</td><td>what they want to hear</td><td>be called</td></tr><tr><th><code>Refused</code></th><td>says why not</td><td>the reason</td><td>be caught</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Price = <b>last bid</b>, not a field of its own.</li><li>One lock per auction.</li><li>Events: note inside, send outside.</li><li>The auction doesn’t know its listeners.</li><li>First line: is it over already?</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The core: bidding with a limit</h2>
+  <p class="lede">You send a friend to the auction and tell him: “Up to 100, but not a euro more than necessary.” Next to him sits somebody with the same instructions. The two of them are finished in a second.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The price is the <b>second-highest</b> limit + a step.</li><li>Never beyond the limit: min().</li><li>Equal: whoever was first.</li><li>Raising your own limit doesn’t raise the price.</li><li>“Outbid” has to come at once.</li></ul></div>
+  <details class="code"><summary>Python: the complete auction</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the complete auction: bids with a step, automatic bidding, extra time at the end, and messages for whoever has been outbid.</span>
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from enum import Enum
+
+class St(Enum): PLANNED = 1; RUNNING = 2; SOLD = 3; NOT_SOLD = 4
+class Refused(Exception): pass
+@dataclass(frozen=True)
+class Bid: no: int; who: str; cents: int; at: datetime; auto: bool = False
+
+def step(cents):                                           <span class="c"># the higher the price, the larger the step</span>
+    for limit, s in ((2000, 50), (10_000, 100), (50_000, 500)):
+        if cents &lt; limit: return s
+    return 1000
+
+@dataclass
+class Auction:
+    id: str; seller: str; start: int; ends: datetime; reserve: int = 0         <span class="c"># reserve: the seller doesn't sell below that, nobody sees it</span>
+    extra: timedelta = timedelta(minutes=2); state: St = St.RUNNING
+    bids: list = field(default_factory=list); most: dict = field(default_factory=dict); listeners: list = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def price(self): return self.bids[-1].cents if self.bids else 0
+    @property
+    def leader(self): return self.bids[-1].who if self.bids else None
+    def least(self): return self.start if not self.bids else self.price + step(self.price)
+
+    def bid(self, who, limit, now):
+        """limit: the most this person would pay. The program only bids as much as necessary (like eBay)."""
+        with self.lock:                                    <span class="c"># compare and enter: one step</span>
+            self._close_if_over(now); told = []
+            if self.state is not St.RUNNING: raise Refused('the auction is over')
+            if who == self.seller: raise Refused('not in your own auction')
+            if who == self.leader:
+                if limit &lt;= self.most[who]: raise Refused('your limit is higher already')
+                self.most[who] = limit; return self.bids[-1]                     <span class="c"># raising your own limit doesn't raise the price</span>
+            if limit &lt; self.least(): raise Refused(f'at least {self.least() / 100:.2f}')
+            old, top = self.leader, self.most.get(self.leader, 0)
+            self.most[who] = max(limit, self.most.get(who, 0))
+            if old is None: self._enter(who, self.start, now)
+            elif limit &lt;= top:                             <span class="c"># the leader's program answers at once. If both are equal, whoever was there first wins</span>
+                self._enter(who, limit, now); self._enter(old, min(top, limit + step(limit)), now, True)
+            else: self._enter(who, min(limit, max(top + step(top), self.least())), now); told.append(('outbid', old, self.price))
+            if self.ends - now &lt; self.extra: self.ends = now + self.extra; told.append(('longer', None, self.ends))       <span class="c"># nobody wins by the last second</span>
+            b = self.bids[-1]
+        for t in told:                                     <span class="c"># outside the lock: a slow listener mustn't hold up any bids</span>
+            for f in self.listeners: f(self.id, *t)
+        return b
+    def _enter(self, who, cents, now, auto=False): self.bids.append(Bid(len(self.bids) + 1, who, cents, now, auto))
+
+    def _close_if_over(self, now):
+        if self.state is St.RUNNING and now &gt;= self.ends: self.state = St.SOLD if self.bids and self.price &gt;= self.reserve else St.NOT_SOLD
+    def result(self, now):
+        with self.lock: self._close_if_over(now); return self.state, self.leader if self.state is St.SOLD else None, self.price
+
+if __name__ == '__main__':
+    now = [datetime(2026, 5, 4, 20, 0)]; a = Auction('guitar', 'Sam', 5000, datetime(2026, 5, 4, 21, 0), reserve=12_000); a.listeners.append(lambda id, what, who, x: print(f'         -&gt; {what}: {who or "everyone"}, {x / 100:.2f}' if isinstance(x, int) else f'         -&gt; {what}: until {x:%H:%M:%S}'))
+    def show(who, limit, **later):
+        now[0] += timedelta(**later)
+        try: a.bid(who, limit, now[0]); r = f'price {a.price / 100:.2f}, {a.leader} leads'
+        except Refused as e: r = f'refused: {e}'
+        print(f'{now[0]:%H:%M:%S} {who:5s}up to {limit / 100:6.2f}   {r}')
+    show('Sam', 6000); show('Anna', 4000); show('Anna', 10_000, minutes=1); show('Ben', 6000, minutes=5); show('Ben', 10_000, minutes=1); show('Cem', 15_000, minutes=40); show('Cem', 20_000, minutes=1)
+    show('Anna', 16_000, minutes=11, seconds=50); show('Ben', 25_000, minutes=1, seconds=30)
+    print('one second before the end:', a.result(a.ends - timedelta(seconds=1))[0].name, '| after it:', *[getattr(x, 'name', x) for x in a.result(a.ends)]); show('Cem', 30_000, minutes=5)
+    print('all bids:', ' '.join(f'{b.who[0]}{b.cents // 100}{"*" if b.auto else ""}' for b in a.bids), '  (* by the program)')
+
+<span class="c"># Output:</span>
+<span class="c"># 20:00:00 Sam  up to  60.00   refused: not in your own auction</span>
+<span class="c"># 20:00:00 Anna up to  40.00   refused: at least 50.00</span>
+<span class="c"># 20:01:00 Anna up to 100.00   price 50.00, Anna leads</span>
+<span class="c"># 20:06:00 Ben  up to  60.00   price 61.00, Anna leads</span>
+<span class="c"># 20:07:00 Ben  up to 100.00   price 100.00, Anna leads</span>
+<span class="c">#          -&gt; outbid: Anna, 105.00</span>
+<span class="c"># 20:47:00 Cem  up to 150.00   price 105.00, Cem leads</span>
+<span class="c"># 20:48:00 Cem  up to 200.00   price 105.00, Cem leads</span>
+<span class="c">#          -&gt; longer: until 21:01:50</span>
+<span class="c"># 20:59:50 Anna up to 160.00   price 165.00, Cem leads</span>
+<span class="c">#          -&gt; outbid: Cem, 205.00</span>
+<span class="c">#          -&gt; longer: until 21:03:20</span>
+<span class="c"># 21:01:20 Ben  up to 250.00   price 205.00, Ben leads</span>
+<span class="c"># one second before the end: RUNNING | after it: SOLD Ben 20500</span>
+<span class="c"># 21:06:20 Cem  up to 300.00   refused: the auction is over</span>
+<span class="c"># all bids: A50 B60 A61* B100 A100* C105 A160 C165* B205   (* by the program)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>60 bids at once: the last one to write wins</h2>
+  <p class="lede">Everyone’s shouting numbers, and one person’s writing on the board. He wipes out “110” because he still had “55” in his ear.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The highest must win, not the <b>last to write</b>.</li><li>AND price + step <= bid.</li><li>0 rows = already outbid.</li><li>Several steps: lock the auction’s row.</li><li>Everybody wants the same: no versions.</li></ul></div>
+  <details class="code"><summary>PostgreSQL: 60 bids at once, four ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 60 people bid at the same moment. Shows high bids that disappear, and three ways of storing them safely.</span>
+import psycopg, random, threading, time
+DB = 'host=/tmp port=5499 user=postgres'
+db = psycopg.connect(DB, autocommit=True)
+def setup():
+    db.execute('DROP TABLE IF EXISTS bid, auction'); db.execute('CREATE TABLE auction (id int PRIMARY KEY, price int, leader int, version int DEFAULT 0)'); db.execute('INSERT INTO auction VALUES (1, 5000, NULL)')
+    db.execute('CREATE TABLE bid (auction int, no int, who int, cents int, PRIMARY KEY (auction, no))')
+def look_then_write(c, who, x):
+    p, v = c.execute('SELECT price, version FROM auction WHERE id = 1').fetchone()
+    if x &lt; p + 100: return False, 1
+    time.sleep(.001); c.execute('UPDATE auction SET price = %s, leader = %s WHERE id = 1', (x, who)); return True, 1
+def condition(c, who, x):                                  <span class="c"># the rule itself is in the change: only if it's still higher</span>
+    n = c.execute('UPDATE auction SET price = %s, leader = %s WHERE id = 1 AND price + 100 &lt;= %s', (x, who, x)).rowcount; return n == 1, 1
+def lock_row(c, who, x):                                   <span class="c"># for everything that needs more than one comparison: limits, history, extra time</span>
+    with c.transaction():
+        p, v = c.execute('SELECT price, version FROM auction WHERE id = 1 FOR UPDATE').fetchone()
+        if x &lt; p + 100: return False, 1
+        c.execute('UPDATE auction SET price = %s, leader = %s, version = version + 1 WHERE id = 1', (x, who)); c.execute('INSERT INTO bid VALUES (1, %s, %s, %s)', (v + 1, who, x)); return True, 1
+def versioned(c, who, x):
+    for k in range(1, 200):
+        p, v = c.execute('SELECT price, version FROM auction WHERE id = 1').fetchone()
+        if x &lt; p + 100: return False, k
+        if c.execute('UPDATE auction SET price = %s, leader = %s, version = version + 1 WHERE id = 1 AND version = %s', (x, who, v)).rowcount: return True, k
+def rush(f):
+    setup(); go = threading.Barrier(60); told, tries, ms, lock = [], [0], [], threading.Lock()
+    def one(k):
+        x = 5100 + k * 100
+        with psycopg.connect(DB, autocommit=True) as c:
+            go.wait(); t = time.perf_counter(); ok, n = f(c, k, x)
+            with lock: ms.append((time.perf_counter() - t) * 1000); tries[0] += n; ok and told.append(x)
+    ids = list(range(60)); random.Random(1).shuffle(ids); ts = [threading.Thread(target=one, args=(k,)) for k in ids]; [t.start() for t in ts]; [t.join() for t in ts]; ms.sort()
+    return db.execute('SELECT price FROM auction').fetchone()[0], max(told), len(told), tries[0], ms[30], ms[-1]
+print('60 bids from 51.00 to 110.00 at once      final price   highest accepted bid   accepted   attempts   P50    worst')
+for name, f in (('look, then write', look_then_write), ('UPDATE … AND price + step &lt;= bid', condition), ('row locked (FOR UPDATE)', lock_row), ('version, repeat', versioned)):
+    p, top, n, tr, a, b = rush(f); print(f'  {name:38s}{p / 100:12.2f}{top / 100:18.2f}{"  &lt;- lost!" if p &lt; top else "":10s}{n:9d}{tr:11d}{a:6.0f} ms{b:5.0f} ms')
+
+<span class="c"># Output:</span>
+<span class="c"># 60 bids from 51.00 to 110.00 at once      final price   highest accepted bid   accepted   attempts   P50    worst</span>
+<span class="c">#   look, then write                             55.00            110.00  &lt;- lost!       44         60    37 ms   65 ms</span>
+<span class="c">#   UPDATE … AND price + step &lt;= bid            110.00            110.00                  5         60    36 ms   61 ms</span>
+<span class="c">#   row locked (FOR UPDATE)                     110.00            110.00                  4         60    52 ms   86 ms</span>
+<span class="c">#   version, repeat                             110.00            110.00                  2         90    32 ms   66 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>The last second</h2>
+  <p class="lede">“Going once, going twice …” The auctioneer looks round. If somebody raises his hand, he starts again from the beginning. He doesn’t have a stopwatch.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Fixed end: 79%, and the wrong one often wins.</li><li><b>Extra time</b>: 102%, the right one in 99%.</li><li>The end is checked at every bid.</li><li>The timer only sends the message.</li><li>Whoever’s been outbid comes before the viewers.</li></ul></div>
+  <details class="code"><summary>Python: last second, and 5,000 viewers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 20,000 auctions with people who wait until the last second. What do a fixed end and extra time do to the price? And telling 5,000 viewers.</span>
+import queue, random, threading, time
+def auction(r, extra, limits=False, n=8):
+    worth = [r.lognormvariate(4.6, .35) for _ in range(n)]; snipers = [r.random() &lt; .5 for _ in worth]
+    price, lead = 20.0, None; top = {}
+    def bid(i, x):
+        nonlocal price, lead
+        if x &lt; price + 1: return
+        if limits and lead is not None:                    <span class="c"># automatic bidding: the leader has given his limit</span>
+            if top[lead] &gt;= x: price = min(top[lead], x + 1); return
+            price = min(x, top[lead] + 1)
+        else: price = x if not limits else price
+        lead = i; top[i] = x
+    order = [i for i in range(n) if not snipers[i]]
+    for _ in range(40):                                    <span class="c"># during the evening the others outbid each other in small steps</span>
+        i = r.choice(order) if order else None
+        if i is None or i == lead: continue
+        bid(i, worth[i] if limits else min(worth[i], price + r.uniform(1, 6)))
+    last = [i for i in range(n) if snipers[i]]; r.shuffle(last)
+    if not extra:                                          <span class="c"># last second: one try each, 20% arrive too late, nobody can answer any more</span>
+        for i in last:
+            if r.random() &gt; .2: bid(i, worth[i] if limits else min(worth[i], price + r.uniform(1, 15)))
+    else:                                                  <span class="c"># each bid adds two minutes: everybody can go on until it's too expensive for him</span>
+        for _ in range(400):
+            can = [i for i in range(n) if i != lead and worth[i] &gt;= price + 1]
+            if not can: break
+            i = r.choice(can); bid(i, worth[i] if limits else min(worth[i], price + r.uniform(1, 6)))
+    s = sorted(worth, reverse=True); return price / s[1], lead == worth.index(s[0])
+print('20,000 auctions, half of the people wait until the last second   price (second-highest value = 100%)   goes to whoever values it most')
+for name, e, l in (('fixed end', 0, 0), ('fixed end, automatic bidding', 0, 1), ('extra time after each late bid', 1, 0), ('extra time and automatic bidding', 1, 1)):
+    r = random.Random(1); x = [auction(r, e, l) for _ in range(20_000)]; print(f'  {name:62s}{sum(a for a, _ in x) / 200:14.0f}%{sum(b for _, b in x) / 200:38.0f}%')
+
+def viewers(direct):                                       <span class="c"># 5,000 viewers, one in a hundred has a bad line (5 ms)</span>
+    slow = [i % 100 == 0 for i in range(5000)]; send = lambda i: time.sleep(.005) if slow[i] else None; q = queue.Queue()
+    if not direct: threading.Thread(target=lambda: [[send(i) for i in range(5000)] for _ in iter(q.get, None)], daemon=True).start()
+    t = time.perf_counter(); [send(i) for i in range(5000)] if direct else q.put('new price'); ms = (time.perf_counter() - t) * 1000; q.put(None); return ms
+print(f'\ntelling 5,000 viewers: inside bid() the next bid waits {viewers(True):.0f} ms, through a queue {viewers(False):.2f} ms')
+
+<span class="c"># Output:</span>
+<span class="c"># 20,000 auctions, half of the people wait until the last second   price (second-highest value = 100%)   goes to whoever values it most</span>
+<span class="c">#   fixed end                                                                 79%                                    30%</span>
+<span class="c">#   fixed end, automatic bidding                                              98%                                    90%</span>
+<span class="c">#   extra time after each late bid                                           102%                                    99%</span>
+<span class="c">#   extra time and automatic bidding                                         101%                                   100%</span>
+<span class="c"># </span>
+<span class="c"># telling 5,000 viewers: inside bid() the next bid waits 255 ms, through a queue 0.02 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a live auction.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>step, limit, end, reserve?</span></div><div><b>2. Model</b><span>auction, bid, listeners</span></div><div><b>3. Code</b><span>bid with a limit, min()</span></div><div><b>4. Harden</b><span>60 at once, last second</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d ask: by hand or with a limit up to which the program bids for me? Is there a secret minimum price? And does it end at a fixed second or is there extra time? The most important class is Auction, it decides on one item. A Bid is a value with a number that’s never changed, and the price is simply the last bid. In bid I first check whether it’s over, whether it’s the seller, whether the amount’s high enough. Then the limits: if the new one’s lower than the leader’s limit, the leader’s program answers at once with one step more, but never beyond his limit. If it’s higher, the new one leads and pays the old limit plus a step. If they’re equal, whoever was first wins. All of that’s under one lock per auction, because comparing and entering must be one step. Otherwise this happens: 60 bids at the same time, everybody reads 50, and the last one to write wins. In my test 55 was on the display in the end although 110 had been accepted. In the database I’d put the comparison in the UPDATE, or lock the auction’s row, because we need several steps. Then the messages: that’s the observer pattern, but I only note the events under the lock and send them afterwards through a queue, otherwise the next bidder waits until 5,000 viewers have been told. And the last second: with a fixed end it’s worth waiting until the end, and in my simulation the seller got 79 percent. If each late bid adds two minutes, it was 102, and it nearly always went to the one who valued it most. Whether it’s over is checked at every bid, by the server’s clock. The timer only sends the message.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What happens with two bids at the same moment?</li><li>How does automatic bidding work?</li><li>How do you prevent bids in the last second?</li><li>Why don’t you call the listeners inside the lock?</li><li>Who decides when it’s over?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Proof in a dispute</th><td>Every bid with its time on the server, number, and the price that was shown. Including the refused ones, with the reason. “I did bid!” is the most frequent complaint.</td></tr><tr><th>Friends of the seller</th><td>Accounts that drive up the price and withdraw. Look for patterns: always the same seller, never won, new account. A person decides.</td></tr><tr><th>Bids without money</th><td>For expensive items reserve a deposit or check the card before the first bid. Otherwise the winner isn’t a buyer in 5% of cases.</td></tr><tr><th>The winner doesn’t pay</th><td>After 48 hours an offer to the second: at the price of <i>his</i> limit. That’s why limits are kept, but only for this purpose and not visible.</td></tr><tr><th>The server restarts</th><td>20 seconds’ standstill at the end: all auctions that would have ended in this time are extended by 5 minutes. Decide that beforehand, not on that evening.</td></tr><tr><th>Many viewers</th><td>Price at most 5 times a second to viewers, only the latest. Bidders get every change that concerns them.</td></tr><tr><th>Money</th><td>Whole cents, one currency per auction. Converted amounts are only a display (“about 97 dollars”).</td></tr><tr><th>What isn’t worth it</th><td>A state pattern with four classes for planned, running, sold and not sold. One field and one question about time are enough.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much do bids get in each other’s way?</h2>
+  <p class="lede">Bids in the last seconds, duration of a bid → collisions, and what telling others costs.</p>
+  <div class="calc">
+   <div>
+    <label for="b">Bids in the last 10 seconds<input id="b" type="number" inputmode="decimal" min="1" step="any" value="60"></label>
+    <label for="t">From reading to writing (ms)<input id="t" type="number" inputmode="decimal" min="0.1" step="any" value="5"></label>
+    <label for="v">Viewers<input id="v" type="number" inputmode="decimal" min="1" step="any" value="5000"></label>
+    <label for="s">Share with a bad line (%)<input id="s" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="w">Time per bad line (ms)<input id="w" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <label for="e">Average difference between bids (euros)<input id="e" type="number" inputmode="decimal" min="0" step="any" value="12"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="60,5,5000,1,5,12">Popular item</button><button class="chip" type="button" data-p="3000,5,400000,2,20,150">Celebrity auction</button><button class="chip" type="button" data-p="3,5,20,1,5,3">Quiet evening</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>The highest</b><span>Not the last to write</span></div><div><b>110 → 55</b><span>60 bids at once, no protection</span></div><div><b>price + step ≤ bid</b><span>The rule is in the change</span></div><div><b>Last bid</b><span>= price and leader</span></div><div><b>Limit</b><span>Pay the second-highest + a step</span></div><div><b>min()</b><span>Never beyond the limit</span></div><div><b>Tie</b><span>Whoever was first</span></div><div><b>79 → 102%</b><span>Fixed end, extra time</span></div><div><b>Checked at each bid</b><span>Whether it’s over</span></div><div><b>Timer</b><span>Only sends the message</span></div><div><b>255 → 0.02 ms</b><span>Tell people through a queue</span></div><div><b>Never show limits</b><span>Not in errors either</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L18 in System Design, Volume 4. Next: L19, the finale: a small SQL database, from the text to the answer, in 200 lines.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Lost update on the highest bid","objects":[{"id":"a","type":"box","x":92,"y":114.2,"w":1.4,"d":1.4,"h":3.4,"t":"lime","name":"110"},{"id":"b","type":"box","x":204,"y":114.2,"w":1.4,"d":1.4,"h":1.7,"t":"red","name":"55"}],"steps":[{"o":{},"f":[{"p":["b","a"],"t":"red","r":4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Sniping vs extension","objects":[{"id":"a","type":"box","x":92,"y":111.6,"w":1.4,"d":1.4,"h":2.4,"t":"amber","name":"fixed end"},{"id":"b","type":"box","x":212,"y":111.6,"w":1.4,"d":1.4,"h":3.1,"t":"lime","name":"extra time"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,194],"label":"Scoping the auction","mean":{"blue":"Bidder","lime":"Leads","amber":"Auction","red":"Refused"},"objects":[{"id":"a","type":"box","x":108,"y":62.1,"w":1.5,"d":1.5,"h":0.9,"t":"amber","name":"auction"},{"id":"b0","type":"box","x":32,"y":148.1,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"Anna"},{"id":"b1","type":"box","x":82,"y":148.1,"w":0.9,"d":0.9,"h":1,"t":"blue","name":"Ben"},{"id":"b2","type":"box","x":132,"y":148.1,"w":0.9,"d":0.9,"h":1.5,"t":"blue","name":"Cem"},{"id":"b3","type":"box","x":182,"y":148.1,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"Sam"},{"id":"k","type":"card","x":216,"y":26.1,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":172.1,"name":""}],"steps":[{"title":"Rules for a bid","m":[["At least","price + step"],["Step","grows with the price"],["Not allowed","the seller himself"],["Not allowed","after the end"]],"o":{"b2":{"t":"lime"},"b3":{"t":"red"},"k":{"t":"blue","rows":["smallest step? 0.50 … 10","may the seller bid? no","secret minimum price?","give a limit, or bid live?"],"hl":{"1":"red","3":"amber"}},"m":{"p":"=who may, how much, until when","pt":"teal"}},"f":[{"p":["b0","a"],"t":"blue","r":3},{"p":["b1","a"],"t":"blue","r":3},{"p":["b2","a"],"t":"lime","r":3}],"what":"Three conditions, all in the same place: high enough, not from the seller, not too late. The <b>step<\/b> grows with the price, otherwise at 5,000 euros people outbid each other by 50 cents. And ask about the secret minimum price (reserve).","say":"Validate increment, bidder identity and deadline in one place.","ask":["What’s the reserve for?","The seller only sells from 120. If the auction ends at 100, it isn’t sold. Bidders only see “minimum not reached yet”."]},{"title":"A limit, or every bid by hand?","m":[["By hand","bid, wait, bid"],["Limit","“up to 100”"],["The program","bids for you"],["Pays","only what’s needed"]],"o":{"b0":{"t":"lime","h":1.8},"b2":{"t":"blue"},"k":{"t":"lime","nm":"automatic bidding","rows":["Anna: up to 100","Ben bids 60","→ Anna 61, she leads","she pays 61, not 100"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=nobody has to sit there","pt":"teal"}},"f":[{"p":["b1","a"],"t":"blue","r":3}],"what":"With <b>automatic bidding<\/b> you say once how much it’s worth to you, and the program answers for you. That’s fairer (nobody has to be there at 9 p.m.) and better for the seller, as the simulation shows. But it makes <code>bid<\/code> more interesting: one bid can become two.","say":"Proxy bidding: submit a maximum, the engine bids the minimum needed.","ask":["Does the leader see the others’ limits?","No, never. Not in the answer, not in an error message, not in the log for everybody."]},{"title":"What’s left out","m":[["In","bid, limit, end"],["Out","paying, shipping"],["Out","search, pictures"],["Later","last second, viewers"]],"o":{"b0":{"t":"blue"},"k":{"t":"gray","nm":"said aloud","rows":["✓ bid  ✓ limit  ✓ end","✓ “you’ve been outbid”","– paying, shipping","→ last second: at the end"],"hl":{"0":"lime","3":"blue"}},"m":{"p":"=other forms: Dutch, sealed","pt":"teal"}},"f":[],"what":"There are other kinds of auction: the price falls until somebody says “stop” (Dutch), or everyone hands in a sealed bid. Leave them out, but say that the rule “who wins and what does he pay?” is <b>one method<\/b> that could be exchanged.","say":"Isolate the auction mechanism so other formats can plug in.","ask":["How’s this different from C32, the matching engine?","There there are many sellers and buyers and thousands of orders. Here one thing, one winner, one end."]}],"own":1},"cl":{"vb":[420,226],"label":"Auction, bids and observers","mean":{"amber":"Decides","blue":"Bids, never changed","purple":"Queue of messages","lime":"Listeners"},"objects":[{"id":"a","type":"box","x":130,"y":103.9,"w":1.8,"d":1.8,"h":1,"t":"amber","name":"Auction"},{"id":"b0","type":"box","x":30,"y":205.9,"w":0.8,"d":0.8,"h":0.3,"t":"blue","name":"50"},{"id":"b1","type":"box","x":76,"y":205.9,"w":0.8,"d":0.8,"h":0.52,"t":"blue","name":"61"},{"id":"b2","type":"box","x":122,"y":205.9,"w":0.8,"d":0.8,"h":0.74,"t":"blue","name":"105"},{"id":"b3","type":"box","x":168,"y":205.9,"w":0.8,"d":0.8,"h":0.96,"t":"blue","name":"205"},{"id":"q","type":"queue","x":206,"y":103.9,"dx":12,"dy":0,"t":"purple","n":4,"name":"events"},{"id":"l0","type":"box","x":356,"y":51.9,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"app"},{"id":"l1","type":"box","x":356,"y":113.9,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"mail"},{"id":"l2","type":"box","x":356,"y":175.9,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":"display"}],"steps":[{"title":"Bid: a value","m":[["No., who, amount","when, by hand or not"],["Never changed","never deleted"],["Price","= the last bid"],["Leader","= the last bidder"]],"o":{"q":{"n":0},"l0":{"g":1},"l1":{"g":1},"l2":{"g":1}},"f":[{"p":["b3","a"],"t":"blue","r":3}],"what":"A <b>bid<\/b> is a value with a number. Price and leader aren’t stored separately but are simply the last entry in the list. So they can’t contradict each other. And if there’s a dispute, the whole story’s there: B60, A61*, B100, A100* …","say":"Bids are an append-only log; price and leader are derived from its tail.","ask":["Can a bid be withdrawn?","Usually not. If so, with a reason and as a new entry, and then the price has to be worked out again from the limits. That works because everything’s there."]},{"title":"Auction: everything under one lock","m":[["bid()","check, then enter"],["Limits","secret, per person"],["Per auction","one lock"],["The end","checked first of all"]],"o":{},"f":[{"p":["b3","a"],"t":"blue","r":2}],"what":"<b>Auction<\/b> is the guardian of one item. Checking, comparing, answering with the program, extending the time: all under one lock, because it all depends on the same price. Two auctions don’t wait for each other. And the first line always asks: is it over already?","say":"One lock per auction guards price, limits and deadline together.","ask":["Is that enough for a lot of bids?","A bid takes a few microseconds. Even with 1,000 bids a second for one item, the lock’s free more than 95% of the time."]},{"title":"Observer: who’s listening?","m":[["Events","outbid, longer, sold"],["Collected","under the lock"],["Sent","after letting go"],["The auction","doesn’t know them"]],"o":{"q":{"n":5},"l0":{"g":0},"l1":{"g":0},"l2":{"g":0}},"f":[{"p":["a","q"],"t":"purple","r":4},{"p":["q","l0"],"t":"lime","r":3},{"p":["q","l1"],"t":"lime","r":3},{"p":["q","l2"],"t":"lime","r":3}],"what":"“You’ve been outbid”, “new price”, “2 minutes longer”: the auction <b>notes down<\/b> events while it has the lock and sends them once it’s let go. Listeners sign up (observer). In real life there’s a queue in between, so that a slow one doesn’t hold up anybody.","say":"Collect events inside the lock, publish outside; observers stay decoupled.","ask":["Why not simply call them inside the lock?","5,000 viewers, a few with a bad line: 255 ms in which nobody can bid. And if a listener bids himself, it waits for itself."]}],"own":1},"co":{"vb":[420,178],"label":"Proxy bidding steps","mean":{"blue":"Anna: limit 100","red":"Ben","lime":"Price","purple":"Cem: limit 200"},"objects":[{"id":"a","type":"box","x":44,"y":131,"w":1.1,"d":1.1,"h":2,"t":"blue","name":"Anna 100"},{"id":"p","type":"box","x":108,"y":131,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"50"},{"id":"b","type":"box","x":172,"y":131,"w":1.1,"d":1.1,"h":0.3,"t":"red","name":"Ben"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"Anna: up to 100","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Ben bids less than Anna’s limit","m":[["Ben","60"],["Anna’s program","answers at once: 61"],["Leads","Anna"],["Two entries","B60, A61*"]],"o":{"p":{"p":"=61","h":1.22},"b":{"p":"=Ben 60","h":1.2},"k":{"t":"blue","rows":["Anna’s limit: 100 (secret)","Ben: 60","→ Anna’s program: 60 + 1","Ben sees: “outbid, 61”"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=second-highest + step","pt":"teal"}},"f":[{"p":["b","p"],"t":"red","r":3},{"p":["a","p"],"t":"blue","r":3}],"what":"Ben’s bid is entered, and in the same step Anna’s program answers with <b>one step more<\/b>. She pays 61, not 100. In the end each time the winner pays what the second one would have paid plus a step. So there’s no reason to give a lower limit than you really mean.","say":"The leader’s proxy answers instantly at second-highest plus one increment.","ask":["Why are both entered?","So that Ben sees that he wasn’t ignored, and so that the history adds up."]},{"title":"Same limit: whoever was first","m":[["Ben","100, like Anna"],["Price","100"],["Leads","Anna, she was first"],["The rule","written down"]],"o":{"p":{"p":"=100","h":2},"b":{"p":"=Ben 100","h":2},"k":{"t":"amber","nm":"both up to 100","rows":["Ben: 100","→ Anna: min(100, 100 + 1)","→ 100, and she leads","first come wins a tie"],"hl":{"1":"amber","2":"lime"}},"m":{"p":"=min() protects the limit","pt":"teal"}},"f":[{"p":["b","p"],"t":"red","r":3},{"p":["a","p"],"t":"blue","r":3}],"what":"With equal limits whoever was there <b>first<\/b> wins. And her program must never go beyond her limit: <code>min(limit, bid + step)<\/code>. Without this <code>min<\/code> she’d pay 101 although she said 100. That’s the most frequent mistake in this method, and an expensive one.","say":"Ties go to the earlier maximum; clamp the counter-bid at the limit.","ask":["And if the leader raises his own limit?","The price stays. Many build it in such a way that he outbids himself."]},{"title":"Cem goes beyond it","m":[["Cem","limit 150"],["Price","100 + 5 = 105"],["Anna","“you’ve been outbid”"],["Cem pays","105 so far, not 150"]],"o":{"a":{"t":"gray"},"b":{"t":"purple","p":"=Cem 150","h":3},"p":{"p":"=105","h":2.1},"k":{"t":"purple","nm":"Cem: up to 150","rows":["150 > 100 → Cem leads","price = min(150, 100 + 5)","      = 105","message to Anna: outbid"],"hl":{"1":"lime","2":"lime","3":"amber"}},"m":{"p":"=one formula, both directions","pt":"teal"}},"f":[{"p":["b","p"],"t":"purple","r":3}],"what":"The new one has a higher limit. He only pays as much as is needed to beat the <b>old limit<\/b>. Anna is told that she’s been outbid, and at what price. That message is the moment for which the whole thing with listeners exists: if it comes late, the seller loses money.","say":"New leader pays the previous maximum plus a step, capped by their own.","ask":["What does she learn from it?","That somebody has more than 100. Not how much more."]}],"own":1},"cc":{"vb":[420,195],"label":"Lost update vs guarded update","mean":{"blue":"Bids","red":"Overwritten","lime":"The highest stays","amber":"Condition"},"objects":[{"id":"b0","type":"box","x":28,"y":47.2,"w":0.75,"d":0.75,"h":0.4,"t":"blue","name":"55"},{"id":"b1","type":"box","x":66,"y":75.2,"w":0.75,"d":0.75,"h":1.2,"t":"blue","name":"110"},{"id":"b2","type":"box","x":28,"y":103.2,"w":0.75,"d":0.75,"h":0.8,"t":"blue","name":"80"},{"id":"b3","type":"box","x":66,"y":131.2,"w":0.75,"d":0.75,"h":0.7,"t":"blue","name":"70"},{"id":"b4","type":"box","x":28,"y":159.2,"w":0.75,"d":0.75,"h":1,"t":"blue","name":"95"},{"id":"c","type":"box","x":126,"y":107.2,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"price?"},{"id":"p","type":"box","x":182,"y":107.2,"w":1.1,"d":1.1,"h":1.1,"t":"red","name":"55"},{"id":"k","type":"card","x":216,"y":27.2,"w":196,"name":"60 bids at once","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":173.2,"name":""}],"steps":[{"title":"Look, then write","m":[["Everyone reads","50"],["Everyone’s higher","so everyone writes"],["The last one","!55"],["Accepted","44 bids, also 110"]],"o":{"c":{"g":1},"k":{"t":"red","rows":["110 > 50  → write 110 ✓","55 > 50   → write 55 ✓","display: 55","the 110 was told “accepted”"],"hl":{"1":"red","2":"red","3":"red"}},"m":{"p":"=accepted, and lost","pt":"red"}},"f":[{"p":["b1","p"],"t":"lime","r":3},{"p":["b0","p"],"t":"red","r":4}],"what":"All 60 read “50”, nearly all are higher, all write. Who writes <b>last<\/b> wins, by chance the 55. The person with 110 has seen “accepted”. For the seller that’s 55 euros less, and for the platform a complaint it can’t win.","say":"Read-compare-write lets a lower bid overwrite a higher accepted one.","ask":["How often does that happen in reality?","Exactly in the last ten seconds, with the most interesting items. So always when it matters."]},{"title":"The comparison in the change","m":[["UPDATE … price = x","AND price + step ≤ x"],["0 rows","already outbid"],["Final price","110.00"],["Accepted","5, rightly"]],"o":{"c":{"g":0},"p":{"t":"lime","p":"=110","h":2.2},"k":{"t":"lime","nm":"three ways, all right","rows":["condition   110   P50 36 ms","row lock    110   P50 52 ms","version     110   90 tries","no guard     55"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=the rule guards itself","pt":"teal"}},"f":[{"p":["b1","c"],"t":"lime","r":4},{"p":["b0","c"],"t":"red","r":4,"x":1},{"p":["c","p"],"t":"lime","r":3}],"what":"The rule “only if it’s higher” belongs <b>in the change<\/b>. The database evaluates it on the current state, not on the one you read before. The highest always stays, no matter in which order they arrive. One line, no lock of your own.","say":"Put the invariant in the WHERE clause; the max bid survives any interleaving.","ask":["Why are there the other two ways then?","If it’s more than one comparison: limits, history, extra time. Then lock the row and calculate in peace."]},{"title":"Which one do you take?","m":[["Only the highest bid","condition"],["Limits, history","lock the row"],["Several servers","works with all three"],["In memory","a lock per auction"]],"o":{"k":{"t":"purple","nm":"our bid() needs …","rows":["read the leader’s limit","enter one or two bids","perhaps move the end","→ FOR UPDATE on the row"],"hl":{"3":"lime"}},"m":{"p":"=as simple as possible","pt":"teal"}},"f":[{"p":["b1","c"],"t":"lime","r":3},{"p":["c","p"],"t":"lime","r":3}],"what":"For our automatic bidding one condition isn’t enough, because several rows are read and written. So lock <b>the row of the auction<\/b>, and everything else in peace. Versions with repeating are the worst choice here, because everybody wants the same thing: 90 attempts for 60 bids.","say":"Multi-step bid logic: lock the auction row; optimistic retries thrash here.","ask":["And with 10,000 bids a second?","Then one thread per auction that takes them from a queue, as in the matching engine (C32). No lock, a fixed order."]}],"own":1},"ex":{"vb":[420,178],"label":"Anti-sniping and fan-out","mean":{"amber":"Fixed end","lime":"Extra time","blue":"Viewers","red":"Waits"},"objects":[{"id":"a","type":"box","x":44,"y":127,"w":1.1,"d":1.1,"h":2.1,"t":"amber","name":"fixed"},{"id":"b","type":"box","x":108,"y":127,"w":1.1,"d":1.1,"h":2.6,"t":"amber","name":"+ limit"},{"id":"c","type":"box","x":172,"y":127,"w":1.1,"d":1.1,"h":2.7,"t":"lime","name":"extra"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"20,000 auctions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"Sniping","m":[["Fixed end","!79% of the value"],["To the right one","!only 30%"],["With a limit","98%, 90%"],["Extra time","102%, 99%"]],"o":{"k":{"t":"amber","rows":["              price   right","fixed end       79%    30%","+ limit         98%    90%","extra time     102%    99%"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=fairer and more expensive","pt":"teal"}},"f":[],"what":"With a fixed end it pays to wait until the last second: nobody can answer any more. In the simulation the seller got only 79%, and only in 30% of cases did it go to the one who valued it most. If each late bid <b>adds two minutes<\/b>, everybody can answer: 102%, and the right one in 99%.","say":"Soft close: each late bid extends the deadline, removing the sniping edge.","ask":["Does it ever end?","Yes, at the latest when nobody wants to pay the next step. As a safeguard: at most ten extensions, or larger steps."]},{"title":"Who decides that it’s over?","m":[["Checked","at every bid"],["Server’s clock","never the client’s"],["Timer","only sends a message"],["Late timer","does no harm"]],"o":{"a":{"t":"red"},"k":{"t":"purple","nm":"the end","rows":["bid(): now ≥ ends? → no","timer 3 s late: no matter","moved? the timer looks again","reserve not reached: unsold"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=the state follows from time","pt":"teal"}},"f":[],"what":"The end isn’t brought about by a timer but by <b>looking<\/b>: every bid first asks whether the time’s up. The timer only sees to it that the winner’s told when nobody bids any more. If it’s three seconds late or the server restarts, still nobody can sneak in a bid.","say":"Deadline is enforced on access; the timer merely triggers notifications.","ask":["And several servers with clocks that differ?","Take the database’s clock: <code>AND ends > now()<\/code> in the same change. Then there’s only one."]},{"title":"5,000 viewers, and rating","m":[["Told in bid()","!255 ms for the next"],["Through a queue","0.02 ms"],["Senior","the lost bid"],["Lead","measures the rule"]],"o":{"a":{"t":"amber"},"k":{"t":"blue","nm":"what remains","rows":["junior: highest bid, observer","senior: “accepted, then lost”","lead:   “extra time: 102","        instead of 79%”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=out of the lock, into a queue","pt":"teal"}},"f":[],"what":"The classic question about the <b>observer<\/b>: who waits when a listener’s slow? Everybody, if you call them inside the lock. So into a queue, and from there to the viewers, over WebSockets (topic 14). Viewers may be a second behind, whoever’s been outbid may not.","say":"Fan-out via a queue; prioritise the outbid user over spectators.","ask":["Which patterns do you name?","Observer for messages, strategy for steps and for the kind of auction, state for planned, running, over. Only once they’re on the board."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"Smallest step, limits with automatic bidding, secret minimum price, fixed end or extra time."},{"g":"Requirements","q":"Who mustn’t bid?","a":"The seller, and anybody after the end. Both are checked in the same method."},{"g":"Requirements","q":"What’s different from C32?","a":"There many buy and sell the same thing continuously. Here there’s one item, one winner and one end."},{"g":"Classes","q":"What does Auction store?","a":"The bids as a list, the secret limits, end, minimum price, state. Price and leader are the last bid."},{"g":"Classes","q":"Where’s the observer pattern?","a":"App, mail and display sign up. The auction reports “outbid”, “longer”, “sold” without knowing them."},{"g":"Classes","q":"Why are bids never changed?","a":"They’re evidence, and price and leader follow from them. A correction is a new entry."},{"g":"Limit","q":"How much does the winner pay?","a":"The second-highest limit plus one step, at most his own limit."},{"g":"Limit","q":"What if two have the same limit?","a":"Whoever was first leads. The price is the common limit."},{"g":"Limit","q":"What’s the most frequent mistake?","a":"The program bids beyond the limit. So always min(limit, bid + step)."},{"g":"At once","q":"What happens with 60 bids without protection?","a":"All read 50, all write, the last one wins: 55 on the display, although 110 was accepted."},{"g":"At once","q":"How do you prevent that?","a":"UPDATE … WHERE price + step <= bid. 0 rows means: already outbid. The highest always stays."},{"g":"At once","q":"When do you lock the row instead?","a":"When there’s more than one comparison: limits, history, extra time."},{"g":"The end","q":"What’s sniping?","a":"Bidding in the last second so that nobody can answer. The seller got 79% of the value, and only 30% went to the right one."},{"g":"The end","q":"What do you do about it?","a":"Each late bid adds two minutes: 102%, and 99% to the right one. Automatic bidding helps too: 98%."},{"g":"The end","q":"Who decides that it’s over?","a":"Every bid checks the server’s clock first. The timer only sends the message, so it may be late."},{"g":"The end","q":"Why not call listeners inside the lock?","a":"With 5,000 viewers the next bidder waited for 255 ms. Note the events, let go of the lock, then into a queue."},{"g":"Leading","q":"One second before the end of an important auction the system froze for 30 seconds. Three bidders say they would have won. What do you do on this evening, and what afterwards?","a":"On this evening: don’t let anybody decide by gut feeling. First I’d have the auction put on hold, with a message to everyone involved: “There was a fault between 20:59:59 and 21:00:29, we’re checking and will be in touch by 10 a.m. tomorrow.” Silence would be worse than any decision. Then save the logs, including the refused requests and those that got stuck at the load balancer, because maybe we’ll see bids there that never arrived. Then look into the terms: is there a rule for faults? If so, it applies, for all three. If not, I’d suggest to the management the most neutral way: the auction’s extended by 30 minutes, starting from the last confirmed price, with an invitation to everybody who had bid. Nobody loses anything, and the seller doesn’t either. What I wouldn’t do is believe one of the three, because that can’t be proved. Legal has a look at the text beforehand. Afterwards: why did it freeze? Probably exactly because it was the end and everybody was bidding, telling thousands of viewers, all in the same place. That’s repaired. But even more important is the rule for next time: if the system doesn’t answer for more than 5 seconds in the last minutes, all the auctions concerned are extended automatically. That’s ten lines and is announced in the terms. And I’d rehearse it: switch off a server in the test system during the last minute, once a quarter. An auction house lives on people believing that everything was fair. I’d put that above any new feature."},{"g":"Leading","q":"Product wants a “bid now!” button that sends push messages: “Only 1 minute left!” Someone in the team thinks that’s manipulative. How do you deal with that?","a":"I’d take the objection seriously and not dismiss it as a matter of taste, because he’s addressing something we’ll have to answer for. Then I’d separate two questions. Is it true? “Only 1 minute left” is an honest statement if it’s right. With extra time it isn’t even right, because each bid extends it. So the text would have to say “ends in 1 minute if nobody bids”. And: who gets it? Someone who’s bid himself and has just been outbid wants this message, it’s why he’s here. Someone who once looked at a guitar doesn’t. I’d agree with product on limits: only to people who have bid or have asked to be reminded, at most two per auction, one click to switch it off, none at night. And one that’s important to me: if somebody’s bid three times in ten minutes, we don’t push him any further but show his own limit. Auctions are exciting, and for some people that’s a problem. Then I’d propose a test, and not only measure bids but also what happens afterwards: how many don’t pay, how many return it, how many switch off messages or leave us. In my experience pressure brings more bids in the first week and more bad ones in the fourth. If the numbers show that the honest version is just as good, the discussion’s over. If they don’t, the management has to decide whether it wants that money. I’d say what I recommend and why, and I’d also tell the colleague that I passed on his point. People should see that it’s worth saying something like that here."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["b","t","v","s","w","e"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(b,t,v,s,w,e,f)=>{const rate=b/10,near=rate*t/1000,p=1-Math.exp(-near),lost=b*p/2,tell=v*s/100*w;return [f(Math.min(p*100,100))+'%','of bids collide with another one','Without protection about <b>'+f(lost)+'</b> of '+f(b)+' bids overwrite a different one. Cost for the seller: about '+f(lost?Math.min(lost,1)*e:0)+' € in the last one alone.','Telling everybody inside the lock: <b>'+f(tell)+' ms</b> per bid. '+(tell*rate>1000?'<b>That’s longer than the time until the next bid</b>, the queue grows.':'Possible, but everybody waits.'),'Through a queue: practically 0, and '+f(v*Math.min(rate,5))+' messages a second to viewers with at most 5 updates a second.',rate>200?'More than 200 bids a second for one item: one thread with a queue instead of a lock in the database.':'A row lock in the database is enough.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
