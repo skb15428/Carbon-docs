@@ -1124,6 +1124,7 @@
   "L5": "pages/l5-snake-and-ladder.html",
   "L6": "pages/l6-library-management.html",
   "L7": "pages/l7-lru-cache.html",
-  "L8": "pages/l8-logging-framework.html"
+  "L8": "pages/l8-logging-framework.html",
+  "L9": "pages/l9-hit-counter.html"
  }
 };

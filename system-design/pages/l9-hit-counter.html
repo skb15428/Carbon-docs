@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hit counter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-l9">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 4: Low-level design case studies / Case study L9</p>
+  <h1>Hit counter</h1>
+  <p class="sub">“How many hits were there in the last five minutes?” Whoever remembers every hit needs 96 MB. Whoever takes 300 boxes needs 22 KB, and is wrong by 0.2%. The rest of the question is: who empties the boxes, and what if four people count at once?</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>96 MB, or 0.02</h3><p>3 million hits in five minutes: each one written down, or 300 boxes.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Half were gone</h3><p>count++ with four threads: 20 of 40 million arrived.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Small, but in every monitoring system, every rate limiter and every “trending” list. Three versions in Python, measured with 3 million hits; counting with four threads in Java; and eight servers with Redis.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#cl">2 Two structures</a><a href="#co">3 The ring in code</a><a href="#cc">4 Threads and servers</a><a href="#ex">5 Extension and rating</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Remember</th><td>a number per second</td><td>22 KB instead of 96 MB</td></tr><tr><th>Where?</th><td>a ring of 300 boxes</td><td>a box is used again after 5 minutes</td></tr><tr><th>Is the box still valid?</th><td>the second is written on it</td><td>no cleaner needed</td></tr><tr><th>Reading</th><td>add up 300, or keep a total</td><td>27 or 5 µs</td></tr><tr><th>More exact</th><td>part of the oldest box</td><td>10 s boxes: 1.79 → 0.09%</td></tr><tr><th>Several threads</th><td>a lock, or a box per thread</td><td><code>count++</code> loses half</td></tr><tr><th>Several servers</th><td>count here, send once a second</td><td>176 instead of 160,016 commands</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Don’t remember the hits, remember numbers per second.</li><li>A ring: second mod 300 says which box.</li><li>Write on the box which second it belongs to.</li><li><code>count++</code> isn’t one step but three.</li><li>Several servers: count at home, report once a second.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–5</b><span>window, exactness, hits/s</span></div><div><b>2. 5–12</b><span>queue, then boxes</span></div><div><b>3. 12–25</b><span>the ring, with breaks</span></div><div><b>4. 25–45</b><span>threads, servers, several windows</span></div></div>
+  <p class="trap"><b>Common trap:</b> The ring without the number on the box: <code>hits[t % 300] += 1</code>. That works for five minutes. Then the second round begins, and in every box there’s still the number from <b>last time</b>. The second classic: a job that clears a box every second, and that’s late just when there’s a lot going on.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: how exact is “five minutes”?</h2>
+  <p class="lede">“How many people were in the shop in the last hour?” Nobody needs the exact second at which each one came in. A line per minute on a sheet is enough. Unless somebody’s being charged for it.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Sliding, not “since 12:05”.</li><li>How exact? <b>One second</b> is nearly always enough.</li><li>How many hits decides the structure.</li><li>Hand the clock in, take the monotonic one.</li><li>The extensions are half of the question.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The structures: a queue, or boxes</h2>
+  <p class="lede">Counting cars at the roadside. You can write down each number plate with the time. Or you make strokes in a box, with a new box each minute.</p>
+  <div class="scene" data-scene="cl"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Three ways</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>hit()</th><th>count()</th><th>Memory (3 million)</th><th>Exact?</th></tr></thead><tbody><tr><th>Queue with every hit</th><td>0.08 µs</td><td>424 µs, if a lot has run out</td><td>96 MB</td><td>yes</td></tr><tr><th>300 boxes</th><td>0.24 µs</td><td>27 µs</td><td>0.022 MB</td><td>1 s</td></tr><tr><th>300 boxes + total</th><td>0.38 µs</td><td>5 µs</td><td>0.022 MB</td><td>1 s</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>The queue is <b>right and exact</b>, only large.</li><li>A number per second: 22 KB, always.</li><li>Index = second % 300.</li><li>Memory depends on the window, not on traffic.</li><li>Few hits? Then take the queue.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>The code: is the box still valid?</h2>
+  <p class="lede">You find a sheet in the drawer: “12 pieces”. Of what day? Without a date the number’s worthless.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The second is written <b>on the box</b>.</li><li>Doesn’t match: start again at 0.</li><li>No cleaner, no clock job.</li><li>Long break: at most one round.</li><li>Test over more than one round.</li></ul></div>
+  <details class="code"><summary>Python: three counters and a comparison</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: three hit counters for “the last 5 minutes”: every single hit, one box per second, and boxes that anyone can count with several threads.</span>
+import threading, time
+from collections import deque
+
+class EveryHit:                                            <span class="c"># exact to the millisecond, but remembers every hit</span>
+    def __init__(self, window=300, clock=time.time): self.window, self.clock, self.q = window, clock, deque()
+    def hit(self): self.q.append(self.clock())
+    def count(self):
+        limit = self.clock() - self.window
+        while self.q and self.q[0] &lt;= limit: self.q.popleft()
+        return len(self.q)
+
+class Boxes:
+    """A ring of boxes, one per step. A box is used again after one round, and the number written on it says whether it's still valid."""
+    def __init__(self, window=300, step=1, clock=time.time):
+        self.step, self.clock, self.n = step, clock, int(window / step)
+        self.number, self.hits, self.lock = [-1] * self.n, [0] * self.n, threading.Lock()
+    def hit(self, k=1):
+        now = int(self.clock() / self.step); i = now % self.n
+        with self.lock:
+            if self.number[i] != now: self.number[i], self.hits[i] = now, 0      <span class="c"># last used one round ago: start again at 0</span>
+            self.hits[i] += k
+    def count(self):
+        now = int(self.clock() / self.step)
+        with self.lock: return sum(h for no, h in zip(self.number, self.hits) if now - no &lt; self.n)
+    def per_box(self): now = int(self.clock() / self.step); return [self.hits[i % self.n] if self.number[i % self.n] == i else 0 for i in range(now - self.n + 1, now + 1)]
+
+class BoxesFast(Boxes):                                    <span class="c"># keeps the total up to date: reading costs nothing any more</span>
+    def __init__(self, *a, **k): super().__init__(*a, **k); self.total, self.last = 0, None
+    def _clear(self, now):                                 <span class="c"># throw away everything that has run out since the last visit</span>
+        if self.last is None: self.last = now
+        for x in range(max(self.last + 1, now - self.n + 1), now + 1):           <span class="c"># at most one round, even after a long break</span>
+            i = x % self.n; self.total -= self.hits[i]; self.hits[i] = 0
+        self.last = max(self.last, now)
+    def hit(self, k=1):
+        with self.lock: now = int(self.clock() / self.step); self._clear(now); self.hits[now % self.n] += k; self.total += k
+    def count(self):
+        with self.lock: self._clear(int(self.clock() / self.step)); return self.total
+
+if __name__ == '__main__':
+    now = [0.0]; cs = [C(5, clock=lambda: now[0]) if C is EveryHit else C(5, clock=lambda: now[0]) for C in (EveryHit, Boxes, BoxesFast)]
+    print('window of 5 seconds        every hit   boxes   boxes + total')
+    for t, k in ((0.2, 3), (1.0, 1), (1.9, 2), (4.5, 1), (5.1, 0), (5.3, 0), (6.5, 1), (30, 0), (30.5, 2)):
+        now[0] = t
+        for c in cs: [c.hit() for _ in range(k)]
+        print(f'  at {t:4.1f} s, {k} hits      ' + '   '.join(f'{c.count():9d}' for c in cs))
+    print('boxes of the last 5 seconds:', cs[1].per_box())
+    import random; r = random.Random(4); now[0] = 0; a, b, off = Boxes(60, clock=lambda: now[0]), BoxesFast(60, clock=lambda: now[0]), 0
+    for _ in range(100_000):
+        now[0] += r.choice([0, 0, 0, .1, 1, 7, 100 if r.random() &lt; .01 else 0])
+        if r.random() &lt; .7: k = r.randrange(5); a.hit(k); b.hit(k)
+        assert a.count() == b.count()
+    print('100,000 random steps with breaks of up to 100 s: both always the same')
+
+<span class="c"># Output:</span>
+<span class="c"># window of 5 seconds        every hit   boxes   boxes + total</span>
+<span class="c">#   at  0.2 s, 3 hits              3           3           3</span>
+<span class="c">#   at  1.0 s, 1 hits              4           4           4</span>
+<span class="c">#   at  1.9 s, 2 hits              6           6           6</span>
+<span class="c">#   at  4.5 s, 1 hits              7           7           7</span>
+<span class="c">#   at  5.1 s, 0 hits              7           4           4</span>
+<span class="c">#   at  5.3 s, 0 hits              4           4           4</span>
+<span class="c">#   at  6.5 s, 1 hits              4           2           2</span>
+<span class="c">#   at 30.0 s, 0 hits              0           0           0</span>
+<span class="c">#   at 30.5 s, 2 hits              2           2           2</span>
+<span class="c"># boxes of the last 5 seconds: [0, 0, 0, 0, 2]</span>
+<span class="c"># 100,000 random steps with breaks of up to 100 s: both always the same</span></code></pre></details>
+  <details class="code"><summary>Python: memory, time and how exact</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: memory, time and accuracy: every single hit against boxes of 1, 10 and 60 seconds, at 10,000 hits a second for 5 minutes.</span>
+import random, sys, time
+from l9a import Boxes, BoxesFast, EveryHit
+now = [0.0]; clock = lambda: now[0]; RATE, W = 10_000, 300
+def size(c):
+    if isinstance(c, EveryHit): return sys.getsizeof(c.q) + len(c.q) * 24
+    return sum(sys.getsizeof(l) + 28 * len(l) for l in (c.number, c.hits))
+def fill(c, seconds):
+    for s in range(seconds):
+        for i in range(RATE): now[0] = s + i / RATE; c.hit()
+print(f'{RATE:,} hits a second for 5 minutes = {RATE * W:,} hits')
+print('                         memory      one hit     one count')
+for name, c in (('every hit', EveryHit(W, clock)), ('boxes of 1 s', Boxes(W, 1, clock)), ('boxes of 1 s + total', BoxesFast(W, 1, clock))):
+    now[0] = 0; t = time.perf_counter(); fill(c, W); one = (time.perf_counter() - t) / (RATE * W) * 1e6
+    now[0] += 1; t = time.perf_counter(); c.count(); first = (time.perf_counter() - t) * 1e6
+    t = time.perf_counter(); [c.count() for _ in range(200)]; cnt = (time.perf_counter() - t) / 200 * 1e6
+    print(f'  {name:22s}{size(c)/1e6:7.3f} MB{one:9.2f} µs{max(first, cnt):11,.1f} µs')
+
+class Weighted(Boxes):                                     <span class="c"># one box more, and of the oldest only the part that's still inside the window</span>
+    def __init__(self, window, step, clock): super().__init__(window + step, step, clock); self.window = window
+    def count(self):
+        b = self.per_box(); inside = 1 - (self.clock() / self.step) % 1
+        return sum(b[1:]) + b[0] * inside
+
+print('\nhow far off? A normal day with a rush of 30 s (20 × as many), asked at 2,000 moments')
+r = random.Random(3)
+def day(c):
+    now[0], r2 = 0.0, random.Random(3); ask = iter(sorted(r2.uniform(400, 1500) for _ in range(2000))); nxt = next(ask); out = []
+    while now[0] &lt; 1500:
+        now[0] += r2.expovariate(200 if 700 &lt; now[0] &lt; 730 else 10)
+        while nxt is not None and nxt &lt;= now[0]: keep, now[0] = now[0], nxt; out.append(c.count()); now[0] = keep; nxt = next(ask, None)
+        c.hit()
+    return out
+true = day(EveryHit(W, clock))
+for step, C, name in ((1, Boxes, ''), (10, Boxes, ''), (60, Boxes, ''), (10, Weighted, ' + part of the oldest'), (60, Weighted, ' + part of the oldest')):
+    got = day(C(W, step, clock)); e = [abs(g - t) / t * 100 for g, t in zip(got, true)]
+    print(f'  boxes of {step:2d} s{name:22s}off by {sum(e)/len(e):5.2f}% on average, {max(e):5.1f}% at worst')
+
+<span class="c"># Output:</span>
+<span class="c"># 10,000 hits a second for 5 minutes = 3,000,000 hits</span>
+<span class="c">#                          memory      one hit     one count</span>
+<span class="c">#   every hit              96.428 MB     0.08 µs      424.0 µs</span>
+<span class="c">#   boxes of 1 s            0.022 MB     0.24 µs       27.1 µs</span>
+<span class="c">#   boxes of 1 s + total    0.022 MB     0.38 µs        5.4 µs</span>
+<span class="c"># </span>
+<span class="c"># how far off? A normal day with a rush of 30 s (20 × as many), asked at 2,000 moments</span>
+<span class="c">#   boxes of  1 s                      off by  0.18% on average,   5.0% at worst</span>
+<span class="c">#   boxes of 10 s                      off by  1.79% on average,  39.4% at worst</span>
+<span class="c">#   boxes of 60 s                      off by 10.34% on average,  50.3% at worst</span>
+<span class="c">#   boxes of 10 s + part of the oldest off by  0.09% on average,   0.5% at worst</span>
+<span class="c">#   boxes of 60 s + part of the oldest off by  2.57% on average,  51.2% at worst</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Four threads, eight servers: who counts?</h2>
+  <p class="lede">At an election all the votes aren’t carried to the capital one by one. Each village counts for itself and rings up in the evening with one number.</p>
+  <div class="scene" data-scene="cc"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><code>count++</code>: read, add, write. <b>Half</b> gone.</li><li>A box per thread: 161 instead of 3,236 ms.</li><li>Lock around number <i>and</i> +1.</li><li>Servers count at home: 900 × fewer commands.</li><li>Write apart, bring together when reading.</li></ul></div>
+  <details class="code"><summary>Java: four ways of counting together</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: four threads count together. Shows how many hits get lost without protection, and what each kind of protection costs.</span>
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class L9c {
+    static final int THREADS = 4, EACH = 10_000_000;
+    static long plain; static long guarded; static final Object lock = new Object();
+    static final AtomicLong atomic = new AtomicLong(); static final LongAdder adder = new LongAdder();
+    interface Hit { void one(); }
+    static double run(Hit h) throws Exception {
+        var go = new CyclicBarrier(THREADS + 1); var ts = new Thread[THREADS];
+        for (int i = 0; i &lt; THREADS; i++) { ts[i] = new Thread(() -&gt; { try { go.await(); } catch (Exception e) { } for (int k = 0; k &lt; EACH; k++) h.one(); }); ts[i].start(); }
+        go.await(); long t = System.nanoTime(); for (var x : ts) x.join();
+        return (System.nanoTime() - t) / 1e6;
+    }
+    public static void main(String[] a) throws Exception {
+        for (int round = 0; round &lt; 3; round++) {
+            plain = guarded = 0; atomic.set(0); adder.reset();
+            double p = run(() -&gt; plain++), g = run(() -&gt; { synchronized (lock) { guarded++; } }), at = run(atomic::incrementAndGet), ad = run(adder::increment);
+            if (round &lt; 2) continue;
+            long all = (long) THREADS * EACH; String f = "  %-34s%,14d%10.0f ms%n";
+            System.out.printf("4 threads, %,d hits           counted      time%n", all);
+            System.out.printf(f, "count++", plain, p); System.out.printf(f, "synchronized", guarded, g);
+            System.out.printf(f, "AtomicLong", atomic.get(), at); System.out.printf(f, "LongAdder (a box per thread)", adder.sum(), ad);
+        }
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// 4 threads, 40,000,000 hits           counted      time</span>
+<span class="c">//   count++                               20,336,581        67 ms</span>
+<span class="c">//   synchronized                          40,000,000      3236 ms</span>
+<span class="c">//   AtomicLong                            40,000,000      1038 ms</span>
+<span class="c">//   LongAdder (a box per thread)          40,000,000       161 ms</span></code></pre></details>
+  <details class="code"><summary>Python + Redis: eight servers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: eight servers count together in Redis: one command per hit, or one per second. Shows time, commands and what's missing.</span>
+import redis, threading, time
+from collections import Counter
+r = redis.Redis(port=6399, db=9); r.flushdb(); N, HITS = 8, 20_000
+def key(s): return f'hits:{s % 300}'                       <span class="c"># the same ring, only outside: key = second, value = number</span>
+def each(n):
+    c = redis.Redis(port=6399, db=9)
+    for i in range(HITS): c.incr('each')
+def together(n):
+    c = redis.Redis(port=6399, db=9); box = Counter()
+    for i in range(HITS): box[i * 5 // HITS] += 1          <span class="c"># counted in the server's own memory, five "seconds"</span>
+    for s, k in box.items():
+        p = c.pipeline(); p.incrby(f'hits:{s}', k); p.expire(f'hits:{s}', 310); p.execute()           <span class="c"># once a second</span>
+for name, f in (('INCR for every hit', each), ('counted here, sent once a second', together)):
+    before = r.info('stats')['total_commands_processed']; ts = [threading.Thread(target=f, args=(n,)) for n in range(N)]; t = time.perf_counter()
+    [x.start() for x in ts]; [x.join() for x in ts]; ms = (time.perf_counter() - t) * 1000
+    got = int(r.get('each') or 0) if f is each else sum(int(v) for v in r.mget([f'hits:{s}' for s in range(5)]) if v)
+    print(f'  {name:34s}{ms:7,.0f} ms{r.info("stats")["total_commands_processed"] - before - 2:10,d} commands   total {got:,}'); r.flushdb()
+
+<span class="c"># Output:</span>
+<span class="c"># 8 servers, 160,000 hits</span>
+<span class="c">#   INCR for every hit                 17,133 ms   160,016 commands   total 160,000</span>
+<span class="c">#   counted here, sent once a second       26 ms       176 commands   total 160,000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ex">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Extension: more exact, more windows, more pages</h2>
+  <p class="lede">The oldest box is only half in the window. Count it completely, or not at all? Or simply count half of it.</p>
+  <div class="scene" data-scene="ex"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Part of the oldest box: 1.79 → <b>0.09%</b>.</li><li>Several windows: rings of different sizes.</li><li>Older = coarser.</li><li>Create a ring only when something comes.</li><li>How exact? is a question for the business.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a hit counter for the last five minutes.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ask</b><span>hits/s, how exact?</span></div><div><b>2. Structure</b><span>queue, then a ring</span></div><div><b>3. Code</b><span>number on the box, breaks</span></div><div><b>4. Extend</b><span>threads, servers, windows</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d ask: how many hits a second, and may the number be one second off? If there are few, a queue with the times is the simplest solution: new ones at the back, whatever’s older than 300 seconds out at the front. It’s exact, but with 10,000 a second there are 3 million entries, in my measurement 96 megabytes. If one second’s all right, I only remember a number per second, in a ring of 300 boxes, with the index second modulo 300. That’s 22 kilobytes, no matter how much traffic there is. The most important detail: each box says which second it belongs to. Otherwise the numbers from the last round would still be in it after five minutes. When writing I compare: doesn’t match, so start again at zero. When reading I only add up the boxes that are recent enough. So I don’t need a cleaner, and breaks do no harm. If it’s read very often, I keep a total as well. With several threads count plus plus isn’t enough, that’s read, add, write: in a Java test half of 40 million hits were lost. A lock is right, but the quickest is a box per thread which are added up when reading. The same idea works with several servers: each counts at home and sends one number per second to Redis, instead of a command for each hit, that was 900 times fewer. For an hour or a day I’d take coarser rings, minutes and hours. And if I need it more exact, I count the oldest box only in part.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s still in the box after five minutes?</li><li>What happens after a long break?</li><li>Why isn’t count++ enough?</li><li>How do you count over several servers?</li><li>And the last hour, the last day?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>What’s the number for?</th><td>For a graph 1% off is fine. For an alarm it has to be there quickly. For a bill it has to be exact and later provable, then it’s not a counter but a table.</td></tr><tr><th>Hits that arrive late</th><td>A hit from three seconds ago belongs in its own box, not in the current one. That works with the ring as long as it’s younger than the window. Then the time of the event has to be passed along.</td></tr><tr><th>Clocks of different servers</th><td>1 to 50 ms apart, sometimes a second. With boxes of one second hardly visible. For anything finer count per server and only then add up.</td></tr><tr><th>Memory by keys</th><td>A ring per customer and page grows with the number of keys. A limit on how many there may be, the quiet ones go out (LRU, L7), and one box “everything else”.</td></tr><tr><th>Hot keys</th><td>All 100 servers write to the same Redis key: 100 commands a second, that’s nothing. Without counting at home it would be the bottleneck.</td></tr><tr><th>After a restart</th><td>The memory’s empty, and for five minutes the number’s too small. Either say so (“since 40 s”), or read the last boxes from Redis. Never trigger an alarm “hits have fallen” from that.</td></tr><tr><th>The way to a rate limiter</th><td>count() ≥ limit → refuse, under the same lock as hit(). With the part of the oldest box two numbers per customer are enough (C4).</td></tr><tr><th>What isn’t worth it</th><td>Your own counter for operational metrics. The Prometheus library has it, with histograms and labels. Write it yourself only where the program itself has to decide on the basis of the number.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Queue or boxes?</h2>
+  <p class="lede">Hits, window and exactness → memory for both ways, and the commands to Redis.</p>
+  <div class="calc">
+   <div>
+    <label for="r">Hits per second<input id="r" type="number" inputmode="decimal" min="1" step="any" value="10000"></label>
+    <label for="w">Window (s)<input id="w" type="number" inputmode="decimal" min="1" step="any" value="300"></label>
+    <label for="b">Size of a box (s)<input id="b" type="number" inputmode="decimal" min="0.1" step="any" value="1"></label>
+    <label for="k">Counters (pages, customers)<input id="k" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="s">Servers<input id="s" type="number" inputmode="decimal" min="1" step="any" value="8"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10000,300,1,1,8">Popular website</button><button class="chip" type="button" data-p="20000,60,10,100000,20">Per customer, 100,000 customers</button><button class="chip" type="button" data-p="5,300,1,1,1">Small service</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>96 MB</b><span>Every hit of 5 minutes</span></div><div><b>22 KB</b><span>300 boxes, always</span></div><div><b>second % 300</b><span>Which box?</span></div><div><b>Number on it</b><span>Which second does it belong to?</span></div><div><b>No cleaner</b><span>Whoever uses it clears up</span></div><div><b>One round</b><span>Limit the loop after a break</span></div><div><b>20 of 40 M</b><span>count++ with four threads</span></div><div><b>161 ms</b><span>LongAdder, lock: 3,236</span></div><div><b>176</b><span>Commands instead of 160,016</span></div><div><b>0.09%</b><span>10 s boxes + part of the oldest</span></div><div><b>144 numbers</b><span>For a whole day, three rings</span></div><div><b>Few hits</b><span>Then just take the queue</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study L9 in System Design, Volume 4. Next: L10, meeting rooms: when do two appointments overlap, and which room is the right one?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Queue of timestamps vs ring of buckets","objects":[{"id":"a1","type":"server","x":84,"y":44.9,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a2","type":"server","x":70.5,"y":52.7,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a3","type":"server","x":56.9,"y":60.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a4","type":"server","x":43.4,"y":68.4,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a5","type":"server","x":29.8,"y":76.2,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a6","type":"server","x":16.3,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a7","type":"server","x":97.5,"y":52.7,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a8","type":"server","x":84,"y":60.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a9","type":"server","x":70.5,"y":68.4,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a10","type":"server","x":56.9,"y":76.2,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a11","type":"server","x":43.4,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a12","type":"server","x":29.8,"y":91.8,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a13","type":"server","x":111.1,"y":60.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a14","type":"server","x":97.5,"y":68.4,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a15","type":"server","x":84,"y":76.2,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a16","type":"server","x":70.5,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a17","type":"server","x":56.9,"y":91.8,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a18","type":"server","x":43.4,"y":99.6,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a19","type":"server","x":124.6,"y":68.4,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a20","type":"server","x":111.1,"y":76.2,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a21","type":"server","x":97.5,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a22","type":"server","x":84,"y":91.8,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a23","type":"server","x":70.5,"y":99.6,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a24","type":"server","x":56.9,"y":107.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a25","type":"server","x":138.2,"y":76.2,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a26","type":"server","x":124.6,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a27","type":"server","x":111.1,"y":91.8,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a28","type":"server","x":97.5,"y":99.6,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a29","type":"server","x":84,"y":107.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a30","type":"server","x":70.5,"y":115.3,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a31","type":"server","x":151.7,"y":84,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a32","type":"server","x":138.2,"y":91.8,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a33","type":"server","x":124.6,"y":99.6,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a34","type":"server","x":111.1,"y":107.5,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a35","type":"server","x":97.5,"y":115.3,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"a36","type":"server","x":84,"y":123.1,"w":0.85,"d":0.85,"h":1.1,"name":"","t":"red"},{"id":"b0","type":"box","x":190,"y":118,"w":0.7,"d":0.7,"h":0.3,"t":"lime","name":""},{"id":"b1","type":"box","x":212,"y":118,"w":0.7,"d":0.7,"h":0.6599999999999999,"t":"lime","name":""},{"id":"b2","type":"box","x":234,"y":118,"w":0.7,"d":0.7,"h":0.42,"t":"lime","name":""},{"id":"b3","type":"box","x":256,"y":118,"w":0.7,"d":0.7,"h":0.78,"t":"lime","name":""},{"id":"b4","type":"box","x":278,"y":118,"w":0.7,"d":0.7,"h":0.54,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Lost updates without atomics","objects":[{"id":"t0","type":"box","x":52,"y":50,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t1","type":"box","x":98,"y":50,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t2","type":"box","x":52,"y":106,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"t3","type":"box","x":98,"y":106,"w":0.8,"d":0.8,"h":0.6,"t":"blue","name":""},{"id":"c","type":"box","x":212,"y":104,"w":1.5,"d":1.5,"h":1.2,"t":"red","name":"count++"}],"steps":[{"o":{},"f":[{"p":["t0","c"],"t":"blue","r":4},{"p":["t1","c"],"t":"red","r":4,"x":0.5},{"p":["t2","c"],"t":"blue","r":4},{"p":["t3","c"],"t":"red","r":4,"x":0.5}]}]},"rq":{"vb":[420,170],"label":"Scoping the hit counter","mean":{"blue":"Hits","lime":"In the window","gray":"Too old"},"objects":[{"id":"b0","type":"box","x":24,"y":127,"w":0.95,"d":0.95,"h":0.6,"t":"lime","name":""},{"id":"b1","type":"box","x":51,"y":127,"w":0.95,"d":0.95,"h":1,"t":"lime","name":""},{"id":"b2","type":"box","x":78,"y":127,"w":0.95,"d":0.95,"h":0.5,"t":"lime","name":""},{"id":"b3","type":"box","x":105,"y":127,"w":0.95,"d":0.95,"h":1.4,"t":"lime","name":""},{"id":"b4","type":"box","x":132,"y":127,"w":0.95,"d":0.95,"h":2.4,"t":"lime","name":""},{"id":"b5","type":"box","x":159,"y":127,"w":0.95,"d":0.95,"h":1.1,"t":"lime","name":""},{"id":"b6","type":"box","x":186,"y":127,"w":0.95,"d":0.95,"h":0.8,"t":"lime","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"A sliding window","m":[["hit()","something happened"],["count()","in the last 300 s"],["The window","moves along with you"],["Old ones","fall out"]],"o":{"b0":{"t":"gray"},"b1":{"t":"gray"},"k":{"t":"blue","rows":["hit()        up to 10,000/s","count()      now and then","window       300 s, sliding","old hits     don’t count"],"hl":{"2":"lime"}},"m":{"p":"=two methods","pt":"teal"}},"f":[],"what":"Two methods: note a hit, and count how many there were in the last 300 seconds. The window <b>slides<\/b>: every second it moves on, something new comes in at the front, something old falls out at the back.","say":"hit() records, getHits() returns the count over a sliding 300-second window.","ask":["What’s the difference to a fixed window?","“Since 12:05” starts at 0 every five minutes. At 12:05:01 it says 1 although 3 million came shortly before."]},{"title":"Three questions decide","m":[["How many hits?","10 or 10,000/s"],["How exact?","1 second is enough"],["How often read?","rarely, or always"],["In order?","time runs forwards"]],"o":{"k":{"t":"amber","nm":"ask","rows":["hits per second?","is 1 s inexactness all right?","read more or write more?","can hits arrive late?"],"hl":{"0":"amber","1":"amber"}},"m":{"p":"=exactness costs memory","pt":"teal"}},"f":[],"what":"With 10 hits a second any solution will do. With 10,000 it’s 3 million in the window. Then the question about <b>exactness<\/b> is the most important one: may it be one second off? Nearly always yes, and then the task becomes easy.","say":"Ask for rate and tolerated error; one-second granularity collapses the problem.","ask":["What if it has to be exact?","For billing, for example. Then every hit goes into a table anyway, and you count there, not in memory."]},{"title":"What’s left out","m":[["In","one counter"],["Later","several threads"],["Later","several servers"],["Later","pages, 1 h, 1 day"]],"o":{"k":{"t":"gray","nm":"said aloud","rows":["✓ hit()  ✓ count()","✓ clock handed in","→ threads, servers","→ several windows, pages"],"hl":{"0":"lime","2":"blue","3":"blue"}},"m":{"p":"=no waiting in tests","pt":"teal"}},"f":[],"what":"The question’s small on purpose, the second half of the time belongs to the <b>extensions<\/b>. And as always the clock is handed in: nobody waits five minutes for a test.","say":"Inject the clock; expect follow-ups on threads, servers and multiple windows.","ask":["Is it all right if the time jumps backwards?","That happens when the clock’s corrected. Take the monotonic clock of the operating system, it only runs forwards."]}],"own":1},"cl":{"vb":[420,185],"label":"Timestamp queue vs circular bucket array","mean":{"red":"Every hit","lime":"Box with a number","amber":"Oldest"},"objects":[{"id":"q","type":"queue","x":50,"y":26,"dx":15,"dy":0,"t":"red","n":14,"name":""},{"id":"g1","type":"tag","x":362,"y":32,"name":""},{"id":"g2","type":"tag","x":210,"y":164,"name":""},{"id":"b0","type":"box","x":60,"y":124,"w":1.2,"d":1.2,"h":0.8,"t":"lime","name":"","off":1},{"id":"b1","type":"box","x":96,"y":124,"w":1.2,"d":1.2,"h":1.2,"t":"lime","name":"","off":1},{"id":"b2","type":"box","x":132,"y":124,"w":1.2,"d":1.2,"h":0.5,"t":"lime","name":"","off":1},{"id":"b3","type":"box","x":168,"y":124,"w":1.2,"d":1.2,"h":1.5,"t":"lime","name":"","off":1},{"id":"b4","type":"box","x":204,"y":124,"w":1.2,"d":1.2,"h":2,"t":"lime","name":"","off":1},{"id":"b5","type":"box","x":240,"y":124,"w":1.2,"d":1.2,"h":1,"t":"lime","name":"","off":1},{"id":"b6","type":"box","x":276,"y":124,"w":1.2,"d":1.2,"h":0.7,"t":"lime","name":"","off":1},{"id":"b7","type":"box","x":312,"y":124,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"","off":1},{"id":"b8","type":"box","x":348,"y":124,"w":1.2,"d":1.2,"h":0.4,"t":"lime","name":"","off":1}],"steps":[{"title":"Write down every hit","m":[["hit()","0.08 µs"],["count()","old ones go out"],["Memory","!96 MB at 3 million"],["Exact","to the microsecond"]],"o":{"q":{"n":18},"g1":{"p":"=96 MB","pt":"red"}},"f":[],"what":"The obvious solution: a queue with the times. New ones at the back, and when counting, everything older than 300 s goes out at the front. It’s short, <b>exact<\/b> and right. With 10 hits a second it’s even the best answer. With 10,000 a second there are 3 million times in memory, 96 MB per counter.","say":"A deque of timestamps is exact, but memory grows with traffic.","ask":["Why does old stuff go out when counting and not when hitting?","You can do both. If nobody ever counts, the queue otherwise grows forever. So better in both."]},{"title":"A number per second","m":[["300 boxes","one per second"],["In the box","how many hits"],["Memory","0.022 MB, always"],["Inexact by","at most one box"]],"o":{"b0":{"off":0},"b1":{"off":0},"b2":{"off":0},"b3":{"off":0},"b4":{"off":0},"b5":{"off":0},"b6":{"off":0},"b7":{"off":0},"b8":{"off":0},"q":{"n":18},"g2":{"p":"=300 boxes, one per second: 22 KB","pt":"teal"}},"f":[{"p":["q","b4"],"t":"red","r":4}],"what":"Nobody asks when in this second the hit was. So one <b>number per second<\/b> is enough. 300 boxes, no matter whether there are ten hits or ten million: 22 KB. The memory no longer depends on the traffic but on the window and on how exact it’s to be.","say":"Bucket per second: memory depends on window and resolution, not traffic.","ask":["How large is the error?","At most the content of one box, the oldest. In the test on average 0.18%, in a rush 5%."]},{"title":"The ring","m":[["Box","second mod 300"],["After 300 s","the same box again"],["Nothing’s moved","nothing’s created"],["That’s it","circular array"]],"o":{"q":{"n":0},"g1":{"p":"","pt":"gray"},"b0":{"t":"amber"},"g2":{"p":"=second 301 → box 1 again","pt":"amber"}},"f":[{"p":["b8","b0"],"t":"amber","r":3}],"what":"You don’t need new boxes. Second 301 goes into the same box as second 1, because that’s just got <b>too old<\/b>. The index is <code>second % 300<\/code>. Nothing’s created, nothing deleted, nothing moved. The array of numbers is a ring.","say":"Index by second modulo window; expired slots are naturally overwritten.","ask":["And what’s in the box from the last round?","That’s exactly the trap. The next section is about it."]}],"own":1},"co":{"vb":[420,170],"label":"Validating ring slots by epoch","mean":{"lime":"Valid","red":"From last round","amber":"Being written"},"objects":[{"id":"b0","type":"box","x":30,"y":123,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":""},{"id":"b1","type":"box","x":68,"y":123,"w":1.2,"d":1.2,"h":1.3,"t":"lime","name":""},{"id":"b2","type":"box","x":106,"y":123,"w":1.2,"d":1.2,"h":0.6,"t":"lime","name":""},{"id":"b3","type":"box","x":144,"y":123,"w":1.2,"d":1.2,"h":1.6,"t":"lime","name":"3"},{"id":"b4","type":"box","x":182,"y":123,"w":1.2,"d":1.2,"h":1.1,"t":"lime","name":"4"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"second 303","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Old numbers in the box","m":[["Second 303","belongs in box 3"],["In it","!47 from second 3"],["+1","!48 instead of 1"],["Noticed","only after 5 minutes"]],"o":{"b3":{"t":"red"},"b4":{"t":"red"},"k":{"t":"red","rows":["i = 303 % 300 = 3","hits[3] = 47   ← old","hits[3] += 1  → 48","right would be: 1"],"hl":{"1":"red","2":"red"}},"m":{"p":"=the test ran for 10 seconds","pt":"red"}},"f":[],"what":"In the second round there are still the numbers from the first one in the boxes. Whoever simply adds counts <b>five minutes twice<\/b>. The mean thing: in a short test everything’s right. The error only comes after a full round.","say":"Without an epoch per slot, the second lap adds to stale counts.","ask":["Wouldn’t a job help that empties the next box every second?","It has to run every second, exactly. If it’s late or pauses, something’s wrong. And that’s just when there’s a lot to do."]},{"title":"Write the second on it","m":[["number[i]","which second?"],["Doesn’t match","0, new number"],["Matches","+1"],["When counting","only valid ones"]],"o":{"b3":{"t":"amber","p":"=303","h":0.3},"k":{"t":"lime","nm":"hit()","rows":["if number[i] != now:","   number[i] = now; hits = 0","hits[i] += 1","count: now − number < 300"],"hl":{"0":"amber","1":"amber","3":"lime"}},"m":{"p":"=cleared up when used","pt":"teal"}},"f":[],"what":"Next to each box is <b>which second<\/b> it belongs to. When writing: doesn’t match? Then start again at 0. When counting: only boxes whose number is recent enough. That way nobody has to clear up, and a break of an hour does no harm: then all the numbers are simply too old.","say":"Store the epoch with each slot; reset lazily on write, filter on read.","ask":["What’s that called?","Lazy clearing: whoever comes by next clears up. As with the library’s expired reservations (L6)."]},{"title":"Keep a total as well","m":[["Read a lot?","total instead of 300"],["On each access","minus the old ones"],["After a long break","at most one round"],["Compared","100,000 random steps"]],"o":{"b4":{"t":"amber","p":"=0","h":0.12},"k":{"t":"purple","nm":"for x from last+1 to now","rows":["total −= hits[x % 300]","hits[x % 300] = 0","break of 1 h? only 300 steps","27 → 5 µs per count"],"hl":{"0":"amber","2":"red","3":"lime"}},"m":{"p":"=limit the loop!","pt":"amber"}},"f":[],"what":"If it’s read very often, keep a <b>total<\/b>: add when a hit comes, subtract what’s run out. The trap here is a long break: after a night the loop would clear 30,000 seconds. So limit it to one round. Checked: 100,000 random steps with breaks, both versions always the same.","say":"Maintain a running total and expire lazily, capping the loop at one lap.","ask":["Is that worth it?","Only if it’s read about as often as it’s written. For a dashboard once a second adding up 300 numbers is nothing."]}],"own":1},"cc":{"vb":[420,178],"label":"Contention, striped counters, aggregation","mean":{"blue":"Counts","red":"Lost, or slow","lime":"Total","amber":"Own box"},"objects":[{"id":"t0","type":"box","x":28,"y":35,"w":0.85,"d":0.85,"h":0.6,"t":"blue","name":""},{"id":"t1","type":"box","x":28,"y":71,"w":0.85,"d":0.85,"h":0.6,"t":"blue","name":""},{"id":"t2","type":"box","x":28,"y":107,"w":0.85,"d":0.85,"h":0.6,"t":"blue","name":""},{"id":"t3","type":"box","x":28,"y":143,"w":0.85,"d":0.85,"h":0.6,"t":"blue","name":""},{"id":"o0","type":"box","x":92,"y":35,"w":0.75,"d":0.75,"h":0.3,"t":"amber","name":"","off":1},{"id":"o1","type":"box","x":92,"y":71,"w":0.75,"d":0.75,"h":0.3,"t":"amber","name":"","off":1},{"id":"o2","type":"box","x":92,"y":107,"w":0.75,"d":0.75,"h":0.3,"t":"amber","name":"","off":1},{"id":"o3","type":"box","x":92,"y":143,"w":0.75,"d":0.75,"h":0.3,"t":"amber","name":"","off":1},{"id":"c","type":"box","x":166,"y":93,"w":1.3,"d":1.3,"h":1,"t":"red","name":"count++"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"4 threads, 40 million","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":157,"name":""}],"steps":[{"title":"count++ is three steps","m":[["Read","41"],["Add","42"],["Write","42, both of them"],["Arrived","!20 of 40 million"]],"o":{"k":{"t":"red","rows":["count++       20,336,581","thread 1: read 41 … write 42","thread 2: read 41 … write 42","two hits, +1"],"hl":{"0":"red","3":"red"}},"m":{"p":"=half gone, no error","pt":"red"}},"f":[{"p":["t0","c"],"t":"blue","r":5},{"p":["t1","c"],"t":"red","r":5,"x":0.6},{"p":["t2","c"],"t":"blue","r":5},{"p":["t3","c"],"t":"red","r":5,"x":0.6}],"what":"<code>count++<\/code> looks like one step and is three: read, add, write. If two do it at the same time, <b>one hit<\/b> is gone. With four threads 20 of 40 million arrived. In Python too: <code>hits[i] += 1<\/code> isn’t protected by the GIL.","say":"Increment is read-modify-write; unsynchronised threads lose updates.","ask":["Is a little lost so bad for statistics?","If you know how much, it’s negotiable. Here it’s half, and it depends on the load. That’s worse than no number."]},{"title":"Lock, atomic, own box","m":[["synchronized","!3,236 ms"],["AtomicLong","1,038 ms"],["LongAdder","161 ms"],["Why?","a box per thread"]],"o":{"o0":{"off":0},"o1":{"off":0},"o2":{"off":0},"o3":{"off":0},"c":{"t":"lime","p":"=total"},"k":{"t":"lime","nm":"40 million, all counted","rows":["synchronized     3,236 ms","AtomicLong       1,038 ms","LongAdder          161 ms","reading adds them up"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=20 × quicker than a lock","pt":"teal"}},"f":[{"p":["t0","o0"],"t":"blue","r":4},{"p":["t1","o1"],"t":"blue","r":4},{"p":["t2","o2"],"t":"blue","r":4},{"p":["t3","o3"],"t":"blue","r":4},{"p":["o0","c"],"t":"amber","r":1},{"p":["o3","c"],"t":"amber","r":1}],"what":"All of them count, but at different prices. The quickest version gives <b>each thread its own box<\/b>, and only adds them up when reading. That’s the LongAdder in Java. The same thought as the ring: write apart, bring together only when somebody asks.","say":"Stripe the counter per thread and sum on read: LongAdder beats a lock 20×.","ask":["And with the ring, where does the lock go?","Around the check of the number and the +1 together. Otherwise two set the same box to 0, and hits are lost at every change of second."]},{"title":"Eight servers","m":[["INCR for each hit","!160,016 commands"],["Time","!17 s"],["Count at home","send once a second"],["Result","176 commands, 26 ms"]],"o":{"c":{"t":"lime","p":"=Redis"},"k":{"t":"purple","nm":"hits:second","rows":["at home:  box[now] += 1","each second: INCRBY 2,500","reading: add up 300 keys","server dies: ≤ 1 s missing"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=900 × fewer commands","pt":"teal"}},"f":[{"p":["o0","c"],"t":"amber","r":1},{"p":["o1","c"],"t":"amber","r":1},{"p":["o2","c"],"t":"amber","r":1},{"p":["o3","c"],"t":"amber","r":1}],"what":"The same trick on a larger scale. One command to Redis for each hit: 160,000 commands, 17 seconds. Instead each server counts <b>at home<\/b> and sends one number per second: 176 commands, same result. If a server dies, at most one second of its hits is missing.","say":"Aggregate locally, flush per second; lose at most one flush interval on crash.","ask":["How does Redis forget the old seconds?","Each key gets an expiry of 310 s. That’s again “the box says how long it’s valid”."]}],"own":1},"ex":{"vb":[420,170],"label":"Weighted oldest bucket and multiple windows","mean":{"lime":"Full box","amber":"Only a part of it","blue":"Coarser"},"objects":[{"id":"b0","type":"box","x":24,"y":127,"w":0.95,"d":0.95,"h":1.6,"t":"lime","name":""},{"id":"b1","type":"box","x":51,"y":127,"w":0.95,"d":0.95,"h":1,"t":"lime","name":""},{"id":"b2","type":"box","x":78,"y":127,"w":0.95,"d":0.95,"h":0.5,"t":"lime","name":""},{"id":"b3","type":"box","x":105,"y":127,"w":0.95,"d":0.95,"h":1.4,"t":"lime","name":""},{"id":"b4","type":"box","x":132,"y":127,"w":0.95,"d":0.95,"h":2.2,"t":"lime","name":""},{"id":"b5","type":"box","x":159,"y":127,"w":0.95,"d":0.95,"h":1.1,"t":"lime","name":""},{"id":"b6","type":"box","x":186,"y":127,"w":0.95,"d":0.95,"h":0.8,"t":"lime","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"boxes of 10 s","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Part of the oldest box","m":[["10 s boxes","1.79% off on average"],["+ part of the oldest","0.09%"],["With","31 numbers, not 300"],["60 s boxes","10.3 → 2.6%"]],"o":{"b0":{"t":"amber","h":0.9},"k":{"t":"lime","rows":["                 avg  worst","1 s             0.18   5.0%","10 s            1.79  39.4%","10 s + part     0.09   0.5%"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=more exact with 10 × fewer","pt":"teal"}},"f":[],"what":"If the window covers 40% of the oldest box, count <b>40%<\/b> of its content. One line more, and boxes of 10 seconds are more exact than boxes of 1 second without it: 0.09 instead of 0.18%. It assumes that the hits in the box are evenly spread. With boxes of 60 s that’s no longer true in a rush.","say":"Weight the oldest bucket by overlap; ten-second buckets then beat one-second ones.","ask":["Where’s that used?","In rate limiters (C4): two boxes and this trick, and you’ve got a sliding window with two numbers per customer."]},{"title":"One minute, one hour, one day","m":[["A ring for each","s, min, hours"],["Passed up","full second → minute"],["For a day","144 numbers"],["So does","all monitoring"]],"o":{"b0":{"t":"blue","h":2.6},"b1":{"t":"blue","h":2.2},"b2":{"t":"blue","h":2.4},"k":{"t":"blue","nm":"three rings","rows":["seconds:  60 boxes","minutes:  60 boxes","hours:    24 boxes","day = 86,400 → 144 numbers"],"hl":{"3":"lime"}},"m":{"p":"=old things coarser","pt":"teal"}},"f":[],"what":"“And the last hour? The last day?” Not 86,400 boxes, but <b>three rings<\/b>: seconds, minutes, hours. When a minute’s full, its total goes into the next ring. The older, the coarser, and nobody misses anything. That’s how systems for metrics work (C13).","say":"Cascade rings by resolution: seconds roll up into minutes into hours.","ask":["And percentiles instead of a number?","Then each box gets a small histogram. Those can be added up, percentiles can’t (topic 11)."]},{"title":"Per page, and rating","m":[["1 million pages","22 GB"],["Better","only if hits come"],["Top 10","approximate counting"],["Senior","asks how exact"]],"o":{"b0":{"t":"lime","h":1.6},"b1":{"t":"lime","h":1},"b2":{"t":"lime","h":0.5},"k":{"t":"purple","nm":"what remains","rows":["junior: queue, right","senior: ring, break, threads","lead:   “0.2% is enough,","        so 22 KB is enough”"],"hl":{"1":"lime","2":"blue"}},"m":{"p":"=exactness is a decision","pt":"teal"}},"f":[],"what":"One ring per page is 22 KB, with a million pages 22 GB. Most of them have hardly any hits, so create a ring only <b>when something comes<\/b>, and throw away quiet ones. For “the top 10” approximate methods are enough (count-min sketch, topic 81). The best answers are those that ask what the number’s needed for.","say":"Lazy per-key rings, or sketches for heavy hitters; precision is a product decision.","ask":["What’s the most frequent mistake here?","A ring without a number, and a test that ends before the first round is over."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What do you ask first?","a":"How many hits a second, how exact it has to be, how often it’s read, and whether hits can arrive late."},{"g":"Requirements","q":"What’s a sliding window?","a":"It moves along: always the last 300 seconds up to now. A fixed window starts at 0 every five minutes."},{"g":"Requirements","q":"When is the queue the right answer?","a":"With few hits or if it has to be exact. It’s short and right, only the memory grows with the traffic."},{"g":"Structure","q":"How do you save memory?","a":"A number per second instead of every hit: 300 boxes, 22 KB instead of 96 MB."},{"g":"Structure","q":"What’s a ring here?","a":"An array of 300 numbers, the index is second % 300. After 300 seconds the same box has its turn again."},{"g":"Structure","q":"What does the memory depend on?","a":"On the window and the size of a box, no longer on the traffic."},{"g":"Code","q":"What’s in the box after the first round?","a":"The number from last time. So the second is written on it, and if it doesn’t match, it starts again at 0."},{"g":"Code","q":"Why no job that clears up?","a":"It’d have to run on time every second. With the number on the box, whoever uses it clears up."},{"g":"Code","q":"What happens after an hour’s break?","a":"Nothing special: all the numbers are too old and aren’t added up. With a running total limit the loop to one round."},{"g":"Code","q":"How do you make counting quicker?","a":"Keep a total: add new hits, subtract what’s run out. 27 → 5 µs."},{"g":"Together","q":"Why does count++ lose hits?","a":"It’s read, add, write. Two threads read the same number, and one +1 is gone. 20 of 40 million arrived."},{"g":"Together","q":"What’s LongAdder?","a":"A counter with a box per thread that are only added up when reading. 161 instead of 3,236 ms with a lock."},{"g":"Together","q":"How do several servers count?","a":"Each at home, and once a second a number per second to Redis: 176 instead of 160,016 commands."},{"g":"Together","q":"What’s missing if a server dies?","a":"At most what it hadn’t sent yet, so about one second."},{"g":"Extension","q":"How do you make it more exact without more memory?","a":"Count only the part of the oldest box that’s still in the window. With 10 s boxes 0.09 instead of 1.79% off."},{"g":"Extension","q":"And for the last day?","a":"Several rings: 60 seconds, 60 minutes, 24 hours. When a minute’s full, its total goes into the next ring."},{"g":"Leading","q":"Marketing says: your number of visitors is 7% lower than the one from the external tool. Who’s right, and what do you do?","a":"Probably both, because they count different things. Before looking for an error I’d compare the definitions: what’s a visitor, when does one end, do bots count, which time zone, and does it count when the page has loaded or when the server has answered? In my experience that explains more than half of the difference. For the rest I’d take one single hour, not a month, and compare hit by hit as far as possible. With one hour you see patterns: something’s missing on phones, or at every restart, or when there’s a lot of traffic. The last one would be a sign of a real counting error on our side, such as an unprotected counter or a queue that drops things. Then I’d tell marketing three things: what the two numbers mean, how large the remaining difference is, and which one we use for what. My suggestion is usually one number for decisions, and it doesn’t matter so much which one, as long as it stays the same. A trend with a constant error of 7% is worth more than an exact number whose definition changes every quarter. What I’d avoid is making the two match by force. That costs weeks and falls apart with the next browser update. But I’d put up a daily comparison with a limit: if the difference is suddenly 15 instead of 7%, something’s broken, with them or with us, and then we want to know on the same day."},{"g":"Leading","q":"Your team is to build “trending now” for a news site with 50 million hits a day. A developer suggests Kafka and Flink. What do you say?","a":"I’d do the calculation first: 50 million a day are about 600 a second on average, perhaps 5,000 at the peak. One server can count that in its sleep. Then I’d ask what “trending” is to mean: the most hits in the last ten minutes, or the fastest growing? That’s an editorial question, and it changes more than the technology. And how current it has to be, probably one minute is quite enough. With these answers my suggestion would be: every web server counts at home per article in a ring and sends one number per article to Redis every ten seconds. Once a minute a small job calculates the top 20 and stores them as a finished list. That’s maybe 200 lines, two weeks with tests, and nothing new that has to be operated at night. I’d openly say to the developer when his proposal would be right: if we wanted to calculate many different things from the same stream, with events arriving late, over sessions and hours, or with fifty times the traffic. Then I’d rather have Flink than something homemade. Together we’d write this limit down, that takes the sting out of the discussion. And I’d make sure that the decision can be changed: the events are written to our logs or a topic anyway, so later we can put something else behind it without touching the website. What interests me more is the case the editors will ask about: what if somebody pushes an article up with bots? So per visitor and article only one hit counts, and there’s a button for taking an article out."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["r","w","b","k","s"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(r,w,b,k,s,f)=>{const q=r*w*32,n=Math.ceil(w/b),x=n*k*72,m=v=>v<1e6?f(v/1e3)+' KB':v<1e9?f(v/1e6)+' MB':f(v/1e9)+' GB';return [q<x?'queue':'boxes',q<x?'needs less memory here':'need '+f(q/x)+' times less memory','Queue with every hit: '+f(r*w)+' entries = <b>'+m(q)+'</b>, exact.','Boxes: '+f(n)+' per counter × '+f(k)+' = <b>'+m(x)+'</b>, off by at most one box = '+f(b/w*100)+'% with even traffic.','To Redis: '+f(r)+' commands a second for each hit, or '+f(s*Math.min(k,r/s)/Math.max(b,1))+' if every server counts at home.',q<x&&k>1?'<b>Many quiet counters:</b> create a ring only when something comes.':r<100?'<b>Very little traffic.</b> The queue is simplest, exact, and right.':'']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
