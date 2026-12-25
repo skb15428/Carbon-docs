@@ -1075,6 +1075,7 @@
   "99": "pages/99-observability-depth.html",
   "100": "pages/100-capacity-autoscaling.html",
   "101": "pages/101-security-depth.html",
-  "102": "pages/102-oop-fundamentals.html"
+  "102": "pages/102-oop-fundamentals.html",
+  "103": "pages/103-solid.html"
  }
 };
