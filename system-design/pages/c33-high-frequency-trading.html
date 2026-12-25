@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>High-frequency trading platform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c33">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Advanced: specialist depth / Case study C33</p>
+  <h1>High-frequency trading platform</h1>
+  <p class="sub">A price changes. Fifty companies see it at the same moment, and all want the same share. The first one gets it. The second one, 200 nanoseconds later, gets nothing. Here nobody asks “how many a second?” but only “who’s first?”.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>29 µs, or 0.19</h3><p>There and back between two programs. The operating system is 99% of it.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>14 ms of pause, once in a while</h3><p>On average 57 ns. But at the worst moment somebody’s clearing up.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The other side of the exchange (C32). Hardly anybody will ever build this, but it answers a question that’s asked everywhere: where does the time go? Measured in C, Java and Python: the way through the operating system and past it, the pauses of the garbage collection, and a price to 200 traders at once. (This page is about the technology, not advice on trading.)</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#ne">3 Deep dive: the network</a><a href="#me">4 Deep dive: memory and processor</a><a href="#fp">5 Deep dive: FPGA and limits</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Receiving prices</th><td>UDP multicast, two lines</td><td>everybody at once, 8 instead of 1,453 missing</td></tr><tr><th>Network</th><td>past the operating system</td><td>0.19 instead of 29 µs between programs</td></tr><tr><th>Waiting for something</th><td>look all the time, never sleep</td><td>3.2 instead of 27 µs with UDP</td></tr><tr><th>Memory</th><td>everything created beforehand</td><td>0.19 instead of 14.2 ms at worst</td></tr><tr><th>The very last bit</th><td>FPGA on the network card</td><td>below 0.1 µs, but only for simple rules</td></tr><tr><th>Limit against losses</th><td>before every order, in the same path</td><td>a mistake costs millions a minute</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The slowest moment counts, not the average.</li><li>The quickest program is one that does nothing: no waiting, no fetching, no copying.</li><li>The operating system costs 10 to 30 µs a time. So past it.</li><li>Distance is time: 200 metres are a microsecond.</li><li>Without an emergency stop speed is only a quicker way of losing money.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>how quick, what does it decide?</span></div><div><b>2. 8–18</b><span>line → order book → rule → order</span></div><div><b>3. 18–33</b><span>network, memory, processor</span></div><div><b>4. 33–45</b><span>FPGA, limits, tests, measuring</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We’ll take Rust instead of Java, then it’s quick.” The language isn’t the largest item. If each price goes through the operating system, that’s 29 µs, and the calculation takes 0.1. First measure where the time goes. In a normal web service it’s the same, only a thousand times larger: the database, not the language.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: first or nothing</h2>
+  <p class="lede">In a 100-metre race there’s a second place. When you’re grabbing the last sweet, there isn’t. Whoever’s a blink of an eye later takes hold of nothing, no matter how well he’s trained.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Tick-to-trade: from <b>card to card</b>.</li><li>200 ns per price.</li><li>Evenness beats average.</li><li>Bursts come when it matters.</li><li>Limits belong in the quick path.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: a short straight line</h2>
+  <p class="lede">A relay team that practises the handover until nobody turns his head any more. Everything that isn’t running, applause, interviews, washing jerseys, happens somewhere else.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One core, <b>one straight line</b>.</li><li>No handover, no queue in between.</li><li>Slow things: into a ring, another core.</li><li>200 m of fibre = 1 µs.</li><li>Get everything out that nobody’s waiting for.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ne">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: past the operating system</h2>
+  <p class="lede">You live in a large house with a porter. Every letter goes through his hands: he notes it down, puts it in a pigeonhole, rings, and you go down. That’s sensible for everybody. Unless you’re waiting for one particular letter. Then you stand at the letterbox yourself.</p>
+  <div class="scene" data-scene="ne"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The operating system: <b>27 to 29 µs</b>.</li><li>Looking all the time: 3.2. Past it: 0.19.</li><li>A core at 100% is the price.</li><li>Multicast: all at the same moment.</li><li>Two lines: 1,453 → 8 missing.</li></ul></div>
+  <details class="code"><summary>C: TCP, UDP, looking, past it</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a price arrives, an answer goes out. How long does the way there and back between two programs take? Through the operating system (TCP, UDP), with waiting or with constant looking, and past it (shared memory, as with kernel bypass). 200,000 times each.</span>
+#define _GNU_SOURCE
+#include &lt;arpa/inet.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;netinet/tcp.h&gt;
+#include &lt;sched.h&gt;
+#include &lt;stdatomic.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/mman.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+#define N 200000
+typedef struct { long nr, price, qty, pad[5]; } Msg;                          <span class="c">// 64 bytes, exactly one cache line</span>
+static long now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec * 1000000000L + t.tv_nsec; }
+static void core(int c) { cpu_set_t s; CPU_ZERO(&amp;s); CPU_SET(c, &amp;s); sched_setaffinity(0, sizeof s, &amp;s); }
+static int cmp(const void *a, const void *b) { long x = *(long *)a, y = *(long *)b; return (x &gt; y) - (x &lt; y); }
+static long lat[N];
+static void show(const char *n) { qsort(lat, N, sizeof(long), cmp); printf("%-52s%9.2f µs%9.2f µs%9.1f µs\n", n, lat[N / 2] / 1e3, lat[N / 100 * 99] / 1e3, lat[N / 10000 * 9999] / 1e3); fflush(stdout); }
+static void both(int me, int you, int tcp, int spin) {                         <span class="c">// one side answers, the other measures</span>
+    Msg m = {0}; pid_t p = fork(); int fl = spin ? MSG_DONTWAIT : 0;
+#define GET(f) do { long k = 0; while (k &lt; (long)sizeof m) { long r = recv(f, (char *)&amp;m + k, sizeof m - k, fl); if (r &gt; 0) k += r; if (r &gt; 0 &amp;&amp; !tcp) break; } } while (0)
+    if (!p) { core(1); for (int i = 0; i &lt; N + 5000; i++) { GET(you); send(you, &amp;m, sizeof m, 0); } _exit(0); }
+    core(0); for (int i = -5000; i &lt; N; i++) { long t = now(); m.nr = i; send(me, &amp;m, sizeof m, 0); GET(me); if (i &gt;= 0) lat[i] = now() - t; }
+    waitpid(p, 0, 0); close(me); close(you);
+}
+static void net(int type, int fd[2]) {                                         <span class="c">// two sockets, connected with each other over 127.0.0.1</span>
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, b = a; socklen_t l = sizeof a; int one = 1;
+    int s = socket(AF_INET, type, 0); bind(s, (void *)&amp;a, l); getsockname(s, (void *)&amp;a, &amp;l); fd[0] = socket(AF_INET, type, 0);
+    if (type == SOCK_STREAM) { listen(s, 1); connect(fd[0], (void *)&amp;a, l); fd[1] = accept(s, 0, 0); close(s); setsockopt(fd[0], IPPROTO_TCP, TCP_NODELAY, &amp;one, sizeof one); setsockopt(fd[1], IPPROTO_TCP, TCP_NODELAY, &amp;one, sizeof one); }
+    else { bind(fd[0], (void *)&amp;b, l); getsockname(fd[0], (void *)&amp;b, &amp;l); connect(fd[0], (void *)&amp;a, l); connect(s, (void *)&amp;b, l); fd[1] = s; }
+}
+int main(void) {
+    int f[2]; printf("%-52s%12s%12s%12s\n", "there and back, 64 bytes", "P50", "P99", "P99.99");
+    net(SOCK_STREAM, f); both(f[0], f[1], 1, 0); show("TCP, sleeping until something comes"); net(SOCK_DGRAM, f); both(f[0], f[1], 0, 0); show("UDP, sleeping until something comes"); net(SOCK_DGRAM, f); both(f[0], f[1], 0, 1); show("UDP, looking all the time (busy polling)");
+    struct { _Alignas(64) _Atomic long a; _Alignas(64) _Atomic long b; Msg x, y; } *s = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); pid_t p = fork();   <span class="c">// memory that both programs see. No call into the operating system at all</span>
+    if (!p) { core(1); for (long i = 1; i &lt;= N + 5000; i++) { while (atomic_load_explicit(&amp;s-&gt;a, memory_order_acquire) != i); s-&gt;y = s-&gt;x; atomic_store_explicit(&amp;s-&gt;b, i, memory_order_release); } _exit(0); }
+    core(0); for (long i = 1; i &lt;= N + 5000; i++) { long t = now(); s-&gt;x.price = i; atomic_store_explicit(&amp;s-&gt;a, i, memory_order_release); while (atomic_load_explicit(&amp;s-&gt;b, memory_order_acquire) != i); if (i &gt; 5000) lat[i - 5001] = now() - t; }
+    waitpid(p, 0, 0); show("past the operating system: shared memory");
+    printf("\nlight in a glass fibre: 200 m a microsecond. 1 µs quicker is worth as much as standing 100 m closer (there and back)\n"); return 0;
+}
+
+<span class="c">// Output:</span>
+<span class="c">// there and back, 64 bytes                                     P50         P99      P99.99</span>
+<span class="c">// TCP, sleeping until something comes                     28.78 µs    60.38 µs    550.2 µs</span>
+<span class="c">// UDP, sleeping until something comes                     26.94 µs    52.54 µs    199.0 µs</span>
+<span class="c">// UDP, looking all the time (busy polling)                 3.23 µs     5.17 µs     67.8 µs</span>
+<span class="c">// past the operating system: shared memory                 0.19 µs     0.29 µs     15.5 µs</span>
+<span class="c">// </span>
+<span class="c">// light in a glass fibre: 200 m a microsecond. 1 µs quicker is worth as much as standing 100 m closer (there and back)</span></code></pre></details>
+  <details class="code"><summary>Python: multicast and two lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how does a price get to 200 traders at the same moment? One after another over TCP, or once into a multicast group, and the network copies it. Then: UDP loses packets. Two lines with the same content, and whoever's got it first counts. Real sockets, artificial losses.</span>
+import random, socket, statistics as S, struct, time
+G, IF = "239.1.1.1", "127.0.0.1"; TR = 200; r = random.Random(4)
+def group(port, n):                                               <span class="c"># n receivers that have joined the group</span>
+    out = []
+    for _ in range(n): s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 &lt;&lt; 20); s.bind((G, port)); s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, struct.pack("4s4s", socket.inet_aton(G), socket.inet_aton(IF))); s.setblocking(False); out.append(s)
+    return out
+tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(IF)); price = b"x" * 64
+L = socket.create_server((IF, 0)); tcp = []
+for _ in range(TR): a = socket.create_connection(L.getsockname()); b, _ = L.accept(); b.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); tcp.append((a, b))
+rx = group(5001, TR); one, all_ = [], []
+for _ in range(300):
+    t = time.perf_counter(); [b.send(price) for _, b in tcp]; one.append((time.perf_counter() - t) * 1e6); [a.recv(64) for a, _ in tcp]
+    t = time.perf_counter(); tx.sendto(price, (G, 5001)); all_.append((time.perf_counter() - t) * 1e6); got = sum(len(s.recv(64)) == 64 for s in rx)
+print(f"one price to {TR} traders\n  TCP, one after another:   the last one gets it {S.median(one):5.0f} µs after the first, the sender works for {S.median(one):.0f} µs\n  multicast, sent once:     {got} of {TR} have it, the sender works for {S.median(all_):.0f} µs (here one machine copies it, in reality the switch, at the same time for all)\n")
+for s in rx: s.close()
+A, B = group(5002, 1)[0], group(5003, 1)[0]; N = 100_000; bad = {5002: 0, 5003: 0}; seen = {5002: set(), 5003: set()}; order = []
+for i in range(N):                                                <span class="c"># the same price on two lines, over two ways</span>
+    for p in (5002, 5003):
+        if bad[p]: bad[p] -= 1; continue
+        if r.random() &lt; .003: bad[p] = r.randrange(1, 8); continue       <span class="c"># losses come in groups</span>
+        tx.sendto(struct.pack("Q", i), (G, p))
+    if i % 50 == 49 or i == N - 1:
+        for s, p in ((A, 5002), (B, 5003)):
+            while True:
+                try: seen[p].add(struct.unpack("Q", s.recv(64))[0])
+                except BlockingIOError: break
+a, b = seen[5002], seen[5003]; print(f"{N:,} prices, each line loses a few\n  only line A:              {N - len(a):5,} missing\n  only line B:              {N - len(b):5,} missing\n  A and B, whoever's first:  {N - len(a | b):4,} missing → fetch these by number from the exchange, or a fresh picture of the book")
+
+<span class="c"># Output:</span>
+<span class="c"># one price to 200 traders</span>
+<span class="c">#   TCP, one after another:   the last one gets it   312 µs after the first, the sender works for 312 µs</span>
+<span class="c">#   multicast, sent once:     200 of 200 have it, the sender works for 30 µs (here one machine copies it, in reality the switch, at the same time for all)</span>
+<span class="c"># </span>
+<span class="c"># 100,000 prices, each line loses a few</span>
+<span class="c">#   only line A:              1,453 missing</span>
+<span class="c">#   only line B:              1,515 missing</span>
+<span class="c">#   A and B, whoever's first:     8 missing → fetch these by number from the exchange, or a fresh picture of the book</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="me">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: nothing new, nothing to clear up</h2>
+  <p class="lede">A cook who gets a new pan for every dish has to do the washing-up at some point. And it’s always at 8 p.m. Another has ten pans that he uses in turn. He never stops.</p>
+  <div class="scene" data-scene="me"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>New objects: 57 ns, but <b>14.2 ms</b> at worst.</li><li>Everything prepared: 0.19 ms.</li><li>ZGC gets nearly as far without rewriting.</li><li>A core for one thread, everything in the cache.</li><li>Measure from when it <i>arrived</i>, not from the start.</li></ul></div>
+  <details class="code"><summary>Java: garbage collection and prepared memory</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a program that decides on 5 million prices. Once it creates new objects for each one, as you'd write it normally. Once everything has been created beforehand and is used again and again. How long do the slowest ones take when the garbage collection comes?</span>
+import java.util.Arrays;
+
+public class C33b {
+    record Price(long nr, long price, int qty) {}
+    record Decision(long nr, boolean buy, long limit, int[] reasons) {}
+    static final int N = 5_000_000, GAP = 400;                    <span class="c">// a price every 400 ns</span>
+    static long[] keep = new long[1 &lt;&lt; 20]; static Object[] live = new Object[300_000];      <span class="c">// what an ordinary program keeps in memory besides</span>
+
+    static long normal(int i, long last) {                        <span class="c">// new objects, short-lived, some live longer</span>
+        Price p = new Price(i, 10_000 + (i * 7919L) % 50, 1 + i % 100);
+        Decision d = new Decision(p.nr(), p.price() &lt; last, p.price() + 1, new int[]{i % 3, i % 5, i % 7, i % 11});
+        live[i % live.length] = d; return d.limit() + d.reasons()[2];
+    }
+    static final long[] nr = new long[1024], price = new long[1024]; static final int[] qty = new int[1024], r = new int[4096];
+    static long prepared(int i, long last) {                      <span class="c">// the same with fixed arrays. Nothing's created, so nothing has to be cleaned up</span>
+        int k = i &amp; 1023; nr[k] = i; price[k] = 10_000 + (i * 7919L) % 50; qty[k] = 1 + i % 100;
+        int m = k * 4; r[m] = i % 3; r[m + 1] = i % 5; r[m + 2] = i % 7; r[m + 3] = i % 11; return price[k] + 1 + r[m + 2] + (price[k] &lt; last ? 1 : 0) * 0;
+    }
+    static void run(String name, boolean fresh) {
+        long[] lat = new long[N]; long last = 0, t0 = System.nanoTime();
+        for (int i = 0; i &lt; N; i++) {
+            long due = t0 + (long) i * GAP; while (System.nanoTime() &lt; due) Thread.onSpinWait();
+            last = fresh ? normal(i, last) : prepared(i, last); lat[i] = System.nanoTime() - due;      <span class="c">// measured from the moment at which the price was there</span>
+        }
+        keep[(int) (last &amp; 1023)] = last; int late = 0; for (long l : lat) if (l &gt; 10_000) late++;
+        Arrays.sort(lat); System.out.printf("%-34s%7d ns%8.1f µs%9.1f µs%10.1f µs%14d%n", name, lat[N / 2], lat[N / 100 * 99] / 1e3, lat[N / 10_000 * 9_999] / 1e3, lat[N - 1] / 1e3, late);
+    }
+    public static void main(String[] a) {
+        java.io.PrintStream o = System.out; System.setOut(new java.io.PrintStream(java.io.OutputStream.nullOutputStream())); run("", true); run("", false); System.setOut(o); System.gc();
+        System.out.printf("%-34s%10s%11s%12s%13s%14s%n", a.length &gt; 0 ? a[0] : "", "P50", "P99", "P99.99", "worst", "&gt; 10 µs late"); run("new objects for each price", true); System.gc(); run("everything prepared, nothing new", false);
+    }
+}
+
+<span class="c">// Output:</span>
+<span class="c">// Java, G1 (the normal one)                P50        P99      P99.99        worst  &gt; 10 µs late</span>
+<span class="c">// new objects for each price             57 ns   112.6 µs  14042.9 µs   14200.3 µs        135450</span>
+<span class="c">// everything prepared, nothing new       49 ns     7.6 µs    121.1 µs     191.0 µs         31782</span>
+<span class="c">// </span>
+<span class="c">// Java, ZGC (short pauses)                 P50        P99      P99.99        worst  &gt; 10 µs late</span>
+<span class="c">// new objects for each price             54 ns     9.8 µs    164.9 µs     232.7 µs         48426</span>
+<span class="c">// everything prepared, nothing new       50 ns    11.2 µs    474.7 µs     644.7 µs         59639</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fp">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: calculating in the cable, and the emergency brake</h2>
+  <p class="lede">A mousetrap is quicker than any cat. It doesn’t think, it’s built so that only one thing can happen. For everything that isn’t a mouse you still need the cat. And a hand that takes the trap away when the child’s coming.</p>
+  <div class="scene" data-scene="fp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>FPGA: <b>below 0.1 µs</b>, but only simple rules.</li><li>Software sets the values, hardware pulls the trigger.</li><li>Limits in the same path, 20 ns.</li><li>440 million in 45 minutes.</li><li>A button that anybody may press.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a low-latency trading system.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>tick-to-trade, which tail?</span></div><div><b>2. Build</b><span>one line on one core</span></div><div><b>3. Find the time</b><span>network, memory, processor</span></div><div><b>4. Protect</b><span>limits, button, tests</span></div></div>
+  <div class="say"><b>Say it in the interview</b>What counts here isn’t throughput but the time from price in to order out, and the bad moments more than the average. I’d first ask where the time goes. In my measurement the way through the operating system took 27 to 29 microseconds there and back, the calculation less than one. So first the network: prices come by UDP multicast, because everybody gets them at the same moment, on two lines, and whichever packet comes first counts. That reduced the missing ones from about 1,450 to 8 in 100,000. The program doesn’t sleep but looks all the time, that’s 3 microseconds, and with kernel bypass, where the card writes directly into the program’s memory, well below one. Then memory: a Java program that creates new objects for each price needed 57 nanoseconds usually, but 14 milliseconds at worst, because of the garbage collection. With everything created beforehand it was 0.2 milliseconds. The quick path is one thread on its own core: receive, update the order book, decide, check the limits, send. Everything slow, journal and statistics, goes through a ring to another core. The computer stands in the building of the exchange, because 200 metres are a microsecond. For the very last bit there are FPGAs on the network card, for simple rules whose values the software sets. And before every order there are limits that can’t be avoided, and a button that cancels everything. I’d say honestly: for almost any other system this effort would be wrong. But the way of thinking, measuring where the time goes, helps everywhere.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Where does the time go in a normal network call?</li><li>What’s kernel bypass?</li><li>How do you avoid garbage collection pauses?</li><li>Why multicast and not TCP?</li><li>How do you prevent a runaway algorithm?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Measure properly</th><td>With a network card that stamps the time, at the cable, not in the program. And from when the price arrived: whoever measures from the start of the calculation doesn’t see the queue (coordinated omission).</td></tr><tr><th>Every nanosecond has a price</th><td>From 100 to 10 µs: a few weeks and ordinary servers. From 10 to 1: a team. From 1 to 0.1: millions a year. Only go on as long as the next step earns more than it costs.</td></tr><tr><th>Test with real days</th><td>Record all packets with a time stamp and play them back, at real speed and at four times. Including the worst day of the last five years.</td></tr><tr><th>The simplest strategy that works</th><td>A complicated one that decides in 5 µs loses against a simple one in 0.5. But a clever one with 50 µs can live without the race at all.</td></tr><tr><th>A new version</th><td>First it runs along silently (it decides but doesn’t send), then with one share, then with small amounts. Every release has a loss limit of its own.</td></tr><tr><th>The way back is part of it</th><td>Old code that’s no longer used is deleted. At Knight Capital a forgotten switch had woken up eight-year-old code on one of eight servers.</td></tr><tr><th>What others can take from it</th><td>Low-pause collectors, data next to each other, pools instead of new objects, bundled logging on another thread, no queues in between. Often a factor of 10, without FPGAs.</td></tr><tr><th>Law and fairness</th><td>Authorities want every decision with a time stamp exact to 100 µs, for years. And certain patterns (offers only for show) are forbidden. A lawyer belongs in the team.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Where does your time go?</h2>
+  <p class="lede">Network, waiting, calculating, distance → who’s first?</p>
+  <div class="calc">
+   <div>
+    <label for="uN">Network path in the machine (µs)<input id="uN" type="number" inputmode="decimal" min="0.05" step="any" value="28.8"></label>
+    <label for="uC">Calculating (µs)<input id="uC" type="number" inputmode="decimal" min="0.01" step="any" value="0.5"></label>
+    <label for="uD">Distance to the exchange (m)<input id="uD" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <label for="uH">Handovers between threads<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="0"></label>
+    <label for="uG">Longest pause (µs)<input id="uG" type="number" inputmode="decimal" min="0" step="any" value="191"></label>
+    <label for="uP">Prices per second<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="5000000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="28.8,0.5,50,3,14200,5000000">Ordinary program</button><button class="chip" type="button" data-p="0.6,0.3,50,0,50,5000000">Tuned</button><button class="chip" type="button" data-p="0.6,0.3,150000,0,50,5000000">From the office, 150 km</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>First or nothing</b><span>Second place gets nothing</span></div><div><b>200 ns</b><span>Per price at 5 M/s</span></div><div><b>28.8 µs</b><span>TCP through the system</span></div><div><b>3.2 µs</b><span>Looking instead of sleeping</span></div><div><b>0.19 µs</b><span>Past the operating system</span></div><div><b>312 µs</b><span>Later, for the 200th by TCP</span></div><div><b>1,453 → 8</b><span>Missing, with two lines</span></div><div><b>14.2 → 0.19 ms</b><span>Worst case, no new objects</span></div><div><b>200 m</b><span>Of fibre = 1 µs</span></div><div><b>< 0.1 µs</b><span>FPGA, only simple rules</span></div><div><b>20 ns</b><span>For limits, never optional</span></div><div><b>440 M $</b><span>Lost in 45 minutes, 2012</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C33 in System Design, Volume 3. That was the last of the large case studies. Next: Volume 4, low-level design, with L1, a parking lot: small classes, clear names, and a lock in the right place.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Kernel network stack vs shared memory","objects":[{"id":"a","type":"box","x":92,"y":117.5,"w":1.4,"d":1.4,"h":3.8,"t":"red","name":"TCP"},{"id":"b","type":"box","x":204,"y":117.5,"w":1.4,"d":1.4,"h":0.1,"t":"lime","name":"past it"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"GC pause outlier","objects":[{"id":"b0","type":"box","x":50,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""},{"id":"b1","type":"box","x":83,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""},{"id":"b2","type":"box","x":116,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""},{"id":"b3","type":"box","x":149,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""},{"id":"b4","type":"box","x":182,"y":108.8,"w":0.8,"d":0.8,"h":4,"t":"red","name":""},{"id":"b5","type":"box","x":215,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""},{"id":"b6","type":"box","x":248,"y":108.8,"w":0.8,"d":0.8,"h":0.25,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,182],"label":"Tick-to-trade budget","mean":{"red":"Operating system, network","amber":"Decoding, order book","lime":"Deciding","blue":"Checking, sending"},"objects":[{"id":"a","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":4,"t":"red","name":"net","pb":1},{"id":"b","type":"box","x":86,"y":135,"w":1.2,"d":1.2,"h":0.6,"t":"amber","name":"read","pb":1},{"id":"c","type":"box","x":140,"y":135,"w":1.2,"d":1.2,"h":0.3,"t":"lime","name":"decide","pb":1},{"id":"d","type":"box","x":192,"y":107,"w":0.9,"d":0.9,"h":0.4,"t":"blue","name":"send","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Prices","several exchanges"],["Decide","by a rule"],["Order","the first to arrive"],["Never","out of control"]],"o":{"k":{"t":"blue","rows":["read prices: 5 M/s","keep the order book current","rule: buy? sell? cancel?","limits: loss, amount, number"],"hl":{"2":"lime","3":"red"}},"m":{"p":"=price in → order out","pt":"teal"}},"f":[],"what":"It’s called <b>tick-to-trade<\/b>: the time from when a price arrives at the network card to when an order leaves it. Ask what it’s about: arbitrage between two exchanges (who’s first?), or market making (always offer both sides, and above all <b>cancel<\/b> quickly if something changes)?","say":"The metric is tick-to-trade latency at the network card; ask which strategy drives it.","ask":["What do you leave out?","The strategy itself. It’s research with old data, on ordinary servers, and has nothing to do with speed."]},{"title":"Numbers on the board","m":[["Prices","5, in bursts 20 M/s"],["Per price","200 ns"],["Good software","1 to 5 µs"],["FPGA","below 0.1 µs"]],"o":{"k":{"t":"purple","nm":"orders of magnitude","rows":["web service         50,000 µs","Redis in the network   200 µs","good software          2 µs","FPGA                0.05 µs"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=a million times quicker","pt":"teal"}},"f":[],"what":"5 million prices a second leave <b>200 nanoseconds<\/b> for each. A single access to memory that isn’t in the cache already costs 80 of them. And prices come in bursts: exactly when something’s happening, there are four times as many, and exactly then speed counts.","say":"You have ~200 ns per message, and bursts coincide with opportunity.","ask":["So you design for the burst?","Yes. Whoever’s quick on average and stutters in a burst loses the only moments that count."]},{"title":"What it promises","m":[["P99.9","not the average"],["Always the same","no outliers"],["Within the limits","before every order"],["In doubt","cancel everything"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["P50 2 µs is worth nothing","  if P99.9 is 10 ms","every order checked","one button: all out"],"hl":{"0":"red","3":"lime"}},"m":{"p":"=even beats quick","pt":"teal"}},"f":[],"what":"<b>Evenness<\/b> is more important than speed. A program that’s usually 2 µs and now and then 10 ms loses exactly when there’s a lot going on. And the last line is the most important: a system that makes 10,000 orders a second also makes 10,000 mistakes a second.","say":"Optimise tail and jitter; pre-trade risk checks and a kill switch are mandatory.","ask":["What’s the general rule from this?","In every system: users notice the slow requests, not the average ones (topic 11)."]}],"own":1},"bp":{"vb":[420,221],"label":"Trading system architecture","mean":{"red":"Exchange","blue":"Network cards","purple":"One thread, one core","amber":"Limits","teal":"Everything slow","lime":"The order"},"objects":[{"id":"e","type":"box","x":34,"y":98.7,"w":1.3,"d":1.3,"h":1.2,"t":"red","name":"exchange"},{"id":"n1","type":"box","x":112,"y":58.7,"w":1,"d":1,"h":0.5,"t":"blue","name":"card in"},{"id":"b","type":"server","x":190,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"purple","name":"order book"},{"id":"s","type":"server","x":272,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"purple","name":"rule"},{"id":"l","type":"box","x":272,"y":130.7,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"limits"},{"id":"n2","type":"box","x":160,"y":130.7,"w":1,"d":1,"h":0.5,"t":"blue","name":"card out"},{"id":"q","type":"queue","x":326,"y":64.7,"dx":9,"dy":0,"t":"teal","n":4,"name":""},{"id":"j","type":"cyl","x":384,"y":130.7,"r":0.95,"h":0.9,"t":"teal","name":"journal","w":1.1},{"id":"m","type":"server","x":312,"y":198.7,"w":1,"d":1,"h":0.8,"t":"teal","name":"control"}],"steps":[{"title":"The quick path","m":[["Price","card → memory"],["Order book","updated, 50 ns"],["Rule","30 ns"],["Limits, out","50 ns"]],"o":{},"f":[{"p":["e","n1"],"t":"red","r":4},{"p":["n1","b"],"t":"purple","r":4},{"p":["b","s"],"t":"purple","r":4},{"p":["s","l"],"t":"lime","r":3},{"p":["l","n2"],"t":"lime","r":3},{"p":["n2","e"],"t":"lime","r":3}],"what":"A single thread on <b>one core<\/b> does everything one after another: take the price from the card, update the order book (C32), ask the rule, check the limits, send the order. No handover, no queue, no lock. Every handover between cores would cost 100 to 200 ns.","say":"One pinned thread runs receive → book → strategy → risk → send without handoffs.","ask":["And with 50 shares or strategies?","Several such lines side by side, each with its own core and its own shares. They don’t know about each other."]},{"title":"Everything else, behind it","m":[["Journal","another core"],["Reports","taken from the ring"],["Control","people look on"],["The quick path","doesn’t notice"]],"o":{},"f":[{"p":["s","j"],"t":"teal","r":3},{"p":["j","m"],"t":"teal","r":2}],"what":"Logging, storing, statistics: the quick thread puts its data into a <b>ring in memory<\/b> and carries on. Another core takes it out and does the slow things. If the ring is full, something’s dropped from the statistics, never from the trading.","say":"Push telemetry into a lock-free ring; a separate core handles all slow I/O.","ask":["That’s like the outbox or async logging?","The same idea at a different scale: get everything out of the path that nobody’s waiting for."]},{"title":"In the same building","m":[["Pune → Mumbai","0.6 ms, too far"],["In the data centre","of the exchange"],["Cable","same length for all"],["Two exchanges","radio, not fibre"]],"o":{},"f":[{"p":["e","n1"],"t":"red","r":2},{"p":["n2","e"],"t":"lime","r":2}],"what":"Light needs a microsecond for 200 metres in a glass fibre. So the computers stand <b>in the same building<\/b> as the exchange (colocation), and everyone gets a cable of the same length, rolled up if need be. Between Chicago and New York there are radio masts, because light in air is 50% quicker than in glass.","say":"Colocate next to the exchange; physics dominates once software is fast.","ask":["What do ordinary systems learn from that?","Put the calculation next to the data. No code is as quick as a shorter way (topic 11, 98)."]}],"own":1},"ne":{"vb":[420,176],"label":"Kernel stack, busy polling, bypass","mean":{"red":"Operating system","blue":"Network card","lime":"Program","amber":"Two lines, A and B"},"objects":[{"id":"n","type":"box","x":34,"y":96.9,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"card"},{"id":"o","type":"box","x":106,"y":96.9,"w":1.4,"d":1.4,"h":3,"t":"red","name":"system"},{"id":"p","type":"server","x":178,"y":96.9,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"program"},{"id":"k","type":"card","x":216,"y":16.9,"w":196,"name":"there and back","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":154.9,"name":""}],"steps":[{"title":"Through the operating system","m":[["TCP","!28.8 µs"],["UDP","!26.9 µs"],["Because","sleep, wake, copy"],["P99.99","!550 µs"]],"o":{"k":{"t":"red","rows":["card → interrupt","→ system: check, copy","→ wake the program","TCP 28.8 µs, P99.99 550 µs"],"hl":{"2":"amber","3":"red"}},"m":{"p":"=the porter","pt":"red"}},"f":[{"p":["n","o"],"t":"blue","r":2},{"p":["o","p"],"t":"red","r":2}],"what":"Normally the program sleeps until something comes. The card interrupts the processor, the operating system checks and copies the packet and <b>wakes<\/b> the program. Good for 10,000 connections and an ordinary service. Here it’s 27 to 29 µs, and that makes up practically everything.","say":"Interrupts, copies and wake-ups make the kernel path tens of microseconds.","ask":["Is UDP quicker than TCP?","Hardly, as measured. The waking is what costs. UDP has other advantages: nothing waits for a lost packet, and multicast."]},{"title":"Don’t sleep, look","m":[["Looking all the time","3.2 µs"],["Past the system","0.19 µs"],["The core","!always 100%"],["Libraries","DPDK, Onload, ef_vi"]],"o":{"o":{"g":1,"h":0.6},"k":{"t":"lime","nm":"there and back","rows":["UDP, sleeping       26.9 µs","UDP, looking         3.2 µs","past the system      0.19 µs","P99.99: 550 → 15.5 µs"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=you stand at the letterbox","pt":"teal"}},"f":[{"p":["n","p"],"t":"lime","r":5}],"what":"First step: the program <b>doesn’t sleep<\/b> but asks all the time “anything there?”. That alone is 8 times quicker. Second step: the card writes directly into the program’s memory, and the operating system isn’t involved at all (<b>kernel bypass<\/b>). Tried out here with shared memory: 0.19 µs. The price: a core that’s always running at 100%.","say":"Busy polling plus kernel bypass maps NIC rings into user space: sub-microsecond.","ask":["What do you lose with it?","Everything the operating system does for you: firewall, TCP, tcpdump, several programs on one card. You have to do it yourself or go without."]},{"title":"One price to everybody","m":[["TCP, 200 traders","!last: + 312 µs"],["Multicast","the switch copies"],["UDP loses","1,453 of 100,000"],["Two lines, A + B","8"]],"o":{"n":{"t":"amber","p":"=A"},"o":{"t":"amber","g":0,"h":0.45,"p":"=B"},"k":{"t":"amber","nm":"fair and complete","rows":["TCP one by one: last + 312 µs","multicast: all at once","only A: 1,453 missing","A + B, first counts: 8"],"hl":{"0":"red","1":"lime","3":"lime"}},"m":{"p":"=what’s missing: by number","pt":"teal"}},"f":[{"p":["n","p"],"t":"amber","r":4},{"p":["o","p"],"t":"amber","r":4}],"what":"If the exchange sent the price to everybody <b>one after another<\/b>, the 200th would get it 312 µs later. So multicast: sent once, and the switch copies it for all at the same moment. UDP loses something now and then. That’s why everything comes over two separate lines, each packet with a number. Whichever comes first counts, and what’s missing on both is fetched.","say":"Multicast is simultaneous; arbitrate redundant A/B feeds by sequence number and recover gaps.","ask":["What does the program do while something’s missing?","Trust nothing: take back its own offers for this share until the order book is certain again."]}],"own":1},"me":{"vb":[420,172],"label":"Allocation-free ring vs garbage collection","mean":{"lime":"Price, dealt with at once","red":"Waits: somebody’s clearing up","amber":"Used again and again","gray":"Rubbish"},"objects":[{"id":"p0","type":"box","x":26,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":"prices"},{"id":"p1","type":"box","x":52,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"p2","type":"box","x":78,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"p3","type":"box","x":104,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"p4","type":"box","x":130,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"p5","type":"box","x":156,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"p6","type":"box","x":182,"y":83,"w":0.9,"d":0.9,"h":0.3,"t":"lime","name":""},{"id":"r0","type":"box","x":26,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":"memory"},{"id":"r1","type":"box","x":52,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"r2","type":"box","x":78,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"r3","type":"box","x":104,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"r4","type":"box","x":130,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"r5","type":"box","x":156,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"r6","type":"box","x":182,"y":151,"w":0.9,"d":0.9,"h":0.3,"t":"gray","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"new for every price","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"New objects for each price","m":[["P50","57 ns"],["Then","the clear-up comes"],["Worst","!14.2 ms"],["Late by > 10 µs","!135,450 of 5 M"]],"o":{"p3":{"t":"red","h":2.6},"p4":{"t":"red","h":2.1},"p5":{"t":"red","h":1.5},"r0":{"t":"gray","h":0.4},"r1":{"t":"gray","h":0.65},"r2":{"t":"gray","h":0.9},"r3":{"t":"gray","h":1.15},"r4":{"t":"gray","h":1.4},"r5":{"t":"gray","h":1.65},"r6":{"t":"gray","h":1.9},"k":{"t":"red","rows":["Java, G1","P50           57 ns","P99.99    14,043 µs","worst     14,200 µs"],"hl":{"1":"lime","2":"red","3":"red"}},"m":{"p":"=57 ns on average, useless","pt":"red"}},"f":[],"what":"Written normally, with new objects for each price: 57 nanoseconds, wonderful. But the rubbish collects, and at some point the garbage collection <b>stops<\/b> the program: 14 milliseconds. In this time 35,000 prices came. Each of them was late, and none of them can be seen in the average.","say":"Allocation makes medians great and maxima terrible: GC pauses hit every queued tick.","ask":["Why does this matter for a web service too?","The same pause makes 1,000 requests slow. That’s often where P99.9 comes from (topic 55, 11)."]},{"title":"Everything beforehand","m":[["Fixed arrays","used in a circle"],["Worst","0.19 ms"],["ZGC instead","0.23 ms"],["C++, Rust","no collector at all"]],"o":{"p3":{"t":"lime","h":0.3},"p4":{"t":"lime","h":0.3},"p5":{"t":"lime","h":0.3},"r0":{"t":"amber","h":0.5},"r1":{"t":"amber","h":0.5},"r2":{"t":"amber","h":0.5},"r3":{"t":"amber","h":0.5},"r4":{"t":"amber","h":0.5},"r5":{"t":"amber","h":0.5},"r6":{"t":"amber","h":0.5},"k":{"t":"lime","nm":"worst value out of 5 M","rows":["G1, new objects   14,200 µs","G1, prepared         191 µs","ZGC, new objects     233 µs","no rubbish, no clear-up"],"hl":{"0":"red","1":"lime","2":"amber"}},"m":{"p":"=74 × better at the worst","pt":"teal"}},"f":[],"what":"Create all the memory at the start and use it <b>in a circle<\/b>. Nothing new, so no rubbish, so no pause: 0.19 instead of 14 ms. That works in Java too, but it doesn’t look like Java any more. A modern collector (ZGC) gets nearly as far without any change to the code. That’s the first thing to try in an ordinary service.","say":"Preallocate and reuse; or switch to a low-pause collector for most of the win.","ask":["What remains at 0.19 ms?","The operating system that lets something else run in between. The next step is for that."]},{"title":"A core of its own","m":[["Reserved core","nobody else on it"],["In the cache","ns instead of 80"],["No branches","that surprise it"],["Warm","practise constantly"]],"o":{"r0":{"t":"amber","h":0.3},"r1":{"t":"amber","h":0.3},"r2":{"t":"amber","h":0.3},"r3":{"t":"amber","h":0.3},"r4":{"t":"amber","h":0.3},"r5":{"t":"amber","h":0.3},"r6":{"t":"amber","h":0.3},"k":{"t":"purple","nm":"quiet for the core","rows":["isolcpus, no interrupts","data in 64 bytes, in a row","L1 1 ns, memory 80 ns","practise with dummy orders"],"hl":{"2":"amber","3":"lime"}},"m":{"p":"=no one disturbs it","pt":"teal"}},"f":[],"what":"The core belongs to <b>one<\/b> thread, the operating system isn’t allowed to put anything else on it. All the data that are needed lie next to each other and in the cache. And because real opportunities are rare, the program constantly practises with orders that are stopped just before the exit. That way code and data stay “warm”.","say":"Isolate cores, keep hot data cache-resident, and warm the send path continuously.","ask":["What does that bring in an ordinary system?","Data next to each other (columns, arrays) often a factor of 5 to 10. The rest isn’t worth it for others."]}],"own":1},"fp":{"vb":[420,181],"label":"FPGA offload and pre-trade risk","mean":{"blue":"Network card with an FPGA","purple":"Program","amber":"Limits","red":"Stopped","lime":"Order"},"objects":[{"id":"e","type":"box","x":26,"y":91,"w":0.8,"d":0.8,"h":0.6,"t":"red","name":"in"},{"id":"f","type":"box","x":90,"y":91,"w":1.4,"d":1.4,"h":0.7,"t":"blue","name":"FPGA"},{"id":"p","type":"server","x":90,"y":159,"w":1,"d":1,"h":0.8,"t":"purple","name":"program"},{"id":"l","type":"box","x":160,"y":91,"w":0.9,"d":0.9,"h":0.7,"t":"amber","name":"limits"},{"id":"o","type":"box","x":192,"y":137,"w":0.8,"d":0.8,"h":0.5,"t":"lime","name":"out"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"in the cable","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":317,"y":149,"name":""}],"steps":[{"title":"Rules made of wires","m":[["FPGA","your own circuit"],["Decides","as it’s arriving"],["Time","below 0.1 µs, even"],["But","!only simple things"]],"o":{"k":{"t":"blue","rows":["price > X? → send order 7","order lies ready","software sets X every ms","change: weeks, not hours"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=the mousetrap","pt":"teal"}},"f":[{"p":["e","f"],"t":"red","r":4},{"p":["f","l"],"t":"lime","r":4},{"p":["l","o"],"t":"lime","r":4},{"p":["p","f"],"t":"purple","r":1}],"what":"An FPGA is a chip whose circuits you <b>lay down yourself<\/b>. It sits on the network card and can answer before the packet’s arrived completely. (Typical figures, not measured here.) But it can only do simple things: compare, count, send what’s been prepared. The clever part remains software and sets the thresholds.","say":"FPGAs act cut-through on the NIC; software computes parameters, hardware pulls the trigger.","ask":["Where else do you meet this pattern?","Everywhere: a simple, quick path decides by values that a slow, clever one has calculated. Rate limiters, CDNs, ad systems."]},{"title":"Limits before every order","m":[["Per order","≤ 10,000 shares"],["Per second","at most 500 orders"],["Loss","at most 50,000 a day"],["Costs","20 ns, always"]],"o":{"f":{"t":"blue"},"l":{"t":"amber","h":1.6},"k":{"t":"amber","nm":"before the exit","rows":["amount    ≤ 10,000    ✓","price     ≤ 5% away   ✓","per second ≤ 500      ✗","→ stopped, a person called"],"hl":{"2":"red","3":"red"}},"m":{"p":"=the same path, no way past","pt":"red"}},"f":[{"p":["e","f"],"t":"red","r":3},{"p":["f","l"],"t":"lime","r":3},{"p":["l","o"],"t":"red","r":2,"x":1}],"what":"In 2012 an old piece of code ran by mistake at Knight Capital: 45 minutes, <b>440 million dollars<\/b> lost, the company finished. So the limits sit in the same quick path, directly before the exit, and nobody can go round them, not even for a test. They cost 20 nanoseconds.","say":"Pre-trade checks live inline before the wire; they are never optional.","ask":["What if the limits themselves have a mistake?","That’s why there’s a second pair of eyes: another program, written by others, counts along and can pull the plug."]},{"title":"The button","m":[["Everything out","one command"],["By","person, limit, quiet"],["If the line’s gone","the exchange cancels"],["Practised","every week"]],"o":{"f":{"t":"red"},"l":{"t":"red","h":1.6},"o":{"t":"red"},"p":{"t":"red"},"k":{"t":"red","nm":"stop","rows":["cancel all open orders","no new ones","cancel on disconnect","then find out why"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=nobody has to ask first","pt":"teal"}},"f":[],"what":"One button: cancel everything, nothing new. It’s pulled by a person, by a limit or by <b>silence<\/b>: if the program doesn’t give a sign of life for 100 ms. If the line’s gone too, the exchange itself cancels everything that’s open. Everybody in the room may press it without asking, and nobody’s told off for it.","say":"A kill switch fires on human, limit or heartbeat loss; the venue cancels on disconnect.","ask":["And in ordinary systems?","Every automatic system that acts needs one: autoscaler, price robots, AI agents. With an upper limit and somebody who may pull it."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s tick-to-trade?","a":"The time from when a price arrives at the network card to when the order leaves it."},{"g":"Requirements","q":"Why isn’t the average interesting?","a":"Opportunities come in bursts, and in exactly these moments the outliers occur. P99.9 and the worst value count."},{"g":"Requirements","q":"How much time is there per price?","a":"With 5 million a second 200 ns. One access to main memory costs about 80 of them."},{"g":"Build","q":"Why does everything run in one thread?","a":"Every handover between cores costs 100 to 200 ns and brings in unevenness. A straight line has no waiting."},{"g":"Build","q":"What happens to logging?","a":"Into a ring in memory, another core writes it out. The quick path never waits for it."},{"g":"Build","q":"What’s colocation?","a":"Your computer stands in the data centre of the exchange, because 200 m of fibre cost a microsecond."},{"g":"Network","q":"Where does the time go in a normal network call?","a":"Interrupt, checking, copying and waking the program: 27 to 29 µs there and back in the test."},{"g":"Network","q":"What’s kernel bypass?","a":"The network card writes directly into the program’s memory, and the program looks all the time. The operating system isn’t involved."},{"g":"Network","q":"Why multicast?","a":"Sent once, and the switch copies it for all at the same moment. With TCP the 200th trader got it 312 µs later."},{"g":"Network","q":"What do you do about lost packets?","a":"Two lines with the same content, numbered. Whichever comes first counts, gaps on both are fetched. Until then take back your offers."},{"g":"Memory","q":"What’s the problem with garbage collection?","a":"It stops the program now and then. Usually 57 ns, but 14 ms at worst."},{"g":"Memory","q":"How do you avoid it?","a":"Create everything at the start and use it in a circle, or take a collector with short pauses (ZGC), or a language without one."},{"g":"Memory","q":"Why do cores get reserved?","a":"So that the operating system doesn’t let anything else run in between and the data stay in the cache."},{"g":"Safety","q":"What can an FPGA do and what not?","a":"Simple rules in under 0.1 µs, always equally quick. Nothing complicated, and changes take weeks."},{"g":"Safety","q":"Which limits come before each order?","a":"Amount, distance from the current price, orders per second, loss per day. In the same path, without a way round."},{"g":"Safety","q":"What triggers the emergency stop?","a":"A person, a limit, or silence of the program. The exchange itself cancels if the connection breaks off."},{"g":"Leading","q":"Your payment service has a P50 of 8 ms and a P99.9 of 900 ms. The team wants to rewrite it in Rust. What do you suggest?","a":"I’d take the way of thinking from trading, but not the tools. The question is what happens in the 900 milliseconds, and at the moment nobody knows. So first make the slow ones visible: for one day a trace for every request over 300 milliseconds, with the pauses of the garbage collection next to it, waiting times for connections and locks. In my experience it’s one of four things: the garbage collection, a pool that’s too small, a lock in the database, or a repeat after a timeout. None of these gets better in Rust. If it’s the garbage collection, a collector with short pauses is one line in the configuration, and in my measurement it brought the worst value from 14 milliseconds down to 0.2. That’s an afternoon. If it’s the pool, it’s a number. I’d ask the team for two weeks for finding and repairing, with a target of 100 milliseconds for P99.9. If we still haven’t got there after that and we see that it’s really the language, I’d talk about Rust, for that one part. But a rewrite of a payment service is a year with a lot of risk, and the wish for it often has another reason: the old code is unpleasant. That’s a real problem and we can talk about it openly, but then it’s a different project with a different justification."},{"g":"Leading","q":"An automatic system in your company has placed wrong orders for 20 minutes. How do you lead through this?","a":"Stop it, now, no matter what it costs in business. There should be a button, and if there isn’t, pull the plug: take away its access. I don’t discuss whether it might stabilise itself. Then take stock: what’s open, what’s been carried out, how large is the position? One person does only that and reports every five minutes. Then the difficult decision, to get out of the positions, belongs to whoever bears the risk, not to the developers and not to me alone. My job is to give him reliable numbers and to see that nobody “quickly” changes something. Inform management, legal and if need be the exchange within the first hour. We look for the cause only when everything’s closed and quiet, and with everything saved: logs, versions, configuration of every single server. Typical causes are an old version on one machine, a changed meaning of a field, or a test that ran against the real system. Before it’s switched on again, I want to see three things: the limit that would have stopped it after ten seconds, a proof that this limit works, tried out in operation, and a start with very small amounts. And I’d use the occasion to look at which other automatic systems we have that act without an upper limit. There are always more than people think: discounts, refunds, ordering goods. Each of them gets a limit and a button."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uN","uC","uD","uH","uG","uP"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,c,d,h,g,p,f)=>{const way=d*2/200,ho=h*2,t=n+c+way+ho;const parts=[['network path',n],['calculating',c],['distance',way],['handovers',ho]].sort((a,b)=>b[1]-a[1]);const q=g*p/1e6;return [f(t)+' µs','from price to order, usually','Largest item: <b>'+parts[0][0]+'</b> with '+f(parts[0][1])+' µs = '+f(parts[0][1]/t*100)+'%. Everything else first comes after that.','If you halve the calculating, you gain '+f(c/2/t*100)+'%.','During the longest pause '+f(q)+' prices pile up. The last one is answered after about '+f(g+q*c*.3)+' µs.',c*1>1e6/p?'<b>Calculating takes longer than the gap between two prices</b> ('+f(1e6/p)+' µs). Share out by share, or the queue grows.':'Per price you’ve got '+f(1e6/p*1000)+' ns, that’s enough.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

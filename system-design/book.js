@@ -1115,6 +1115,7 @@
   "C29": "pages/c29-video-conferencing.html",
   "C30": "pages/c30-distributed-file-system.html",
   "C31": "pages/c31-ad-click-prediction.html",
-  "C32": "pages/c32-matching-engine.html"
+  "C32": "pages/c32-matching-engine.html",
+  "C33": "pages/c33-high-frequency-trading.html"
  }
 };
