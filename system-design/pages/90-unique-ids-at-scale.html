@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unique IDs at scale</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-90">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 2: Deeper topics / 2.4 Distributed systems theory / Topic 90</p>
+  <h1>Unique IDs at scale</h1>
+  <p class="sub">Every row, every order, every message needs a number that exists only once, even if a thousand servers give out numbers at the same time. This page compares the four ways with measurements: 5 million rows take 5.6 seconds with a counter, 22.2 with random UUIDs and 8.3 with the new time-ordered ones.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Ask one place</h3><p>Simple and in order, but everybody has to go there.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Everyone for himself</h3><p>Time + machine + counter. Nobody has to be asked.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">5 million rows were really inserted into Postgres with each kind of ID. The Snowflake generator is complete, and we turned its clock back by a second to see what happens.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#one">1 One counter</a><a href="#uuid">2 UUID v4 and v7</a><a href="#snow">3 Snowflake</a><a href="#out">4 IDs for the outside</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th></th><th>Size</th><th>In order of time</th><th>Without asking anyone</th><th>Good for</th></tr></thead><tbody><tr><th>Counter in the database</th><td>8 bytes</td><td>yes</td><td>no</td><td>one database</td></tr><tr><th>UUID v4</th><td>16 bytes</td><td><b>no</b></td><td>yes</td><td>tokens, IDs across systems</td></tr><tr><th>UUID v7</th><td>16 bytes</td><td>yes</td><td>yes</td><td><b>new default</b> for primary keys</td></tr><tr><th>Snowflake</th><td>8 bytes</td><td>yes</td><td>yes, with a machine number</td><td>very large systems</td></tr><tr><th>Ticket server with ranges</th><td>8 bytes</td><td>roughly</td><td>rarely</td><td>short numbers over many servers</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>One database: take its counter (bigint identity). Finished.</li><li>Several places give out IDs: UUID v7, sorted by time and without coordination.</li><li>UUID v4 as a primary key makes inserting 4 times slower here, because it lands anywhere in the index.</li><li>Snowflake: 41 bits of time + 10 machine + 12 counter. The machine number must be unique, the clock must not run backwards.</li><li>Consecutive numbers betray how many orders you have, and invite guessing. Don’t show them outside.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">Four questions</h3>
+  <div class="frame"><div><b>1. 1. Who gives them out?</b><span>one database or many places</span></div><div><b>2. 2. Sorted by time?</b><span>good for the index</span></div><div><b>3. 3. Who sees them?</b><span>guessable or not</span></div><div><b>4. 4. How long?</b><span>8 or 16 bytes, readable?</span></div></div>
+  <p class="trap"><b>Common trap:</b> replacing a counter by <code>random()</code> with 8 characters “because nobody will ever hit the same one twice”. With only 1 million IDs the probability of a collision is already <b>16%</b>, with a billion it’s certain (birthday paradox). Either calculate it, or put a unique index on it and try again.</p>
+ </div>
+</section>
+
+<section class="band topic" id="one">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>One counter for all: simple, until it isn’t</h2>
+  <p class="lede">The number dispenser at the butcher’s. Works perfectly with one machine at the entrance. With a hundred branches they’d all have to queue at the same dispenser.</p>
+  <div class="scene" data-scene="one"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One database → <b>bigint identity</b>.</li><li>Never int: 2.1 billion is quickly reached.</li><li>Gaps are normal, except for invoices.</li><li>Ticket server: 6,220/s, in blocks of 100: 554,000.</li><li>Several places → don’t count together.</li></ul></div>
+  <details class="code"><summary>Python: collisions, guessing, ranges</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how likely are two equal random IDs, how much does an ID betray, and what does a ticket server that hands out ranges cost?</span>
+import math, random, time, psycopg
+def collide(n, bits): return -math.expm1(-n * (n - 1) / 2 / 2.0**bits)
+print("probability of at least one collision    1 million IDs     1 billion    1 trillion")
+for name, b in (("32 bits", 32), ("8 characters a-z0-9 (41 bits)", 8 * math.log2(36)), ("64 bits", 64), ("UUID v4 (122 bits)", 122)): print(f"  {name:38}" + "".join(f"{100 * collide(n, b):12.1e} %" for n in (10**6, 10**9, 10**12)))
+random.seed(2); real = 48_213; seen = sorted(random.sample(range(1, real + 1), 12)); guess = seen[-1] * (1 + 1 / len(seen)) - 1
+print(f"\nconsecutive order numbers betray your business: 12 random orders seen, the highest is {seen[-1]:,}\n  -&gt; estimate for the total: {guess:,.0f}, really {real:,}")
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); db.execute("DROP TABLE IF EXISTS ticket"); db.execute("CREATE TABLE ticket (name text PRIMARY KEY, n bigint)"); db.execute("INSERT INTO ticket VALUES ('orders', 0)")
+def ids(total, size):
+    t, out = time.perf_counter(), 0
+    while out &lt; total: hi = db.execute("UPDATE ticket SET n = n + %s WHERE name = 'orders' RETURNING n", (size,)).fetchone()[0]; out += size
+    return total / (time.perf_counter() - t)
+print("\nticket server (one row in Postgres), IDs per second for one caller"); [print(f"  ranges of {s:6,}: {ids(max(2_000, s * 200), s):14,.0f}   lost at most when a server dies: {s:,}") for s in (1, 100, 10_000)]
+
+<span class="c"># Output:</span>
+<span class="c"># probability of at least one collision    1 million IDs     1 billion    1 trillion</span>
+<span class="c">#   32 bits                                    1.0e+02 %     1.0e+02 %     1.0e+02 %</span>
+<span class="c">#   8 characters a-z0-9 (41 bits)              1.6e+01 %     1.0e+02 %     1.0e+02 %</span>
+<span class="c">#   64 bits                                    2.7e-06 %     2.7e+00 %     1.0e+02 %</span>
+<span class="c">#   UUID v4 (122 bits)                         9.4e-24 %     9.4e-18 %     9.4e-12 %</span>
+<span class="c"># </span>
+<span class="c"># consecutive order numbers betray your business: 12 random orders seen, the highest is 43,892</span>
+<span class="c">#   -&gt; estimate for the total: 47,549, really 48,213</span>
+<span class="c"># </span>
+<span class="c"># ticket server (one row in Postgres), IDs per second for one caller</span>
+<span class="c">#   ranges of      1:          6,220   lost at most when a server dies: 1</span>
+<span class="c">#   ranges of    100:        553,910   lost at most when a server dies: 100</span>
+<span class="c">#   ranges of 10,000:     60,670,717   lost at most when a server dies: 10,000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="uuid">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>UUID: random or sorted by time?</h2>
+  <p class="lede">New books in the library. By purchase date: always at the end of the last shelf. By random number: every book somewhere else, and all shelves have to be moved along.</p>
+  <div class="scene" data-scene="uuid"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>v4: chance, lands <b>anywhere</b> in the index.</li><li>v7: time first, lands <b>at the end</b>.</li><li>22.2 → 8.3 s, 204 → 158 MB.</li><li>Store as <code>uuid</code>, not as text.</li><li>Mixing v4 and v7 in a column is fine.</li></ul></div>
+  <details class="code"><summary>Python: 5 million rows with three kinds of keys</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: what does the choice of the ID cost in the database? The same 5 million rows with a counter, a random UUID v4 and a time-ordered UUID v7 as the primary key.</span>
+import os, time, uuid, psycopg
+db = psycopg.connect("host=/tmp port=5499 user=postgres", autocommit=True); q = lambda s: db.execute(s).fetchone()[0]; N, last, n = 5_000_000, 0, 0
+def v7():                                                          <span class="c"># 48 bits of milliseconds, a counter, 62 random bits: sorts by time</span>
+    global last, n; ms = time.time_ns() // 1_000_000; n = n + 1 if ms &lt;= last and n &lt; 4095 else 0; ms = max(ms, last + (n == 0 and ms &lt;= last)); last = ms     <span class="c"># several in the same millisecond: 12 bits count up</span>
+    r = bytearray(os.urandom(8)); r[0] = 0x80 | r[0] &amp; 0x3F; return uuid.UUID(bytes=ms.to_bytes(6, "big") + (0x7000 | n).to_bytes(2, "big") + bytes(r))
+def counter(i): return i
+kinds = {"bigint counter": ("bigint", counter), "UUID v4 (random)": ("uuid", lambda i: uuid.uuid4()), "UUID v7 (time first)": ("uuid", lambda i: v7())}
+db.execute("SET synchronous_commit = off; CREATE EXTENSION IF NOT EXISTS pgstattuple"); print(f"{N:,} rows inserted            time   index size   filled   log (WAL)")
+for name, (typ, make) in kinds.items():
+    db.execute("DROP TABLE IF EXISTS ids"); db.execute(f"CREATE TABLE ids (id {typ} PRIMARY KEY, body text)"); db.execute("CHECKPOINT"); w = q("SELECT pg_current_wal_lsn()"); took = 0
+    for part in range(0, N, 20_000):
+        rows = [(make(i), "x" * 60) for i in range(part, part + 20_000)]; t = time.perf_counter()
+        with db.cursor().copy("COPY ids FROM STDIN (FORMAT text)") as c: c.write("".join(f"{a}\t{b}\n" for a, b in rows))
+        took += time.perf_counter() - t
+    wal = q(f"SELECT pg_current_wal_lsn() - '{w}'::pg_lsn"); size = q("SELECT pg_relation_size('ids_pkey')"); fill = db.execute("SELECT avg_leaf_density FROM pgstatindex('ids_pkey')").fetchone()[0]
+    print(f"  {name:22}{took:9.1f} s{size / 1e6:9.0f} MB{fill:8.0f}%{int(wal) / 1e6:9.0f} MB")
+
+<span class="c"># Output:</span>
+<span class="c"># 5,000,000 rows inserted            time   index size   filled   log (WAL)</span>
+<span class="c">#   bigint counter              5.6 s      112 MB      90%      723 MB</span>
+<span class="c">#   UUID v4 (random)           22.2 s      204 MB      70%      978 MB</span>
+<span class="c">#   UUID v7 (time first)        8.3 s      158 MB      90%      809 MB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="snow">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Snowflake: 64 bits that nobody has to ask for</h2>
+  <p class="lede">Every ticket gets a stamp: date and time, number of the ticket machine, running number. Two machines can’t print the same ticket, although they know nothing of each other.</p>
+  <div class="scene" data-scene="snow"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>41 time + 10 machine + 12 counter = 63 bits.</li><li>4.1 million per second and machine, no network.</li><li>Clock back → <b>remember</b> the last time.</li><li>Machine number from a <b>lease</b>, not from a config.</li><li>No JSON number in JavaScript: send it as text!</li></ul></div>
+  <details class="code"><summary>Python: a complete Snowflake generator</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a Snowflake generator: 41 bits of time, 10 bits of machine number, 12 bits of counter. Unique without asking anyone, sorted by time. And what happens when the clock is set back.</span>
+import threading, time
+from collections import Counter
+EPOCH = 1_767_225_600_000                                          <span class="c"># our own start: 1 January 2026, lasts 69 years</span>
+class Snowflake:
+    def __init__(s, machine, clock=lambda: time.time_ns() // 1_000_000, guard=True): s.m, s.clock, s.guard, s.last, s.n, s.lock = machine, clock, guard, -1, 0, threading.Lock()
+    def next(s):
+        with s.lock:
+            now = s.clock()
+            if s.guard and now &lt; s.last: now = s.last              <span class="c"># clock went back: stay at the last time instead of giving out old numbers again</span>
+            if now == s.last:
+                s.n = (s.n + 1) &amp; 4095
+                if s.n == 0: now = s.last + 1 if s.guard and s.clock() &lt; s.last else s.wait(s.last)       <span class="c"># 4,096 used up in this millisecond: on to the next one</span>
+            else: s.n = 0
+            s.last = now; return (now - EPOCH) &lt;&lt; 22 | s.m &lt;&lt; 12 | s.n
+    def wait(s, ms):
+        while (t := s.clock()) &lt;= ms: pass
+        return t
+def parts(i): return {"time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(((i &gt;&gt; 22) + EPOCH) / 1000)) + f".{((i &gt;&gt; 22) + EPOCH) % 1000:03}", "machine": i &gt;&gt; 12 &amp; 1023, "counter": i &amp; 4095}
+g = Snowflake(7, clock=lambda: EPOCH + 31_000_000_000); i = g.next(); print(f"one ID: {i:,}\n  taken apart: {parts(i)}")
+gens, out = [Snowflake(m) for m in range(4)], [[] for _ in range(4)]
+def work(j): out[j] = [gens[j].next() for _ in range(200_000)]
+ts = [threading.Thread(target=work, args=(j,)) for j in range(4)]; t = time.perf_counter(); [x.start() for x in ts]; [x.join() for x in ts]; t = time.perf_counter() - t; allids = [i for o in out for i in o]
+print(f"4 machines, 800,000 IDs in {t:.1f} s: {len(allids) - len(set(allids))} twice, sorted within each machine: {all(o == sorted(o) for o in out)}; limit per machine: {4096 * 1000:,} per second")
+for guard in (False, True):
+    now = [EPOCH + 10_000]; s = Snowflake(1, clock=lambda: now[0], guard=guard); ids = []
+    for step in range(3_000):
+        ids.append(s.next()); now[0] += 1
+        if step == 1_500: now[0] -= 1_000                          <span class="c"># NTP sets the clock back by one second</span>
+    print(f"clock set back by 1 s, {'with' if guard else 'without'} protection: {len(ids) - len(set(ids)):5} IDs given out twice")
+two = [Snowflake(5, clock=lambda: EPOCH + 5) for _ in range(2)]; a = {two[0].next() for _ in range(1000)} &amp; {two[1].next() for _ in range(1000)}; print(f"two machines with the same number 5: {len(a):,} of 1,000 IDs are the same")
+
+<span class="c"># Output:</span>
+<span class="c"># one ID: 130,023,424,000,028,672</span>
+<span class="c">#   taken apart: {'time': '2026-12-25 19:06:40.000', 'machine': 7, 'counter': 0}</span>
+<span class="c"># 4 machines, 800,000 IDs in 0.3 s: 0 twice, sorted within each machine: True; limit per machine: 4,096,000 per second</span>
+<span class="c"># clock set back by 1 s, without protection:  1000 IDs given out twice</span>
+<span class="c"># clock set back by 1 s, with protection:     0 IDs given out twice</span>
+<span class="c"># two machines with the same number 5: 1,000 of 1,000 IDs are the same</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="out">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>What an ID betrays, and how it should look outside</h2>
+  <p class="lede">The Allies estimated the number of German tanks from the serial numbers on captured ones, better than any spy. Your order number does the same for your competitors.</p>
+  <div class="scene" data-scene="out"></div>
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Consecutive numbers betray your <b>volume</b>.</li><li>An ID is no protection: check the owner.</li><li>Inside bigint, outside <code>ord_…</code>.</li><li>Short codes: unique index + try again.</li><li>Limit guessing (rate limit).</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “how would you generate unique IDs in a distributed system?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Who creates them?</b><span>One database or many</span></div><div><b>2. Sorted?</b><span>v7, Snowflake</span></div><div><b>3. Pitfalls</b><span>Clock, machine number</span></div><div><b>4. Outside?</b><span>Not guessable, prefix</span></div></div>
+  <div class="say"><b>Say it in the interview</b>It depends on who creates them. If it’s one database, I take a bigint identity column, that’s smallest and fastest. If many services or devices create IDs, my default today is UUID version 7. It needs no coordination, and because the time comes first, new rows always go to the end of the index. I measured that: 5 million rows took 8 seconds with version 7 and 22 with the random version 4, since those land anywhere in the B-tree, and the index was over a fifth smaller. If 16 bytes are too much, or IDs must be 64-bit numbers, I’d use Snowflake: 41 bits of time, 10 bits for the machine and 12 for a counter, over 4 million per second and machine without any network. Two things have to be right there: every machine number may exist only once, so I assign it through a lease, and if the clock jumps back, the generator has to stay at the last time, otherwise it hands out numbers twice. A central ticket server only makes sense in ranges. And towards the outside I don’t show consecutive numbers, because they betray our volume and invite guessing. There I’d use a random public ID with a prefix, and the permission check happens anyway.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why is UUID v4 bad for a B-tree?</li><li>What happens in Snowflake if the clock goes back?</li><li>How does a machine get its number?</li><li>How likely is a collision?</li><li>Do you need strict order?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>JavaScript cuts off</th><td>Numbers above 2⁵³ lose digits in JavaScript: 130023424000028675 becomes …670. Always send 64-bit IDs as text in JSON. Twitter had to introduce <code>id_str</code> for that.</td></tr><tr><th>Changing int → bigint</th><td>At 2.1 billion inserting stops. The change of a large table: new column, copy in the background, trigger, switch over, foreign keys as well. Months of notice: alarm at 50% of the range.</td></tr><tr><th>Order isn’t causality</th><td>“Larger ID = later” only applies roughly across machines. Don’t use it for “give me everything since ID X”: a slower transaction may still be writing a smaller ID. Use a position from the log or a safety margin.</td></tr><tr><th>Hot end</th><td>Time-ordered IDs always write to the same place. In one database that’s good (cache). In a database sharded by range it’s a hotspot: everything on the last shard. There shard by a hash of the ID (topic 73).</td></tr><tr><th>IDs from the client</th><td>If the app creates the UUID itself, a retry is automatically idempotent: the second INSERT finds the ID. That saves a separate idempotency key. But check it: format, not somebody else’s existing ID.</td></tr><tr><th>Shard number in the ID</th><td>Instagram and others put the shard into the ID: then every service knows where the row is, without a lookup. Price: moving a customer to another shard needs an exception table.</td></tr><tr><th>Merging two systems</th><td>After a takeover two customers have the number 501. Whoever used UUIDs merges tables, whoever used counters renumbers everything incl. foreign keys, exports and partners’ systems. A reason for UUIDs in B2B.</td></tr><tr><th>Epoch and end</th><td>41 bits last 69 years from your start. Write down the epoch (Twitter: 2010). Whoever takes 1970 as the start has already used up 56 years.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Which ID, how likely is a collision?</h2>
+  <p class="lede">Rate, machines, bits of chance → what you need.</p>
+  <div class="calc">
+   <div>
+    <label for="zN">New IDs per second<input id="zN" type="number" inputmode="decimal" min="0.01" step="any" value="10000"></label>
+    <label for="zM">Machines that create IDs<input id="zM" type="number" inputmode="decimal" min="1" step="any" value="50"></label>
+    <label for="zB">Random bits (v4: 122)<input id="zB" type="number" inputmode="decimal" min="8" step="any" value="122"></label>
+    <label for="zY">Years of operation<input id="zY" type="number" inputmode="decimal" min="0.1" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100,20,122,10">Orders</button><button class="chip" type="button" data-p="500000,2000,122,10">Messages</button><button class="chip" type="button" data-p="0.5,1,41,2">8-character codes</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>bigint identity</b><span>One database</span></div><div><b>UUID v7</b><span>Many places, sorted</span></div><div><b>22.2 vs 8.3 s</b><span>v4 vs v7, 5 million rows</span></div><div><b>70 vs 90%</b><span>How full the index pages are</span></div><div><b>41 + 10 + 12</b><span>Snowflake</span></div><div><b>4,096 per ms</b><span>Per machine</span></div><div><b>Clock −1 s</b><span>1,000 duplicates without protection</span></div><div><b>Same number 5</b><span>All IDs twice</span></div><div><b>6,220 → 554,000</b><span>Ticket server in ranges of 100</span></div><div><b>16%</b><span>8 characters, 1 million codes</span></div><div><b>12 seen → total</b><span>Numbers betray your volume</span></div><div><b>ord_7Kx2…</b><span>Outside: prefix + chance</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 90 in System Design, Volume 2. Next: topic 91, Kafka internals: the log, partitions, copies and how long things are kept. A new module begins: messaging and data pipelines.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Central counter","objects":[{"id":"a","type":"server","x":56,"y":37.4,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"b","type":"server","x":56,"y":87.4,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"c","type":"server","x":56,"y":127.5,"w":0.9,"d":0.9,"h":0.9,"t":"blue","name":""},{"id":"d","type":"cyl","x":226,"y":87.4,"r":0.95,"h":1.2,"t":"teal","name":"counter: 41"}],"steps":[{"o":{},"f":[{"p":["a","d"],"t":"blue","r":2},{"p":["b","d"],"t":"blue","r":2},{"p":["c","d"],"t":"blue","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Snowflake identifiers","objects":[{"id":"a","type":"server","x":46,"y":85.1,"w":1.1,"d":1.1,"h":1.1,"t":"lime","name":"machine 7"},{"id":"k","type":"card","x":116,"y":41.1,"w":170,"name":"64 bits","rows":["time      41","machine   10","counter   12"],"t":"lime"}],"steps":[{"o":{},"f":[{"p":["a","k"],"t":"lime","r":3}]}]},"one":{"vb":[420,174],"label":"Central counter and ranges","mean":{"blue":"Server","teal":"Counter","amber":"Waiting","lime":"Own range"},"objects":[{"id":"a","type":"server","x":40,"y":36.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"b","type":"server","x":40,"y":92.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"c","type":"server","x":40,"y":148.8,"w":1,"d":1,"h":0.9,"t":"blue","name":""},{"id":"d","type":"cyl","x":156,"y":96.8,"r":0.95,"h":1.2,"t":"teal","name":"counter"},{"id":"k","type":"card","x":212,"y":14.8,"w":200,"name":"bigint identity","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":152.8,"name":""}],"steps":[{"title":"Let the database count","m":[["Type","bigint, 8 bytes"],["In order","yes"],["5 million rows","5.6 s"],["Runs out","never"]],"o":{"k":{"t":"lime","rows":["id bigint GENERATED","   ALWAYS AS IDENTITY","1, 2, 3, 4 …"],"hl":{"0":"lime"}},"m":{"p":"=the first choice","pt":"teal"}},"f":[{"p":["a","d"],"t":"blue","r":2},{"p":["b","d"],"t":"blue","r":2},{"p":["c","d"],"t":"blue","r":2}],"what":"As long as <b>one<\/b> database gives out the numbers, take its counter. Short, sorted, the fastest index, and nobody has to think. Never int: with 4 bytes it’s over at 2.1 billion.","say":"With one database use a bigint identity column: small, ordered, fastest.","ask":["Are there gaps?","Yes. A transaction that’s rolled back uses up its number, as does a restart (32 numbers in Postgres). For invoices without gaps you need your own table with a lock."]},{"title":"Several databases: same numbers","m":[["Shard 1","1, 2, 3 …"],["Shard 2","!1, 2, 3 …"],["Merging","!impossible"],["Trick","even and odd"]],"o":{"d":{"t":"red"},"k":{"t":"red","nm":"two counters","rows":["shard 1: order 501","shard 2: order 501","which one do you mean?"],"hl":{"2":"red"}},"m":{"p":"=unique only per shard","pt":"red"}},"f":[{"p":["a","d"],"t":"blue","r":2},{"p":["c","d"],"t":"blue","r":2}],"what":"With several databases each counts from 1. The number is only unique together with the shard. The old trick “shard 1 odd, shard 2 even” works, but with a <b>third<\/b> shard it has to be done all over again.","say":"Independent counters collide across shards; step-and-offset is hard to grow.","ask":["Who does it like that?","MySQL with auto_increment_increment and _offset, Flickr with two ticket servers (odd and even) for reliability."]},{"title":"Ticket server: 1 row for all","m":[["Per ID","1 trip + 1 lock"],["Per second","!6,220"],["If it’s down","!nobody gets IDs"],["Order","exact"]],"o":{"d":{"t":"amber"},"k":{"t":"amber","nm":"one at a time","rows":["UPDATE ticket","SET n = n + 1","RETURNING n","6,220 per second"],"hl":{"2":null,"3":"amber"}},"m":{"p":"=bottleneck","pt":"amber"}},"f":[{"p":["a","d"],"t":"amber","r":4},{"p":["b","d"],"t":"amber","r":4},{"p":["c","d"],"t":"amber","r":4}],"what":"A central service hands out numbers. Exactly in order, but every ID costs a trip and a lock: 6,220 per second. And if it fails, <b>nobody<\/b> can create anything any more.","say":"A central ticket server is ordered but a bottleneck and single point of failure.","ask":["Is 6,220 so few?","Enough for most companies! But you pay for the trip with every insert, and the failure hits everyone."]},{"title":"Ranges: 100 at once","m":[["Server fetches","1,001–1,100"],["Then","counts in memory"],["Per second","553,910"],["Lost in a crash","up to 100 numbers"]],"o":{"a":{"t":"lime"},"b":{"t":"lime"},"c":{"t":"lime"},"d":{"t":"teal"},"k":{"t":"lime","nm":"ranges of 100","rows":["A: 1001–1100","B: 1101–1200","C: 1201–1300","554,000 per second"],"hl":{"2":null,"3":"lime"}},"m":{"p":"=100 × fewer trips","pt":"teal"}},"f":[{"p":["a","d"],"t":"lime","r":1}],"what":"Every server gets a <b>block<\/b> and gives it out in memory. 100 times fewer trips, and it survives short failures of the counter. In return the order is only rough, and a crash leaves gaps.","say":"Hand out ranges: servers allocate locally and coordinate rarely.","ask":["Who does that?","Hibernate (hi/lo), Oracle and Postgres sequences with CACHE, Meituan’s Leaf. With two blocks in reserve nobody ever waits."]}]},"uuid":{"vb":[420,184],"label":"Random against time-ordered inserts into a B-tree","mean":{"teal":"Index page","red":"Touched at random","lime":"Always at the end","amber":"New row"},"objects":[{"id":"n","type":"box","x":36,"y":57,"w":0.9,"d":0.9,"h":0.8,"t":"amber","name":"new"},{"id":"p1","type":"box","x":96,"y":79,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p2","type":"box","x":124,"y":79,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p3","type":"box","x":152,"y":79,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p4","type":"box","x":180,"y":79,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p5","type":"box","x":96,"y":135,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p6","type":"box","x":124,"y":135,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p7","type":"box","x":152,"y":135,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"p8","type":"box","x":180,"y":135,"w":1,"d":1,"h":0.8,"t":"teal","name":""},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"UUID v4","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":163,"name":""}],"steps":[{"title":"v4: 122 random bits","m":[["Collisions","practically none"],["Needs","nobody"],["Size","16 bytes"],["Says","nothing about itself"]],"o":{"k":{"t":"gray","nm":"UUID v4","rows":["9f1c02d4-7b3e-4a71-","  b0c5-1e8f63a2d947","       ↑ version 4"],"hl":{"2":null}},"m":{"p":"=unique without asking","pt":"teal"}},"f":[{"p":["n","p2"],"t":"amber","r":1}],"what":"122 bits of pure chance. Any device can create one, even offline, and you’ll never meet the same one twice: with a billion IDs the probability is around 10⁻¹⁷ percent.","say":"UUIDv4: 122 random bits, no coordination, negligible collision risk.","ask":["Is it also a good secret?","Only if it’s created with a cryptographic random generator, and even then it isn’t meant to be one. For password links rather a token of its own with an end date."]},{"title":"v4 in the index: anywhere","m":[["Each row","a different page"],["5 million rows","!22.2 s"],["Index","!204 MB, 70% full"],["Reason","random places"]],"o":{"p2":{"t":"red"},"p5":{"t":"red"},"p7":{"t":"red"},"k":{"t":"red","nm":"5 million rows","rows":["counter   5.6 s  112 MB","UUID v4  22.2 s  204 MB"],"hl":{"1":"red","2":null}},"m":{"p":"=4 × slower","pt":"red"}},"f":[{"p":["n","p2"],"t":"amber","r":2},{"p":["n","p5"],"t":"amber","r":2},{"p":["n","p7"],"t":"amber","r":2}],"what":"A B-tree is sorted (topic 28). Random IDs land on a <b>different<\/b> page each time. As soon as the index is larger than the memory, each insert needs its own disk access, and all pages get split until they’re only 70% full.","say":"Random keys scatter inserts over the whole B-tree: page splits and cache misses.","ask":["Is it even worse in MySQL?","Yes. InnoDB stores the whole table in the order of the primary key, and every other index contains it as well. With v4 everything gets larger and slower."]},{"title":"v7: first the time, then chance","m":[["48 bits","milliseconds"],["Rest","counter + chance"],["5 million rows","8.3 s"],["Index","158 MB, 90% full"]],"o":{"p2":{"t":"teal"},"p5":{"t":"teal"},"p7":{"t":"teal"},"p8":{"t":"lime"},"k":{"t":"lime","nm":"UUID v7","rows":["019a2f3c-81d0-7000-…","└ time ─────┘ ↑ version","8.3 s, 158 MB, 90% full"],"hl":{"0":"lime","1":null,"2":"lime"}},"m":{"p":"=always at the end","pt":"teal"}},"f":[{"p":["n","p8"],"t":"lime","r":3}],"what":"The new standard (RFC 9562, 2024): in front the time in milliseconds, behind it chance. So new rows always land <b>at the end<\/b>, almost as fast as with a counter, and still nobody has to be asked.","say":"UUIDv7 puts a millisecond timestamp first, so inserts append to the index.","ask":["What does it betray?","When something was created, to the millisecond. For most things harmless, for “user since” perhaps not. And ULID is nearly the same idea, only written differently (26 characters)."]},{"title":"Which one do you take?","m":[["Primary key","v7"],["Token, public link","v4"],["Store as","type uuid, not text"],["As text","!37 bytes, not 16"]],"o":{"p8":{"t":"teal"},"k":{"t":"lime","nm":"recommendation","rows":["primary key   v7","secret-ish    v4","stored as     uuid (16 B)"],"hl":{"0":"lime","1":null,"2":null}},"m":{"p":"=v7 by default","pt":"teal"}},"f":[{"p":["n","p8"],"t":"lime","r":2}],"what":"New tables that need IDs from several places: <b>v7<\/b>. For something that shouldn’t betray its age: v4. And always store it in the type <code>uuid<\/code>, never as text: that would be more than twice as large in every index.","say":"Default to v7 for keys, v4 where the creation time must not leak; store as uuid.","ask":["Switch from v4 to v7 in an existing table?","Simple: just create new ones as v7. Both are the same type and never collide. The new rows immediately land at the end."]}]},"snow":{"vb":[420,170],"label":"Snowflake ID layout and pitfalls","mean":{"teal":"Time","purple":"Machine","amber":"Counter","red":"Twice"},"objects":[{"id":"t","type":"box","x":44,"y":107,"w":3,"d":1,"h":0.8,"t":"teal","name":"time","pb":1},{"id":"m1","type":"box","x":112,"y":107,"w":1.4,"d":1,"h":0.8,"t":"purple","name":"machine","pb":1},{"id":"c","type":"box","x":178,"y":107,"w":1.5,"d":1,"h":0.8,"t":"amber","name":"counter","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"64 bits","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Three parts in one number","m":[["Time","41 bits, 69 years"],["Machine","10 bits, 1,024"],["Counter","12 bits, 4,096/ms"],["Sorted","by time"]],"o":{"k":{"t":"lime","rows":["130,023,424,000,028,672","time     2026-12-25 19:06","machine  7","counter  0"],"hl":{"0":"lime"}},"m":{"p":"=fits in a bigint","pt":"teal"}},"f":[],"what":"Shift the time 22 bits to the left, add the machine number and a counter. The result is a normal <b>8-byte number<\/b> that sorts by time. You can take it apart again, too: when and where it was created.","say":"Snowflake: timestamp << 22 | machine << 12 | sequence, sortable 64-bit ids.","ask":["Who invented it?","Twitter in 2010. Discord, Instagram (with shard number instead of machine) and many others use variants."]},{"title":"Fast, without asking","m":[["Per machine","4.1 million / s"],["4 machines","800,000 IDs, 0 twice"],["Counter full","wait 1 ms"],["Network","none"]],"o":{"k":{"t":"lime","nm":"next()","rows":["same ms?  counter + 1","new ms?   counter = 0","4,096 used? wait 1 ms"],"hl":{"0":"lime","2":"amber"}},"m":{"p":"=only in memory","pt":"teal"}},"f":[],"what":"The whole generator is ten lines: compare the time, raise the counter. In the test 800,000 IDs from four machines, <b>none twice<\/b>. No network, no disk.","say":"Generation is a few instructions in memory, up to 4,096 ids per ms per node.","ask":["Is the order exact?","Within a machine yes. Between machines only as good as the clocks, so to a few milliseconds. For “newest first” that’s enough."]},{"title":"The clock goes back","m":[["NTP corrects","by −1 s"],["Without protection","!1,000 IDs twice"],["Protection","never go back"],["Then","0 twice"]],"o":{"t":{"t":"red"},"k":{"t":"red","nm":"clock −1 s","rows":["without protection: 1,000 ×","with protection:        0","(remember the last time)"],"hl":{"0":"red","1":"lime","2":null}},"m":{"p":"=the past comes again","pt":"red"}},"f":[],"what":"If the clock is set back, the same milliseconds come <b>again<\/b>, and with them the same numbers: 1,000 duplicates. So remember the last time and never go below it. With large jumps rather refuse and raise an alarm.","say":"If the clock moves back, stick to the last timestamp or refuse to issue ids.","ask":["And after a restart?","Then the memory is gone. Save the last time now and then, or wait a moment at the start."]},{"title":"The machine number must be unique","m":[["Two with number 5","!1,000 of 1,000 same"],["In containers","no fixed number"],["Get it from","etcd or the DB"],["As a lease","with an end"]],"o":{"t":{"t":"teal"},"m1":{"t":"red"},"k":{"t":"red","nm":"where does the 7 come from?","rows":["fixed in the config   risky","hash of the IP        risky","lease in etcd/DB      good","StatefulSet number    good"],"hl":{"0":"red","1":"red","2":"lime","3":"lime"}},"m":{"p":"=the real difficulty","pt":"amber"}},"f":[],"what":"Two machines with the same number produce the <b>same<\/b> IDs in the same millisecond. In a world of containers that come and go, that’s the actual work. A lease in a database or etcd solves it (topic 87).","say":"Unique worker ids are the hard part; assign them through a lease.","ask":["With 1,024 numbers and 5,000 containers?","Divide the bits differently (e.g. 14 for the machine, 8 for the counter), or operate a small ID service. Or take UUID v7 and forget the whole subject."]}]},"out":{"vb":[420,170],"label":"Leaking and guessing sequential identifiers","mean":{"red":"Betrays something","lime":"Fine","purple":"Secret key","blue":"Visitor"},"objects":[{"id":"v","type":"box","x":40,"y":99,"w":0.9,"d":0.9,"h":1.1,"t":"blue","name":"visitor"},{"id":"s","type":"server","x":134,"y":99,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"shop"},{"id":"k","type":"card","x":206,"y":11,"w":206,"name":"/orders/43892","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":310,"y":149,"name":""}],"steps":[{"title":"How many orders do you have?","m":[["Seen","12 order numbers"],["Highest","43,892"],["Estimate","!47,549"],["Really","48,213"]],"o":{"s":{"t":"red"},"k":{"t":"red","nm":"the tank problem","rows":["highest × (1 + 1/12) − 1","= 47,549","really: 48,213"],"hl":{"1":"red"}},"m":{"p":"=1.4% off","pt":"red"}},"f":[{"p":["s","v"],"t":"red","r":2}],"what":"Whoever sees only <b>twelve<\/b> order numbers can estimate the total to within 1.4%. And whoever orders on the 1st and the 30th knows your orders per month. Competitors and journalists do that.","say":"Sequential public ids leak volume: a dozen samples estimate the total.","ask":["Is that so bad?","For a start-up before a financing round perhaps yes. Decide it consciously. Changing public numbers later is unpleasant."]},{"title":"43,892 + 1 = somebody else’s","m":[["Attack","count up"],["Works if","!nobody checks"],["Real protection","check permission"],["Random ID","only a second lock"]],"o":{"s":{"t":"red"},"k":{"t":"red","nm":"IDOR","rows":["GET /orders/43892  mine","GET /orders/43893  yours?!","→ always check the owner"],"hl":{"0":null,"1":"red","2":"lime"}},"m":{"p":"=an ID isn’t a password","pt":"red"}},"f":[{"p":["v","s"],"t":"red","r":4}],"what":"If you change the number in the address and see <b>other people’s<\/b> orders, a permission check is missing. Random IDs make guessing harder but don’t replace the check: links get passed on.","say":"Unguessable ids are defence in depth; authorization checks are the real fix.","ask":["What’s this attack called?","IDOR, insecure direct object reference. Permanently at the top of OWASP’s list (topic 46)."]},{"title":"Two IDs: one inside, one outside","m":[["Inside","bigint, for joins"],["Outside","public_id, random"],["Costs","one more index"],["Gain","small, fast, quiet"]],"o":{"s":{"t":"lime"},"k":{"t":"lime","nm":"two columns","rows":["id        bigint  43892","public_id ord_7Kx2mQ9f","          unique index"],"hl":{"0":null,"1":"lime","2":null}},"m":{"p":"=the usual compromise","pt":"teal"}},"f":[{"p":["v","s"],"t":"lime","r":3}],"what":"In the database a short counter for all relationships, outside a random one with a <b>prefix<\/b>: <code>ord_…<\/code>, <code>cus_…<\/code>. Stripe does it like that: you can see at once what it is, and support can’t confuse them.","say":"Keep a compact internal key and expose a separate prefixed random id.","ask":["Can you save the second column?","Yes, by encrypting the counter reversibly (Sqids, or real encryption with a key). Sqids only disguises, it doesn’t protect."]},{"title":"Short codes for people","m":[["8 characters","41 bits"],["1 million codes","!16% collision"],["So","unique + try again"],["Leave out","0/O, 1/l/I"]],"o":{"s":{"t":"blue"},"k":{"t":"amber","nm":"voucher K7QM-2XRA","rows":["INSERT … ON CONFLICT","  → new code, again","no 0 O 1 l I, no vowels","+ limit on guessing"],"hl":{"0":"amber","1":"amber","2":null}},"m":{"p":"=short = collisions","pt":"amber"}},"f":[{"p":["v","s"],"t":"amber","r":2}],"what":"Codes that people type have to be short, so they <b>will<\/b> collide. That’s no problem if a unique index notices it and you try again. For links such as bit.ly you can also convert a counter into base 62 (Volume 3, URL shortener).","say":"Short codes need a unique index and retry; for shorteners, base62-encode a counter.","ask":["Why no vowels?","So that no unfortunate words come out by chance. And add a check digit when people read them out over the phone."]}]}};
+const QA=[{"g":"Choosing","q":"Which ID do you take with one database?","a":"bigint identity: 8 bytes, sorted, fastest index."},{"g":"Choosing","q":"And if many services create IDs?","a":"UUID v7: no coordination, sorted by time. Snowflake if they have to be 64-bit numbers."},{"g":"Choosing","q":"What’s a ticket server?","a":"A central counter that hands out numbers. In ranges of 100 or more it’s fast: 554,000 instead of 6,220 per second."},{"g":"Choosing","q":"Why are there gaps in identity columns?","a":"Rolled-back transactions and restarts use up numbers. Gaps are normal."},{"g":"UUID","q":"What’s the difference between v4 and v7?","a":"v4 is pure chance. v7 starts with the time in milliseconds, so new ones sort at the end."},{"g":"UUID","q":"Why does v4 slow down inserting?","a":"Each ID lands on a different page of the B-tree. That means splits, half-empty pages and disk accesses."},{"g":"UUID","q":"How likely is a collision with v4?","a":"With a billion IDs around 10⁻¹⁷ percent. Practically never."},{"g":"UUID","q":"How do you store UUIDs?","a":"As the type uuid with 16 bytes. As text they need more than twice as much in every index."},{"g":"Snowflake","q":"How is a Snowflake ID built?","a":"41 bits of time, 10 bits machine, 12 bits counter. Fits into a signed 64-bit integer."},{"g":"Snowflake","q":"How many per second?","a":"4,096 per millisecond and machine, so 4.1 million per second."},{"g":"Snowflake","q":"What happens if the clock goes back?","a":"Without protection numbers are given out twice. Remember the last time and never go below it."},{"g":"Snowflake","q":"Where does the machine number come from?","a":"From a lease in etcd or a database, or the ordinal of a StatefulSet. Two with the same number produce duplicates."},{"g":"Outside","q":"Why not show consecutive numbers?","a":"They betray how much you sell and invite people to try the neighbouring number."},{"g":"Outside","q":"Does a random ID replace the permission check?","a":"No. Links get passed on. Always check who’s asking."},{"g":"Outside","q":"How do you build short codes?","a":"Random with a unique index and a new attempt on collision, or a counter in base 62."},{"g":"Outside","q":"Why do 64-bit IDs go wrong in JavaScript?","a":"Numbers there are only exact up to 2⁵³. Send them as text."},{"g":"Leading","q":"The orders table uses UUID v4 as its primary key, has 800 million rows, and inserting is getting slower. What do you do?","a":"First confirm: index size against memory, cache hit rate of the index, WAL volume, waiting for I/O. If it’s the random order: create new IDs as v7 from now on, that’s a change of one line, without migration, because both are uuid. New rows go to the end, and the hot part of the index becomes small again. Old rows stay as they are. Then rebuild the index (REINDEX CONCURRENTLY) and partition by month if old data is rarely needed. A conversion to bigint would touch all foreign keys and outside links, and usually isn’t worth it."},{"g":"Leading","q":"A team wants to run its own ID service. How do you decide?","a":"I ask what UUID v7 doesn’t give them. If the answer is “shorter numbers for people”: a random code with a unique index, no service. “64 bits because of memory”: work out how much; with 100 million rows it’s a few GB. “Strict order over everything”: that’s only possible with one place, and the question is who really needs it. An ID service is on the path of every write, so it needs the highest availability of all. If it stays, then as a library with ranges or Snowflake in every service, and centrally only the assignment of machine numbers."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["zN","zM","zB","zY"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(n,m,b,y,f)=>{const tot=n*y*3.156e7,p=-Math.expm1(-tot*tot/2/Math.pow(2,b)),need=Math.log2(tot*tot/2/1e-9),pm=n/m/1000;return [p>0.01?f(Math.round(p*1000)/10)+'%':(p*100).toExponential(1)+'%','probability of at least one collision in '+f(y)+' years','In total '+f(tot/1e6)+' million IDs. For a risk below 1 in a billion you need <b>'+Math.ceil(need)+' random bits</b>.','Snowflake: '+(Math.round(pm*1000)/1000)+' per ms and machine (limit 4,096), machines '+f(m)+' of 1,024'+(m>1024?' – <b>too many, divide the bits differently</b>':'')+'.','Keys in the table and one index: bigint '+f(tot*16/1e9)+' GB, UUID '+f(tot*32/1e9)+' GB.',p>0.001?'<b>Collisions will come: unique index and try again.</b>':'Collisions practically impossible. Still put a unique index on it.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
