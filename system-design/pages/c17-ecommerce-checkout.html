@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E-commerce checkout (Flipkart, Amazon)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c17">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C17</p>
+  <h1>E-commerce checkout (Flipkart, Amazon)</h1>
+  <p class="sub">“Buy now.” Behind this button stand a cart, a price, a voucher, a warehouse, a bank and a parcel service. Each of them can say no, each can crash, and the customer clicks twice because it’s taking so long.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>4,598 things disappear from the cart</h3><p>The phone writes over what the laptop has just added. Out of 16,802.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>500 vouchers, 3,134 used</h3><p>Read the number, subtract one, write it back. 20 people at the same time.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Builds on idempotency (16, 110), sagas (88), the outbox (94) and seat holds (C16). Measured with real PostgreSQL and Redis: carts from two devices, three moments at which you can reserve stock, and 3,000 orders with everything that goes wrong in real life.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#ca">3 Deep dive: the cart</a><a href="#st">4 Deep dive: stock</a><a href="#or">5 Deep dive: the order</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Cart</th><td>single changes, not one block</td><td>0 instead of 4,598 lost items</td></tr><tr><th>Reserving</th><td>when the checkout starts, 10 min</td><td>in the cart: only 197 of 1,000 sold</td></tr><tr><th>A hot item</th><td>pots, or Redis in front</td><td>2,120 or 3,090 instead of 260/s</td></tr><tr><th>Placing the order</th><td>one transaction + key of the click</td><td>0 instead of 134 double orders</td></tr><tr><th>Pay, pack, send</th><td>saga with states</td><td>late reports can’t turn anything back</td></tr><tr><th>Telling others</th><td>outbox → Kafka</td><td>nobody misses an order</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The cart is a wish. The order is a contract. Treat them differently.</li><li>Reserve at the checkout, not in the cart and not after paying.</li><li>Never believe a price that comes from the browser.</li><li>An order is a list of states, with only a few permitted steps.</li><li>When in doubt accept the order. Sorting it out later is cheaper than losing it.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>what belongs to it, what doesn’t?</span></div><div><b>2. 8–18</b><span>cart → checkout → order → parcel</span></div><div><b>3. 18–33</b><span>reserving, placing, states</span></div><div><b>4. 33–45</b><span>flash sale, failures, returns</span></div></div>
+  <p class="trap"><b>Common trap:</b> “When paying I call stock, voucher, payment, invoice and shipping one after another, and then the order is finished.” Five services with 99.9% each make 99.5%, so one in 200 orders gets stuck in the middle, with the money gone. Only what the customer has to know <b>immediately</b> belongs in the click: stored, reserved, paid. Everything else afterwards.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: from “perhaps” to “definitely”</h2>
+  <p class="lede">In a supermarket you can put things into the trolley and back again as you like. It only gets serious at the till. And there nobody asks you to come back tomorrow because the stockroom is on its break.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Cart = wish, order = contract.</li><li>58 orders/s, even on sale day only 1,200.</li><li>Ask how bad <b>one too many</b> is.</li><li>Take the order even if the warehouse is down.</li><li>Every order ends: sent or money back.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: short in front, long behind</h2>
+  <p class="lede">At the till: scan, pay, receipt. 30 seconds. That the shelf is refilled, the books are done and the lorry leaves happens behind it, without you standing there and waiting.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>In the click only: store, reserve, pay.</li><li>Prices from <b>your own</b> system.</li><li>Store first, then take the money.</li><li>Outbox: order and event together.</li><li>The rest listens and may be late.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ca">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: a cart on the phone and on the laptop</h2>
+  <p class="lede">Two people write one shopping list. If each copies out the whole list and throws the other one away, the milk is missing. If each only says “add milk”, nothing is.</p>
+  <div class="scene" data-scene="ca"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One block: <b>4,598 of 16,802</b> gone.</li><li>Single changes: 0.</li><li>HINCRBY / HDEL, item → number.</li><li>Merge: the larger number per item.</li><li>A cart promises nothing, neither price nor stock.</li></ul></div>
+  <details class="code"><summary>Python + Redis: 3,000 carts, two devices</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the cart. 3,000 people put things into it on the phone and on the laptop at the same time. Store it as one block (the last one wins) or as single changes? Real Redis. And: the cart from before the login?</span>
+import json, random, redis
+R = redis.Redis(port=6399, db=8, decode_responses=True); r = random.Random(1); P, OPS = 3000, 8; R.flushdb()
+def block():                                                      <span class="c"># each device loads the whole cart, changes it, writes it back</span>
+    want = lost = back = 0
+    for u in range(P):
+        seen, truth = [{}, {}], {}; R.set(f"c{u}", "{}")
+        for _ in range(OPS):
+            d = r.randrange(2)
+            if r.random() &lt; .5: seen[d] = json.loads(R.get(f"c{u}"))                     <span class="c"># sometimes the page is reloaded, sometimes an old one is still open</span>
+            item = r.randrange(12)
+            if r.random() &lt; .75: seen[d][str(item)] = seen[d].get(str(item), 0) + 1; truth[item] = truth.get(item, 0) + 1
+            else: seen[d].pop(str(item), None); truth.pop(item, None)
+            R.set(f"c{u}", json.dumps(seen[d]))
+        end = {int(k): v for k, v in json.loads(R.get(f"c{u}")).items()}; want += sum(truth.values()); lost += sum(max(0, v - end.get(k, 0)) for k, v in truth.items()); back += sum(max(0, v - truth.get(k, 0)) for k, v in end.items())
+    return want, lost, back
+def single():                                                     <span class="c"># each click is a small command: “one more of item 7”, “item 7 out”</span>
+    want = lost = back = 0
+    for u in range(P):
+        truth = {}
+        for _ in range(OPS):
+            item = r.randrange(12)
+            if r.random() &lt; .75: R.hincrby(f"h{u}", item, 1); truth[item] = truth.get(item, 0) + 1
+            else: R.hdel(f"h{u}", item); truth.pop(item, None)
+        end = {int(k): int(v) for k, v in R.hgetall(f"h{u}").items()}; want += sum(truth.values()); lost += sum(max(0, v - end.get(k, 0)) for k, v in truth.items()); back += sum(max(0, v - truth.get(k, 0)) for k, v in end.items())
+    return want, lost, back
+print(f"{'3,000 carts, two devices, 8 clicks each':46}{'items':&gt;8}{'disappeared':&gt;13}{'came back':&gt;11}")
+for n, f in (("whole cart as one block, the last one wins", block), ("every click a change of its own (hash)", single)): a, b, c = f(); print(f"{n:46}{a:8,}{b:13,}{c:11,}")
+guest, account = {"7": 2, "9": 1}, {"7": 1, "3": 1}; total = {k: guest.get(k, 0) + account.get(k, 0) for k in {*guest, *account}}; most = {k: max(guest.get(k, 0), account.get(k, 0)) for k in {*guest, *account}}
+print(f"\nlogin: guest cart {guest} + account {account}\n  added up {dict(sorted(total.items()))}   the larger number {dict(sorted(most.items()))}  ← nobody suddenly has three of item 7"); R.flushdb()
+
+<span class="c"># Output:</span>
+<span class="c"># 3,000 carts, two devices, 8 clicks each          items  disappeared  came back</span>
+<span class="c"># whole cart as one block, the last one wins      16,802        4,598        159</span>
+<span class="c"># every click a change of its own (hash)          16,784            0          0</span>
+<span class="c"># </span>
+<span class="c"># login: guest cart {'7': 2, '9': 1} + account {'7': 1, '3': 1}</span>
+<span class="c">#   added up {'3': 1, '7': 3, '9': 1}   the larger number {'3': 1, '7': 2, '9': 1}  ← nobody suddenly has three of item 7</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: when does an item belong to you?</h2>
+  <p class="lede">In a shop with one last coat: if everybody who touches it may keep it for half an hour, it’s never sold. If you only decide at the till, two people queue for it for nothing. So: at the entrance to the fitting room.</p>
+  <div class="scene" data-scene="st"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Reserve <b>when the checkout starts</b>.</li><li>In the cart: 197 of 1,000 sold.</li><li>One row: 260/s. Pots: 2,120/s. Redis: 3,090/s.</li><li>Available = shelf − held − safety.</li><li>The shelf is right, not the database.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL + Redis: when to reserve, and a hot item</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 1,000 consoles in stock, 10,000 people look at them. When do you reserve: in the cart, at the checkout, or only when paying? And then: 10,000 units at once with real PostgreSQL and Redis, one row against 20 pots.</span>
+import random, threading, time, heapq, psycopg, redis
+def sale(when, hold):                                             <span class="c"># simulation: people come within 20 min, 75% drop out in the cart, 25% of the rest at the checkout</span>
+    r = random.Random(1); ev = []; stock = 1000; sold = sorry = 0; no = 0; out = None
+    for i in range(10_000): heapq.heappush(ev, (r.uniform(0, 20), i, "cart", False))
+    drop = [(r.random() &lt; .75, r.random() &lt; .25) for _ in range(10_000)]
+    while ev:
+        t, i, what, has = heapq.heappop(ev)
+        if what == "release": stock += 1; continue
+        if what == when and not has:
+            if stock &lt;= 0:
+                if what == "pay": sorry += 1                      <span class="c"># has typed in address and card, and only now hears: sold out</span>
+                else: no += 1
+                continue
+            stock -= 1; has = True; out = out or None
+        if what == "cart":
+            if drop[i][0]: has and heapq.heappush(ev, (t + hold, i, "release", 0)); continue
+            heapq.heappush(ev, (t + r.expovariate(1 / 8), i, "checkout", has))
+        elif what == "checkout":
+            if drop[i][1]: has and heapq.heappush(ev, (t + hold, i, "release", 0)); continue
+            heapq.heappush(ev, (t + r.uniform(1, 5), i, "pay", has))
+        else: sold += 1; last = t
+        if sold == 1000 and out is None: out = t
+    return sold, sorry, no, out or last
+print(f"{'1,000 consoles, 10,000 people':38}{'sold':&gt;6}{'“sold out” only when paying':&gt;29}{'sent away early':&gt;17}{'finished after':&gt;16}")
+for n, w, h in (("reserve in the cart (30 min)", "cart", 30), ("reserve at the checkout (10 min)", "checkout", 10), ("only when paying", "pay", 0)): a, b, c, d = sale(w, h); print(f"{n:38}{a:6}{b:29}{c:17,}{d:12.0f} min")
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True); R = redis.Redis(port=6399, db=8); T, STOCK, TRY = 40, 8000, 10_000
+A.execute("DROP TABLE IF EXISTS stk, pot; CREATE TABLE stk(sku int PRIMARY KEY, n int CHECK (n &gt;= 0)); CREATE TABLE pot(sku int, p int, n int CHECK (n &gt;= 0), PRIMARY KEY (sku, p))")
+ORDER = "SELECT pg_sleep(0.003)"                                  <span class="c"># in the same transaction the order, its lines and the event are written: about 3 ms</span>
+def one(c, r):
+    ok = c.execute("UPDATE stk SET n = n - 1 WHERE sku = 1 AND n &gt; 0").rowcount
+    if ok: c.execute(ORDER)
+    c.commit(); return ok
+def pots(c, r):                                                   <span class="c"># any pot that isn't empty and that nobody has a hand in. All busy? Again in 2 ms</span>
+    while True:
+        p = c.execute("SELECT p FROM pot WHERE sku = 1 AND n &gt; 0 ORDER BY (p + %s) %% 20 LIMIT 1 FOR UPDATE SKIP LOCKED", (r.randrange(20),)).fetchone()
+        if p: c.execute("UPDATE pot SET n = n - 1 WHERE sku = 1 AND p = %s", p); c.execute(ORDER); c.commit(); return 1
+        left = c.execute("SELECT 1 FROM pot WHERE sku = 1 AND n &gt; 0").fetchone(); c.commit()
+        if not left: return 0
+        time.sleep(.002)
+def fast(c, r):
+    if R.decr("sku1") &lt; 0: return 0                               <span class="c"># Redis says quickly who's allowed. Afterwards it goes into the database in peace</span>
+    c.execute("INSERT INTO pot VALUES (2, %s, 1)", (R.incr("nr"),)); c.execute(ORDER); c.commit(); return 1
+def run(f):
+    A.execute(f"TRUNCATE stk, pot; INSERT INTO stk VALUES (1, {STOCK}); INSERT INTO pot SELECT 1, p, {STOCK // 20} FROM generate_series(0, 19) p"); R.set("sku1", STOCK); R.delete("nr"); got = [0] * T
+    def w(k):
+        c = psycopg.connect(D); r = random.Random(k)
+        for _ in range(TRY // T): got[k] += f(c, r)
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(T)]; t = time.perf_counter(); [x.start() for x in th]; [x.join() for x in th]; return TRY / (time.perf_counter() - t), sum(got)
+print(f"\n{'10,000 people at once, 8,000 in stock':46}{'tries/s':&gt;9}{'sold':&gt;7}")
+for n, f in (("one row for the item", one), ("20 pots of 400", pots), ("Redis counts down, database notes it", fast)): v, s = run(f); print(f"{n:46}{v:9,.0f}{s:7,}")
+R.flushdb()
+
+<span class="c"># Output:</span>
+<span class="c"># 1,000 consoles, 10,000 people           sold  “sold out” only when paying  sent away early  finished after</span>
+<span class="c"># reserve in the cart (30 min)             197                            0            9,000          43 min</span>
+<span class="c"># reserve at the checkout (10 min)        1000                            0            1,195          60 min</span>
+<span class="c"># only when paying                        1000                          896                0          21 min</span>
+<span class="c"># </span>
+<span class="c"># 10,000 people at once, 8,000 in stock           tries/s   sold</span>
+<span class="c"># one row for the item                                260  8,000</span>
+<span class="c"># 20 pots of 400                                    2,120  8,000</span>
+<span class="c"># Redis counts down, database notes it              3,090  8,000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="or">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: 3,000 orders with everything that goes wrong</h2>
+  <p class="lede">A good waiter writes the order down once, even if you call out twice. He charges what’s on the menu. And a dish that’s already been eaten can’t go back to “in the kitchen” on his pad.</p>
+  <div class="scene" data-scene="or"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Key per purchase, UNIQUE: 134 → 0.</li><li>Price from your own table.</li><li>Voucher: <b>WHERE n > 0</b>, in the same transaction.</li><li>Only four permitted steps: 304 → 0.</li><li>Returns are states, nothing is deleted.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: 3,000 orders, naive and proper</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: 3,000 orders with real life: double clicks, a price that has changed since yesterday, a voucher for the first 500, payment reports that come twice or in the wrong order. Once as you write it first, once properly. Real PostgreSQL.</span>
+import random, threading, psycopg
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True); q = lambda s, *a: A.execute(s, a); N, VOUCHERS = 3000, 500
+def fresh():
+    q("DROP TABLE IF EXISTS ord, voucher, price, used"); q("CREATE TABLE price(sku int PRIMARY KEY, cents int)"); q("INSERT INTO price SELECT s, 1000 + s FROM generate_series(0, 99) s")
+    q("CREATE TABLE ord(id serial PRIMARY KEY, person int, key text UNIQUE, cents int, state text DEFAULT 'new')"); q("CREATE TABLE voucher(code text PRIMARY KEY, n int)"); q("INSERT INTO voucher VALUES ('SAVE5', %s)", VOUCHERS); q("CREATE TABLE used(ord int PRIMARY KEY)")
+def naive(c, person, key, sku, seen):
+    n = c.execute("SELECT n FROM voucher").fetchone()[0]; cents = seen                               <span class="c"># believes the price that the browser sends</span>
+    o = c.execute("INSERT INTO ord(person, cents) VALUES (%s, %s) RETURNING id", (person, cents)).fetchone()[0]
+    if n &gt; 0: c.execute("UPDATE voucher SET n = %s", (n - 1,)); c.execute("INSERT INTO used VALUES (%s)", (o,))
+    c.commit(); return o
+def proper(c, person, key, sku, seen):                            <span class="c"># everything in ONE transaction, the key of the click makes repeating harmless</span>
+    cents = c.execute("SELECT cents FROM price WHERE sku = %s", (sku,)).fetchone()[0]
+    if cents != seen: c.commit(); seen = cents                    <span class="c"># “the price has changed, do you agree?” → the person confirms the new one</span>
+    row = c.execute("INSERT INTO ord(person, key, cents) VALUES (%s, %s, %s) ON CONFLICT (key) DO NOTHING RETURNING id", (person, key, seen)).fetchone()
+    if row and c.execute("UPDATE voucher SET n = n - 1 WHERE n &gt; 0").rowcount: c.execute("INSERT INTO used VALUES (%s)", row)
+    c.commit(); return row[0] if row else c.execute("SELECT id FROM ord WHERE key = %s", (key,)).fetchone()[0]
+ORDER = {"new": 0, "paid": 1, "sent": 2, "back": 3}
+def report(c, o, state, careful):
+    if careful: c.execute("UPDATE ord SET state = %s WHERE id = %s AND (state, %s::text) IN (('new', 'paid'), ('paid', 'sent'), ('sent', 'back'), ('paid', 'back'))", (state, o, state))   <span class="c"># only allowed steps</span>
+    else: c.execute("UPDATE ord SET state = %s WHERE id = %s", (state, o))
+    c.commit()
+def run(place, careful):
+    fresh()
+    def w(k):
+        c = psycopg.connect(D); r = random.Random(k)
+        for p in range(k, N, 20):
+            sku = r.randrange(100); seen = 1000 + sku - (300 if r.random() &lt; .04 else 0)              <span class="c"># 4% have an old price open</span>
+            ids = {place(c, p, f"click-{p}", sku, seen) for _ in range(2 if r.random() &lt; .05 else 1)}  <span class="c"># 5% double clicks</span>
+            for o in ids:
+                ev = ["paid", "sent"] + (["back"] if r.random() &lt; .1 else [])
+                if r.random() &lt; .1: ev.append("paid")                                                <span class="c"># the payment provider reports a second time, later</span>
+                for e in ev: report(c, o, e, careful)
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(20)]; [t.start() for t in th]; [t.join() for t in th]; one = lambda s: q(s).fetchone()[0]
+    return one("SELECT count(*) - count(DISTINCT person) FROM ord"), one("SELECT count(*) FROM ord WHERE cents &lt; 1000"), one("SELECT count(*) FROM used"), one("SELECT count(*) FROM ord WHERE state = 'paid'")
+print(f"{'3,000 orders':22}{'double orders':&gt;15}{'old price':&gt;12}{f'vouchers ({VOUCHERS})':&gt;17}{'sent, but says “paid” again':&gt;30}")
+for n, f, c in (("as written first", naive, False), ("properly", proper, True)): a, b, v, s = run(f, c); print(f"{n:22}{a:15}{b:12}{v:17}{s:30}")
+
+<span class="c"># Output:</span>
+<span class="c"># 3,000 orders            double orders   old price   vouchers (500)   sent, but says “paid” again</span>
+<span class="c"># as written first                  134         133             3134                           304</span>
+<span class="c"># properly                            0           0              500                             0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design the cart and checkout of a large online shop.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>scope, warehouses, overselling</span></div><div><b>2. Build</b><span>cart, checkout, order, events</span></div><div><b>3. Correct</b><span>reserve, key, voucher, states</span></div><div><b>4. Go deeper</b><span>hot item, saga, returns</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I separate two things: the cart is a wish, the order is a contract. There are few orders, about 60 a second and on a sale day 1,200, so a normal relational database is enough. What matters is that none gets lost and none is made twice. The cart is in Redis as a hash per item, and every click is a small change. If you store it as one block, the phone overwrites the laptop: in my test more than a quarter of the items disappeared. When the checkout is opened, I calculate the price anew on the server and reserve the stock for ten minutes. Not in the cart: there, people who never buy block everything, and only 197 of 1,000 consoles were sold in my simulation. And not only when paying: then 900 people hear “sold out” after they’ve typed in their card. The click carries a key. Order, voucher and an event are written in one transaction, then the payment is started, also with a key. Anna gets her number, and that’s the end of the synchronous part. Packing, invoice and e-mail listen to the event. A coordinator watches the state of each order and cancels if a step fails for good. The states only allow a few steps, because payment reports come twice or late. If an item is very popular, one row is the bottleneck, 260 orders a second. I divide the stock into 20 pots, or let Redis count down first. And if the warehouse system is down, we still take orders.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>When do you reserve the stock?</li><li>What happens if the payment succeeds but the order fails?</li><li>How do you handle a flash sale for one item?</li><li>How do you prevent double orders?</li><li>How do returns work?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Overselling is a business decision</th><td>For everyday goods sell a little too many and apologise: 0.1% problems against locks for everybody. For limited goods strict. Two item types, two ways, decided with the business side.</td></tr><tr><th>Orchestrate or listen?</th><td>The main path (pay, pack, send) with a coordinator, because somebody has to know where an order is. Side effects (e-mail, points) by events. Mixed is normal.</td></tr><tr><th>Payment provider down</th><td>A second one, used all the time. And “pay later by link”: the order is accepted, the money comes when the provider is back.</td></tr><tr><th>Fraud</th><td>A check takes seconds and is sometimes wrong. So accept the order, check it, and only then pack. The state “being checked” is part of the plan from the start.</td></tr><tr><th>Marketplace</th><td>One cart, three sellers: one payment, three orders, three parcels, three returns. The order needs sub-orders. Adding this later takes a year.</td></tr><tr><th>Sale day</th><td>A list of what gets switched off (recommendations, reviews, live stock figures), a waiting room for the hot items (C16), and a freeze for releases a week before.</td></tr><tr><th>Reconciliation</th><td>Every night: orders = payments = parcels = invoices. With 5 million orders a day even one in a million is five unhappy people, daily.</td></tr><tr><th>Leaving the monolith</th><td>The checkout is the last thing you take out of an old shop. First cart, then stock, behind the same interface, with both running side by side and being compared.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Will the checkout hold?</h2>
+  <p class="lede">Orders, peak, hot item → locks, pots, broken chains.</p>
+  <div class="calc">
+   <div>
+    <label for="uO">Orders a day<input id="uO" type="number" inputmode="decimal" min="1" step="any" value="5000000"></label>
+    <label for="uP">Sale day: × so many<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="20"></label>
+    <label for="uH">Share for one item at the peak (%)<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="40"></label>
+    <label for="uL">Lock per order (ms)<input id="uL" type="number" inputmode="decimal" min="0.1" step="any" value="3"></label>
+    <label for="uS">Services called in the click<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="5"></label>
+    <label for="uA">Availability of each (%)<input id="uA" type="number" inputmode="decimal" min="50" step="any" value="99.9"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="5000000,20,40,3,5,99.9">This page</button><button class="chip" type="button" data-p="2000,10,30,3,5,99.9">Small shop</button><button class="chip" type="button" data-p="5000000,20,40,3,2,99.95">Short click</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>58/s</b><span>Orders, 1,200 on a sale day</span></div><div><b>Wish and contract</b><span>Cart and order</span></div><div><b>4,598 → 0</b><span>Items lost from carts</span></div><div><b>The larger number</b><span>When merging carts</span></div><div><b>197 / 1,000</b><span>Sold: cart / checkout</span></div><div><b>10 minutes</b><span>Reservation</span></div><div><b>260 → 2,120/s</b><span>One row → 20 pots</span></div><div><b>134 → 0</b><span>Double orders</span></div><div><b>3,134 → 500</b><span>Vouchers used</span></div><div><b>304 → 0</b><span>Orders that went backwards</span></div><div><b>99.9%⁵ = 99.5%</b><span>Five services in the click</span></div><div><b>Outbox</b><span>Order and event together</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C17 in System Design, Volume 3. Next: C18, food delivery: the pizza gets cold while you’re looking for a rider.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,155],"label":"Cart overwrite","objects":[{"id":"a","type":"crowd","x":44,"y":66.8,"size":1.5,"n":1,"name":"phone"},{"id":"b","type":"crowd","x":44,"y":130.8,"size":1.5,"n":1,"name":"laptop"},{"id":"c","type":"box","x":170,"y":106.8,"w":1.6,"d":1.6,"h":0.8,"t":"red","name":"cart"}],"steps":[{"o":{},"f":[{"p":["a","c"],"t":"blue","r":2},{"p":["b","c"],"t":"red","r":2,"x":0.4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Voucher overspend","objects":[{"id":"a","type":"box","x":92,"y":116.8,"w":1.4,"d":1.4,"h":0.6,"t":"lime","name":"500"},{"id":"b","type":"box","x":204,"y":116.8,"w":1.4,"d":1.4,"h":3.7,"t":"red","name":"3,134"}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,181],"label":"Checkout funnel","mean":{"blue":"Looks","purple":"In the cart","amber":"At the checkout","lime":"Paid"},"objects":[{"id":"a","type":"box","x":26,"y":135,"w":1.1,"d":1.1,"h":4,"t":"blue","name":"look","pb":1},{"id":"b","type":"box","x":74,"y":135,"w":1.1,"d":1.1,"h":1.6,"t":"purple","name":"cart","pb":1},{"id":"c","type":"box","x":122,"y":135,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"till","pb":1},{"id":"d","type":"box","x":170,"y":135,"w":1.1,"d":1.1,"h":0.35,"t":"lime","name":"paid","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Cart","without an account"],["Checkout","address, price"],["Pay","card, UPI, invoice"],["Follow","cancel, send back"]],"o":{"k":{"t":"blue","rows":["cart: put in, take out","checkout → order number","pay → confirmation","status, cancel, send back"],"hl":{"1":"red"}},"m":{"p":"=number = contract","pt":"teal"}},"f":[],"what":"I leave out searching, product pages and reviews; that’s a system of its own with a lot of reading. Ask: one warehouse or many? Our own goods or also sellers (a marketplace)? Can something be sold that isn’t there yet? And how bad is it if we sell <b>one too many<\/b> now and then?","say":"Scope to cart, checkout, order and fulfilment; ask how bad an occasional oversell is.","ask":["Why is that last question so important?","Amazon sometimes sells too many and apologises with a voucher. That’s cheaper than strict locks. For a limited console it isn’t acceptable."]},{"title":"Numbers on the board","m":[["Visitors","100 M a day"],["Orders","5 M/day = 58/s"],["Sale day","1,200/s"],["One item","5,000/s"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["100 M look, 20 M fill a cart","5 M orders = 58/s","sale: × 20 = 1,200/s","carts: 100 M × 1 kB = 100 GB"],"hl":{"1":"lime","2":"amber"}},"m":{"p":"=20 visitors per order","pt":"teal"}},"f":[],"what":"Orders are few: 58 a second, even on a sale day only 1,200. One PostgreSQL per region manages that. Difficult is <b>one item<\/b> that everybody wants at 12:00, and the length of the chain: for each order about ten systems have to do something.","say":"Orders are low-volume, high-value; hot SKUs and long workflows are the challenge.","ask":["So where do you need scale?","For looking: cache and CDN. The order path is about being right, not about quantity."]},{"title":"What it promises","m":[["Clicked twice","one order"],["Price","the one shown"],["Paid","goods or money back"],["Warehouse down","still take orders"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["1 click = 1 order","you pay what you saw","accept first, sort out later","every order ends: sent / back"],"hl":{"0":"lime","2":"amber"}},"m":{"p":"=no order disappears","pt":"teal"}},"f":[],"what":"The most expensive mistake is an order that <b>gets lost<\/b>. So the button must work even if the warehouse system or the invoice service is down: write it down, say thank you, sort it out later. Only stock and payment are checked at once, and even there a decision can be made if one is slow.","say":"Accept and persist orders even when downstream systems are degraded.","ask":["What if the payment is slow?","“We’ve got your order, the payment is being checked.” The order waits in the state “payment open” instead of the customer waiting in front of a spinning wheel."]}],"own":1},"bp":{"vb":[420,235],"label":"Checkout architecture","mean":{"purple":"Cart, in Redis","blue":"Checkout and orders","teal":"Orders + outbox","amber":"Stock","pink":"Payment provider","lime":"Everything that comes later"},"objects":[{"id":"u","type":"crowd","x":30,"y":112.1,"size":1.5,"n":1,"name":"Anna"},{"id":"c","type":"box","x":104,"y":56.1,"w":1.2,"d":1.2,"h":0.7,"t":"purple","name":"cart"},{"id":"o","type":"server","x":112,"y":136.1,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"checkout"},{"id":"s","type":"box","x":208,"y":56.1,"w":1.2,"d":1.2,"h":0.7,"t":"amber","name":"stock"},{"id":"p","type":"box","x":112,"y":212.1,"w":1.1,"d":1.1,"h":0.7,"t":"pink","name":"bank"},{"id":"d","type":"cyl","x":208,"y":152.1,"r":0.95,"h":1.1,"t":"teal","name":"orders","w":1.2},{"id":"q","type":"queue","x":262,"y":140.1,"dx":9,"dy":0,"t":"lime","n":0,"name":"Kafka"},{"id":"w0","type":"server","x":372,"y":56.1,"w":1,"d":1,"h":0.8,"t":"lime","name":"parcel"},{"id":"w1","type":"server","x":372,"y":122.1,"w":1,"d":1,"h":0.8,"t":"lime","name":"invoice"},{"id":"w2","type":"server","x":372,"y":188.1,"w":1,"d":1,"h":0.8,"t":"lime","name":"e-mail"}],"steps":[{"title":"To the checkout","m":[["Cart","is read"],["Prices","ours, not theirs"],["Stock","reserved for 10 min"],["Anna","sees the final price"]],"o":{},"f":[{"p":["u","o"],"t":"blue","r":2},{"p":["c","o"],"t":"purple","r":2},{"p":["o","s"],"t":"amber","r":2}],"what":"When the checkout is opened, the cart becomes a <b>firm offer<\/b>: today’s prices, shipping, tax, voucher, and the stock is reserved for ten minutes. If something has changed, Anna sees it now and not on the invoice.","say":"Entering checkout re-prices the cart server-side and places a timed stock hold.","ask":["Where’s the price kept?","As a copy in the order. If the item costs something else tomorrow, the order still shows what was agreed today."]},{"title":"Buy","m":[["One transaction","order, lines, event"],["Payment","with a key"],["Answer","order number"],["Duration","below 1 s"]],"o":{"q":{"n":1}},"f":[{"p":["u","o"],"t":"blue","r":2},{"p":["o","d"],"t":"teal","r":3},{"p":["o","p"],"t":"pink","r":2},{"p":["d","q"],"t":"lime","r":1}],"what":"The click carries a <b>key<\/b>, so that two clicks become one order. Order, lines, voucher and the event “order placed” are written in one transaction. Then the payment is started, with the order number as its key. Anna gets her number. That’s the end of the short part.","say":"Write order, voucher use and outbox event atomically; charge with an idempotency key.","ask":["First pay or first store?","Always store first. If the server crashes after paying, the order is there, and a job asks the bank what happened."]},{"title":"Everything else later","m":[["Parcel","warehouse picks"],["Invoice","created"],["E-mail","sent"],["One is down","its part waits"]],"o":{"q":{"n":3}},"f":[{"p":["q","w0"],"t":"lime","r":2},{"p":["q","w1"],"t":"lime","r":2},{"p":["q","w2"],"t":"lime","r":2}],"what":"The event goes out via the outbox (topic 94), and everybody interested does <b>his part<\/b>. If the invoice service is down, invoices wait, but orders carry on. New ones such as fraud detection or recommendations simply listen in, without the checkout being changed.","say":"Downstream services react to events, so failures delay work rather than block sales.","ask":["Who makes sure that everything really happens?","A coordinator (saga, topic 88) that knows the state of each order and reminds or cancels when a step takes too long."]}],"own":1},"ca":{"vb":[420,186],"label":"Concurrent cart edits","mean":{"blue":"Phone and laptop","purple":"Cart","red":"Overwritten","lime":"All changes there"},"objects":[{"id":"a","type":"crowd","x":28,"y":66.8,"size":1.5,"n":1,"name":"phone"},{"id":"b","type":"crowd","x":28,"y":154.8,"size":1.5,"n":1,"name":"laptop"},{"id":"c","type":"box","x":122,"y":122.8,"w":1.5,"d":1.5,"h":0.8,"t":"purple","name":"cart"},{"id":"i0","type":"box","x":176,"y":68.8,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"shoes"},{"id":"i1","type":"box","x":176,"y":110.8,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"book"},{"id":"i2","type":"box","x":176,"y":152.8,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":"lamp"},{"id":"k","type":"card","x":212,"y":26.8,"w":200,"name":"the whole block","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":164.8,"name":""}],"steps":[{"title":"The whole cart as one block","m":[["Phone writes","{shoes, book}"],["Laptop still has","{shoes}"],["Writes","{shoes, lamp}"],["Disappeared","!4,598 of 16,802"]],"o":{"c":{"t":"red"},"i1":{"t":"red","g":1},"k":{"t":"red","rows":["phone:  SET {shoes, book}","laptop: still sees {shoes}","laptop: SET {shoes, lamp}","the book is gone"],"hl":{"2":"red","3":"red"}},"m":{"p":"=the last one wins","pt":"red"}},"f":[{"p":["a","c"],"t":"blue","r":2},{"p":["b","c"],"t":"red","r":2}],"what":"Two devices, each has a copy of the cart open. Whoever saves <b>writes over everything<\/b>, even what he’s never seen. More than a quarter of the items disappeared, and 159 that had been removed came back. The customer doesn’t complain. He just buys less.","say":"Last-writer-wins on the whole cart silently drops concurrent additions.","ask":["Would a version number help?","Yes, then the second one gets “has changed, reload” (optimistic lock). Correct, but annoying for something as unimportant as a cart."]},{"title":"Every click a small change","m":[["“One more of 7”","HINCRBY"],["“7 out”","HDEL"],["Disappeared","0"],["Came back","0"]],"o":{"c":{"t":"lime"},"i1":{"t":"lime","g":0},"k":{"t":"lime","nm":"single changes","rows":["phone:  book  + 1","laptop: lamp  + 1","order doesn’t matter","both devices see both"],"hl":{"2":"lime"}},"m":{"p":"=say what you’re doing","pt":"teal"}},"f":[{"p":["a","c"],"t":"lime","r":2},{"p":["b","c"],"t":"lime","r":2}],"what":"Don’t send how the cart <b>looks<\/b> but what’s been <b>done<\/b>. In Redis a cart is a hash: item → number. Two changes to different items don’t disturb each other at all, and two to the same one are added up. That’s one command per click.","say":"Send per-item operations; Redis hashes make them atomic and independent.","ask":["Is Redis safe enough for carts?","With a copy and AOF yes. In addition save it to a database after a minute without changes, because people come back after a week and want their cart."]},{"title":"Login with a full cart","m":[["Without an account","a cart by cookie"],["With an account","an old one"],["Put together","the larger number"],["And tell him","“3 from last time”"]],"o":{"c":{"t":"lime"},"k":{"t":"purple","nm":"guest + account","rows":["guest   {7: 2, 9: 1}","account {7: 1, 3: 1}","added   7 × 3  ← who wants 3?","larger  7 × 2, 9 × 1, 3 × 1"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=surprise nobody at the till","pt":"teal"}},"f":[{"p":["a","c"],"t":"purple","r":1},{"p":["b","c"],"t":"purple","r":1}],"what":"Anna fills a cart as a guest, and then logs in. There’s still one from last week. Adding up gives three of item 7, which she never wanted. The <b>larger number<\/b> per item is what surprises least. And show what’s come from the old cart, otherwise there’ll be returns.","say":"Merge guest and account carts by per-item maximum and surface what was added.","ask":["Are stock and prices in the cart?","Only for display, and freshly each time you look. A cart is no promise, not even with regard to the price."]}],"own":1},"st":{"vb":[420,182],"label":"When to reserve inventory","mean":{"purple":"In the cart","amber":"At the checkout","red":"Only when paying","lime":"Sold"},"objects":[{"id":"a","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":0.8,"t":"purple","name":"cart","pb":1},{"id":"b","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":4,"t":"amber","name":"checkout","pb":1},{"id":"c","type":"box","x":174,"y":135,"w":1.2,"d":1.2,"h":4,"t":"red","name":"paying","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"1,000 consoles","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Three moments","m":[["In the cart","!only 197 sold"],["At the checkout","1,000 sold"],["Only when paying","1,000 sold"],["But 896 people","!heard it too late"]],"o":{"k":{"t":"amber","rows":["          sold  annoyed late","cart       197             0","checkout 1,000             0","paying   1,000           896"],"hl":{"1":"red","2":"lime","3":"amber"}},"m":{"p":"=the bars: sold","pt":"teal"}},"f":[],"what":"10,000 people, 1,000 consoles. Reserving in the cart: the first 1,000 have them all in the cart, 75% never buy, and 9,000 are sent away. Only <b>197<\/b> are sold. Only when paying: all sold, but 896 people have typed in their address and card and then hear “sold out”. At the start of the checkout both are right.","say":"Reserve at checkout start: cart holds starve sales, pay-time checks disappoint late.","ask":["How long do you hold?","10 minutes, as with seats (C16). For everyday goods with thousands in stock you can leave it out altogether and check when buying."]},{"title":"Everybody wants the same item","m":[["One row","!260/s"],["20 pots","2,120/s"],["Redis in front","3,090/s"],["Sold","always exactly 8,000"]],"o":{"a":{"t":"red","h":0.45,"p":"=1 row"},"b":{"t":"amber","h":2.7,"p":"=20 pots"},"c":{"t":"lime","h":3.9,"p":"=Redis"},"k":{"t":"red","nm":"orders per second","rows":["lock held as long as the","order is written: 3 ms","→ at most 330/s, for ever","20 pots: 20 at the same time"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=8 to 12 × more","pt":"teal"}},"f":[],"what":"Whoever changes the stock locks the row until the order is written, about 3 ms. So at most 330 a second are possible, no matter how large the server is. Divide the 8,000 pieces into <b>20 pots<\/b>, and 20 people buy at the same time. Or let Redis count down first, and only those who get something reach the database.","say":"A hot SKU row serializes orders; bucketed stock or a Redis gate restores throughput.","ask":["What’s the catch with pots?","At the end some are empty and others aren’t, so you have to look further. And with Redis: if it crashes between counting and storing, a piece is missing until the reconciliation."]},{"title":"Stock isn’t one number","m":[["In the warehouse","120"],["− reserved","14"],["= available","106"],["− safety","3, shows “103”"]],"o":{"a":{"t":"lime","h":3.6,"p":"=shelf"},"b":{"t":"amber","h":0.6,"p":"=held"},"c":{"t":"red","h":0.2,"p":"=reserve"},"k":{"t":"teal","nm":"item 7, Pune","rows":["on the shelf         120","− held at checkouts   14","− ordered, not packed  …","− safety (broken, lost) 3"],"hl":{"0":"lime","3":"amber"}},"m":{"p":"=the shelf is right, not you","pt":"amber"}},"f":[],"what":"Your number is only an <b>opinion<\/b> about the shelf. Things break, are stolen or are put in the wrong place. So keep a small reserve, count regularly, and have a plan for “isn’t there”: another warehouse, wait, or money back. Each reservation is a row with an expiry date, not merely a number that’s subtracted.","say":"Model on-hand, reserved and safety stock separately; reservations are rows with expiry.","ask":["And with 50 warehouses?","Choose at the checkout: closest one that has everything. Two parcels cost twice the shipping, so that’s a calculation and not just a search."]}],"own":1},"or":{"vb":[420,172],"label":"Order state machine","mean":{"blue":"Order in progress","lime":"Done","amber":"Money back","red":"Mistake"},"objects":[{"id":"n","type":"box","x":30,"y":52.7,"w":1,"d":1,"h":0.6,"t":"blue","name":"new"},{"id":"p","type":"box","x":104,"y":52.7,"w":1,"d":1,"h":0.6,"t":"gray","name":"paid"},{"id":"s","type":"box","x":178,"y":52.7,"w":1,"d":1,"h":0.6,"t":"gray","name":"sent"},{"id":"b","type":"box","x":104,"y":140.7,"w":1,"d":1,"h":0.6,"t":"gray","name":"money back"},{"id":"k","type":"card","x":212,"y":12.7,"w":200,"name":"the click","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":150.7,"name":""}],"steps":[{"title":"One click, one order","m":[["Double orders","!134 → 0"],["Key","“click-77”, UNIQUE"],["Second click","gets the same number"],["Price","!133 old ones → 0"]],"o":{"k":{"t":"blue","rows":["INSERT … key = click-77","  ON CONFLICT DO NOTHING","→ second click: order 4711","price: from our table"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=clicking twice is allowed","pt":"teal"}},"f":[{"p":["n","p"],"t":"blue","r":1}],"what":"When the page is opened, the browser gets a <b>key<\/b> for this one purchase. Whoever clicks twice, reloads or has bad reception always gets the same order. And the price is looked up by us: 4% had an old page open, and without the check they’d have paid too little. Or somebody writes his own price into the request.","say":"An idempotency key per checkout attempt dedups clicks; prices are always recomputed.","ask":["And if the price has gone up?","Ask again: “has changed from 10.00 to 13.00, do you agree?” Never quietly charge more than was shown."]},{"title":"500 vouchers","m":[["Read, minus 1, write","!3,134 used"],["UPDATE … WHERE n > 0","500"],["In the","same transaction"],["Order fails","voucher is back"]],"o":{"p":{"t":"blue"},"k":{"t":"amber","nm":"SAVE5, only 500 ×","rows":["n = SELECT … → 312","UPDATE SET n = 311  ✗","UPDATE n = n − 1","  WHERE n > 0       ✓"],"hl":{"1":"red","3":"lime"}},"m":{"p":"=3,134 → 500","pt":"teal"}},"f":[{"p":["n","p"],"t":"blue","r":2}],"what":"Reading, subtracting and writing back is the oldest mistake in the world (topic 30): 20 people read the same number. 3,134 instead of 500 vouchers at 5 euros are 13,000 euros. One command with the condition <b>n > 0<\/b> is right. And because it’s in the same transaction as the order, an aborted order gives the voucher back.","say":"Decrement conditionally inside the order transaction to cap coupon use exactly.","ask":["And “once per person”?","A table (voucher, person) with a unique key. The database says no, not an if."]},{"title":"Only permitted steps","m":[["Reports","twice, or late"],["“Sent” → “paid”","!304 → 0"],["Allowed","only 4 steps"],["Every change","noted down"]],"o":{"p":{"t":"blue"},"s":{"t":"lime"},"b":{"t":"amber"},"k":{"t":"lime","nm":"the permitted steps","rows":["new  → paid","paid → sent, paid → back","sent → back","everything else: ignore"],"hl":{"3":"red"}},"m":{"p":"=time only runs forwards","pt":"teal"}},"f":[{"p":["n","p"],"t":"blue","r":2},{"p":["p","s"],"t":"lime","r":2},{"p":["p","b"],"t":"amber","r":1},{"p":["s","b"],"t":"amber","r":1}],"what":"The payment provider reports “paid” a second time, after the parcel’s left. If that’s simply written, the order goes <b>backwards<\/b>, and it’s packed again: 304 times. So a table of allowed steps, in one UPDATE with the condition of what it is right now. All others change 0 rows, and nobody’s hurt.","say":"Guard transitions with a conditional update so duplicates and stragglers are no-ops.","ask":["Where do cancellations and returns belong?","They’re states too. A return isn’t “order deleted” but “returned”, and the money is a new entry (C23)."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s the difference between cart and order?","a":"The cart is a wish: may be out of date, promises nothing. The order is a contract: price fixed, stored safely, never lost."},{"g":"Requirements","q":"Which question about stock do you ask?","a":"How bad it is to sell one too many. It decides between strict locks and generous selling."},{"g":"Requirements","q":"Where’s the large load?","a":"When looking (cache, CDN). Orders are few: 58 a second, 1,200 on a sale day."},{"g":"Build","q":"What belongs in the click on “Buy”?","a":"Storing the order, checking stock, starting the payment. Everything else comes afterwards through events."},{"g":"Build","q":"First store the order or first take the money?","a":"First store. Otherwise after a crash the money’s gone, and nobody knows what for."},{"g":"Build","q":"Where’s the price of an order?","a":"As a copy in the order itself. Later price changes must not change it."},{"g":"Cart","q":"Why not save the cart as one block?","a":"The last one overwrites the changes of the other device. In the test 27% of the items disappeared."},{"g":"Cart","q":"How do you merge a guest cart with an account?","a":"Per item the larger number, not the sum, and show what’s been added."},{"g":"Cart","q":"Where do you store carts?","a":"Redis as a hash (item → number), plus a copy in a database for people who come back later."},{"g":"Stock","q":"When do you reserve?","a":"When the checkout starts, for about 10 minutes. In the cart too early, when paying too late."},{"g":"Stock","q":"An item gets 5,000 orders per second. What now?","a":"Divide the stock into pots, or let Redis count down first. One row only manages a few hundred."},{"g":"Stock","q":"Why is stock not just one number?","a":"Shelf, reserved, ordered but not packed, safety. And the shelf doesn’t always match the database."},{"g":"Order","q":"How do you prevent double orders?","a":"The page gets a key per purchase, unique in the table of orders. The second click gets the same number."},{"g":"Order","q":"How do you limit a voucher to 500?","a":"UPDATE … SET n = n − 1 WHERE n > 0, in the same transaction as the order."},{"g":"Order","q":"What’s the use of a state machine?","a":"Late or double reports can’t turn anything back. Only a few steps are allowed, the rest changes 0 rows."},{"g":"Order","q":"Payment successful, but the item is broken in the warehouse. What happens?","a":"The saga goes back: another warehouse, or refund and message. The refund is a step of its own with a key."},{"g":"Leading","q":"Your shop loses about 0.4% of orders: paid but never sent. Nobody knows why. How do you proceed?","a":"With 5 million a day that would be 20,000 people daily, so first limit the damage: a query “paid for more than an hour, no parcel order”, every ten minutes, and a small team that works through this list by hand. That starts today and makes customers happy again while we search. Then look for the pattern in it: one warehouse, one payment type, one hour? The usual cause is a chain of calls where the server stops after the payment, during a release or a timeout. You recognise it by the times matching the deployments. The lasting solution is boring: order and event in one transaction, everything after it through the queue, and a coordinator that asks about each order that hasn’t moved for too long. I’d bring that in for one payment type first and compare the share. What I want to leave behind is a number that everybody sees: orders by state and age. “Older than an hour in state paid” should be zero, and if it isn’t, somebody is called. This number ought to have been there from the start, and that’s what I’d say in the review, without looking for a guilty person."},{"g":"Leading","q":"In eight weeks there’s the biggest sale of the year. Your checkout ran at 60% of the expected load in the last test. What do you do?","a":"First find out what the 60% are limited by, because usually it’s one thing. One popular item on one row, or connections to the database, or the payment provider. That’s a day with a load test and a profile. Then I’d make a plan in three lines. What we fix: the one bottleneck, that’s two weeks with two people. What we shorten: every call that doesn’t belong in the click gets moved behind the queue, for example points and recommendations. That usually brings the most, and makes it more stable too. What we limit: a waiting room for the hottest items, so that at worst we sell more slowly instead of not at all. Then every week a load test with the real pattern, that means lots of people on five items, and not evenly spread. Two weeks before, everything’s frozen. I’d agree with the business side now what gets switched off in which order if it’s tight, so that nobody has to discuss it at midnight. And I tell them the honest state every week: today 60, next week the target is 80. If we’re at 90 after six weeks, that’s a decision about starting the sale in waves, 10 a.m. for one half and 11 for the other. That costs nothing and halves the peak."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uO","uP","uH","uL","uS","uA"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(o,p,h,l,s,a,f)=>{const n=o/86400,pk=n*p,hot=pk*h/100,row=1000/l,pots=Math.max(1,Math.ceil(hot/row*1.5)),ok=Math.pow(Math.min(a,100)/100,s),bad=o*(1-ok);return [pots>1?pots+' pots':'one row is enough','for the most popular item','On average '+f(n)+' orders/s, at the peak '+f(pk)+'.','One item: '+f(hot)+'/s. One row manages '+f(row)+'/s'+(hot>row?' – <b>too few, divide it up or put Redis in front</b>.':'.'),s+' services in the click with '+a+'% each: together '+f(ok*100)+'%, so <b>'+f(bad)+' orders a day fail</b>.',s>3?'Take everything out of the click except storing, stock and payment: with 2 services it would be '+f(o*(1-Math.pow(a/100,2)))+'.':'That’s about as short as it gets.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
