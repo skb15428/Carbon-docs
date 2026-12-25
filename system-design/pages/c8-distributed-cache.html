@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed cache (like Redis)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c8">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C8</p>
+  <h1>Distributed cache (like Redis)</h1>
+  <p class="sub">A hash table is a data structure from the first term. Spread over 100 machines it becomes a system: who has which key? What’s lost when a machine dies? In a real cluster we killed a master in the middle of writing. 3.6 seconds without its part, and 719 writes that had been confirmed were gone.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Confirmed, and yet gone</h3><p>719 writes had already got their “OK” when the master died.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>One key, 66% of the load</h3><p>Three nodes, but half the world wants the same thing.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Here you build the cache yourself instead of using it (topics 22 and 79 to 82 are about using it). All the numbers come from a real Redis Cluster with six nodes: failover with loss, a hot key, and the memory per entry.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements and numbers</a><a href="#on">2 One node</a><a href="#sp">3 Splitting</a><a href="#fo">4 Deep dive: failure</a><a href="#hk">5 Deep dive: hot keys</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Inside</th><td>hash table + LRU list, one thread</td><td>every operation O(1), no locks</td></tr><tr><th>Splitting</th><td>16,384 slots</td><td>moving: a slot and not every key</td></tr><tr><th>Who knows the way?</th><td>the client itself</td><td>one hop, no intermediary</td></tr><tr><th>Copies</th><td>asynchronous, 1 per master</td><td>quick; up to 719 writes lost</td></tr><tr><th>Failure</th><td>majority decides, copy takes over</td><td>3.6 s, the others go on</td></tr><tr><th>Hot key</th><td>1 second in the program’s memory</td><td>66% → 34%, half the requests</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>It’s a cache: it may lose something. From this follows almost every decision.</li><li>Key → slot → node. The client knows the table and goes straight there.</li><li>Asynchronous copies: quick, but the last few writes can be lost.</li><li>Hot keys aren’t helped by more nodes but by nearness: a second in one’s own memory.</li><li>Small values: the packaging weighs 5 times as much as the content.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>cache or database? how much, how quick?</span></div><div><b>2. 8–18</b><span>one node: table, LRU, expiry</span></div><div><b>3. 18–30</b><span>splitting, client, moving</span></div><div><b>4. 30–45</b><span>copies, failure, hot keys</span></div></div>
+  <p class="trap"><b>Common trap:</b> Building a database by mistake. “Synchronous copies, write-ahead log, consensus for every write …”: all of that makes it safe, and as slow as the database it’s supposed to relieve. Ask at the beginning: <b>may something get lost?</b> For a cache the answer is yes, and you’re allowed to use that.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: what may a cache get wrong?</h2>
+  <p class="lede">A sticky note on the monitor doesn’t have to be fireproof. If it’s gone, you look in the folder. But it has to be there at a glance, otherwise you don’t need it.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Numbers on the board</h3><div class="scroll"><table class="stack"><thead><tr><th></th><th>Value</th><th>Follows from it</th></tr></thead><tbody><tr><th>Memory</th><td>1 TB</td><td>20 nodes of 50 GB</td></tr><tr><th>Requests</th><td>10 M/s</td><td>50 nodes of 200 k/s ← decides</td></tr><tr><th>Copies</th><td>1 each</td><td>100 machines</td></tr><tr><th>Network</th><td>10 M × 1 kB = 80 Gbit/s</td><td>spread over 50 nodes: fine</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>May something get lost?</b> Ask first.</li><li>Nodes by memory and by requests, the larger counts.</li><li>One core: 100 to 200 k/s.</li><li>Rather many small nodes.</li><li>Leaving out makes it quick.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="on">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>One node: a table, a list, one thread</h2>
+  <p class="lede">A cook alone in a small kitchen is quick because nobody’s in his way. As long as nobody orders a dish that takes an hour.</p>
+  <div class="scene" data-scene="on"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Table + list = <b>O(1)</b> for everything.</li><li>One thread: no locks, every command atomic.</li><li>Never KEYS *, no huge values.</li><li>Small values: 28 B content, 149 B in memory.</li><li>Pack 100 into one hash: 5 × as many fit.</li></ul></div>
+  <details class="code"><summary>Python + Redis: what does an entry cost?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: what fits into 1 GB? Small values cost more for the packaging than for the content. And what do you gain by putting many small ones into one hash?</span>
+import random, time, redis
+R = redis.Redis(port=6399, db=9); r = random.Random(1); used = lambda: R.info("memory")["used_memory"]
+def fill(name, put, n=200_000):
+    R.flushdb(); time.sleep(.5); a = used(); p = R.pipeline(transaction=False)
+    for i in range(n):
+        put(p, i)
+        if i % 5000 == 4999: p.execute()
+    p.execute(); b = (used() - a) / n; print(f"  {name:52}{b:6.0f} bytes per entry → {1e9 / b / 1e6:5.1f} million per GB"); return b
+v = lambda n: bytes(r.getrandbits(8) for _ in range(n)); print("content: a number of 8 digits as the key, 20 bytes as the value (28 bytes)")
+fill("one key each", lambda p, i: p.set(f"z:{i:08d}", v(20))); fill("one key each, with an expiry", lambda p, i: p.set(f"z:{i:08d}", v(20), ex=9999)); fill("100 entries in one hash", lambda p, i: p.hset(f"z:{i // 100:06d}", f"{i % 100:02d}", v(20)))
+print("content: 1,000 bytes"); fill("one key each, with an expiry", lambda p, i: p.set(f"z:{i:08d}", v(1000), ex=9999), 50_000); R.flushdb()
+
+<span class="c"># Output:</span>
+<span class="c"># content: a number of 8 digits as the key, 20 bytes as the value (28 bytes)</span>
+<span class="c">#   one key each                                           106 bytes per entry →   9.4 million per GB</span>
+<span class="c">#   one key each, with an expiry                           149 bytes per entry →   6.7 million per GB</span>
+<span class="c">#   100 entries in one hash                                 26 bytes per entry →  38.0 million per GB</span>
+<span class="c"># content: 1,000 bytes</span>
+<span class="c">#   one key each, with an expiry                          1141 bytes per entry →   0.9 million per GB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Splitting: key, slot, node</h2>
+  <p class="lede">At a big post office not every street has its own bag. There are 16,384 pigeonholes, and each postman gets a few hundred. If a new postman comes, he takes over pigeonholes and not single letters.</p>
+  <div class="scene" data-scene="sp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li><b>Key → slot → node.</b></li><li>The client knows the way: one hop.</li><li>MOVED corrects old tables.</li><li>Moving: only the slots concerned.</li><li>{user7}: the same slot, use sparingly.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="fo">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 1: we kill a master</h2>
+  <p class="lede">The deputy has a copy of the diary, usually a minute old. If the boss falls ill, he takes over at once. Only the last few entries nobody knows about.</p>
+  <div class="scene" data-scene="fo"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>OK comes <b>before</b> the copy.</li><li>3.6 s for a third of the keys.</li><li>719 of 43,261 confirmed writes gone.</li><li>WAIT: 0 lost, 3 × slower, stops without a copy.</li><li>The database has to stand the 3.6 s.</li></ul></div>
+  <details class="code"><summary>Python: a real cluster, a master is killed</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a real Redis Cluster, 3 masters and 3 copies. The network between a master and its copy is interrupted for 0.3 s, then the master dies. How long is its part gone, and are confirmed writes lost?</span>
+<span class="c"># start.sh: 6 × redis-server --cluster-enabled yes --cluster-node-timeout 2000, then redis-cli --cluster create … --cluster-replicas 1</span>
+import os, signal, subprocess, sys, threading, time, redis
+from redis.cluster import RedisCluster
+from redis.backoff import NoBackoff
+from redis.retry import Retry
+def cluster(): return RedisCluster(host="127.0.0.1", port=7102, decode_responses=True, retry=Retry(NoBackoff(), 0), socket_timeout=.3)
+def trial(wait):
+    subprocess.run([os.path.expanduser("~/redisc/start.sh")], capture_output=True); ok, errs, lock, stop = {}, [], threading.Lock(), threading.Event(); t0 = time.time()
+    def writer(w):
+        c = cluster(); i = 0
+        while not stop.is_set():
+            k = f"k:{w}:{i}"; i += 1
+            try:
+                c.set(k, i)
+                if wait and c.get_node_from_key(k).redis_connection.wait(1, 100) &lt; 1: raise ConnectionError("no copy has confirmed it")
+                with lock: ok[k] = time.time() - t0
+            except (redis.RedisError, redis.exceptions.RedisClusterException, ConnectionError, KeyError, AttributeError):
+                with lock: errs.append(time.time() - t0)
+                time.sleep(.02)
+                try: c.nodes_manager.initialize()
+                except Exception: pass
+    ts = [threading.Thread(target=writer, args=(w,)) for w in range(6)]; [t.start() for t in ts]; time.sleep(3)
+    master = redis.Redis(port=7101); pid = int(master.info("server")["process_id"]); port = master.client_list(_type="replica")[0]["addr"].split(":")[1]
+    subprocess.run(["iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", "7101", "--dport", port, "-j", "DROP"], check=True); time.sleep(.3)      <span class="c"># its packets no longer arrive (only in our own small test network)</span>
+    os.kill(pid, signal.SIGKILL); down = time.time() - t0; time.sleep(6); stop.set(); [t.join() for t in ts]; subprocess.run(["iptables", "-F", "OUTPUT"])
+    c = cluster(); slot1 = lambda k: c.keyslot(k) &lt; 5461; mine = sorted(t for k, t in ok.items() if slot1(k)); before = [t for t in mine if t &lt;= down]; after = [t for t in mine if t &gt; down + .05]
+    lost = sum(c.get(k) is None for k in ok); return len(ok), f"{after[0] - down:.1f} s" if after else "&gt; 6 s", lost, len([t for t in ok.values() if down &lt; t &lt; (after[0] if after else 9)])
+if __name__ == "__main__":
+    print(f"{'':42}{'confirmed':&gt;11}{'its part gone for':&gt;20}{'confirmed, but lost':&gt;22}{'others meanwhile':&gt;18}")
+    for name, w in (("normal: the master confirms on its own", False), ("with WAIT 1: a copy has it as well", True)): n, gap, lost, others = trial(w); print(f"{name:42}{n:11,}{gap:&gt;20}{lost:22}{others:18,}")
+
+<span class="c"># Output:</span>
+<span class="c">#                                             confirmed   its part gone for   confirmed, but lost  others meanwhile</span>
+<span class="c"># normal: the master confirms on its own         43,261               3.6 s                   719             1,271</span>
+<span class="c"># with WAIT 1: a copy has it as well             13,312               &gt; 6 s                     0             1,393</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="hk">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 2: one key, and everybody wants it</h2>
+  <p class="lede">Three checkouts, but everybody wants to go to the one with the free sweets. A fourth checkout doesn’t help. Putting a bowl of sweets at every checkout does.</p>
+  <div class="scene" data-scene="hk"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One key = one node. <b>More nodes don’t help.</b></li><li>Copies under other names: 66 → 42%.</li><li>1 s in one’s own memory: 34%, half as many requests.</li><li>Find them: --hotkeys or count in the client.</li><li>Large values are the hot keys of the network.</li></ul></div>
+  <details class="code"><summary>Python + Redis Cluster: a hot key and two remedies</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a hot key. In a real cluster of 3 masters half of all requests ask for the same key. Which node gets how much? With copies of the key under several names, and with a tiny cache in the program itself.</span>
+import random, time, redis
+from redis.cluster import RedisCluster
+c = RedisCluster(host="127.0.0.1", port=7101, decode_responses=True); r = random.Random(1); N = 30_000; ports = (7101, 7102, 7103); [c.set(f"p:{i}", "x" * 200) for i in range(2000)]; COPIES = 12
+c.set("hot", "price list v1"); [c.set(f"hot#{i}", "price list v1") for i in range(COPIES)]
+def gets(): return [redis.Redis(port=p).info("commandstats").get("cmdstat_get", {}).get("calls", 0) for p in ports]
+def run(hot):
+    before = gets(); near = {}
+    for i in range(N):
+        if r.random() &lt; .5: hot(i, near)
+        else: c.get(f"p:{r.randrange(2000)}")
+    return [b - a for a, b in zip(before, gets())]
+def plain(i, near): c.get("hot")
+def copies(i, near): c.get(f"hot#{r.randrange(COPIES)}")          <span class="c"># writing now means: all 12 names</span>
+def local(i, near):                                               <span class="c"># 1 second in one's own memory</span>
+    if near.get("until", 0) &lt; time.time(): near["v"], near["until"] = c.get("hot"), time.time() + 1
+print(f"30,000 requests, half of them for one key      {'node 1':&gt;8}{'node 2':&gt;8}{'node 3':&gt;8}   busiest one   in total")
+for name, f in (("as usual", plain), ("12 copies under different names", copies), ("1 second in the program's own memory", local)): x = run(f); print(f"  {name:43}" + "".join(f"{v:8,}" for v in x) + f"{100 * max(x) / sum(x):11.0f}%{sum(x):13,}")
+<span class="c"># finding it: Redis counts with if you allow it to evict by frequency</span>
+R = redis.Redis(port=c.get_node_from_key("hot").port, decode_responses=True); R.config_set("maxmemory-policy", "allkeys-lfu"); [R.get("hot") for _ in range(3000)]; f = {k: R.object("freq", k) for k in R.scan_iter(count=1000)}; print("\nfinding it (redis-cli --hotkeys, OBJECT FREQ):", sorted(f.items(), key=lambda x: -x[1])[:3])
+
+<span class="c"># Output:</span>
+<span class="c"># 30,000 requests, half of them for one key        node 1  node 2  node 3   busiest one   in total</span>
+<span class="c">#   as usual                                      5,063  19,890   5,047         66%       30,000</span>
+<span class="c">#   12 copies under different names               7,512  12,493   9,995         42%       30,000</span>
+<span class="c">#   1 second in the program's own memory          4,991   4,968   5,094         34%       15,053</span>
+<span class="c"># </span>
+<span class="c"># finding it (redis-cli --hotkeys, OBJECT FREQ): [('hot', 31), ('p:775', 0), ('p:647', 0)]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a distributed cache like Redis.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>loss allowed, 1 TB, 10 M/s</span></div><div><b>2. One node</b><span>table + LRU, one thread</span></div><div><b>3. Many</b><span>slots, client knows the way</span></div><div><b>4. Hard</b><span>failure, hot keys, memory</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First question: may something get lost? It’s a cache, so yes, and that determines almost everything. A terabyte and 10 million requests per second: by memory that would be 20 nodes, by requests 50, so 50, plus one copy each. Inside a node there’s a hash table and a list by last use, everything O(1), and one single thread, because a command takes a microsecond and the network two hundred. So no locks, and every command is atomic. I split with a fixed number of slots: key to slot by a hash, slot to node by a small table that every client knows. So it’s always one hop. If a node is added, slots move, and if somebody asks the wrong one, he’s told the right one. Copies are asynchronous. In a real cluster I killed a master: one third of the keys was gone for 3.6 seconds, the majority of the others decided, and the copy took over. 719 already confirmed writes were lost. You can prevent that by waiting for the copy, but it cost two thirds of the speed, and that’s the wrong choice for a cache. Then the hot keys. If half of all requests are for one key, one node had 66 percent of the load, and more nodes don’t help. The best remedy is a second in the program’s own memory: then the load was even and only half as large. And I keep an eye on the memory, because small values cost five times as much for packaging as for content.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why slots and not simply modulo?</li><li>What’s lost in a failure?</li><li>How do you handle a hot key?</li><li>Why only one thread?</li><li>What does an entry cost in memory?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Protect the database</th><td>The dangerous moment isn’t the failure of the cache but the 3.6 seconds afterwards: everything goes to the database. Limit, single flight, stale values (topic 81). Test it with a switched-off cache.</td></tr><tr><th>Proxy or clever client?</th><td>A clever client saves a hop but exists in every language and version. A proxy (Envoy, Twemproxy) keeps clients simple and saves connections: 5,000 pods × 100 nodes = 500,000 connections.</td></tr><tr><th>Buy it</th><td>ElastiCache, MemoryStore, Upstash. Building your own only makes sense as an exercise. The interview answer: “In reality I’d take Redis, but let me show how it works.”</td></tr><tr><th>Several teams, one cluster?</th><td>One team’s KEYS * or a huge value stops everyone. Separate by importance, or at least limits per user (ACL) and an alarm on slow commands.</td></tr><tr><th>Copies in another zone</th><td>Master and copy never in the same one. Reading from the copy in one’s own zone saves money and 1 ms, at the price of slightly older values.</td></tr><tr><th>Large values</th><td>1 MB × 1,000/s = 8 Gbit/s from one node. Compress, split up, or not into the cache at all but into object storage with a CDN.</td></tr><tr><th>Start it warm</th><td>A new, empty node means 0% hits. Fill it slowly (first writing, then 1% reading), or start with a copy. Never exchange all of them at once.</td></tr><tr><th>What gets measured</th><td>Hits, evictions per second (too small?), slowest commands, share of the busiest node, lag of the copies. Alarm on the last two.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large does your cluster have to be?</h2>
+  <p class="lede">Data, requests, hot key → nodes, memory, failure.</p>
+  <div class="calc">
+   <div>
+    <label for="uE">Entries (million)<input id="uE" type="number" inputmode="decimal" min="0.001" step="any" value="1000"></label>
+    <label for="uV">Bytes per value<input id="uV" type="number" inputmode="decimal" min="1" step="any" value="1000"></label>
+    <label for="uR">Requests per second<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="10000000"></label>
+    <label for="uG">GB per node<input id="uG" type="number" inputmode="decimal" min="1" step="any" value="50"></label>
+    <label for="uH">Share of the hottest key (%)<input id="uH" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="uS">Servers asking (near cache)<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="500"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000,1000,10000000,50,2,500">This page</button><button class="chip" type="button" data-p="1000,20,500000,50,1,100">Many tiny ones</button><button class="chip" type="button" data-p="10,2000,2000000,25,50,300">Football final</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Lose something?</b><span>Yes. That decides it</span></div><div><b>20 vs 50</b><span>Nodes by memory, by load</span></div><div><b>Table + list</b><span>All O(1)</span></div><div><b>1 thread</b><span>1 µs work, 200 µs network</span></div><div><b>16,384</b><span>Slots</span></div><div><b>MOVED</b><span>Ask over there</span></div><div><b>3.6 s</b><span>Until the copy takes over</span></div><div><b>719</b><span>Confirmed, but gone</span></div><div><b>WAIT 1</b><span>0 gone, 3 × slower</span></div><div><b>66 → 34%</b><span>Hot key, 1 s in memory</span></div><div><b>28 → 149 B</b><span>Content, in memory</span></div><div><b>26 B</b><span>Packed into hashes</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C8 in System Design, Volume 3. Next: C9, a key-value store like DynamoDB: here nothing may be lost any more.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Failover loses acknowledged writes","objects":[{"id":"m","type":"server","x":76,"y":95.5,"w":1.3,"d":1.3,"h":1.2,"t":"red","name":"master"},{"id":"c","type":"server","x":220,"y":95.5,"w":1.3,"d":1.3,"h":1.2,"t":"teal","name":"copy"}],"steps":[{"o":{"m":{"dead":1}},"f":[{"p":["m","c"],"t":"red","r":4,"x":0.7}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Hot key load","objects":[{"id":"a","type":"box","x":66,"y":92.2,"w":1.4,"d":1.4,"h":0.9,"t":"blue","name":"17%","pb":1},{"id":"b","type":"box","x":150,"y":92.2,"w":1.4,"d":1.4,"h":3.4,"t":"red","name":"66%","pb":1},{"id":"c","type":"box","x":234,"y":92.2,"w":1.4,"d":1.4,"h":0.9,"t":"blue","name":"17%","pb":1}],"steps":[{"o":{},"f":[]}]},"rq":{"vb":[420,177],"label":"Cache requirements and sizing","mean":{"lime":"Has to be good","gray":"May be missing","amber":"Memory"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":3,"t":"lime","name":"speed","pb":1},{"id":"b","type":"box","x":102,"y":131,"w":1.1,"d":1.1,"h":2.4,"t":"lime","name":"uptime","pb":1},{"id":"c","type":"box","x":170,"y":131,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"safety","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"questions","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Three questions","m":[["Lose something?","yes, it’s a cache"],["Stale?","seconds are fine"],["Which commands?","get, set, del, ttl"],["Large values?","at most 1 MB"]],"o":{"k":{"t":"blue","rows":["may entries disappear? yes","how old may a value be?","only get/set, or counting?","largest value?"],"hl":{"0":"lime"}},"m":{"p":"=the first answer decides","pt":"teal"}},"f":[],"what":"The most important question first: <b>may something get lost?<\/b> If the original is in the database, yes. Then copies may lag behind, and nobody has to wait for disks. If somebody answers “no, sessions are in it”, you’re building something else.","say":"Losing data is acceptable; that licence drives every other choice.","ask":["What about sessions and counters?","Many use Redis for that all the same. Then say what it means: after a failure a few people have to sign in again."]},{"title":"How much?","m":[["Requests","10 M per second"],["Data","1 TB, 1 kB each"],["Time","P99 under 1 ms"],["Entries","1 billion"]],"o":{"k":{"t":"amber","nm":"how many nodes?","rows":["memory: 1 TB ÷ 50 GB = 20","requests: 10 M ÷ 200 k = 50","→ 50 masters + 50 copies","per node 20 GB, 200 k/s"],"hl":{"1":"amber","2":"lime"}},"m":{"p":"=the larger number counts","pt":"amber"}},"f":[],"what":"Calculate twice: by <b>memory<\/b> it would be 20 machines, by <b>requests<\/b> 50. The larger number wins. One node manages about 100,000 to 200,000 per second, because it works on one core. Plus one copy each.","say":"Size by both memory and throughput, and take the larger.","ask":["Why only 50 GB per node?","Starting, copying and moving 500 GB takes for ever. Smaller nodes come back more quickly, and one failure hurts less."]},{"title":"What’s left out","m":[["Safe on the disk","no"],["Transactions","only per node"],["Search","no, only by key"],["Therefore","quick and simple"]],"o":{"k":{"t":"gray","nm":"left out on purpose","rows":["no fsync, no consensus","  per write","no joins, no search","key known → 1 answer"],"hl":{"0":"lime"}},"m":{"p":"=leaving out makes it quick","pt":"teal"}},"f":[],"what":"Everything a database is slow with, we <b>leave out<\/b>: writing to the disk before answering, votes, queries by content. What remains is a hash table with a network connection. That’s the reason for its 0.2 milliseconds.","say":"No durability or consensus per write is precisely what makes it fast.","ask":["But Redis can write to a disk?","Yes, on the side (snapshot, log), to be warm after a restart. Not as a promise."]}],"own":1},"on":{"vb":[420,170],"label":"Hash map plus LRU list and event loop","mean":{"blue":"Table: found at once","purple":"Order: who was used last?","red":"Thrown out","coral":"One thread"},"objects":[{"id":"h1","type":"server","x":35.7,"y":39.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h2","type":"server","x":19.5,"y":49,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h3","type":"server","x":51.9,"y":49,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h4","type":"server","x":35.7,"y":58.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h5","type":"server","x":68.1,"y":58.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h6","type":"server","x":51.9,"y":67.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h7","type":"server","x":84.3,"y":67.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h8","type":"server","x":68.1,"y":77,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h9","type":"server","x":100.5,"y":77,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"h10","type":"server","x":84.3,"y":86.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"blue"},{"id":"l0","type":"box","x":28,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"l1","type":"box","x":56,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"l2","type":"box","x":84,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"l3","type":"box","x":112,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"l4","type":"box","x":140,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"l5","type":"box","x":168,"y":137,"w":0.8,"d":0.8,"h":0.4,"t":"purple","name":""},{"id":"t","type":"box","x":166,"y":57,"w":1,"d":1,"h":0.8,"t":"coral","name":"1 thread"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"GET, SET","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Table and list","m":[["Hash table","key → place: O(1)"],["Doubly linked list","most recent in front"],["GET","move to the front"],["Full","the last one goes"]],"o":{"l5":{"t":"red"},"k":{"t":"blue","rows":["GET k: table → entry","       entry → front","SET, full: last one out","all O(1)"],"hl":{"3":"lime"}},"m":{"p":"=LRU, known from L7","pt":"teal"}},"f":[{"p":["t","h3"],"t":"coral","r":3},{"p":["t","l0"],"t":"coral","r":2}],"what":"The table finds the entry, the <b>list<\/b> knows the order of use. When it’s read, it moves to the front. If there’s no room, the last one goes. Both take a few nanoseconds, no matter how many entries there are. The code for it is case study L7.","say":"Hash map plus doubly linked list gives O(1) get, set and eviction.","ask":["Does Redis do it like that?","Not quite: it saves the list and, when it’s full, looks at five random entries and throws out the oldest (topic 80). Almost as good, 16 bytes less per entry."]},{"title":"Why only one thread?","m":[["No locks","nobody else is there"],["Atomic","every command"],["0.2 ms","mostly network"],["Danger","!one slow command"]],"o":{"l5":{"t":"purple"},"k":{"t":"coral","nm":"event loop, topic 55","rows":["one after another","INCR is safe by itself","KEYS * → !","  everybody waits 2 s"],"hl":{"1":"lime","2":"red","3":"red"}},"m":{"p":"=simple beats clever","pt":"teal"}},"f":[{"p":["t","h3"],"t":"coral","r":6}],"what":"A command takes one microsecond, and the way through the network 200. So computing isn’t the <b>bottleneck<\/b>, and a second thread would mostly bring locks. In return every command is atomic by itself. But one single slow one, and everybody waits.","say":"Work is microseconds, so a single event loop avoids locks and stays fast.","ask":["And machines with 32 cores?","Several Redis processes on one machine. Or systems such as Dragonfly and KeyDB, which give each core its own part of the table."]},{"title":"What does an entry cost?","m":[["Content","28 bytes"],["Alone, with expiry","!149"],["100 in one hash","26 each"],["Per GB","6.7 → 38 million"]],"o":{"k":{"t":"amber","nm":"measured, 200,000 entries","rows":["one key each       106 B","+ expiry           149 B","100 in one hash     26 B","1,000 B value    1,141 B"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=packaging > content","pt":"amber"}},"f":[],"what":"For 28 bytes of content Redis needs 149: pointers, table entry, expiry, rounding. With small values the <b>packaging<\/b> weighs five times as much. If you pack 100 into a hash, 26 bytes per entry remain, because it stores small hashes tightly packed one after another.","say":"Per-key overhead dominates small values; packing them into hashes saves 5x.","ask":["What do you give up for that?","An expiry of its own per entry: only the whole hash has one. Newer versions (7.4) can also do it per field."]}],"own":1},"sp":{"vb":[420,197],"label":"Hash slots and client-side routing","mean":{"purple":"Table: slot → node","blue":"Client","lime":"Nodes","amber":"New node, slots move"},"objects":[{"id":"c","type":"server","x":36,"y":114.7,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"client"},{"id":"t","type":"box","x":126,"y":114.7,"w":1.3,"d":1.3,"h":0.7,"t":"purple","name":"16,384"},{"id":"n0","type":"server","x":240,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"node 1"},{"id":"n1","type":"server","x":240,"y":116.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"node 2"},{"id":"n2","type":"server","x":240,"y":174.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"node 3"},{"id":"n3","type":"server","x":366,"y":114.7,"w":1.1,"d":1.1,"h":0.9,"t":"amber","name":"node 4","off":1}],"steps":[{"title":"Key → slot → node","m":[["CRC16(key)","mod 16,384 = slot"],["Table","slot → node"],["Client","knows the table"],["Goes","straight there"]],"o":{},"f":[{"p":["c","t"],"t":"blue","r":3},{"p":["t","n0"],"t":"cream","r":2},{"p":["t","n1"],"t":"cream","r":2},{"p":["t","n2"],"t":"cream","r":2}],"what":"From the key a <b>slot<\/b> is calculated, always the same one. A small table says which node has it. Every client has this table and goes straight to the right node: one hop, no intermediary who could become the bottleneck.","say":"Hash to one of 16,384 slots; clients cache the slot map and route directly.","ask":["What if the table is out of date?","The wrong node answers “MOVED 5798 node 2”. The client goes there and renews its table. So it corrects itself."]},{"title":"A new node arrives","m":[["New","node 4, empty"],["Gets","1/4 of the slots"],["Moving","slot by slot"],["Meanwhile","“ask over there”"]],"o":{"n3":{"t":"amber"}},"f":[{"p":["n0","n3"],"t":"amber","r":2},{"p":["n1","n3"],"t":"amber","r":2},{"p":["n2","n3"],"t":"amber","r":2},{"p":["c","t"],"t":"blue","r":2}],"what":"The new node takes over some <b>slots<\/b> from each one. Only their keys move, a quarter, everything else stays. During the move the old node answers what it still has, and for the rest says: ask over there. Nothing stops.","say":"Rebalancing moves slots, not a full rehash; requests are redirected meanwhile.","ask":["Slots or consistent hashing?","The same goal (topic 33). Slots are easier to explain and to move deliberately, a ring gets by without a common table. Memcached clients take the ring."]},{"title":"What’s no longer possible","m":[["Several keys at once","only in one slot"],["Remedy","{user7}:cart"],["Careful","!all in one slot"],["Transactions","only within a slot"]],"o":{"n3":{"t":"lime"}},"f":[{"p":["c","t"],"t":"blue","r":3},{"p":["t","n1"],"t":"cream","r":5}],"what":"MGET for 50 keys now means 50 slots on up to four nodes. The client sends that in <b>parallel<\/b>, but the slowest decides. If things belong together, curly brackets put them into the same slot. But if you overdo it, you’re back on one single node.","say":"Cross-slot operations fan out; hash tags co-locate related keys.","ask":["How do you notice too much fan-out?","P99 rises with every new node, although each is hardly busy. Then bundle more: one value with everything a page needs."]}],"own":1},"fo":{"vb":[420,186],"label":"Failover timeline and lost writes","mean":{"red":"Master, dead","teal":"Copy","lime":"New master","blue":"The others"},"objects":[{"id":"m","type":"server","x":36,"y":60.4,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"master"},{"id":"c","type":"server","x":164,"y":60.4,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"copy"},{"id":"a","type":"server","x":60,"y":164.4,"w":1,"d":1,"h":0.8,"t":"blue","name":"node 2"},{"id":"b","type":"server","x":146,"y":164.4,"w":1,"d":1,"h":0.8,"t":"blue","name":"node 3"},{"id":"k","type":"card","x":212,"y":12.4,"w":200,"name":"SET k v","rows":["…"],"t":"gray"},{"id":"m2","type":"tag","x":312,"y":164.4,"name":""}],"steps":[{"title":"First “OK”, then the copy","m":[["Master writes","into its memory"],["Answers","OK, at once"],["Then","sends it to the copy"],["In between","a few ms, or more"]],"o":{"k":{"t":"teal","nm":"asynchronous","rows":["client → master: SET","master → client: OK","master → copy: SET","     ← a crash here?"],"hl":{"1":"lime","3":"red"}},"m2":{"p":"=quick, with a gap","pt":"amber"}},"f":[{"p":["m","c"],"t":"teal","r":4}],"what":"The master answers <b>before<\/b> the copy has it. That’s why it’s so quick. Normally the copy is a millisecond behind. But if the network is just stuttering, the gap grows, and nobody tells the client.","say":"Replication is asynchronous: acknowledged writes may not yet be on the replica.","ask":["Is that a bug?","No, a decision that suits a cache. You just have to say it."]},{"title":"The master is dead","m":[["2 s","no answer: “maybe”"],["Majority of masters","agrees: dead"],["Copy","takes over"],["Gone for","3.6 s, others go on"]],"o":{"m":{"t":"red","dead":1},"c":{"t":"lime"},"k":{"t":"red","nm":"measured, real cluster","rows":["0.0 s  kill −9","2.0 s  majority: dead","3.6 s  copy is the master","others: 1,271 writes OK"],"hl":{"0":"red","2":"lime"}},"m2":{"p":"=only a third is gone","pt":"teal"}},"f":[{"p":["a","c"],"t":"cream","r":2},{"p":["b","c"],"t":"cream","r":2},{"p":["a","b"],"t":"cream","r":1}],"what":"The other masters notice after 2 seconds that it’s silent. If the <b>majority<\/b> agrees, a copy may take over. In all, one third of the keys was gone for 3.6 seconds, and the rest never noticed anything. In this time the requests go to the database, and it has to stand that.","say":"Failure detection plus majority vote promotes the replica; only that shard pauses.","ask":["Why the majority?","Otherwise a separated part of the network would choose a second master, and there’d be two truths (split brain, topic 83). That’s why at least three masters."]},{"title":"719 confirmed ones are gone","m":[["Network stutter","0.3 s before that"],["Confirmed","43,261"],["Lost","!719"],["With WAIT 1","0, but 3 × slower"]],"o":{"k":{"t":"amber","nm":"confirmed / lost","rows":["normal   43,261 / 719 !","WAIT 1   13,312 / 0 ✓","  afterwards: no copy","  → no writing at all !"],"hl":{"0":"red","1":"lime","3":"red"}},"m2":{"p":"=choose what’s worse","pt":"amber"}},"f":[{"p":["m","c"],"t":"red","r":3,"x":1}],"what":"719 writes had got their OK and were gone all the same. With <b>WAIT 1<\/b> the client waits until a copy has it: no loss, but only a third of the speed. And after the failure there was no copy left, so nothing could be confirmed. For a cache: accept the loss.","say":"WAIT trades throughput and availability for fewer lost writes; a cache should not pay it.","ask":["Is WAIT really safe, then?","Not completely: a copy without the write could still be chosen in certain cases. Whoever needs it to be certain needs consensus (topic 85), that is, a database."]}],"own":1},"hk":{"vb":[420,177],"label":"Hot key mitigation","mean":{"red":"Overloaded","lime":"Even load"},"objects":[{"id":"a","type":"box","x":34,"y":131,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"node 1","pb":1},{"id":"b","type":"box","x":102,"y":131,"w":1.1,"d":1.1,"h":3.4,"t":"red","name":"node 2","pb":1},{"id":"c","type":"box","x":170,"y":131,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"node 3","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"half of all requests","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"66% on one node","m":[["Half of all","want one key"],["Node 2","!19,890 of 30,000"],["The others","5,000 each"],["New nodes","!change nothing"]],"o":{"k":{"t":"red","rows":["node 1   5,063","node 2  19,890  ← hot","node 3   5,047"],"hl":{"1":"red"}},"m":{"p":"=1 key = 1 node","pt":"red"}},"f":[],"what":"A key lies on <b>exactly one<\/b> node. If half the world wants the price list, one node works at its limit while the others are bored. Whether there are 3 or 300 nodes makes no difference. This is the most frequent question in this case study.","say":"A key lives on one shard, so adding shards cannot fix a hot key.","ask":["Where does this happen?","Start page, football result, feature flags, a celebrity’s profile, a rate limit for one very large customer."]},{"title":"Several copies of the key","m":[["hot#0 … hot#11","the same value"],["Read","one at random"],["Busiest","66 → 42%"],["Write","!12 times"]],"o":{"a":{"h":1.3},"b":{"t":"red","h":2.15},"c":{"h":1.7},"k":{"t":"amber","nm":"12 names, one value","rows":["node 1   7,512","node 2  12,493","node 3   9,995","writing: 12 × instead of 1"],"hl":{"1":"amber","3":"red"}},"m":{"p":"=better, but still 30,000","pt":"amber"}},"f":[],"what":"You store the value under twelve names that fall on different nodes, and read one at random. That spreads the <b>reading<\/b>. But every change has to be written twelve times, and the number of requests stays the same. As an alternative you can read from the copies.","say":"Key replication spreads reads but multiplies writes.","ask":["When do you do it like that?","If the program can’t keep anything in memory itself (serverless functions), or if the value is large."]},{"title":"A second in one’s own memory","m":[["In the program","for 1 s"],["Requests in all","30,000 → 15,053"],["Busiest","34%: even"],["Price","up to 1 s old"]],"o":{"a":{"h":1.4},"b":{"t":"lime","h":1.4},"c":{"h":1.4},"k":{"t":"lime","nm":"near cache","rows":["node 1   4,991","node 2   4,968","node 3   5,094","in total only 15,053"],"hl":{"3":"lime"}},"m":{"p":"=the best remedy","pt":"teal"}},"f":[],"what":"The program keeps the hot value itself for <b>one second<\/b>. Then each server asks at most once a second, no matter how many users there are. The hot half disappears completely. The value may be a second old, and for hot things nobody notices.","say":"A one-second in-process cache makes hot keys vanish from the cluster.","ask":["How do you find hot keys?","redis-cli --hotkeys, sampling in the client, or automatically: the client counts and itself keeps whatever is asked for over 100 times per second."]}],"own":1}};
+const QA=[{"g":"Basics","q":"What’s the most important question at the beginning?","a":"May data get lost? For a cache yes. This allows asynchronous copies and no writing to disk."},{"g":"Basics","q":"How do you calculate the number of nodes?","a":"By memory and by requests per second. The larger number counts, plus copies."},{"g":"Basics","q":"How do you build LRU with O(1)?","a":"Hash table for finding and a doubly linked list for the order. Reading moves an entry to the front."},{"g":"Basics","q":"Why is one thread enough?","a":"A command takes about 1 µs, the network 200 µs. Without other threads there are no locks, and every command is atomic."},{"g":"Basics","q":"What’s the danger with one thread?","a":"One slow command (KEYS *, a huge value) stops everybody."},{"g":"Splitting","q":"What are hash slots?","a":"16,384 fixed compartments. A key always belongs to one slot, a slot to one node. When rebuilding, slots move."},{"g":"Splitting","q":"Why not key mod number of nodes?","a":"With one more node almost all keys would land elsewhere, and the cache would be empty."},{"g":"Splitting","q":"How does the client find the right node?","a":"It has the table slot → node. If it’s out of date, the node answers with MOVED and the right place."},{"g":"Splitting","q":"What do curly brackets in a key do?","a":"Only the part inside is hashed. So related keys land in the same slot and can be used together."},{"g":"Failure","q":"What happens if a master fails?","a":"After a timeout the majority of masters declares it dead, a copy takes over. In the test 3.6 s, only for its part."},{"g":"Failure","q":"Can confirmed writes get lost?","a":"Yes, because the copy is asynchronous. In the test 719 of 43,261."},{"g":"Failure","q":"How do you prevent that, and what does it cost?","a":"WAIT until a copy has confirmed. In the test it cost two thirds of the speed, and without a copy nothing works any more."},{"g":"Failure","q":"Why at least three masters?","a":"Because a majority has to decide on a failure. With two there’s none after one has failed."},{"g":"Hot keys","q":"Why don’t more nodes help with a hot key?","a":"A key lies on exactly one node, no matter how many there are."},{"g":"Hot keys","q":"What’s the best remedy?","a":"Keep it for about a second in the program’s own memory. Then each server asks at most once a second."},{"g":"Hot keys","q":"How much memory does a small entry need?","a":"For 28 bytes of content 106 to 149 bytes. Packed into hashes of 100 it was 26."},{"g":"Leading","q":"Your Redis cluster went down for 10 minutes, and the whole shop with it. What do you change?","a":"The mistake isn’t that the cache failed but that the shop can’t live without it. First I look at what happened: did the database collapse under the full load, or did the programs hang because they waited for Redis for 30 seconds? Usually both. So first short timeouts, 50 milliseconds, and a circuit breaker: after a few errors don’t ask at all any more. Then protect the database: at most so many queries at once, same ones only once, and for the rest an older value or a simpler page. After that we test it: every month for 15 minutes with the cache switched off, first at night, then in the daytime with 5% of users. As long as we don’t dare to do that, we haven’t solved it. And I’d check whether data are in there that exist nowhere else, because for those Redis was never intended."},{"g":"Leading","q":"A team wants to use Redis as the main database, “because it’s so quick”. What do you say?","a":"I ask which data and what happens if the last second of it is missing. For a leaderboard, sessions or a queue with repeatable jobs that’s all right, and then I have nothing against it. For orders or money no: I’d show them our test, 719 confirmed writes gone after one failure. With fsync per write and WAIT it gets better, but then it’s no longer quick, and there’s still no guarantee as in a database. The second point is memory: a terabyte in RAM costs about 30 times as much as on SSD. Usually the wish has a different cause: one query is slow. Let’s look at that, an index often makes it 100 times faster. And if real speed with safety is needed, there are systems for that, such as MemoryDB, which writes a log over several zones before it answers. That costs a few milliseconds per write, and they can decide with open eyes."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uE","uV","uR","uG","uH","uS"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(e,v,r,g,h,s,f)=>{const per=v+130,mem=e*1e6*per/1e9,n1=Math.ceil(mem/(g*.7)),n2=Math.ceil(r/200000),n=Math.max(3,n1,n2),hot=r*h/100;return [f(n)+' masters + '+f(n)+' copies','decided by '+(n1>=n2?'memory':'requests'),'Memory: '+f(mem)+' GB at '+f(per)+' bytes per entry, '+f(Math.round(100*130/per))+'% of it packaging'+(v<100?' – <b>pack small values into hashes</b>':'')+'.','By memory '+f(n1)+', by requests '+f(n2)+' nodes.','Hottest key: '+f(hot)+' requests/s to one node'+(hot>100000?' – <b>too many. With 1 s in the program’s memory only '+f(s)+'/s remain.</b>':': bearable.'),'If a master fails, 1/'+f(n)+' of the keys is missing for about 4 s: '+f(r/n*4)+' extra requests for the database.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
