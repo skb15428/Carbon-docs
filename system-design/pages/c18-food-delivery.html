@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Food delivery (Swiggy, Zomato)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c18">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C18</p>
+  <h1>Food delivery (Swiggy, Zomato)</h1>
+  <p class="sub">A pizza that’s ready but has no rider gets cold. A rider who’s there but has no pizza earns nothing. And the customer looks at the map every 20 seconds. Three parties, one clock, and none of them is under your control.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The closest rider is a bad choice</h3><p>Always the closest one at once: 40 minutes. Matching all together: 26.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The dot that moves by itself</h3><p>A quarter of the messages, and hardly less exact: the phone guesses along.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Uses state machines (106, C17), geospatial search (76) and real-time updates (14). Measured: an evening with 1,200 orders and 200 riders, how exactly you can predict a delivery time, and how few positions the little scooter on the map needs.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#di">3 Deep dive: choosing the rider</a><a href="#et">4 Deep dive: the promised time</a><a href="#tr">5 Deep dive: the map</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Choosing the rider</th><td>all together, every 30 s</td><td>28 instead of 40 min</td></tr><tr><th>When does he set off?</th><td>when the kitchen’s almost done</td><td>waits 0.2 instead of 5.3 min</td></tr><tr><th>Rain, too few riders</th><td>two orders from one kitchen</td><td>42 instead of 47 min</td></tr><tr><th>Predicting the time</th><td>kitchen + queue + way, small model</td><td>wrong by 2.2 instead of 5.3 min</td></tr><tr><th>What’s promised</th><td>the P85, not the middle</td><td>17% late instead of 50%</td></tr><tr><th>The dot on the map</th><td>only send when the guess is off</td><td>448 instead of 1,800 messages</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The kitchen is the slow part, not the ride. Plan backwards from it.</li><li>Decide for all orders together, not for each one singly.</li><li>The order is a state machine with a timeout in every state.</li><li>Promise a time that you keep. Three minutes more don’t bother anybody, being late does.</li><li>A position is only worth something for a few seconds. Losing one doesn’t matter.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>three parties, which part is hard?</span></div><div><b>2. 8–18</b><span>states, timeouts, services</span></div><div><b>3. 18–33</b><span>choosing the rider, predicting the time</span></div><div><b>4. 33–45</b><span>map, dinner peak, cancellations</span></div></div>
+  <p class="trap"><b>Common trap:</b> “It’s Uber with pizza.” With a taxi the passenger’s standing there and wants to leave immediately, so the closest car is right (C21). Here a pizza is still in the oven for 15 minutes. Whoever sends the closest rider at once has him standing around at the counter, and someone else’s food gets cold.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: three people who don’t know each other</h2>
+  <p class="lede">A dinner with friends: one cooks, one fetches, one sets the table. It only works if somebody says: “You can leave now, it’ll be ready in ten minutes.” This somebody is your system.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Three parties, each can say no.</li><li>180 orders/s, but 75,000 positions/s.</li><li>Split up <b>by city</b>.</li><li>Kept 40 min beat promised 25.</li><li>Every state has a deadline.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: an order with a deadline in every state</h2>
+  <p class="lede">A relay race. The baton is always in exactly one hand, and at every handover somebody has a stopwatch. If the next runner isn’t there, a substitute jumps in.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Every state has a deadline</h3><div class="scroll"><table class="stack"><thead><tr><th>State</th><th>At most</th><th>What happens then?</th></tr></thead><tbody><tr><th>paid</th><td>4 min</td><td>call the kitchen, after 8 min money back</td></tr><tr><th>accepted, no rider</th><td>until 5 min before ready</td><td>wider circle, higher pay, two orders per trip</td></tr><tr><th>rider at the kitchen</th><td>10 min</td><td>ask the kitchen, tell the customer the new time</td></tr><tr><th>on its way</th><td>forecast + 15 min</td><td>support calls the rider</td></tr><tr><th>not at home</th><td>8 min at the door</td><td>call twice, leave it, note it down</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li><b>One</b> service owns the state.</li><li>Deadlines are jobs in the database.</li><li>Offer to one, 30 s, then the next.</li><li>Positions in memory, thinned out into the archive.</li><li>Handover with a code.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="di">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: why the closest one is a bad choice</h2>
+  <p class="lede">Two children and two sweets. The first grabs the one that’s closest, and the second has to walk through the whole house. Whoever looks at both together gives each the one nearby.</p>
+  <div class="scene" data-scene="di"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The closest at once: 40 min, 5.6 km.</li><li>Every 30 s all together: <b>28 min, 3.7 km</b>.</li><li>Set off when it’s ready: 0.2 min of waiting.</li><li>Two per trip only if riders are short.</li><li>Divide up by areas of the city.</li></ul></div>
+  <details class="code"><summary>Python: an evening with 1,200 orders</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: who fetches the pizza? One evening in a town of 8 × 8 km: 1,200 orders in 3 hours, 200 riders, 120 restaurants that need 8 to 35 minutes. Different ways of choosing the rider. How long does it take, how long does the food stand around?</span>
+import heapq, math, random
+from scipy.optimize import linear_sum_assignment
+SPEED = 18 / 60                                                   <span class="c"># km per minute, with traffic lights</span>
+def world(riders, seed=1):
+    r = random.Random(seed); rest = [(r.uniform(1, 7), r.uniform(1, 7), r.uniform(8, 25)) for _ in range(120)]; orders = []
+    for i in range(1200):
+        t = r.triangular(0, 180, 80); k = min(119, int(r.expovariate(1 / 30))); x, y, p = rest[k]; a, d = r.uniform(0, 2 * math.pi), r.uniform(.4, 3.2)
+        orders.append((t, k, (x, y), (min(8, max(0, x + d * math.cos(a))), min(8, max(0, y + d * math.sin(a)))), max(5, r.gauss(p, 4))))
+    return sorted(orders), [(r.uniform(0, 8), r.uniform(0, 8)) for _ in range(riders)]
+way = lambda a, b: 1.3 * math.dist(a, b) / SPEED
+def evening(every, late, pair, n=200):                                   <span class="c"># every: decide at once (0) or every x minutes together | late: set off so that you arrive when it's ready | pair: two orders from the same kitchen</span>
+    orders, start = world(n); riders = [[0.0, p] for p in start]; open_, res, km, wait = [], [], 0, []; i = 0; t = 0.0; step = every or .25
+    while i &lt; len(orders) or open_:
+        t += step
+        while i &lt; len(orders) and orders[i][0] &lt;= t: open_.append(orders[i]); i += 1
+        free = [r for r in riders if r[0] &lt;= t]; ready = lambda o: o[0] + o[4]
+        todo = [o for o in open_ if not late or ready(o) - t &lt;= 12]                        <span class="c"># with "late" only orders that are finished within 12 minutes</span>
+        groups = []
+        for o in sorted(todo, key=lambda o: (o[1], ready(o))):
+            if pair and groups and len(groups[-1]) == 1 and groups[-1][0][1] == o[1] and abs(ready(o) - ready(groups[-1][0])) &lt; 8 and way(groups[-1][0][3], o[3]) &lt; 9: groups[-1].append(o)
+            else: groups.append([o])
+        if not groups or not free: continue
+        if every:                                                 <span class="c"># all with all: the best distribution altogether</span>
+            cost = [[way(r[1], g[0][2]) + 2 * max(0, max(map(ready, g)) - t - way(r[1], g[0][2])) * late - 3 * max(0, t - ready(g[0])) for g in groups] for r in free]; rows, cols = linear_sum_assignment(cost); pairs = [(free[a], groups[b]) for a, b in zip(rows, cols)]
+        else:                                                     <span class="c"># the order that's been open longest gets the closest rider</span>
+            pairs = []
+            for g in sorted(groups, key=lambda g: g[0][0]):
+                if not free: break
+                r = min(free, key=lambda r: way(r[1], g[0][2])); free.remove(r); pairs.append((r, g))
+        for r, g in pairs:
+            at = t + way(r[1], g[0][2]); go = max(at, max(map(ready, g))) + 2; wait.append(go - 2 - at); km += (go - 2 - t - (go - 2 - at)) * SPEED; pos = g[0][2]; now = go
+            for o in g: now += way(pos, o[3]); km += way(pos, o[3]) * SPEED; pos = o[3]; res.append((now - o[0], now - ready(o))); now += 2; open_.remove(o)
+            r[0], r[1] = now, pos
+    d = sorted(x for x, _ in res); c = sorted(x for _, x in res); return d[len(d) // 2], d[int(len(d) * .9)], c[len(c) // 2], c[int(len(c) * .9)], sum(wait) / len(wait), km / len(res)
+print(f"{'':50}{'delivered P50 / P90':&gt;21}{'food is waiting P50 / P90':&gt;27}{'rider waits':&gt;13}{'km per order':&gt;14}")
+for n, a in (("the closest rider at once", (0, 0, 0)), ("the best distribution, every 30 s together", (.5, 0, 0)), ("+ only set off when the kitchen is almost done", (.5, 1, 0)), ("rain, only 120 riders: one order per trip", (.5, 1, 0, 120)), ("rain, only 120 riders: two orders from one kitchen", (.5, 1, 1, 120))): x = evening(*a); print(f"{n:50}{x[0]:10.0f} / {x[1]:2.0f} min{x[2]:19.0f} / {x[3]:2.0f} min{x[4]:9.1f} min{x[5]:11.1f}")
+
+<span class="c"># Output:</span>
+<span class="c">#                                                     delivered P50 / P90  food is waiting P50 / P90  rider waits  km per order</span>
+<span class="c"># the closest rider at once                                 40 / 56 min                 23 / 43 min      2.8 min        5.6</span>
+<span class="c"># the best distribution, every 30 s together                28 / 38 min                 12 / 20 min      5.3 min        3.7</span>
+<span class="c"># + only set off when the kitchen is almost done            26 / 36 min                 10 / 16 min      0.2 min        4.6</span>
+<span class="c"># rain, only 120 riders: one order per trip                 47 / 68 min                 31 / 51 min      0.1 min        4.1</span>
+<span class="c"># rain, only 120 riders: two orders from one kitchen        42 / 62 min                 27 / 43 min      0.1 min        3.9</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="et">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: “at your door in 42 minutes”</h2>
+  <p class="lede">If a friend always says “I’ll be there in 5 minutes” and comes after 20, you stop believing him. If he says 20 and comes after 17, he’s punctual.</p>
+  <div class="scene" data-scene="et"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Kitchen + queue > way.</li><li>Distance alone: 5.3 min off. Small model: 2.2.</li><li>The middle is late <b>every second time</b>.</li><li>P85: + 4 min, 17% late.</li><li>Only train with what you know at that moment.</li></ul></div>
+  <details class="code"><summary>Python: predicting and promising</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: “at your door in … minutes”. 20,000 past deliveries, how exactly can you predict the next ones? And: which number do you promise? The middle, or one that you keep in 85 of 100 cases?</span>
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor as Trees
+r = np.random.default_rng(1); N = 24_000; km = r.uniform(.4, 6, N); hour = r.choice(np.arange(11, 24), N); rush = np.exp(-((hour - 20) / 1.6) ** 2) + .7 * np.exp(-((hour - 13) / 1.1) ** 2); rain = r.random(N) &lt; .2; open_ = np.maximum(0, r.normal(3 + 12 * rush, 3)); kitchen = r.integers(0, 60, N); slow = r.uniform(6, 22, 60)[kitchen]
+time = slow + .7 * open_ + r.gamma(2, 2, N) + km * (3.6 + 1.5 * rush + 1.2 * rain) + 3 + r.gamma(2, 1.2 + rain, N)           <span class="c"># what really happens: kitchen, queue, way, stairs</span>
+X = np.c_[km, hour, rain, open_, kitchen]; a, b = slice(0, 20_000), slice(20_000, None); y = time[b]
+half = {k: np.median((time[a] - km[a] * 4)[kitchen[a] == k]) for k in range(60)}
+way = np.full(4000, np.median(time[a] - km[a] * 4)) + km[b] * 4; per = np.array([half[k] for k in kitchen[b]]) + km[b] * 4; m = {q: Trees(loss="quantile", quantile=q, max_iter=150, categorical_features=[4], random_state=0).fit(X[a], time[a]) for q in (.5, .85)}; mid, safe = m[.5].predict(X[b]), m[.85].predict(X[b])
+print(f"{'prediction':44}{'wrong by (P50)':&gt;16}{'wrong by (P90)':&gt;16}")
+for n, p in (("distance × 4 min + a fixed amount", way), ("+ typical time of this kitchen", per), ("+ open orders, hour, rain (small model)", mid)): e = np.abs(p - y); print(f"{n:44}{np.median(e):12.1f} min{np.quantile(e, .9):12.1f} min")
+print(f"\n{'promise':44}{'on average':&gt;12}{'late':&gt;8}{'more than 10 min late':&gt;24}")
+for n, p in (("fixed: 45 minutes for all", np.full(4000, 45.)), ("the middle (P50)", mid), ("P85", safe)): print(f"{n:44}{p.mean():8.0f} min{(y &gt; p).mean() * 100:7.0f}%{(y &gt; p + 10).mean() * 100:23.1f}%")
+
+<span class="c"># Output:</span>
+<span class="c"># prediction                                    wrong by (P50)  wrong by (P90)</span>
+<span class="c"># distance × 4 min + a fixed amount                    5.3 min        12.6 min</span>
+<span class="c"># + typical time of this kitchen                       4.3 min         9.9 min</span>
+<span class="c"># + open orders, hour, rain (small model)              2.2 min         5.8 min</span>
+<span class="c"># </span>
+<span class="c"># promise                                       on average    late   more than 10 min late</span>
+<span class="c"># fixed: 45 minutes for all                         45 min     39%                   12.4%</span>
+<span class="c"># the middle (P50)                                  42 min     50%                    2.0%</span>
+<span class="c"># P85                                               46 min     17%                    0.5%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: a scooter on the map, with few messages</h2>
+  <p class="lede">You’re watching a train through trees. For a moment you don’t see it, but you know where it is: where it would be if it kept going. Only if it brakes are you surprised.</p>
+  <div class="scene" data-scene="tr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A position is worthless after 10 s.</li><li>Send speed and direction too.</li><li>The phone <b>moves the dot on</b>.</li><li>Only send if off by more than 25 m: ¼ of the messages.</li><li>Never repeat lost ones.</li></ul></div>
+  <details class="code"><summary>Python: one hour of riding, four rules</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the little scooter on the map. Send the position every 2 seconds, or only when it's somewhere else than the phone of the customer believes? One hour of riding with curves, traffic lights and imprecise GPS.</span>
+import math, random, statistics as S
+r = random.Random(1); x = y = 0.0; a = 0.3; v = 7.0; track = []; light = 0
+for t in range(3600):
+    if light: light -= 1; s = 0
+    else:
+        s = v + r.gauss(0, .6)
+        if r.random() &lt; .012: light = r.randrange(10, 60)         <span class="c"># red light</span>
+        if r.random() &lt; .05: a += r.choice((-1, 1)) * math.pi / 2 * r.uniform(.6, 1.1)     <span class="c"># turns off</span>
+    x += s * math.cos(a); y += s * math.sin(a); track.append((x, y))
+gps = [(p[0] + r.gauss(0, 4), p[1] + r.gauss(0, 4)) for p in track]
+def ride(rule):
+    sent, err, last = 0, [], None
+    for t in range(3600):
+        guess = None if last is None else (last[0] + last[2] * (t - last[4]), last[1] + last[3] * (t - last[4]))      <span class="c"># what the customer's phone draws</span>
+        if last is None or rule(t, guess, gps[t], last):
+            k = max(0, t - 3); d = max(1, t - k); vx, vy = (gps[t][0] - gps[k][0]) / d, (gps[t][1] - gps[k][1]) / d
+            last = (*gps[t], *((vx, vy) if move else (0, 0)), t); guess = last[:2]; sent += 1
+        err.append(math.dist(guess, track[t]))
+    err.sort(); return sent, err[1800], err[3420]
+print(f"{'one hour of riding':52}{'messages':&gt;9}{'wrong by P50':&gt;14}{'P95':&gt;8}")
+for n, move, rule in (("every 2 s, dot stands still in between", False, lambda t, g, p, l: t - l[4] &gt;= 2), ("every 10 s, dot stands still in between", False, lambda t, g, p, l: t - l[4] &gt;= 10), ("every 10 s, phone moves the dot on", True, lambda t, g, p, l: t - l[4] &gt;= 10), ("only if more than 25 m from the guess (or 30 s)", True, lambda t, g, p, l: math.dist(g, p) &gt; 25 or t - l[4] &gt;= 30)): a, b, c = ride(rule); print(f"{n:52}{a:9,}{b:12.0f} m{c:6.0f} m")
+print("\n300,000 riders: every 2 s = 150,000 positions/s. Of these, who's looking? One customer each, for about 15 minutes.")
+
+<span class="c"># Output:</span>
+<span class="c"># one hour of riding                                   messages  wrong by P50     P95</span>
+<span class="c"># every 2 s, dot stands still in between                  1,800           6 m    12 m</span>
+<span class="c"># every 10 s, dot stands still in between                   360          19 m    60 m</span>
+<span class="c"># every 10 s, phone moves the dot on                        360          14 m    50 m</span>
+<span class="c"># only if more than 25 m from the guess (or 30 s)           448          11 m    23 m</span>
+<span class="c"># </span>
+<span class="c"># 300,000 riders: every 2 s = 150,000 positions/s. Of these, who's looking? One customer each, for about 15 minutes.</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design Swiggy or DoorDash.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>three parties, time from order to door</span></div><div><b>2. Build</b><span>states with deadlines, by city</span></div><div><b>3. Go deeper</b><span>matching, ready time, promise</span></div><div><b>4. Operate</b><span>rain, peak, cancellations</span></div></div>
+  <div class="say"><b>Say it in the interview</b>It’s a system with three parties, and each can say no at any time. So the core is a state machine for the order, owned by one service, and every state has a deadline with an action. Orders are few, maybe 180 a second in the evening, and everything is local, so I split up by city. The positions of 300,000 riders are the large load, but they’re worthless after ten seconds, so they stay in memory. The interesting part is choosing the rider. It isn’t like a taxi, because the food takes a quarter of an hour. In my simulation of an evening the closest rider at once gave 40 minutes, because each decision looks good on its own but wastes distance. If I collect for 30 seconds and distribute all of them together, it’s 28 minutes and a third less distance. And if riders only set off when the kitchen’s almost done, they wait 0.2 instead of 5 minutes. For that I need a forecast of the kitchen. Distance alone is wrong by 5 minutes, with the kitchen, its open orders, the hour and rain a small model is wrong by 2. What I promise isn’t the middle, because that’s late every second time, but the 85th percentile. That’s four minutes more and 17 percent late. For the map the rider’s phone sends position and speed, the customer’s phone moves the dot on by itself, and a new message only comes when the guess is off by more than 25 metres. That’s a quarter of the messages. When it rains and there aren’t enough riders, I put two orders from one kitchen into one bag, make the promised times longer, and shrink the delivery area, in this order.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you choose the rider?</li><li>What if nobody accepts?</li><li>How do you calculate the delivery time?</li><li>How does live tracking scale?</li><li>What do you do when it rains?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Demand control when it’s tight</th><td>Before the system collapses: longer promises, smaller area, fewer kitchens visible, a surcharge. These switches belong to operations, by area, and work within a minute.</td></tr><tr><th>Fairness for riders</th><td>The best distribution for the system can leave one person without orders all evening. A bonus in the matrix for those who’ve waited for a long time. In some countries that’s law.</td></tr><tr><th>Kitchens that cheat</th><td>“Ready” is pressed when it isn’t, so that a rider comes earlier. Compare it with the time of fetching and learn an offset for each kitchen, instead of arguing.</td></tr><tr><th>A city down is a city, not everything</th><td>Cells per city or region (topic 98). New versions first in one small town, on a Tuesday afternoon, never on a Friday evening.</td></tr><tr><th>Simulator before A/B test</th><td>Dispatching can’t be tested by splitting up customers: both groups share the riders. So a simulator with real evenings, and then tests by city and time slot (switchback).</td></tr><tr><th>Cancelling</th><td>Who bears the cost depends on the state: before cooking nobody, afterwards the customer, if it’s late the platform. That’s a table that support can read, not an if in the code.</td></tr><tr><th>Data protection</th><td>The customer sees the rider only during his delivery. The exact positions are thinned out after days and the phone number goes through a number in between.</td></tr><tr><th>Which number do you steer by?</th><td>Orders per rider and hour (cost), share on time (trust), food waiting (quality). Whoever only optimises the first gets cold pizza.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>An evening in your city</h2>
+  <p class="lede">Orders, riders, times → are there enough, and what do you promise?</p>
+  <div class="calc">
+   <div>
+    <label for="uO">Orders in the busiest hour<input id="uO" type="number" inputmode="decimal" min="1" step="any" value="480"></label>
+    <label for="uR">Riders on duty<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="200"></label>
+    <label for="uW">Way per order (km)<input id="uW" type="number" inputmode="decimal" min="0.1" step="any" value="4.6"></label>
+    <label for="uS">Speed (km/h)<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="18"></label>
+    <label for="uK">Kitchen incl. queue (min)<input id="uK" type="number" inputmode="decimal" min="0" step="any" value="18"></label>
+    <label for="uB">Orders per trip<input id="uB" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="480,200,4.6,18,18,1">This evening</button><button class="chip" type="button" data-p="600,120,4.1,14,24,1">Rain</button><button class="chip" type="button" data-p="600,120,4.1,14,24,1.5">Rain, two per trip</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Three parties</b><span>Each can say no</span></div><div><b>By city</b><span>That’s how it’s split up</span></div><div><b>40 → 28 min</b><span>Distributed together</span></div><div><b>5.3 → 0.2 min</b><span>Rider waits at the counter</span></div><div><b>5.6 → 3.7 km</b><span>Way per order</span></div><div><b>Two per trip</b><span>Only in the rain</span></div><div><b>5.3 → 2.2 min</b><span>Error of the forecast</span></div><div><b>50% → 17%</b><span>Late: middle vs P85</span></div><div><b>4 minutes</b><span>Price of a kept promise</span></div><div><b>1,800 → 448</b><span>Positions per hour</span></div><div><b>25 m</b><span>Then the phone speaks up</span></div><div><b>Deadline</b><span>In every state</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C18 in System Design, Volume 3. Next: C19, booking a hotel: a room isn’t free or taken but free from Tuesday to Friday.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Dispatch comparison","objects":[{"id":"a","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"40 min"},{"id":"b","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":2.3,"t":"lime","name":"26 min"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Dead reckoning","objects":[{"id":"r","type":"box","x":60,"y":96.3,"w":1,"d":1,"h":0.8,"t":"amber","name":"rider"},{"id":"g0","type":"box","x":110,"y":96.3,"w":0.7,"d":0.7,"h":0.3,"t":"gray","name":""},{"id":"g1","type":"box","x":142,"y":96.3,"w":0.7,"d":0.7,"h":0.3,"t":"gray","name":""},{"id":"g2","type":"box","x":174,"y":96.3,"w":0.7,"d":0.7,"h":0.3,"t":"gray","name":""},{"id":"g3","type":"box","x":206,"y":96.3,"w":0.7,"d":0.7,"h":0.3,"t":"gray","name":""},{"id":"u","type":"crowd","x":262,"y":96.3,"size":1.5,"n":1,"name":"you"}],"steps":[{"o":{},"f":[{"p":["r","u"],"t":"blue","r":1}]}]},"rq":{"vb":[420,186],"label":"Three-sided marketplace","mean":{"blue":"Customer","amber":"Kitchen","purple":"Rider","teal":"Your system"},"objects":[{"id":"c","type":"crowd","x":34,"y":66.8,"size":1.5,"n":1,"name":"customer"},{"id":"k","type":"box","x":34,"y":162.8,"w":1.2,"d":1.2,"h":0.9,"t":"amber","name":"kitchen"},{"id":"s","type":"server","x":108,"y":118.8,"w":1.2,"d":1.2,"h":1,"t":"teal","name":"system"},{"id":"r","type":"box","x":178,"y":118.8,"w":1,"d":1,"h":0.8,"t":"purple","name":"rider"},{"id":"q","type":"card","x":212,"y":26.8,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":164.8,"name":""}],"steps":[{"title":"Three apps","m":[["Customer","orders, watches"],["Kitchen","accepts, cooks"],["Rider","gets offers"],["Each can","say no"]],"o":{"q":{"t":"blue","rows":["customer: order, pay, follow","kitchen: accept, “ready”","rider: accept, fetched, there","support: step in"],"hl":{"1":"amber","2":"purple"}},"m":{"p":"=everybody can drop out","pt":"red"}},"f":[{"p":["c","s"],"t":"blue","r":2},{"p":["s","k"],"t":"amber","r":2},{"p":["s","r"],"t":"purple","r":2}],"what":"Three apps with different wishes. The special thing: each of the three can <b>say no<\/b> or simply not answer, at any time. The kitchen has run out of dough, the rider has a flat tyre, the customer isn’t at home. More than half of the work in this system is dealing with exactly that.","say":"Every party can reject or vanish, so timeouts and fallbacks are core requirements.","ask":["What do you leave out?","Searching for restaurants and menus (cache, search index), paying (C23) and reviews. The heart is from the order to the door."]},{"title":"Numbers on the board","m":[["Orders","2 M/day"],["But","70% in 4 hours"],["Peak","180/s"],["Positions","75,000/s"]],"o":{"q":{"t":"purple","nm":"numbers","rows":["2 M orders, dinner peak","1.4 M in 4 h = 100/s, max 180","300,000 riders ÷ 4 s","= 75,000 positions/s"],"hl":{"1":"lime","3":"red"}},"m":{"p":"=few orders, many positions","pt":"teal"}},"f":[],"what":"180 orders a second is not much. 75,000 positions a second are more, but each is <b>worthless<\/b> after ten seconds. So they go into memory and not into the database. And everything is local: Pune has nothing to do with Delhi, so split up by city.","say":"Orders are modest and durable; location pings are heavy but disposable. Shard by city.","ask":["What’s the hardest number?","The time in the kitchen. The system doesn’t know it, and the restaurant is seldom honest."]},{"title":"What it promises","m":[["A time","that’s kept"],["Food","warm"],["Order","never forgotten"],["One city down","the others go on"]],"o":{"q":{"t":"lime","nm":"the promise","rows":["“18:42 – 18:50” and keep it","every state has a deadline","either there or money back","map stops? the order doesn’t"],"hl":{"0":"lime","1":"amber"}},"m":{"p":"=reliable beats fast","pt":"teal"}},"f":[],"what":"Customers forgive 40 minutes if you said 40. They don’t forgive 35 if you’d said 25. The second promise is: <b>no order gets stuck<\/b>. For each state it’s clear how long it may last at most, and what happens then.","say":"Keep the promised ETA and guarantee that every state has a deadline and an escalation.","ask":["What may fail?","The live map and the exact forecast. Then there’s “on its way” instead of a dot. The order itself mustn’t notice."]}],"own":1},"bp":{"vb":[420,248],"label":"Food delivery architecture","mean":{"blue":"Order service: the state","teal":"Orders and events","purple":"Choosing riders","amber":"Kitchen, forecast","lime":"Positions, in memory","pink":"Live connection"},"objects":[{"id":"c","type":"crowd","x":30,"y":114.7,"size":1.5,"n":1,"name":"customer"},{"id":"g","type":"server","x":104,"y":58.7,"w":1.1,"d":1.1,"h":0.9,"t":"pink","name":"live"},{"id":"o","type":"server","x":112,"y":154.7,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"order"},{"id":"d","type":"cyl","x":112,"y":222.7,"r":0.95,"h":0.7,"t":"teal","name":"orders","w":1.1},{"id":"k","type":"box","x":208,"y":58.7,"w":1.1,"d":1.1,"h":0.8,"t":"amber","name":"kitchen"},{"id":"x","type":"server","x":216,"y":154.7,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"dispatch"},{"id":"e","type":"box","x":296,"y":58.7,"w":1,"d":1,"h":0.6,"t":"amber","name":"forecast"},{"id":"p","type":"box","x":300,"y":198.7,"w":1.2,"d":1.2,"h":0.5,"t":"lime","name":"positions"},{"id":"r","type":"crowd","x":380,"y":126.7,"size":1.5,"n":3,"name":"riders"}],"steps":[{"title":"Order comes in","m":[["Order service","state “paid”"],["Kitchen","has 4 minutes"],["No answer","call, then cancel"],["Accepted","with a time"]],"o":{},"f":[{"p":["c","o"],"t":"blue","r":2},{"p":["o","d"],"t":"teal","r":2},{"p":["o","k"],"t":"amber","r":2}],"what":"The order service is the only one that’s allowed to change the state. As with a shop there are permitted steps (C17), but here every state in addition has a <b>stopwatch<\/b>. The kitchen has four minutes to accept. If nothing comes, a phone call goes out automatically, and after eight minutes the money goes back.","say":"One service owns the order state machine; each state carries a timeout and an action.","ask":["How do you build a hundred thousand stopwatches?","As jobs with a due time in the database (C11). Not as a timer in the memory of a server that’s restarted every day."]},{"title":"Finding a rider","m":[["When?","10 min before ready"],["Who?","from the positions"],["Offer","30 s to accept"],["Assigned","WHERE rider IS NULL"]],"o":{},"f":[{"p":["k","x"],"t":"amber","r":1},{"p":["p","x"],"t":"lime","r":3},{"p":["x","r"],"t":"purple","r":2},{"p":["r","x"],"t":"purple","r":1},{"p":["x","o"],"t":"blue","r":1}],"what":"The dispatcher knows when which kitchen is finished and where the riders are. It gives an <b>offer<\/b> to exactly one, for 30 seconds. If he declines or is silent, the next one. Assigning is again one command with a condition, so that an order never has two riders.","say":"Dispatch offers to one rider at a time with a short lease, then claims conditionally.","ask":["Why not offer it to five at once?","It’s quicker, but four are disappointed, and after a week nobody looks at offers any more. Only do it if three have declined."]},{"title":"On its way","m":[["Rider","sends positions"],["Live service","to one customer"],["Forecast","recalculated"],["At the door","code or photo"]],"o":{},"f":[{"p":["r","p"],"t":"lime","r":5},{"p":["p","g"],"t":"pink","r":2},{"p":["g","c"],"t":"pink","r":2},{"p":["p","e"],"t":"amber","r":1}],"what":"The positions only go into memory (Redis, topic 76). The live service passes on those of <b>one<\/b> rider to <b>one<\/b> customer over an open connection. The forecast is recalculated on every event: fetched, half way, traffic jam. At the end a four-digit code proves that the food was really handed over.","say":"Positions stay in memory and stream to one viewer; events refresh the ETA.","ask":["Do you keep the route?","A thinned-out one, as a file in cheap storage. For disputes, for wages, and to train the forecast."]}],"own":1},"di":{"vb":[420,178],"label":"Matching riders to orders","mean":{"amber":"Kitchens","purple":"Riders","red":"Long way","lime":"Good match"},"objects":[{"id":"k1","type":"box","x":60,"y":54.4,"w":1,"d":1,"h":0.7,"t":"amber","name":"kitchen A"},{"id":"k2","type":"box","x":150,"y":54.4,"w":1,"d":1,"h":0.7,"t":"amber","name":"kitchen B"},{"id":"r1","type":"box","x":112,"y":146.4,"w":0.9,"d":0.9,"h":0.6,"t":"purple","name":"rider 1"},{"id":"r2","type":"box","x":26,"y":146.4,"w":0.9,"d":0.9,"h":0.6,"t":"purple","name":"rider 2"},{"id":"k","type":"card","x":212,"y":18.4,"w":200,"name":"the closest, at once","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":156.4,"name":""}],"steps":[{"title":"The closest one, at once","m":[["Delivered","40 min, P90 56"],["Food waits","!23 min"],["Way per order","!5.6 km"],["Because","each singly"]],"o":{"k":{"t":"red","rows":["order A comes first","→ rider 1 is closest: goes","order B comes 10 s later","→ rider 2, all across town"],"hl":{"3":"red"}},"m":{"p":"=greedy and expensive","pt":"red"}},"f":[{"p":["r1","k1"],"t":"purple","r":2},{"p":["r2","k2"],"t":"red","r":3}],"what":"Each order immediately gets the rider who’s closest right now. That sounds sensible, but it takes him away from another order for which he’d be <b>much<\/b> better. On the evening simulated here the way per order was 5.6 km, riders ran short, and the food stood around for 23 minutes.","say":"Greedy nearest-rider assignment wastes distance and collapses under dinner load.","ask":["Can’t you see that afterwards in the data?","Hardly. Every single decision looks right. Only a comparison with another method shows it."]},{"title":"All together, every 30 seconds","m":[["Collect","30 s"],["Matrix","riders × orders"],["Best distribution","altogether"],["Delivered","28 min, 3.7 km"]],"o":{"k":{"t":"lime","nm":"the whole matrix","rows":["            A     B","rider 1   4 min  6 min","rider 2   5 min  15 min","1→B, 2→A: 11 instead of 19"],"hl":{"3":"lime"}},"m":{"p":"=30 s of waiting save 12 min","pt":"teal"}},"f":[{"p":["r1","k2"],"t":"lime","r":3},{"p":["r2","k1"],"t":"lime","r":3}],"what":"Wait for 30 seconds, then look at all the free riders and all the open orders <b>at once<\/b>, and choose the distribution that’s best altogether (assignment problem, Hungarian method). A third less distance means more free riders, and everything gets quicker: 28 instead of 40 minutes.","say":"Batching for 30 s and solving the assignment globally cuts distance by a third.","ask":["Isn’t that too slow for a whole city?","500 × 500 takes milliseconds. Above that divide the city into areas. The exact optimum doesn’t matter, a good solution in a second does."]},{"title":"Only set off when it’s ready","m":[["Rider waits","0.2, not 5.3 min"],["Delivered","26 min"],["Rain, 120 riders","two per trip"],["Then","42 instead of 47 min"]],"o":{"k":{"t":"teal","nm":"plan backwards","rows":["ready at 19:20 (estimated)","ride there: 7 min","→ offer at 19:11","before that: another order"],"hl":{"2":"lime"}},"m":{"p":"=the oven sets the pace","pt":"teal"}},"f":[{"p":["r1","k2"],"t":"lime","r":2}],"what":"The rider only gets the offer when he’d arrive <b>exactly<\/b> when the food’s ready. That saves him five minutes of standing around, time in which he brings another order. If it rains and riders are short, two orders from the same kitchen go into one bag: longer for one, quicker for everybody.","say":"Dispatch against predicted food-ready time; batch same-kitchen orders when riders are scarce.","ask":["And if the kitchen is late?","That’s the normal case. The system learns for each kitchen how far its “10 minutes” are off (next deep dive)."]}],"own":1},"et":{"vb":[420,181],"label":"ETA components and quantiles","mean":{"amber":"Kitchen","purple":"Queue at the kitchen","blue":"Way","lime":"Buffer"},"objects":[{"id":"a","type":"box","x":26,"y":135,"w":1.1,"d":1.1,"h":3.4,"t":"amber","name":"cook","pb":1},{"id":"b","type":"box","x":75,"y":135,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"queue","pb":1},{"id":"c","type":"box","x":122,"y":135,"w":1.1,"d":1.1,"h":2.8,"t":"blue","name":"way","pb":1},{"id":"d","type":"box","x":170,"y":135,"w":1.1,"d":1.1,"h":0.8,"t":"lime","name":"buffer","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what makes up the time","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Four parts","m":[["Kitchen","6 to 22 min"],["Queue","0.7 min per order"],["Way","longer in the rush"],["Stairs, lift","3 min"]],"o":{"d":{"g":1},"k":{"t":"amber","rows":["kitchen 14 of the pizzeria","12 open orders → + 8 min","3.2 km at 8 p.m., rain","door bell, 4th floor"],"hl":{"1":"purple"}},"m":{"p":"=the way is the smaller half","pt":"amber"}},"f":[],"what":"Most people think of the distance. But more than half of the time is <b>kitchen and queue<\/b>. Every open order in the same kitchen costs another 0.7 minutes. This number is known to your system, and hardly any beginner thinks of it.","say":"Prep time and kitchen backlog dominate; distance is the smaller half.","ask":["Where does the time of the kitchen come from?","From the last weeks: from “accepted” to “fetched”, per kitchen, hour and type of dish. Not from what the restaurant enters."]},{"title":"How exact can it be?","m":[["Only the distance","wrong by 5.3 min"],["+ kitchen","4.3 min"],["+ queue, hour, rain","2.2 min"],["P90","5.8 instead of 12.6"]],"o":{"d":{"g":1},"k":{"t":"purple","nm":"wrong by, 4,000 deliveries","rows":["distance       5.3 / 12.6","+ kitchen      4.3 /  9.9","+ small model  2.2 /  5.8","(P50 / P90, minutes)"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=5 inputs are enough","pt":"teal"}},"f":[],"what":"A small model with five inputs (distance, hour, rain, open orders, kitchen) halves the error. It doesn’t need a neural network, but <b>honest data<\/b>: when was the food really fetched? Trained once a night, calculated in a millisecond. If it fails, the simple formula takes over.","say":"Five honest features in a small gradient-boosted model halve the error.","ask":["Which mistake does everybody make with the training?","Using things that you only know afterwards, such as the rider’s name. When ordering, he isn’t chosen yet."]},{"title":"Which number do you say?","m":[["The middle","!50% late"],["P85","17% late"],["Difference","4 minutes"],["> 10 min late","2.0% → 0.5%"]],"o":{"d":{"g":0},"k":{"t":"lime","nm":"the promise","rows":["fixed 45 min    39% late","middle 42 min   50% late","P85    46 min   17% late","“19:42 – 19:50”"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=four minutes buy trust","pt":"teal"}},"f":[],"what":"The best <b>prediction<\/b> isn’t the best <b>promise<\/b>. The middle is right on average and too optimistic every second time. So predict the P85: a time that you keep in 85 of 100 cases. That’s 4 minutes more and a third of the disappointed people. Show a range, and narrow it down on the way.","say":"Predict quantiles: promise around P85, not the median.","ask":["Why not P99 then?","Then it says 65 minutes, and nobody orders. Where the best point lies is measured with an A/B test on orders <b>and<\/b> on people coming back."]}],"own":1},"tr":{"vb":[420,171],"label":"Dead reckoning for live tracking","mean":{"purple":"Rider, for real","blue":"What the customer sees","gray":"Guessed in between","red":"Too far off → send"},"objects":[{"id":"r","type":"box","x":34,"y":51.9,"w":0.9,"d":0.9,"h":0.6,"t":"purple","name":"rider"},{"id":"s","type":"box","x":170,"y":51.9,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"you see"},{"id":"p0","type":"box","x":30,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"p1","type":"box","x":60,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"p2","type":"box","x":90,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"p3","type":"box","x":120,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"p4","type":"box","x":150,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"p5","type":"box","x":180,"y":131.9,"w":0.7,"d":0.7,"h":0.4,"t":"purple","name":""},{"id":"k","type":"card","x":212,"y":11.9,"w":200,"name":"every 2 seconds","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149.9,"name":""}],"steps":[{"title":"All positions, always","m":[["Every 2 s","1,800 per hour"],["300,000 riders","150,000/s"],["Off by","6 m"],["Battery","!soon empty"]],"o":{"k":{"t":"amber","rows":["1,800 messages an hour","wrong by  6 m, P95 12 m","every 10 s: 19 m, P95 60 m","and it jumps on the map"],"hl":{"2":"red"}},"m":{"p":"=exact but expensive","pt":"amber"}},"f":[{"p":["r","s"],"t":"purple","r":5}],"what":"Sending every two seconds is exact and costs battery and mobile data, the rider’s, not yours. If you simply send less, the dot <b>jumps<\/b>, and in between it’s up to 60 metres off. Customers then call support, because “the rider’s standing still”.","say":"Frequent pings drain rider batteries; sparse ones make the marker jump.","ask":["Who’s looking anyway?","One customer for about 15 minutes. If the app is closed, nothing has to be sent to him at all. For the dispatcher a position every 10 to 30 seconds is enough."]},{"title":"The phone moves the dot on","m":[["With it goes","speed, direction"],["In between","the phone calculates"],["Every 10 s","14 instead of 19 m"],["Looks","smooth"]],"o":{"p1":{"t":"gray","h":0.2},"p2":{"t":"gray","h":0.2},"p4":{"t":"gray","h":0.2},"p5":{"t":"gray","h":0.2},"k":{"t":"blue","nm":"sent: place + direction","rows":["14:03:10  here, 7 m/s north","14:03:13  phone: 21 m further","14:03:20  corrected, gently","no jumping"],"hl":{"1":"blue"}},"m":{"p":"=“dead reckoning”","pt":"teal"}},"f":[{"p":["r","s"],"t":"blue","r":1}],"what":"Along with the place, send <b>speed and direction<\/b>. In between the customer’s phone moves the dot on by itself, and when the next message arrives, it’s corrected smoothly. That’s how ships have navigated for centuries and how online games do it.","say":"Send velocity with position and let the client extrapolate between updates.","ask":["And at a bend?","Then it drives straight on through a house for a moment. Snapping it to the known road (map matching) helps. Then you only see it at a crossing."]},{"title":"Only send when the guess is wrong","m":[["Rider’s phone","guesses the same"],["Off by > 25 m","send"],["Messages","448 instead of 1,800"],["P95","23 m"]],"o":{"p1":{"t":"gray","h":0.2},"p2":{"t":"gray","h":0.2},"p4":{"t":"gray","h":0.2},"p5":{"t":"gray","h":0.2},"p3":{"t":"red","h":0.6},"k":{"t":"lime","nm":"one hour of riding","rows":["every 2 s     1,800   6 m","every 10 s      360  19 m","+ moved on      360  14 m","only if > 25 m  448  11 m"],"hl":{"3":"lime"}},"m":{"p":"=silence means: all as expected","pt":"teal"}},"f":[{"p":["r","s"],"t":"red","r":1}],"what":"The rider’s phone knows what the customer’s phone is guessing right now, because it calculates the same. So it’s silent as long as that fits, and only speaks up when he turns off or stops. A <b>quarter<\/b> of the messages, and the worst deviation is 23 instead of 60 metres.","say":"Send only when true position deviates from the shared prediction: fewer, better updates.","ask":["What about losses?","They don’t matter: the next one carries everything that’s needed. So no confirmations, no queue, keep the newest one only."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s different from a taxi app?","a":"The food isn’t ready yet. The rider should come when the kitchen’s finished, not as soon as possible."},{"g":"Requirements","q":"Who are the parties, and what follows from it?","a":"Customer, kitchen, rider. Each can decline or stay silent, so every state needs a deadline and a plan B."},{"g":"Requirements","q":"How do you split up the system?","a":"By city. Nobody in Pune needs data from Delhi, and a failure remains local."},{"g":"Build","q":"Who’s allowed to change the state of an order?","a":"Only the order service, with permitted steps and conditions. The others report events."},{"g":"Build","q":"How do you build the deadlines?","a":"As jobs with a due time in the database, not as a timer in memory (C11)."},{"g":"Build","q":"Where do positions go?","a":"Into memory (Redis geo), only the newest one. Thinned out into the archive for disputes and training."},{"g":"Dispatch","q":"Why is the closest rider often wrong?","a":"He might be the only good one for another order. Every single decision looks good, together they’re expensive."},{"g":"Dispatch","q":"What does collecting for 30 s bring?","a":"All orders and riders are distributed together. 28 instead of 40 minutes and a third less distance in the simulation."},{"g":"Dispatch","q":"How do you prevent two riders for one order?","a":"Offer to one with a time limit, and assign it with UPDATE … WHERE rider IS NULL."},{"g":"Forecast","q":"What makes up the delivery time?","a":"Kitchen, queue in the kitchen, way, door. The first two are usually more than half."},{"g":"Forecast","q":"Why don’t you promise the middle?","a":"It’s wrong every second time. With the P85 only 17% are late, and it’s only 4 minutes more."},{"g":"Forecast","q":"Where does the training data come from?","a":"From your own events: accepted, fetched, delivered. Only use inputs that were known when ordering."},{"g":"Map","q":"How do you save messages?","a":"Send place, speed and direction. The phone moves the dot on, and a new message only comes if the guess is off."},{"g":"Map","q":"What if a position is lost?","a":"Nothing. The next one contains everything. No confirmations, no repeating."},{"g":"Operation","q":"It rains, there are too few riders. What do you do?","a":"Two orders per trip, longer promises, a smaller area, a surcharge and higher pay. As switches per area."},{"g":"Operation","q":"How do you test a new dispatch method?","a":"First in the simulator with real evenings, then switching by city and time slot. Splitting customers doesn’t work, they share the riders."},{"g":"Leading","q":"Delivery times have become 6 minutes longer within three months. Everybody has a theory. How do you go about it?","a":"I’d break the time down before talking about theories: accepted, ready, fetched, delivered, for each city and hour, compared with three months ago. Then you see where the 6 minutes are, and usually most of the theories are over. Say it’s the time between “ready” and “fetched”. Then riders come too late. That can be too few riders, a worse forecast for the kitchen, or a change in dispatching. The first can be seen from how busy they are, the second from the error of the forecast over time, the third from the list of releases. In my experience it’s often the forecast that has got worse quietly, because new kitchens or a new city were added and nobody checks the model. I’d repair that and at the same time set up what was missing: error of the forecast per city as a graph with an alarm. If on the other hand it’s too few riders, that isn’t a problem of technology, and I say so, with the number of riders that are missing at which hour. What I want to avoid is three teams each building something for their theory for two months."},{"g":"Leading","q":"The company wants to add grocery delivery in 10 minutes to the same platform. Same system or a new one?","a":"I’d look at what’s really the same. Paying, customers, map, positions of the riders, live tracking: the same, so shared services. What’s different is the heart: the goods are in your own store and are ready after two minutes, so there’s no kitchen to wait for. There’s real stock, so reserving as in a shop. And with 10 minutes there’s no time to collect for 30 seconds, the closest rider is right after all. So dispatching and order states of its own, but on the same foundation. In practice I’d start with one store in one city, as a separate order service next to the existing one, and take the shared parts as they are. After three months you know whether the business works at all, and that’s the greater risk. What I’d avoid is rebuilding the existing dispatcher into a universal one first. That delays both, and it’s the wrong abstraction as long as you’ve only seen one example. If both run well and we find three times the same code, then we put it together. One thing I’d clarify at once: do they share the riders? Because then both compete in the evening, and somebody has to decide who comes first."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uO","uR","uW","uS","uK","uB"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(o,r,w,s,k,b,f)=>{const ride=w/s*60,trip=ride+4/b,cap=r*60/trip,load=o/cap,late=load<1?ride*.6*load*load/(1-Math.min(load,.97)):Infinity,mid=k+ride*.55+3+Math.min(late,60);return [load>1?'too few riders':f(load*100)+'% busy',load>1?f(o-cap)+' orders an hour are left over':'that’s '+(load>.85?'tight':'fine'),'A rider needs '+f(trip)+' min per order, so all together manage <b>'+f(cap)+' an hour</b>.',load>1?'The queue grows every hour. <b>Two per trip, a smaller area, longer promises, a surcharge</b> – in this order.':'In the middle about '+f(mid)+' minutes. Promise about '+f(mid*1.1+2)+' (P85).','Kitchen: '+f(k)+' min, that’s '+f(k/Math.max(mid,1)*100)+'% of the time.','Riders needed so that it’s 80% busy: '+f(Math.ceil(o*trip/60/.8))+'.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
