@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed message queue (like Kafka)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c10">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C10</p>
+  <h1>Distributed message queue (like Kafka)</h1>
+  <p class="sub">Take a file, only ever append at the end, and let everybody read at his own pace. That’s the whole idea, and it carries trillions of messages a day. For this page we built a small broker in 60 lines, three real processes, and killed the leader. 4,506 confirmed batches were gone, or none, depending on one number.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Only ever append at the end</h3><p>Every reader has his own bookmark. Nobody takes anything away from anybody.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>4,506 or none</h3><p>How many copies have to have it before you say “OK”?</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Topics 91 and 92 look into Kafka as a user. Here you build it, as in an interview: from the file to the partition, the copies and the consumers. With a working mini broker, measurements on collecting, and the question whether you need a log or a queue.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements: log or queue?</a><a href="#lo">2 The file</a><a href="#ba">3 Deep dive: collecting</a><a href="#co">4 Deep dive: copies</a><a href="#bp">5 Partitions and readers</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Storage</th><td>append to a file, in segments</td><td>474 MB/s, 4 files instead of an index</td></tr><tr><th>Speed</th><td>collect, compress, send</td><td>200,000/s instead of 22,000/s</td></tr><tr><th>Parts</th><td>partition by key</td><td>order per customer, many readers</td></tr><tr><th>Copies</th><td>followers fetch from the leader</td><td>OK when 2 of 3 have it: 0 lost</td></tr><tr><th>Readers</th><td>own position, pull</td><td>fast and slow ones side by side</td></tr><tr><th>Log or queue?</th><td>depends on the jobs</td><td>P95 25.6 vs 0.1 s with slow jobs</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A log is a file to which you only append. Reading doesn’t delete anything.</li><li>Quick through collecting: many messages per trip, compressed.</li><li>A partition is the unit for everything: order, copies, readers.</li><li>OK only when a majority has it. That’s one setting and decides on loss.</li><li>Each reader notes down for himself how far he is. That makes the broker simple.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>log or queue? how much, for how long?</span></div><div><b>2. 8–20</b><span>file, segments, collecting</span></div><div><b>3. 20–35</b><span>partitions, copies, failure</span></div><div><b>4. 35–45</b><span>readers, clearing up, ×10</span></div></div>
+  <p class="trap"><b>Common trap:</b> Keeping a state for every message: “sent”, “read by A”, “confirmed by B”. With a million messages per second and five readers those are <b>five million</b> state changes. The trick of Kafka is that the broker knows nothing about it. One number per reader and part is enough: “I’m at 4,711.”</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: a log or a queue?</h2>
+  <p class="lede">A ticket at the baker’s is torn off and gone. A newspaper is read by many, and tomorrow you can still look something up in it. Both “distribute information”, but you don’t build them alike.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Queue: a job for one. Log: an <b>event for many</b>.</li><li>One slow one: P95 25.6 vs 0.1 s.</li><li>1 GB/s in, 5 out, 1.8 PB.</li><li>Bytes are moved, hardly any computing.</li><li>Say aloud which of the two you’re building.</li></ul></div>
+  <details class="code"><summary>Python: log against queue with slow jobs</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: log (Kafka) or queue (RabbitMQ, SQS)? 8 workers, jobs of 50 ms, one in 500 takes 20 seconds. 50 per second. With a log a worker reads his part strictly in order. With a queue anybody takes the next one.</span>
+import heapq, random
+def run(kind, n=40_000, workers=8, rate=50, keys=1000):
+    r = random.Random(6); at = 0.0; jobs = []
+    for i in range(n): at += r.expovariate(rate); jobs.append((at, r.randrange(keys), 20.0 if r.random() &lt; .002 else r.expovariate(20)))
+    wait, last, swapped, free = [], {}, 0, [0.0] * workers
+    for a, k, d in jobs:
+        if kind == "log": w = k % workers; start = max(a, free[w]); free[w] = start + d                      <span class="c"># the key decides on the part, and the part on the worker</span>
+        else: start = max(a, heapq.heappop(free)); heapq.heappush(free, start + d)                        <span class="c"># whoever is free first</span>
+        wait.append(start - a); swapped += start + d &lt; last.get(k, 0); last[k] = max(last.get(k, 0), start + d)                      <span class="c"># finished before an earlier one of the same customer</span>
+    wait.sort(); return wait[n // 2], wait[int(n * .95)], wait[int(n * .99)], swapped
+print(f"{'':44}{'waiting P50':&gt;12}{'P95':&gt;9}{'P99':&gt;9}{'overtaken by a later one':&gt;26}")
+for k, n in (("log", "log, 8 parts: order kept per customer"), ("queue", "queue: whoever is free takes the next one")): a, b, c, s = run(k); print(f"{n:44}{a:10.2f} s{b:7.1f} s{c:7.1f} s{s:26,}")
+print("\nfive more systems want the same events, 1 TB a day, kept for 3 days:\n  log:   stored once (3 TB × 3 copies), each reads with its own position\n  queue: a queue each, 5 × written, and whoever joins later sees nothing of yesterday")
+
+<span class="c"># Output:</span>
+<span class="c">#                                              waiting P50      P95      P99  overtaken by a later one</span>
+<span class="c"># log, 8 parts: order kept per customer             0.03 s   25.6 s   39.3 s                         0</span>
+<span class="c"># queue: whoever is free takes the next one         0.00 s    0.1 s    0.9 s                       126</span>
+<span class="c"># </span>
+<span class="c"># five more systems want the same events, 1 TB a day, kept for 3 days:</span>
+<span class="c">#   log:   stored once (3 TB × 3 copies), each reads with its own position</span>
+<span class="c">#   queue: a queue each, 5 × written, and whoever joins later sees nothing of yesterday</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lo">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>One part: a file and a bookmark</h2>
+  <p class="lede">A ship’s log. You write on the next free line, never in between, never over it. Whoever wants to read opens it at the place where he stopped last time.</p>
+  <div class="scene" data-scene="lo"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Append only, numbered.</li><li>Segments of 1 GB: clear up = <b>delete a file</b>.</li><li>Sparse index: 36 µs to any place.</li><li>The broker never unpacks.</li><li>Security from three machines, not from fsync.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ba">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: wait for ten milliseconds, do ten times as much</h2>
+  <p class="lede">A lift that starts for each person drives all day and manages few. If it waits for ten seconds, it’s full. If it waits for ten minutes, everybody takes the stairs.</p>
+  <div class="scene" data-scene="ba"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One at a time: <b>22,152/s</b>. In batches: 200,000/s.</li><li>Collects by itself while one is on its way.</li><li>10 ms of waiting: 17% of the size.</li><li>Compressed by the sender, unpacked by the reader.</li><li>The trick applies everywhere.</li></ul></div>
+  <details class="code"><summary>Python: collecting, with our own broker</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: collecting before sending. A producer waits for a few milliseconds and sends many messages at once. What does that do to throughput and waiting time? With the small broker from the snippet above, one copy, 100 bytes per message.</span>
+import socket, struct, subprocess, sys, tempfile, time, zlib, json, random
+from c10a import ask
+def measure(rate, linger, batch, sec=3):                          <span class="c"># rate: messages per second that arrive</span>
+    port = 7390; p = subprocess.Popen([sys.executable, "c10a.py", str(port), tempfile.mktemp(), "0"]); time.sleep(.4); s = socket.create_connection(("127.0.0.1", port)); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    r = random.Random(1); msg = [json.dumps({"user": r.randrange(10 ** 6), "event": r.choice(["click", "view", "buy"]), "at": 1767225600 + i, "page": f"/p/{r.randrange(1000)}"}).encode() for i in range(1000)]
+    t0 = time.perf_counter(); sent = trips = raw = net = 0; wait = []
+    while (now := time.perf_counter() - t0) &lt; sec:
+        due = int(now * rate) - sent
+        if due &lt;= 0: time.sleep(max(0, (sent + 1) / rate - now)); continue
+        first = sent / rate                                       <span class="c"># when the oldest waiting message arrived</span>
+        if due &lt; batch and now - first &lt; linger: time.sleep(min(linger - (now - first), .001)); continue
+        n = min(due, batch); body = b"\n".join(msg[(sent + i) % 1000] for i in range(n)); z = zlib.compress(body, 1) if n &gt; 1 else body; ask(s, b"P", 1, z); done = time.perf_counter() - t0; wait += [done - (sent + i) / rate for i in range(0, n, max(1, n // 5))]; sent += n; trips += 1; raw += len(body); net += len(z)
+    p.kill(); wait.sort(); return sent / sec, trips / sec, wait[len(wait) // 2] * 1e3, wait[int(len(wait) * .99)] * 1e3, 100 * net / raw
+if __name__ == "__main__":
+    print(f"{'':44}{'sent/s':&gt;9}{'trips/s':&gt;9}{'P50':&gt;10}{'P99':&gt;11}{'size':&gt;7}")
+    for rate, linger, batch, name in ((5_000, 0, 1, "5,000/s arriving, one at a time"), (5_000, .01, 1000, "5,000/s, wait up to 10 ms"), (200_000, 0, 1, "200,000/s arriving, one at a time"), (200_000, 0, 1000, "200,000/s, take what has collected"), (200_000, .01, 5000, "200,000/s, wait up to 10 ms")): a, t, p50, p99, z = measure(rate, linger, batch); print(f"{name:44}{a:9,.0f}{t:9,.0f}{p50:7.1f} ms{p99:8.1f} ms{z:6.0f}%")
+
+<span class="c"># Output:</span>
+<span class="c">#                                                sent/s  trips/s       P50        P99   size</span>
+<span class="c"># 5,000/s arriving, one at a time                 5,000    5,000    0.3 ms     0.4 ms   100%</span>
+<span class="c"># 5,000/s, wait up to 10 ms                       4,986      100    6.4 ms    10.6 ms    20%</span>
+<span class="c"># 200,000/s arriving, one at a time              22,152   22,152 1321.8 ms  2640.6 ms   100%</span>
+<span class="c"># 200,000/s, take what has collected            199,998   16,440    0.1 ms     0.2 ms    28%</span>
+<span class="c"># 200,000/s, wait up to 10 ms                   199,805       99    6.9 ms    11.3 ms    17%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: when do you say “OK”?</h2>
+  <p class="lede">“Have you got that?” – “Yes.” The question is who’s saying it: one colleague who’s off to lunch in a moment, or two who’ve both written it down.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  <h3 style="font-size:18px;margin:22px 0 8px">Three settings</h3><div class="scroll"><table class="stack"><thead><tr><th>OK when …</th><th>Batches/s</th><th>Lost in the test</th><th>For</th></tr></thead><tbody><tr><th>the leader has it</th><td>20,770</td><td>4,506</td><td>measurements, clicks</td></tr><tr><th>2 of 3 have it</th><td>7,350</td><td>0</td><td>the default</td></tr><tr><th>all 3 have it</th><td>7,131</td><td>0</td><td>rarely sensible: one failure stops writing</td></tr></tbody></table></div>
+  <div class="remember"><h3>Remember</h3><ul><li>Followers fetch like readers.</li><li>Readers only see what’s <b>safe</b>.</li><li>acks = 1: 4,506 gone.</li><li>acks = all + at least 2: none.</li><li>New leader only one that’s up to date.</li></ul></div>
+  <details class="code"><summary>Python: a broker in 60 lines, three processes, kill −9</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small message broker of our own: 3 real processes, a file each, followers fetch from the leader. The followers stall for 0.2 s (busy disk), then the leader is killed (kill -9). What was confirmed, what's still there?</span>
+import json, os, signal, socket, struct, subprocess, sys, tempfile, threading, time
+def recv(s, n):
+    b = b""
+    while len(b) &lt; n:
+        c = s.recv(n - len(b))
+        if not c: raise ConnectionError
+        b += c
+    return b
+def ask(s, kind, arg, body=b""): s.sendall(struct.pack("&gt;cQI", kind, arg, len(body)) + body); n, l = struct.unpack("&gt;QI", recv(s, 12)); return n, recv(s, l)
+class Broker:                                                     <span class="c"># one partition: a file, one after another</span>
+    def __init__(b, port, path): b.log = open(path, "ab+"); b.ends = []; b.size = 0; b.have = {}; b.cv = threading.Condition(); b.min_copies = 1; s = socket.create_server(("127.0.0.1", port)); threading.Thread(target=b.serve, args=(s,), daemon=True).start()
+    def append(b, batches):                                     <span class="c"># one after another at the end of the file: length + content</span>
+        b.log.write(b"".join(struct.pack("&gt;I", len(x)) + x for x in batches)); b.log.flush()
+        for x in batches: b.size += 4 + len(x); b.ends.append(b.size)
+    def serve(b, s):
+        while True: c, _ = s.accept(); c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); threading.Thread(target=b.talk, args=(c,), daemon=True).start()
+    def talk(b, c):
+        try:
+            while True:
+                kind, arg, n = struct.unpack("&gt;cQI", recv(c, 13)); body = recv(c, n); out = b""
+                with b.cv:
+                    if kind == b"P":                              <span class="c"># produce. arg = how many have to have it before the OK</span>
+                        b.append([body]); me = len(b.ends); b.cv.notify_all()
+                        while 1 + sum(v &gt;= me for v in b.have.values()) &lt; arg: b.cv.wait(1)
+                        n = me
+                    elif kind == b"F":                            <span class="c"># a follower fetches: “I have everything up to number arg”</span>
+                        b.have[c] = arg; b.cv.notify_all()
+                        if arg &gt;= len(b.ends): b.cv.wait(.05)     <span class="c"># nothing new: hold the line for a moment (long poll)</span>
+                        to = min(len(b.ends), arg + 500); n = to - arg                          <span class="c"># up to 500 batches in one go</span>
+                        if n: a = b.ends[arg - 1] if arg else 0; b.log.seek(a); out = b.log.read(b.ends[to - 1] - a)
+                    elif kind == b"N": n = len(b.ends)
+                c.sendall(struct.pack("&gt;QI", n, len(out)) + out)
+        except (ConnectionError, OSError): b.have.pop(c, None)
+def follow(b, leader):
+    s = socket.create_connection(("127.0.0.1", leader))
+    try:
+        while True:
+            n, body = ask(s, b"F", len(b.ends))
+            batches, i = [], 0
+            for _ in range(n): l, = struct.unpack_from("&gt;I", body, i); batches.append(body[i + 4:i + 4 + l]); i += 4 + l
+            if n:
+                with b.cv: b.append(batches)
+    except (ConnectionError, OSError): pass
+if __name__ == "__main__" and len(sys.argv) &gt; 1:                                             <span class="c"># we're a broker process</span>
+    b = Broker(int(sys.argv[1]), sys.argv[2]); sys.argv[3] != "0" and threading.Thread(target=follow, args=(b, int(sys.argv[3])), daemon=True).start(); time.sleep(60)
+elif __name__ == "__main__":
+    base = 7300; print(f"{'':44}{'batches/s':&gt;10}{'P99':&gt;9}{'confirmed':&gt;11}{'after the crash':&gt;17}{'lost':&gt;6}")
+    for name, need in (("OK as soon as the leader has it (acks=1)", 1), ("OK when 2 of 3 have it (acks=all, min 2)", 2), ("OK when all 3 have it", 3)):
+        d = tempfile.mkdtemp(); ps = [subprocess.Popen([sys.executable, __file__, str(base + i), f"{d}/{i}", "0" if i == 0 else str(base)]) if time.sleep(.4 if i == 1 else 0) is None else 0 for i in range(3)]; time.sleep(.8)
+        ok, ms, lock, no = [0], [], threading.Lock(), threading.Event(); body = b"x" * 2000; t0 = time.time()
+        def producer():
+            s = socket.create_connection(("127.0.0.1", base)); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                while True:
+                    t = time.perf_counter(); n, _ = ask(s, b"P", need, body)
+                    with lock: ok[0] = max(ok[0], n); ms.append((time.perf_counter() - t) * 1e3)
+            except (ConnectionError, OSError): pass
+        ts = [threading.Thread(target=producer) for _ in range(8)]; [t.start() for t in ts]; time.sleep(3); [p.send_signal(signal.SIGSTOP) for p in ps[1:]]; time.sleep(.2); ps[0].send_signal(signal.SIGKILL); [p.send_signal(signal.SIGCONT) for p in ps[1:]]; [t.join() for t in ts]; dur = time.time() - t0; time.sleep(.3)
+        ends = [ask(socket.create_connection(("127.0.0.1", base + i)), b"N", 0)[0] for i in (1, 2)]; best = max(ends); ms.sort(); print(f"{name:44}{len(ms) / dur:10,.0f}{ms[int(len(ms) * .99)]:7.1f} ms{ok[0]:11,}{best:17,}{max(0, ok[0] - best):6}"); [p.kill() for p in ps]; base += 10
+
+<span class="c"># Output:</span>
+<span class="c">#                                              batches/s      P99  confirmed  after the crash  lost</span>
+<span class="c"># OK as soon as the leader has it (acks=1)        20,770    1.3 ms     66,596           62,090  4506</span>
+<span class="c"># OK when 2 of 3 have it (acks=all, min 2)         7,350    2.0 ms     23,544           23,550     0</span>
+<span class="c"># OK when all 3 have it                            7,131    2.2 ms     22,847           22,851     0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Partitions and readers: how it grows</h2>
+  <p class="lede">One checkout can’t manage any more, so you open ten. Whoever belongs together stands at the same one. And every cashier only remembers how far he’s got.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Partition = order + copies + <b>upper limit for readers</b>.</li><li>One reader per part and group.</li><li>Position: one number, kept by the reader.</li><li>Controller with Raft only for the table.</li><li>Change the number of parts rarely: keys move.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a distributed message queue like Kafka.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>log or queue, 1 GB/s, 7 days</span></div><div><b>2. One part</b><span>append to a file, sparse index</span></div><div><b>3. Quick</b><span>collect, compress, don’t touch</span></div><div><b>4. Safe and large</b><span>copies, partitions, positions</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First the question of whether you mean a queue for jobs or a log for events. In a queue one takes a job, and it’s gone. In a log everybody reads everything, in order, also later. I take the log, a million messages per second, seven days, three copies. That’s a gigabyte per second and almost two petabytes, so it’s about moving bytes. The basic element is a file to which I only append, every message gets a number, and after a gigabyte a new file begins. A small index finds any number. It gets quick through collecting. With my own little broker I managed 22,000 messages per second singly, and 200,000 when each trip takes along what has collected in the meantime, even with shorter waiting. The packets are compressed and never unpacked by the broker. For throughput I divide a topic into partitions by key, so that everything of one customer stays in order. For safety each partition has a leader and two followers, which simply fetch from him like readers. When is it confirmed? I killed the leader while the copies were stalling: if he confirms alone, 4,500 confirmed batches were gone, and with at least two none. So that’s the default. The readers remember their own position, one number per partition. That’s why the broker doesn’t need a state per message, and a slow reader disturbs nobody. A small group with Raft knows who leads which partition. And if somebody wants long jobs in it: one slow message blocks everything behind it, so I’d take a queue for that.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>When would you take a queue instead of a log?</li><li>Why is appending to a file so quick?</li><li>What does acks=all mean exactly?</li><li>How many partitions?</li><li>What happens when a reader dies?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Exactly once</th><td>Sender: number per packet, so that the broker recognizes repeats. Reader: position and result in the same transaction (topic 89). End to end only within Kafka itself, outside you need keys.</td></tr><tr><th>Cheap storage for old things</th><td>Keep the last hours on local disks, everything older in object storage. 1.8 PB on SSDs would cost over $100,000 a month, there it’s a fraction, and new machines are ready in minutes.</td></tr><tr><th>Without disks at all</th><td>New systems (WarpStream, Kafka’s “diskless topics”) write straight to S3: ten times cheaper, no traffic between zones, but 200 to 500 ms instead of 5. Good for logs.</td></tr><tr><th>Hot partitions</th><td>One customer makes up 30%: his partition runs full, and the others are bored. Extend the key (customer + day), or accept no order for him. More partitions don’t help.</td></tr><tr><th>One team’s mistake</th><td>A client without batches or with a million connections slows down everyone. Limits per client (bytes per second, requests), and clusters separated by importance.</td></tr><tr><th>Extending without pain</th><td>New machines get nothing by themselves: partitions have to be moved, throttled, over days. So plan at 50% filling, and automate (Cruise Control).</td></tr><tr><th>Traffic between zones costs</th><td>Three copies over three zones: two of three gigabytes cross a border at $0.02 per GB. That’s often the largest item. Reading from the copy in one’s own zone saves a lot.</td></tr><tr><th>Buy or build</th><td>Building: only as an exercise. Running it yourself: from about 5 full-time clusters on. Otherwise Confluent, MSK, Redpanda, or Pub/Sub, Kinesis. Say it at the end.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large does your cluster have to be?</h2>
+  <p class="lede">Messages, copies, days, readers → storage, network, partitions.</p>
+  <div class="calc">
+   <div>
+    <label for="uM">Messages per second<input id="uM" type="number" inputmode="decimal" min="1" step="any" value="1000000"></label>
+    <label for="uB">Bytes per message (compressed)<input id="uB" type="number" inputmode="decimal" min="1" step="any" value="1000"></label>
+    <label for="uD">Keep for (days)<input id="uD" type="number" inputmode="decimal" min="0.1" step="any" value="7"></label>
+    <label for="uG">Reader groups<input id="uG" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <label for="uR">MB/s one reader manages<input id="uR" type="number" inputmode="decimal" min="0.1" step="any" value="20"></label>
+    <label for="uT">TB per machine<input id="uT" type="number" inputmode="decimal" min="0.1" step="any" value="20"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000000,1000,7,5,20,20">This page</button><button class="chip" type="button" data-p="1000000,200,7,5,20,20">Compressed to 20%</button><button class="chip" type="button" data-p="2000,500,30,3,5,2">Small product</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Append</b><span>Never change</span></div><div><b>1 number</b><span>Per reader and part</span></div><div><b>474 MB/s</b><span>Into one file</span></div><div><b>22 k → 200 k/s</b><span>Singly vs collected</span></div><div><b>17%</b><span>Compressed in batches</span></div><div><b>4,240 MB/s</b><span>sendfile, 2 × as quick</span></div><div><b>4,506 / 0</b><span>Lost: acks 1 / all</span></div><div><b>High-water mark</b><span>Readers see only this</span></div><div><b>hash(key)</b><span>Same part, in order</span></div><div><b>25.6 vs 0.1 s</b><span>Log vs queue, slow jobs</span></div><div><b>Controller</b><span>Raft, only the table</span></div><div><b>1.8 PB</b><span>1 GB/s for 7 days × 3</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C10 in System Design, Volume 3. Next: C11, a distributed scheduler: a million jobs that have to run exactly on time and exactly once.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Append-only log with reader positions","objects":[{"id":"e0","type":"box","x":42,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e1","type":"box","x":69,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e2","type":"box","x":96,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e3","type":"box","x":123,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e4","type":"box","x":150,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e5","type":"box","x":177,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e6","type":"box","x":204,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e7","type":"box","x":231,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"id":"e8","type":"box","x":258,"y":106,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":""},{"0":"l","1":"i","2":"m","3":"e","id":"a","type":"tag","x":96,"y":44,"name":"mail"},{"0":"c","1":"o","2":"r","3":"a","4":"l","id":"b","type":"tag","x":204,"y":44,"name":"search"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"acks setting and loss","objects":[{"id":"l","type":"server","x":70,"y":99.9,"w":1.3,"d":1.3,"h":1.2,"t":"red","name":"leader"},{"id":"a","type":"server","x":184,"y":63.9,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"copy"},{"id":"b","type":"server","x":246,"y":123.9,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"copy"}],"steps":[{"o":{"l":{"dead":1}},"f":[{"p":["l","a"],"t":"red","r":3,"x":0.8},{"p":["l","b"],"t":"red","r":3,"x":0.8}]}]},"rq":{"vb":[420,170],"label":"Head-of-line blocking in a log","mean":{"blue":"Job","red":"Takes 20 seconds","lime":"Worker","gray":"Has to wait"},"objects":[{"id":"a0","type":"box","x":24,"y":59,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"a1","type":"box","x":48,"y":59,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"a2","type":"box","x":72,"y":59,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"a3","type":"box","x":96,"y":59,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"a4","type":"box","x":120,"y":59,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"b0","type":"box","x":24,"y":139,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"b1","type":"box","x":48,"y":139,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"b2","type":"box","x":72,"y":139,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"b3","type":"box","x":96,"y":139,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"b4","type":"box","x":120,"y":139,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"w1","type":"server","x":176,"y":59,"w":1,"d":1,"h":0.8,"t":"lime","name":""},{"id":"w2","type":"server","x":176,"y":139,"w":1,"d":1,"h":0.8,"t":"lime","name":""},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what is it for?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Two different things","m":[["Queue","jobs: whoever’s free"],["Log","events: all read"],["Order","per customer / none"],["Afterwards","gone / still there"]],"o":{"k":{"t":"blue","rows":["who reads? one or many?","is the order important?","read again later?","how long does one job take?"],"hl":{"0":"blue","1":"blue"}},"m":{"p":"=ask first","pt":"teal"}},"f":[{"p":["a4","w1"],"t":"cream","r":2},{"p":["b4","w2"],"t":"cream","r":2}],"what":"A <b>queue<\/b> hands out jobs: one takes it, done, gone. A <b>log<\/b> stores events: everybody who’s interested reads everything, and also what’s from yesterday. If the interviewer says “like Kafka”, he means the log. Say that you know the difference.","say":"Queues distribute work and delete; logs retain events for many independent readers.","ask":["And what do SQS and RabbitMQ do?","They’re queues: one state per message, confirmed singly, with waiting times and dead letters."]},{"title":"One slow one holds up all behind it","m":[["One in 500","takes 20 s"],["Log: P95","!25.6 s of waiting"],["Queue: P95","0.1 s"],["Order","0 / 126 overtaken"]],"o":{"a4":{"t":"red"},"a0":{"t":"gray"},"a1":{"t":"gray"},"a2":{"t":"gray"},"a3":{"t":"gray"},"k":{"t":"red","nm":"8 workers, 50 per second","rows":["log    P95 25.6 s","queue  P95  0.1 s","overtaken: log 0","           queue 126"],"hl":{"0":"red","1":"lime","2":"lime"}},"m":{"p":"=order has a price","pt":"amber"}},"f":[{"p":["a4","w1"],"t":"red","r":1},{"p":["b4","w2"],"t":"cream","r":4}],"what":"In a log a part is read strictly in order. If one job takes 20 seconds, everything <b>behind<\/b> it waits. With a queue the next one goes to somebody else. In return 126 were overtaken by a later one from the same customer. So: events with an order into the log, long jobs into a queue.","say":"Strict partition order means one slow message blocks everything behind it.","ask":["Can the log do that better?","Yes: the reader spreads messages inside himself over threads by key (topic 92). But then he has to keep the bookkeeping himself."]},{"title":"How much?","m":[["Messages","1 M per second, 1 kB"],["Keep","7 days"],["Copies","3"],["Storage","1.8 PB"]],"o":{"a4":{"t":"blue"},"a0":{"t":"blue"},"a1":{"t":"blue"},"a2":{"t":"blue"},"a3":{"t":"blue"},"k":{"t":"blue","nm":"numbers","rows":["1 M/s × 1 kB = 1 GB/s","× 86,400 × 7 = 600 TB","× 3 copies   = 1.8 PB","5 readers    = 5 GB/s out"],"hl":{"2":"amber","3":"amber"}},"m":{"p":"=disk and network decide","pt":"amber"}},"f":[{"p":["a4","w1"],"t":"cream","r":4},{"p":["b4","w2"],"t":"cream","r":4}],"what":"A gigabyte per second in, five out, and 1.8 petabytes on disks. Computing hardly matters. That’s why everything turns on <b>moving bytes<\/b> with as little touching as possible: append, copy, send on.","say":"Throughput is bound by disk and network, so minimize per-message work.","ask":["How many machines are that?","1.8 PB ÷ 20 TB = 90 because of the storage. The network would need: (1 + 2 + 5) GB/s ÷ 1 GB/s = 8. Whoever keeps old data in object storage needs only a fraction."]}],"own":1},"lo":{"vb":[420,174],"label":"Segments, offsets and index","mean":{"blue":"Message","lime":"Being written","purple":"Index: number → place","gray":"Old segment"},"objects":[{"id":"e0","type":"box","x":26,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"gray","name":""},{"id":"e1","type":"box","x":54,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"gray","name":""},{"id":"e2","type":"box","x":82,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"gray","name":""},{"id":"e3","type":"box","x":110,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"blue","name":""},{"id":"e4","type":"box","x":138,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"blue","name":""},{"id":"e5","type":"box","x":166,"y":123,"w":0.95,"d":0.95,"h":0.6,"t":"lime","name":""},{"id":"x","type":"box","x":98,"y":51,"w":1.2,"d":1.2,"h":0.4,"t":"purple","name":"index"},{"id":"k","type":"card","x":212,"y":15,"w":200,"name":"a partition","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":153,"name":""}],"steps":[{"title":"Append, never change","m":[["Writing","always at the end"],["Number (offset)","0, 1, 2, …"],["Speed","474 MB/s"],["In a database","!a fraction of it"]],"o":{"k":{"t":"blue","rows":["00000000.log   1 GB, full","01048576.log   1 GB, full","02097152.log   ← writing","next number: 2,310,007"],"hl":{"2":"lime"}},"m":{"p":"=the disk loves that","pt":"teal"}},"f":[],"what":"One after another is the quickest thing a disk can do: no searching, no rewriting. Every message gets a <b>number<\/b> one after another. After 1 GB a new file begins, and its name is its first number. Clearing up then means: delete the oldest file.","say":"Sequential appends to rolling segments: fast writes, trivial retention.","ask":["Is it safe on the disk before the OK?","Kafka usually relies on three machines and not on fsync: forcing each one gave 10,657 per second instead of 554,000 (topic 91)."]},{"title":"Where’s number 2,200,000?","m":[["Which file?","by its name"],["Where in it?","small index"],["Then","read on a little"],["Time","36 µs"]],"o":{"k":{"t":"purple","nm":"number → place","rows":["file: 02097152.log","index: every 4 kB one entry","jump there, read on","32 kB index for 89 MB"],"hl":{"1":"purple"}},"m":{"p":"=sparse index","pt":"purple"}},"f":[{"p":["x","e3"],"t":"purple","r":2}],"what":"Because the numbers rise, a <b>sparse<\/b> index is enough: every 4 kB one entry “number 2,200,113 begins at byte …”. You jump just before it and read on. The index is so small that it stays in memory completely.","say":"A sparse in-memory index locates any offset in microseconds.","ask":["Do readers use it often?","Only at the start. After that they read on from where they are, simply the next piece."]},{"title":"Hand it on untouched","m":[["Always","the same bytes"],["Broker","doesn’t look inside"],["sendfile","no detour"],["Result","2 × as quick"]],"o":{"k":{"t":"lime","nm":"2,071 → 4,240 MB/s","rows":["disk → program → network","     2,071 MB/s","disk → network (sendfile)","     4,240 MB/s"],"hl":{"3":"lime"}},"m":{"p":"=the broker is lazy","pt":"teal"}},"f":[],"what":"A packet is stored exactly as it arrived, and sent on exactly like that, still <b>compressed<\/b>. The broker never unpacks it. The operating system can then send directly from the file to the network, without a detour through the program.","say":"Store and forward opaque compressed batches, using zero-copy sendfile.","ask":["When doesn’t that work?","With TLS the program has to encrypt, so the bytes go through it after all. It costs around a third of the throughput."]}],"own":1},"ba":{"vb":[420,170],"label":"Producer batching","mean":{"blue":"Message","amber":"Collected, compressed","teal":"Broker"},"objects":[{"id":"m0","type":"box","x":24,"y":43,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"m1","type":"box","x":24,"y":89,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"m2","type":"box","x":24,"y":135,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":""},{"id":"p","type":"box","x":92,"y":99,"w":1.4,"d":1.4,"h":1,"t":"amber","name":"batch"},{"id":"b","type":"server","x":172,"y":99,"w":1.2,"d":1.2,"h":1.1,"t":"teal","name":"broker"},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"one at a time","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Each one on its own","m":[["Arriving","200,000 per second"],["Managed","!22,152"],["P99","!2.6 s and rising"],["Reason","one trip each"]],"o":{"k":{"t":"red","nm":"one at a time","rows":["arriving 200,000/s","sent      22,152/s","P50 1.3 s   P99 2.6 s","size 100%"],"hl":{"1":"red","2":"red"}},"m":{"p":"=9 of 10 wait outside","pt":"red"}},"f":[{"p":["m0","b"],"t":"red","r":3},{"p":["m1","b"],"t":"red","r":3},{"p":["m2","b"],"t":"red","r":3}],"what":"Every message is a trip there and back. That makes 22,000 per second, no matter how fast the disk is. With 200,000 arriving, the queue grows inside the <b>sender<\/b>, and after three seconds the oldest has been waiting for 2.6 seconds.","say":"One round trip per message caps throughput far below disk or network limits.","ask":["And if you send several without waiting?","Pipelining helps, up to five open ones are usual. But the cost per message stays, and it isn’t compressed."]},{"title":"Take what has collected","m":[["Meanwhile","the next collect"],["Managed","200,000 per second"],["P99","0.2 ms"],["More load","larger batches"]],"o":{"k":{"t":"lime","nm":"linger = 0, but in batches","rows":["sent 199,998/s","16,440 trips instead of 200 k","P50 0.1 ms  P99 0.2 ms","size 28%"],"hl":{"0":"lime","2":"lime"}},"m":{"p":"=adapts by itself","pt":"teal"}},"f":[{"p":["m0","p"],"t":"blue","r":4},{"p":["m1","p"],"t":"blue","r":4},{"p":["m2","p"],"t":"blue","r":4},{"p":["p","b"],"t":"amber","r":3}],"what":"While one packet is on its way, new ones <b>collect<\/b> and go with the next one. Without a single millisecond of extra waiting, nine times as much gets through. If the load rises, the packets grow by themselves. This is the most important trick, and it applies everywhere: databases, disks, network.","say":"Natural batching: group whatever arrived during the previous request.","ask":["Why does the P99 fall although packets are larger?","Because nobody’s waiting in a queue any more. In a system below its limit waiting is short."]},{"title":"Wait on purpose","m":[["Wait up to 10 ms","99 trips per second"],["Size","17% instead of 100%"],["P99","11.3 ms"],["Good for","logs, statistics"]],"o":{"k":{"t":"amber","nm":"linger = 10 ms","rows":["trips/s     99","size        17%","P50 6.9 ms","P99 11.3 ms"],"hl":{"1":"lime","3":"amber"}},"m":{"p":"=cheaper, but slower","pt":"amber"}},"f":[{"p":["m0","p"],"t":"blue","r":4},{"p":["m1","p"],"t":"blue","r":4},{"p":["m2","p"],"t":"blue","r":4},{"p":["p","b"],"t":"amber","r":1}],"what":"If you wait for another ten milliseconds, the packets become much larger and shrink to a sixth, because similar messages <b>compress<\/b> well together. That saves network and disk, three times over because of the copies. In return everything arrives ten milliseconds later.","say":"A small linger trades milliseconds for far fewer requests and better compression.","ask":["Which setting would you choose?","5 to 20 ms for events, 0 for things that somebody’s waiting for. And measure the packet size: if it’s under 10 kB, there’s something to gain."]}],"own":1},"co":{"vb":[420,194],"label":"Leader, followers and acknowledged position","mean":{"blue":"Leader","teal":"Follower, fetches","red":"Dead","lime":"New leader"},"objects":[{"id":"l","type":"server","x":40,"y":108.4,"w":1.2,"d":1.2,"h":1.1,"t":"blue","name":"leader"},{"id":"a","type":"server","x":164,"y":60.4,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"copy 1"},{"id":"b","type":"server","x":164,"y":164.4,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"copy 2"},{"id":"k","type":"card","x":212,"y":20.4,"w":200,"name":"followers fetch","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":172.4,"name":""}],"steps":[{"title":"Copies are just readers","m":[["Follower","reads like others"],["Says","how far he is"],["Leader","knows who has what"],["Readers see","only what 2 have"]],"o":{"k":{"t":"teal","rows":["leader   … 4,715","copy 1   … 4,714","copy 2   … 4,712","safe up to  4,714"],"hl":{"3":"lime"}},"m":{"p":"=high-water mark","pt":"teal"}},"f":[{"p":["a","l"],"t":"cream","r":3},{"p":["l","a"],"t":"teal","r":3},{"p":["l","b"],"t":"teal","r":3}],"what":"The followers simply <b>fetch<\/b> from the leader, with the same command as every reader, and by asking they say how far they are. So the leader knows up to which number at least two have everything. Readers only get to see that far, because everything beyond it could still disappear.","say":"Followers pull like consumers; their fetch position advances the high-water mark.","ask":["Why fetch and not send?","A slow follower determines his own speed, and after a restart he simply goes on where he was. No extra protocol."]},{"title":"“OK” from the leader alone","m":[["Confirmed","66,596"],["Copies stall","for 0.2 s"],["Leader dies","kill −9"],["Gone","!4,506"]],"o":{"l":{"t":"red","dead":1},"k":{"t":"red","nm":"acks = 1, really killed","rows":["20,770 batches/s","confirmed      66,596","still there    62,090","lost            4,506 !"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=quick and unreliable","pt":"red"}},"f":[{"p":["l","a"],"t":"red","r":2,"x":1},{"p":["l","b"],"t":"red","r":2,"x":1}],"what":"In the experiment both copies stall for 0.2 seconds because of a busy disk, and then the leader dies. He had gone on confirming on his own: <b>4,506<\/b> batches that senders considered done no longer exist anywhere.","say":"acks=1 confirms data that exists on a single machine.","ask":["For what is that all right?","Measurements, clicks, logs, if a small gap doesn’t hurt. Not for orders."]},{"title":"“OK” when two have it","m":[["Confirmed","23,544"],["Lost","0"],["Speed","a third"],["P99","2.0, was 1.3 ms"]],"o":{"l":{"t":"red"},"a":{"t":"lime"},"k":{"t":"lime","nm":"acks = all, at least 2","rows":["7,350 batches/s","confirmed      23,544","still there    23,550","lost                0 ✓"],"hl":{"3":"lime"}},"m":{"p":"=the right default","pt":"teal"}},"f":[{"p":["a","b"],"t":"lime","r":3}],"what":"Now the OK only comes when at least one more has it. When the copies stalled, the leader <b>waited<\/b>, too, instead of promising too much. Zero lost. It costs two thirds of the batches per second here, and with larger packets much less.","say":"acks=all with min.insync.replicas=2 survives any single failure.","ask":["Who becomes the new leader?","One who was up to date. A controller with consensus (topic 85) decides that. If you let one that’s behind take over, you lose data again."]}],"own":1},"bp":{"vb":[420,214],"label":"Partitioned topic with consumer groups","mean":{"coral":"Senders","blue":"Partition (leader)","lime":"Group “mail”","purple":"Group “search”","teal":"Who’s in charge? (consensus)"},"objects":[{"id":"p0","type":"server","x":36,"y":79.3,"w":1,"d":1,"h":0.8,"t":"coral","name":"senders"},{"id":"p1","type":"server","x":36,"y":163.3,"w":1,"d":1,"h":0.8,"t":"coral","name":""},{"id":"t0","type":"box","x":168,"y":63.3,"w":2.2,"d":1,"h":0.6,"t":"blue","name":"part 0"},{"id":"t1","type":"box","x":168,"y":121.3,"w":2.2,"d":1,"h":0.6,"t":"blue","name":"part 1"},{"id":"t2","type":"box","x":168,"y":179.3,"w":2.2,"d":1,"h":0.6,"t":"blue","name":"part 2"},{"id":"a0","type":"server","x":292,"y":55.3,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":"mail"},{"id":"a1","type":"server","x":292,"y":115.3,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":""},{"id":"a2","type":"server","x":292,"y":175.3,"w":0.9,"d":0.9,"h":0.8,"t":"lime","name":""},{"id":"b0","type":"server","x":380,"y":79.3,"w":1,"d":1,"h":0.9,"t":"purple","name":"search"},{"id":"c","type":"box","x":380,"y":191.3,"w":1.1,"d":1.1,"h":0.5,"t":"teal","name":"controller"}],"steps":[{"title":"By key into a part","m":[["hash(customer)","mod number of parts"],["Same customer","same part, in order"],["Parts","on more machines"],["Number","rather 30 than 3"]],"o":{},"f":[{"p":["p0","t0"],"t":"coral","r":3},{"p":["p0","t1"],"t":"coral","r":3},{"p":["p1","t1"],"t":"coral","r":3},{"p":["p1","t2"],"t":"coral","r":3}],"what":"A topic is divided into <b>parts<\/b>, each one a log of its own on another machine. The key decides on the part, so everything of one customer stays in order. The number of parts sets the upper limit for readers, and changing it later moves keys to other parts.","say":"Partition by key: order within a key, parallelism across partitions.","ask":["How many parts?","Target throughput ÷ what one reader manages, times two for growth. For 1 GB/s and 20 MB/s per reader: 50, so 100."]},{"title":"Every group reads for itself","m":[["Group “mail”","3 readers, 1 each"],["Group “search”","1 reader, all parts"],["Position","one number per part"],["Broker","doesn’t care"]],"o":{},"f":[{"p":["t0","a0"],"t":"lime","r":3},{"p":["t1","a1"],"t":"lime","r":3},{"p":["t2","a2"],"t":"lime","r":3},{"p":["t0","b0"],"t":"purple","r":2},{"p":["t1","b0"],"t":"purple","r":2},{"p":["t2","b0"],"t":"purple","r":2}],"what":"Within a <b>group<\/b> each part goes to exactly one reader. Different groups know nothing about each other, each has its own position. A slow one doesn’t disturb a quick one. And whoever is added today can start at the beginning and read the last seven days.","say":"Each group tracks one offset per partition; groups are fully independent.","ask":["Where’s the position?","In a small topic of its own, compacted: only the latest value per group and part counts. The reader confirms it after his work, not before (topic 92)."]},{"title":"Who’s in charge?","m":[["Controller","3 or 5, with Raft"],["Knows","who leads which part"],["Machine dies","new leaders"],["Clients","ask for the table"]],"o":{},"f":[{"p":["c","t0"],"t":"teal","r":1},{"p":["c","t1"],"t":"teal","r":1},{"p":["c","t2"],"t":"teal","r":1}],"what":"A small group with consensus (Raft) keeps the <b>table<\/b>: which machine leads which part, who’s up to date? If a machine dies, it names new leaders, in under a second. The data themselves never go through it. So it stays small, and the way of the messages stays quick.","say":"A Raft-based controller manages metadata; data never flows through it.","ask":["What happens with 200,000 parts?","That’s why the change from ZooKeeper to KRaft: the table is itself a log now, and a new controller already has it in memory."]}],"own":1}};
+const QA=[{"g":"Basics","q":"Queue or log: what’s the difference?","a":"Queue: one takes the job, then it’s gone. Log: events stay, every group reads everything with its own position."},{"g":"Basics","q":"When do you take a queue?","a":"For jobs of different length, single confirmation, priorities, delays. In a log one slow message blocks everything behind it."},{"g":"Basics","q":"Why is appending so quick?","a":"Only one after another, no searching, no rewriting. The operating system collects and writes in large blocks."},{"g":"Basics","q":"How do you find message number 2,200,000?","a":"The file by its name (= first number), the place by a sparse index in memory, then read on a little."},{"g":"Basics","q":"Why does the broker not know who has read what?","a":"Every reader remembers one number per partition himself. A state per message and reader would be millions of changes per second."},{"g":"Speed","q":"What does batching bring?","a":"One trip for many messages, and similar ones compress better. In the test 22,000 became 200,000 per second."},{"g":"Speed","q":"Does batching make it slower for the single one?","a":"Not if you just take what has collected while the last one was on its way. Extra waiting (linger) costs milliseconds."},{"g":"Speed","q":"What is zero copy?","a":"The operating system sends straight from the file to the network without a detour through the program: twice as quick."},{"g":"Speed","q":"Why does the broker not unpack?","a":"The same bytes are stored, copied and sent on. That saves computing, and it stays compressed."},{"g":"Safety","q":"What does acks = all mean?","a":"The leader confirms only when all the copies that are up to date have it. With min.insync.replicas = 2 that’s at least two."},{"g":"Safety","q":"What happens with acks = 1 when the leader dies?","a":"What wasn’t copied yet is gone although it was confirmed: 4,506 batches in the test."},{"g":"Safety","q":"Why do followers fetch instead of being sent to?","a":"They determine their speed themselves, go on simply after a restart, and use the same protocol as readers."},{"g":"Safety","q":"What may readers see?","a":"Only up to the high-water mark, that is, what enough copies have. Otherwise something could disappear again after being read."},{"g":"Growing","q":"How is order kept?","a":"Only within a partition. The same key always goes into the same one."},{"g":"Growing","q":"How many partitions do you choose?","a":"Throughput ÷ what one reader manages, times two. Not extremely many, because each costs files, memory and time in a failure."},{"g":"Growing","q":"What does the controller do?","a":"With consensus it keeps the table of who leads which partition, and names new leaders. No messages go through it."},{"g":"Leading","q":"Your company wants to connect 60 services by events. Do you introduce Kafka?","a":"I begin with what’s to flow. Usually I find three groups: real events that several need (order placed), jobs for exactly one (send an e-mail), and questions with an answer. Only the first is a case for a log. For the second a simple queue is easier, for the third a normal call. If ten events and five readers remain, a managed service such as SNS/SQS or Pub/Sub is enough, and nobody has to learn how to run partitions. If there are many readers, if you want to play things back, or if data should flow into a warehouse, a log pays off, and then as a managed service, because running it yourself takes at least two people. More important than the product are the rules: a schema registry from day one, an owner per topic, names for events in the past tense, and an outbox at the sender. Without these four you’ll have 60 services after a year that nobody dares to change."},{"g":"Leading","q":"On Monday morning the readers are 9 hours behind. What do you do?","a":"First understand whether it’s getting better or worse: does the lag rise? Then what hangs on it: if customers are waiting for invoices, that’s urgent, for statistics it isn’t. The most frequent cause at the weekend is one message that crashes the reader, over and over again. Then skip it, put it into a dead-letter topic, and it goes on. If it’s simply too slow, more readers help up to the number of partitions, and beyond that larger batches when writing to the database. While catching up I limit the speed so that the database survives it. And watch the retention: with 9 hours of lag and 24 hours of keeping there’s time, but if it were 3 days, I’d extend it first of all, because otherwise the oldest is deleted before it’s been read. Afterwards an alarm on lag in minutes and not in messages, and somebody who gets it at the weekend. Nine hours without anyone noticing is the real mistake."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uM","uB","uD","uG","uR","uT"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(m,b,d,g,r,t,f)=>{const mb=m*b/1e6,st=mb*86400*d*3/1e6,n1=Math.ceil(st/t/.7),net=mb*(1+2+g),n2=Math.ceil(net/800),n=Math.max(3,n1,n2),p=Math.max(3,Math.ceil(mb/r*2));return [f(n)+' machines','decided by '+(n1>=n2?'storage':'network'),'In: '+f(mb)+' MB/s, out to readers and copies: '+f(mb*(2+g))+' MB/s.','Storage: <b>'+f(st)+' TB</b> with 3 copies'+(st>200?'. Older than a day into object storage: '+f(st/d)+' TB remain on disks.':'.'),'Partitions: at least <b>'+f(p)+'</b> (so that one group can manage it with '+f(Math.ceil(mb/r))+' readers, twice for growth).',mb<5?'<b>So little: one Postgres table or a managed queue is enough.</b>':'If a machine fails, '+f(st/n)+' TB have to be copied anew: at 200 MB/s '+f(st/n*1e6/200/3600)+' hours.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
