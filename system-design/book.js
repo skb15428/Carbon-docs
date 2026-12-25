@@ -1103,6 +1103,7 @@
   "C17": "pages/c17-ecommerce-checkout.html",
   "C18": "pages/c18-food-delivery.html",
   "C19": "pages/c19-hotel-booking.html",
-  "C20": "pages/c20-proximity-service.html"
+  "C20": "pages/c20-proximity-service.html",
+  "C21": "pages/c21-ride-hailing.html"
  }
 };

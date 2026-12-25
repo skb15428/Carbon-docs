@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ride-hailing (Uber, Ola)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c21">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Intermediate: several ideas working together / Case study C21</p>
+  <h1>Ride-hailing (Uber, Ola)</h1>
+  <p class="sub">A million cars report every four seconds where they are. Somebody’s standing in the rain and presses a button. Six minutes later a car should be there: one, not two, and not the one on the other side of the river.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>The more cars drive, the fewer arrive</h3><p>Always sending somebody, however far: 679 rides. Only up to 3 km: 1,077.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>GPS: your ride was twice as long</h3><p>Whoever adds up all the points also adds up the trembling. + 117%.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Uses geospatial search (76, C20), races (30) and state machines (C17, C18). Measured with a Go program that keeps a million moving cars findable, a simulated rush hour in a city, and 200 rides with bad GPS.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#lo">3 Deep dive: moving cars</a><a href="#ma">4 Deep dive: too few cars</a><a href="#tr">5 Deep dive: the ride</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Positions</th><td>grid in memory, by city</td><td>1.7 M reports/s + 165,000 searches/s</td></tr><tr><th>Database for positions?</th><td>no</td><td>250,000 changes/s, worthless after 10 s</td></tr><tr><th>How far away may the car be?</th><td>at most 3 km</td><td>1,077 instead of 679 rides an hour</td></tr><tr><th>Too few cars</th><td>price rises, tell people early</td><td>801 instead of 1,155 give up</td></tr><tr><th>A driver, a ride</th><td>UPDATE … WHERE state = ‘free’</td><td>0 instead of 24 double ones</td></tr><tr><th>Length of the ride</th><td>smoothed, from 25 m on</td><td>−3% instead of +117%</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Positions are written all the time, so they stay in memory.</li><li>Only 9% of reports change the cell. Everything else is cheap.</li><li>A car that’s too far away is worse than no car.</li><li>The price isn’t only for earning. It keeps a few cars free everywhere.</li><li>The ride is the contract: states, one driver, a stored price.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>matching only? pool? price?</span></div><div><b>2. 8–18</b><span>positions, matching, ride, price</span></div><div><b>3. 18–33</b><span>index for moving things, shortage</span></div><div><b>4. 33–45</b><span>one driver, GPS, a city down</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I store all the positions in PostgreSQL with PostGIS and search there.” A quarter of a million changes a second, each with an index, and after four seconds everything’s out of date again. A database is made for keeping things. Nobody wants to keep these.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: a market with two sides</h2>
+  <p class="lede">At a dance somebody brings together those who want to dance. If there are enough of both, it’s easy. If there are 30 on one side and 5 on the other, it’s no longer about dancing but about who’s allowed to wait.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 M cars: 250,000/s, but only <b>32 MB</b>.</li><li>Rides: few, never lose one.</li><li>Split up by city.</li><li>The price is shown before.</li><li>“No car” is better than one from 9 km away.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: four services</h2>
+  <p class="lede">A taxi office of the old kind: a map with little pins, someone who distributes the calls, a book with the rides, and a price list. Four jobs, and none has to understand the others.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Positions, matching, ride, price: <b>four services</b>.</li><li>Positions come back by themselves after 4 s.</li><li>First 20 by distance, then by real time.</li><li>An offer to one, 10 seconds.</li><li>The ride is in the database, everything else listens.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="lo">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: a million pins that move all the time</h2>
+  <p class="lede">On a pinboard you don’t move a pin just because the car has gone 10 metres. Only when it leaves the district does it get into another square. Nine out of ten times there’s nothing to do.</p>
+  <div class="scene" data-scene="lo"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One record per car, <b>overwritten</b>.</li><li>Only 9% change the cell.</li><li>1.7 M reports + 165,000 searches/s on 2 cores.</li><li>A lock per cell, not one for everything.</li><li>Quadtree for places, fixed cells for cars.</li></ul></div>
+  <details class="code"><summary>Go: a million cars, reports and searches at the same time</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: 1 million cars report their position every 4 seconds: 250,000 changes a second. How do you keep them findable? A grid in memory with several locks, and at the same time people looking for the 5 closest free cars. How much do 2 cores manage?</span>
+package main
+
+import (
+	"fmt"
+	"math"
+	"math/rand"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const CARS, SIDE, C = 1_000_000, 0.5, 400 <span class="c">// 200 × 200 km, cells of 500 m</span>
+
+type Car struct { x, y float32; cell int32; at uint32; free bool }
+type Cell struct { sync.Mutex; ids []int32 }
+
+var cars = make([]Car, CARS)
+var grid = make([]Cell, C*C)
+var one sync.Mutex <span class="c">// for comparison: a single lock for everything</span>
+var moved int64
+
+func cellOf(x, y float32) int32 { a, b := int(x/SIDE), int(y/SIDE); return int32(min(max(a, 0), C-1)*C + min(max(b, 0), C-1)) }
+func report(id int32, x, y float32, t uint32, big bool) { <span class="c">// the position itself always, the grid only if the car is in a different cell now</span>
+	c := &amp;cars[id]; n := cellOf(x, y); if big { one.Lock(); defer one.Unlock() }
+	if n != c.cell {
+		atomic.AddInt64(&amp;moved, 1); o := &amp;grid[c.cell]; o.Lock(); for i, v := range o.ids { if v == id { o.ids[i] = o.ids[len(o.ids)-1]; o.ids = o.ids[:len(o.ids)-1]; break } }; o.Unlock()
+		g := &amp;grid[n]; g.Lock(); g.ids = append(g.ids, id); g.Unlock(); c.cell = n
+	}
+	c.x, c.y, c.at = x, y, t
+}
+func closest(x, y float32, k int, big bool) (out []int32) { <span class="c">// rings of cells outwards until k free cars are certain</span>
+	type h struct { d float32; id int32 }; var hs []h; if big { one.Lock(); defer one.Unlock() }
+	a, b := int(x/SIDE), int(y/SIDE)
+	for r := 0; r &lt; 40; r++ {
+		for i := a - r; i &lt;= a+r; i++ { for j := b - r; j &lt;= b+r; j++ {
+			if i &lt; 0 || j &lt; 0 || i &gt;= C || j &gt;= C || (i != a-r &amp;&amp; i != a+r &amp;&amp; j != b-r &amp;&amp; j != b+r) { continue }
+			g := &amp;grid[i*C+j]; g.Lock(); for _, id := range g.ids { if c := &amp;cars[id]; c.free { dx, dy := c.x-x, c.y-y; hs = append(hs, h{dx*dx + dy*dy, id}) } }; g.Unlock()
+		} }
+		if len(hs) &gt;= k { sort.Slice(hs, func(i, j int) bool { return hs[i].d &lt; hs[j].d }); if float64(hs[k-1].d) &lt;= math.Pow(float64(r)*SIDE, 2) { break } }
+	}
+	for i := 0; i &lt; min(k, len(hs)); i++ { out = append(out, hs[i].id) }; return
+}
+func main() {
+	r := rand.New(rand.NewSource(1)); pos := func() float32 { return float32(math.Min(199.9, math.Max(0, 100+r.NormFloat64()*25))) }
+	for i := range cars { x, y := pos(), pos(); c := cellOf(x, y); cars[i] = Car{x, y, c, 0, r.Float64() &lt; .4}; grid[c].ids = append(grid[c].ids, int32(i)) }
+	run := func(big bool, search int) (float64, float64, float64) { <span class="c">// two goroutines: every report is followed by a few searches now and then</span>
+		var wg sync.WaitGroup; var n, s int64; var mu sync.Mutex; var us []float64; end := time.Now().Add(3 * time.Second)
+		for w := 0; w &lt; 2; w++ { wg.Add(1); go func(w int) { defer wg.Done(); q := rand.New(rand.NewSource(int64(w + 5))); var my []float64; ln, ls := 0, 0
+			for time.Now().Before(end) { for i := 0; i &lt; 200; i++ { id := int32(q.Intn(CARS/2)*2 + w); c := cars[id]; report(id, c.x+float32(q.NormFloat64()*.03), c.y+float32(q.NormFloat64()*.03), uint32(i), big); ln++ }
+				for i := 0; i &lt; search; i++ { x, y := float32(100+q.NormFloat64()*25), float32(100+q.NormFloat64()*25); t := time.Now(); closest(min(max(x, 1), 199), min(max(y, 1), 199), 5, big); my = append(my, float64(time.Since(t).Nanoseconds())/1e3); ls++ } }
+			mu.Lock(); us = append(us, my...); n += int64(ln); s += int64(ls); mu.Unlock() }(w) }
+		wg.Wait(); sort.Float64s(us); p := 0.0; if len(us) &gt; 0 { p = us[len(us)*99/100] }; return float64(n) / 3, float64(s) / 3, p }
+	n, _, _ := run(false, 0); fmt.Printf("only reports:                    %5.1f million/s, and only %.0f%% of them change a cell\n", n/1e6, float64(moved)/(n*3)*100)
+	n, s, p := run(false, 20); fmt.Printf("reports + searches (5 closest):  %5.1f million/s + %6.0f searches/s, P99 %.0f µs\n", n/1e6, s, p)
+	n, s, p = run(true, 20); fmt.Printf("the same with a single lock:     %5.1f million/s + %6.0f searches/s, P99 %.0f µs\n", n/1e6, s, p)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// only reports:                     40.2 million/s, and only 9% of them change a cell</span>
+<span class="c">// reports + searches (5 closest):    1.7 million/s + 165460 searches/s, P99 48 µs</span>
+<span class="c">// the same with a single lock:       0.7 million/s +  72347 searches/s, P99 46 µs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ma">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: why nobody arrives when everybody’s driving</h2>
+  <p class="lede">If a waiter runs to a guest at the other end of the garden each time, he’s always on his way and never serving. The more guests come, the further he runs, and the fewer get something to eat.</p>
+  <div class="scene" data-scene="ma"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Without a limit: <b>679 rides</b>, 64% empty.</li><li>With 3 km: 1,077, 29% empty.</li><li>“No car” helps everybody else.</li><li>Price: keep about 5% free per area.</li><li>An upper limit, and none in emergencies.</li></ul></div>
+  <details class="code"><summary>Python: a rush hour with three rules</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: when it rains, everybody wants a car. One hour in a city of 16 × 16 km with 400 cars and more and more requests. Three rules: always send somebody, however far away | only up to 3 km | plus a price that rises with demand (fewer people ask, up to 80 more drivers come). How many rides are really finished?</span>
+import heapq, math, random
+SPEED, SIZE = 24 / 60, 16
+def hour(per_hour, radius, surge, seed=1):
+    r = random.Random(seed); cars = [(r.uniform(0, SIZE), r.uniform(0, SIZE)) for _ in range(400)]; busy = []; wait = []; t = 0; done = 0; pick = []; gone = high = asked = 0; home = 80; price = 1.0; prices = []; ride = empty = 0
+    while t &lt; 120:                                                <span class="c"># the first hour is only for warming up</span>
+        t += .1; hot = t &gt;= 60
+        while busy and busy[0][0] &lt;= t: _, p = heapq.heappop(busy); cars.append(p); done += hot
+        n = per_hour / 600; n = int(n) + (r.random() &lt; n % 1)
+        for _ in range(n):
+            asked += hot
+            if surge and r.random() &gt; price ** -1.1: high += hot; continue                         <span class="c"># too expensive right now: takes the bus or waits</span>
+            wait.append((t, (r.gauss(SIZE / 2, 4) % SIZE, r.gauss(SIZE / 2, 4) % SIZE)))
+        if surge: idle = len(cars) / 400; price = min(3, max(1, price + .05 * ((idle &lt; .05) - (idle &gt; .09)))); hot and prices.append(price)       <span class="c"># keep a few cars free everywhere</span>
+        if surge and home and r.random() &lt; (price - 1) * .3: home -= 1; cars.append((r.uniform(0, SIZE), r.uniform(0, SIZE)))
+        keep = []
+        for at, p in wait:
+            if t - at &gt; 6: gone += hot; continue                  <span class="c"># after 6 minutes without a car people give up</span>
+            if cars:
+                k = min(range(len(cars)), key=lambda i: (cars[i][0] - p[0]) ** 2 + (cars[i][1] - p[1]) ** 2); d = 1.3 * math.dist(cars[k], p)
+                if d &lt;= radius:
+                    cars[k] = cars[-1]; cars.pop(); go = d / SPEED; a, l = r.uniform(0, 6.28), r.uniform(2, 8); q = (min(SIZE, max(0, p[0] + l / 1.3 * math.cos(a))), min(SIZE, max(0, p[1] + l / 1.3 * math.sin(a)))); heapq.heappush(busy, (t + go + l / SPEED + 1, q))
+                    if hot: pick.append(t - at + go); empty += go; ride += l / SPEED
+                    continue
+            keep.append((at, p))
+        wait = keep
+    pick.sort(); return done, asked, pick[len(pick) // 2], pick[int(len(pick) * .9)], empty / (empty + ride), gone, high, sum(prices) / len(prices) if prices else 1
+print(f"{'requests/h  rule':42}{'rides finished':&gt;15}{'at the door P50 / P90':&gt;24}{'driving empty':&gt;15}{'gave up':&gt;9}{'too expensive':&gt;15}{'price':&gt;7}")
+for d in (900, 1500, 2400):
+    for n, rad, s in (("always the closest, however far", 99, 0), ("only up to 3 km", 3, 0), ("up to 3 km + price by demand", 3, 1)): x = hour(d, rad, s); print(f"{d:6,}      {n:30}{x[0]:15,}{x[2]:16.1f} / {x[3]:4.1f} min{x[4] * 100:14.0f}%{x[5]:9,}{x[6]:15,}{x[7]:7.1f}")
+
+<span class="c"># Output:</span>
+<span class="c"># requests/h  rule                           rides finished   at the door P50 / P90  driving empty  gave up  too expensive  price</span>
+<span class="c">#    900      always the closest, however far            928             6.4 / 12.4 min            35%        0              0    1.0</span>
+<span class="c">#    900      only up to 3 km                           785             7.1 / 11.2 min            27%      101              0    1.0</span>
+<span class="c">#    900      up to 3 km + price by demand              842             6.9 / 11.2 min            27%       86              0    1.0</span>
+<span class="c">#  1,500      always the closest, however far            679            26.4 / 44.7 min            64%      839              0    1.0</span>
+<span class="c">#  1,500      only up to 3 km                         1,077             8.9 / 12.1 min            29%      387              0    1.0</span>
+<span class="c">#  1,500      up to 3 km + price by demand            1,115             9.1 / 12.2 min            28%      387              0    1.0</span>
+<span class="c">#  2,400      always the closest, however far            710            26.6 / 43.3 min            63%    1,693              0    1.0</span>
+<span class="c">#  2,400      only up to 3 km                         1,244            10.2 / 12.5 min            29%    1,155              0    1.0</span>
+<span class="c">#  2,400      up to 3 km + price by demand            1,303             9.6 / 12.3 min            29%      801            253    1.1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: one driver, and how long was the ride?</h2>
+  <p class="lede">Somebody measures his morning walk with a trembling hand on the map and gets 12 kilometres instead of 5. The trembling is added up as well.</p>
+  <div class="scene" data-scene="tr"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>UPDATE … WHERE state = free: <b>0 double</b>.</li><li>The index in memory is only a hint.</li><li>Adding up GPS: +117%.</li><li>Smoothed, from 25 m on: −2.9%.</li><li>Fix the price beforehand.</li></ul></div>
+  <details class="code"><summary>Python + PostgreSQL: GPS and double drivers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: how long was the ride? Adding up the GPS points sounds easy. 200 rides with imprecise GPS, tunnels and red lights: four ways of measuring, compared with the real way. Then: two passengers want the same driver at the same moment.</span>
+import math, random, statistics as S, threading, psycopg
+r = random.Random(1)
+def ride():
+    x = y = way = 0.0; a = r.uniform(0, 6.28); pts, road = [], []; stop = 0; n = r.randrange(500, 1500); tunnel = r.randrange(100, n - 90) if r.random() &lt; .3 else -999
+    for t in range(n):
+        if stop: stop -= 1; v = 0
+        else:
+            v = 8 + r.gauss(0, 1)
+            if r.random() &lt; .01: stop = r.randrange(15, 70)
+            if r.random() &lt; .02: a += r.choice((-1, 1)) * 1.57
+        x += v * math.cos(a); y += v * math.sin(a); way += v; road.append((x, y))
+        if not tunnel &lt;= t &lt; tunnel + 60: pts.append((t, x + r.gauss(0, 6), y + r.gauss(0, 6)))      <span class="c"># 6 m of noise, nothing at all in the tunnel</span>
+    return way, pts, road
+d = lambda p, q: math.dist(p[1:], q[1:])
+def every(p, k): p = p[::k] + [p[-1]]; return sum(d(a, b) for a, b in zip(p, p[1:]))
+def careful(p):                                                   <span class="c"># smooth over 5 points, and only count when the car has really moved 25 m</span>
+    s = [(p[i][0], S.fmean(q[1] for q in p[max(0, i - 2):i + 3]), S.fmean(q[2] for q in p[max(0, i - 2):i + 3])) for i in range(len(p))]; last, w = s[0], 0
+    for q in s:
+        if d(last, q) &gt;= 25: w += d(last, q); last = q
+    return w
+rides = [ride() for _ in range(200)]; print(f"{'length of the ride':46}{'on average':&gt;12}{'worst':&gt;9}")
+for n, f in (("add up every point (1 per second)", lambda p: every(p, 1)), ("every 10th point", lambda p: every(p, 10)), ("every 60th point", lambda p: every(p, 60)), ("smoothed, only from 25 m on", careful)): e = [(f(p) / w - 1) * 100 for w, p, _ in rides]; print(f"{n:46}{S.fmean(e):+11.1f}%{max(e, key=abs):+8.0f}%")
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True); A.execute("DROP TABLE IF EXISTS drv; CREATE TABLE drv(id int PRIMARY KEY, state text DEFAULT 'free', ride int); INSERT INTO drv SELECT i FROM generate_series(1, 300) i")
+def go(proper):
+    A.execute("UPDATE drv SET state = 'free', ride = NULL"); got = []
+    def w(k):
+        c = psycopg.connect(D); q = random.Random(k)
+        for j in range(30):
+            i = q.randrange(1, 301)
+            if proper: ok = c.execute("UPDATE drv SET state = 'offered', ride = %s WHERE id = %s AND state = 'free'", (k * 100 + j, i)).rowcount
+            else:
+                ok = c.execute("SELECT state FROM drv WHERE id = %s", (i,)).fetchone()[0] == "free"
+                if ok: c.execute("UPDATE drv SET state = 'offered', ride = %s WHERE id = %s", (k * 100 + j, i))
+            c.commit(); ok and got.append(i)
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(40)]; [t.start() for t in th]; [t.join() for t in th]; return len(got) - len(set(got))
+print(f"\ndrivers with two rides at once: look, then take {go(False)}, UPDATE … WHERE state = 'free' {go(True)}")
+
+<span class="c"># Output:</span>
+<span class="c"># length of the ride                              on average    worst</span>
+<span class="c"># add up every point (1 per second)                  +116.9%    +214%</span>
+<span class="c"># every 10th point                                     +1.4%     +10%</span>
+<span class="c"># every 60th point                                    -16.8%     -42%</span>
+<span class="c"># smoothed, only from 25 m on                          -2.9%     -10%</span>
+<span class="c"># </span>
+<span class="c"># drivers with two rides at once: look, then take 24, UPDATE … WHERE state = 'free' 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design Uber.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>matching, price, ride, pool?</span></div><div><b>2. Calculate</b><span>250,000 positions/s, but 32 MB</span></div><div><b>3. Build</b><span>positions, matching, ride, price</span></div><div><b>4. Go deeper</b><span>shortage, one driver, GPS</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I split it into four parts: positions, matching, rides and prices, and everything by city. A million cars reporting every four seconds are 250,000 changes a second, but only about 32 megabytes. And they’re worthless after ten seconds, so they stay in memory. I use a grid with fixed cells of about 500 metres. Each car has one record that’s overwritten, and only 9 percent of the reports change a cell. In my test two cores managed 1.7 million reports and 165,000 searches a second at the same time. A quadtree I’d use for places, not for things that move. For a request I get the 20 closest free cars, ask the route service for the real time, and offer the ride to one driver for ten seconds. Taking him is one conditional UPDATE, so nobody gets two rides. The accepted ride is a state machine in a database, everything else listens to its events. The most interesting part is a shortage. If you always send the closest car, however far, the cars drive around empty: in my simulation with 1,500 requests an hour 64 percent of the time, and only 679 rides were finished. With a limit of 3 kilometres it was 1,077 with the same cars. On top of that, a price that rises keeps a few cars free in every area, with an upper limit. The price is fixed before the ride, because adding up GPS points gives twice the distance. And if a position server fails, everything’s back after four seconds, because the cars simply report again.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you store the positions?</li><li>Quadtree or geohash?</li><li>What do you do when there are too few cars?</li><li>How do you prevent a driver getting two rides?</li><li>How do you calculate the price?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Cells for cities</th><td>Each city is a cell of its own (topic 98) with its own positions, matching and rides. A bad release hits Pune, not India. Airports are often small cells with a queue of their own.</td></tr><tr><th>Test the matching</th><td>Two groups in one city influence each other because they share the cars. So switch by city and hour (switchback), and first use a simulator with real days.</td></tr><tr><th>Time to the door isn’t everything</th><td>Whoever only optimises for a short way sends the same drivers again and again. Income per hour and share of declined offers belong on the same page.</td></tr><tr><th>Airport and stadium</th><td>10,000 people at the same time at one point. Here a fair queue for drivers and passengers beats every geosearch.</td></tr><tr><th>Driver’s phone is the weakest link</th><td>Old devices, dead zones, empty batteries. The app has to buffer, report again and survive a restart in the middle of a ride.</td></tr><tr><th>Shared rides</th><td>A second passenger may cost the first at most 5 minutes. That’s a search over routes instead of points, a much harder problem. Only build it when the simple version is running.</td></tr><tr><th>Security</th><td>Share the ride, an emergency button, a check whether the car leaves the route by a lot. That has priority over every optimisation and needs people on the phone.</td></tr><tr><th>Explain prices</th><td>Store for each offer: area, factor, version of the formula. When authorities or journalists ask, you need an answer within an hour.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>A city in the rush hour</h2>
+  <p class="lede">Cars, requests, distances → does it tip over?</p>
+  <div class="calc">
+   <div>
+    <label for="uC">Cars<input id="uC" type="number" inputmode="decimal" min="1" step="any" value="400"></label>
+    <label for="uR">Requests per hour<input id="uR" type="number" inputmode="decimal" min="1" step="any" value="1500"></label>
+    <label for="uT">Length of a ride (min)<input id="uT" type="number" inputmode="decimal" min="1" step="any" value="13.5"></label>
+    <label for="uD">Way to the passenger (km)<input id="uD" type="number" inputmode="decimal" min="0.1" step="any" value="2"></label>
+    <label for="uV">Speed (km/h)<input id="uV" type="number" inputmode="decimal" min="1" step="any" value="24"></label>
+    <label for="uP">Cars worldwide reporting<input id="uP" type="number" inputmode="decimal" min="1" step="any" value="1000000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="400,1500,13.5,2,24,1000000">Limit of 3 km</button><button class="chip" type="button" data-p="400,1500,13.5,9,24,1000000">However far</button><button class="chip" type="button" data-p="400,500,13.5,1,24,1000000">Quiet afternoon</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>250,000/s</b><span>Positions, but 32 MB</span></div><div><b>By city</b><span>That’s how it’s split up</span></div><div><b>9%</b><span>Of reports change the cell</span></div><div><b>1.7 M + 165,000/s</b><span>Reports + searches, 2 cores</span></div><div><b>Fixed cells</b><span>Quadtree only for places</span></div><div><b>20 → 1</b><span>Roughly, then real time</span></div><div><b>679 → 1,077</b><span>Rides with a limit of 3 km</span></div><div><b>64% → 29%</b><span>Driving around empty</span></div><div><b>5% free</b><span>What the price aims at</span></div><div><b>24 → 0</b><span>Drivers with two rides</span></div><div><b>+117% → −3%</b><span>Length from GPS</span></div><div><b>4 seconds</b><span>Then all positions are back</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C21 in System Design, Volume 3. Next: C22, a dating app: near, aged 30 to 38, not seen yet, and the other person has to want it too.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Wild goose chase","objects":[{"id":"a","type":"box","x":92,"y":114.9,"w":1.4,"d":1.4,"h":2.2,"t":"red","name":"679"},{"id":"b","type":"box","x":204,"y":114.9,"w":1.4,"d":1.4,"h":3.5,"t":"lime","name":"1,077"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Noisy GPS distance","objects":[{"id":"p0","type":"box","x":44,"y":78.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p1","type":"box","x":79,"y":62.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p2","type":"box","x":114,"y":90.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p3","type":"box","x":149,"y":66.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p4","type":"box","x":184,"y":92.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p5","type":"box","x":219,"y":64.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""},{"id":"p6","type":"box","x":254,"y":78.6,"w":0.7,"d":0.7,"h":0.3,"t":"amber","name":""}],"steps":[{"o":{},"f":[{"p":["p0","p1"],"t":"red","r":1},{"p":["p1","p2"],"t":"red","r":1},{"p":["p2","p3"],"t":"red","r":1},{"p":["p3","p4"],"t":"red","r":1},{"p":["p4","p5"],"t":"red","r":1},{"p":["p5","p6"],"t":"red","r":1}]}]},"rq":{"vb":[420,197],"label":"Two-sided ride market","mean":{"blue":"Passengers","amber":"Drivers","teal":"Brings them together"},"objects":[{"id":"p","type":"crowd","x":30,"y":110.2,"size":1.5,"n":3,"name":"people"},{"id":"m","type":"server","x":108,"y":110.2,"w":1.2,"d":1.2,"h":1,"t":"teal","name":"matching"},{"id":"c0","type":"box","x":178,"y":50.2,"w":0.9,"d":0.9,"h":0.5,"t":"amber","name":"cars"},{"id":"c1","type":"box","x":178,"y":92.2,"w":0.9,"d":0.9,"h":0.5,"t":"amber","name":""},{"id":"c2","type":"box","x":178,"y":134.2,"w":0.9,"d":0.9,"h":0.5,"t":"amber","name":""},{"id":"c3","type":"box","x":178,"y":176.2,"w":0.9,"d":0.9,"h":0.5,"t":"amber","name":""},{"id":"k","type":"card","x":212,"y":30.2,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m2","type":"tag","x":312,"y":168.2,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Passenger","sees price and time"],["Request","a car comes"],["Driver","accepts or not"],["Ride","track, pay, rate"]],"o":{"k":{"t":"blue","rows":["A → B: price, “6 minutes”","request → one driver","ride live on the map","end → price, receipt"],"hl":{"1":"red"}},"m2":{"p":"=price before the ride","pt":"teal"}},"f":[{"p":["p","m"],"t":"blue","r":2},{"p":["m","c1"],"t":"amber","r":2}],"what":"Three things that belong together: showing a <b>price and a time<\/b> before anything’s booked, finding a <b>driver<\/b>, and carrying out the <b>ride<\/b> cleanly. Ask whether shared rides and bookings in advance are included. Both change the matching completely.","say":"Cover quote, match and trip; ask about pooling and scheduled rides.","ask":["What do you leave out?","Calculating routes (C28), payment (C23), checking drivers. The route service I use as a finished component: “from A to B takes 11 minutes”."]},{"title":"Numbers on the board","m":[["Cars online","1 M"],["Every 4 s","250,000 positions/s"],["Requests","230/s, peak 1,000"],["Per city","at most 50,000 cars"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["1 M ÷ 4 s = 250,000/s","rides: 230/s, peak 1,000/s","1 M × 32 B = 32 MB (!)","Delhi: 50,000 cars"],"hl":{"0":"red","2":"lime"}},"m2":{"p":"=large in changes, tiny in size","pt":"teal"}},"f":[],"what":"Again two worlds: 250,000 positions a second, but altogether only <b>32 megabytes<\/b>. And 1,000 rides a second at the peak, which must never be lost. The first belongs in memory, the second in a database. And because nobody rides from Delhi to Mumbai, everything can be split up by city.","say":"250k pings/s but only tens of MB of state; trips are few but durable.","ask":["How often should a car report?","Free: every 4 to 10 s. With a passenger every 2 s. Standing still: not at all, only a sign of life."]},{"title":"What it promises","m":[["A driver","exactly one"],["Price","the one shown"],["Time","kept in 80% of cases"],["City down","others go on"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["one ride = one driver","price fixed at request","offer within 5 s, or honest","position lost: doesn’t matter"],"hl":{"0":"lime","2":"amber"}},"m2":{"p":"=“no car” is an answer too","pt":"amber"}},"f":[],"what":"The hardest promise is the honest one: “at the moment there’s <b>no car<\/b> for you.” Most systems don’t want to say that and send somebody from 9 kilometres away. Further down you’ll see why that destroys the whole city.","say":"Exactly one driver per trip, a fixed quote, and an honest “no car nearby”.","ask":["CAP?","The ride consistent, the positions available. Two systems, two answers."]}],"own":1},"bp":{"vb":[420,230],"label":"Ride-hailing architecture","mean":{"amber":"Drivers","lime":"Positions, in memory","purple":"Matching","teal":"Rides: the book","pink":"Price by area","blue":"Gateways"},"objects":[{"id":"p","type":"crowd","x":30,"y":89,"size":1.5,"n":1,"name":"you"},{"id":"d","type":"crowd","x":30,"y":205,"size":1.5,"n":3,"name":"drivers"},{"id":"g","type":"server","x":108,"y":141,"w":1.1,"d":1.1,"h":1,"t":"blue","name":"gateway"},{"id":"l","type":"box","x":204,"y":205,"w":1.3,"d":1.3,"h":0.6,"t":"lime","name":"positions"},{"id":"m","type":"server","x":216,"y":121,"w":1.2,"d":1.2,"h":1.1,"t":"purple","name":"matching"},{"id":"s","type":"box","x":216,"y":51,"w":1,"d":1,"h":0.5,"t":"pink","name":"price"},{"id":"t","type":"server","x":312,"y":121,"w":1.1,"d":1.1,"h":1,"t":"teal","name":"ride"},{"id":"b","type":"cyl","x":384,"y":181,"r":0.95,"h":1,"t":"teal","name":"rides","w":1.2}],"steps":[{"title":"Positions, all the time","m":[["Car","position, direction"],["Gateway","open connection"],["Position service","by city"],["Only in memory","10 s, then away"]],"o":{},"f":[{"p":["d","g"],"t":"amber","r":6},{"p":["g","l"],"t":"lime","r":6}],"what":"Every car holds a connection to a gateway (C14) and reports its position. It goes to the <b>position service<\/b> of its city, which keeps a grid in memory. A copy of the stream goes thinned out into cheap storage, for traffic and training. If a server falls over, everything’s back after four seconds, because all the cars simply report again.","say":"Pings stream to a per-city in-memory index that self-heals within one interval.","ask":["So no backup of the positions?","A second server listens in, so that nothing’s blind for four seconds. But no log and no disk."]},{"title":"A request","m":[["Price","area × demand"],["Candidates","the 20 closest"],["Real time","by route service"],["Offer","to one, 10 s"]],"o":{},"f":[{"p":["p","g"],"t":"blue","r":2},{"p":["g","m"],"t":"blue","r":2},{"p":["l","m"],"t":"lime","r":3},{"p":["s","m"],"t":"pink","r":1},{"p":["m","g"],"t":"purple","r":1},{"p":["g","d"],"t":"purple","r":1}],"what":"The matching gets the 20 closest free cars as the crow flies, asks the route service for the <b>real<\/b> travelling time (river, one-way streets), and selects. The offer goes to one driver for 10 seconds. As with food, small batches of requests are distributed together (C18), only here every 2 to 5 seconds, because the person’s already standing there.","say":"Fetch candidates by straight line, rank by road ETA, offer to one with a short lease.","ask":["Why not all by real time?","20 routes instead of 5,000. First roughly, then exactly, as with every funnel."]},{"title":"The ride","m":[["State","in the database"],["Every step","an event"],["At the end","price, receipt"],["Everything else","listens"]],"o":{},"f":[{"p":["m","t"],"t":"purple","r":2},{"p":["t","b"],"t":"teal","r":2},{"p":["d","g"],"t":"amber","r":2}],"what":"As soon as the driver accepts, the ride becomes the <b>truth<\/b>: stored in a database, with permitted steps. Paying, rating, support and statistics listen to its events. The position service has nothing to do with it any more. If it fails, running rides carry on.","say":"Once accepted, the trip is a durable state machine that outlives the matching system.","ask":["What’s stored about the price?","The offer with a number and an expiry (C19), the reason (area, factor) and the version of the formula. For every complaint it has to be possible to explain it."]}],"own":1},"lo":{"vb":[420,170],"label":"Grid index for moving objects","mean":{"gray":"Cells of 500 m","amber":"Car","lime":"Searched cells","blue":"You"},"objects":[{"id":"g1","type":"server","x":104,"y":50.4,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g2","type":"server","x":88.5,"y":59.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g3","type":"server","x":73.1,"y":68.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g4","type":"server","x":57.6,"y":77.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g5","type":"server","x":42.2,"y":86.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g6","type":"server","x":26.7,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g7","type":"server","x":119.5,"y":59.3,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g8","type":"server","x":104,"y":68.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g9","type":"server","x":88.5,"y":77.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g10","type":"server","x":73.1,"y":86.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g11","type":"server","x":57.6,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g12","type":"server","x":42.2,"y":103.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g13","type":"server","x":134.9,"y":68.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g14","type":"server","x":119.5,"y":77.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g15","type":"server","x":104,"y":86.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g16","type":"server","x":88.5,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g17","type":"server","x":73.1,"y":103.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g18","type":"server","x":57.6,"y":112.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g19","type":"server","x":150.4,"y":77.2,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g20","type":"server","x":134.9,"y":86.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g21","type":"server","x":119.5,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g22","type":"server","x":104,"y":103.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g23","type":"server","x":88.5,"y":112.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g24","type":"server","x":73.1,"y":121.8,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g25","type":"server","x":165.8,"y":86.1,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g26","type":"server","x":150.4,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g27","type":"server","x":134.9,"y":103.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g28","type":"server","x":119.5,"y":112.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g29","type":"server","x":104,"y":121.8,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g30","type":"server","x":88.5,"y":130.7,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g31","type":"server","x":181.3,"y":95,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g32","type":"server","x":165.8,"y":103.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g33","type":"server","x":150.4,"y":112.9,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g34","type":"server","x":134.9,"y":121.8,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g35","type":"server","x":119.5,"y":130.7,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"g36","type":"server","x":104,"y":139.6,"w":0.85,"d":0.85,"h":0.12,"name":"","t":"gray"},{"id":"c1","type":"box","x":74,"y":71,"w":0.5,"d":0.5,"h":0.5,"t":"amber","name":""},{"id":"c2","type":"box","x":134,"y":71,"w":0.5,"d":0.5,"h":0.5,"t":"amber","name":""},{"id":"c3","type":"box","x":104,"y":127,"w":0.5,"d":0.5,"h":0.5,"t":"amber","name":""},{"id":"c4","type":"box","x":164,"y":95,"w":0.5,"d":0.5,"h":0.5,"t":"amber","name":""},{"id":"u","type":"box","x":104,"y":95,"w":0.5,"d":0.5,"h":0.6,"t":"blue","name":"you","off":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"only 9% change the cell","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Report","m":[["Position","always overwritten"],["Cell","only if it’s new"],["That’s","9% of the reports"],["Needed","250,000/s"]],"o":{"k":{"t":"amber","rows":["car 77: x, y, time ← new","same cell? done (91%)","otherwise: out of the old","  cell, into the new one"],"hl":{"1":"lime"}},"m":{"p":"=40 M/s, 2 cores","pt":"teal"}},"f":[{"p":["c1","c3"],"t":"amber","r":1}],"what":"Each car has <b>one<\/b> record: place, time, free or not. It’s simply overwritten. Only if it has driven into another cell do two lists have to be changed, and with cells of 500 metres that’s 9%. Two cores managed 40 million reports a second. A quarter of a million is boredom.","say":"Overwrite the record always, move between cells rarely: updates become trivially cheap.","ask":["Would a database do it?","PostgreSQL would write a new row version and change the index with each report, plus the log. For something that’s worthless in 4 seconds."]},{"title":"Search while everything’s moving","m":[["Around you","ring after ring"],["5 closest free","certain"],["Together","1.7 M + 165,000/s"],["P99","48 µs"]],"o":{"u":{"off":0},"g8":{"t":"lime","h":0.2},"g9":{"t":"lime","h":0.2},"g10":{"t":"lime","h":0.2},"g14":{"t":"lime","h":0.2},"g15":{"t":"lime","h":0.2},"g16":{"t":"lime","h":0.2},"g20":{"t":"lime","h":0.2},"g21":{"t":"lime","h":0.2},"g22":{"t":"lime","h":0.2},"k":{"t":"lime","nm":"2 cores, together","rows":["reports     1,700,000/s","searches      165,000/s","P99              48 µs","a lock per cell"],"hl":{"1":"lime","3":"blue"}},"m":{"p":"=a city is no problem","pt":"teal"}},"f":[],"what":"The search looks at your cell and the rings around it until five free cars are certain (C20). Each cell has a <b>lock of its own<\/b>, so searching and reporting hardly get in each other’s way. With a single lock for everything it was less than half: 0.7 million reports and 72,000 searches.","say":"Per-cell locks let updates and searches proceed concurrently.","ask":["What if a car hasn’t reported for a while?","Every record has a time. Older than 15 seconds: ignored. Older than 2 minutes: taken out."]},{"title":"Which cells?","m":[["Squares (geohash)","simple"],["Quadtree","always rebuilding"],["Hexagons (H3)","6 equal neighbours"],["For moving things","a fixed size"]],"o":{"g8":{"t":"gray","h":0.12},"g9":{"t":"gray","h":0.12},"g10":{"t":"gray","h":0.12},"g14":{"t":"gray","h":0.12},"g15":{"t":"gray","h":0.12},"g16":{"t":"gray","h":0.12},"g20":{"t":"gray","h":0.12},"g21":{"t":"gray","h":0.12},"g22":{"t":"gray","h":0.12},"k":{"t":"purple","nm":"geohash, quadtree, H3","rows":["geohash: 8 neighbours","quadtree: splits and merges","  → bad for moving cars","H3: 6 neighbours, all equal"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=fixed cells for moving things","pt":"teal"}},"f":[],"what":"A <b>quadtree<\/b> is wonderful for places that stand still. With moving cars it’s constantly being split and merged. So take a fixed size, about as large as the usual distance to the nearest car. Uber uses <b>hexagons<\/b> (H3), because all six neighbours are equally far away. That’s nice for prices by area as well.","say":"Quadtrees restructure under motion; fixed hexagonal cells suit moving fleets and pricing zones.","ask":["Is that decisive in the interview?","No. What’s decisive is the sentence “fixed cells, because they move”, and that you always look at the neighbours too."]}],"own":1},"ma":{"vb":[420,185],"label":"Dispatch radius and surge","mean":{"amber":"Drives with a passenger","gray":"Drives there empty","red":"Far away","lime":"Rides finished"},"objects":[{"id":"c0","type":"box","x":26,"y":83,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c1","type":"box","x":56,"y":83,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c2","type":"box","x":86,"y":83,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c3","type":"box","x":26,"y":127,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c4","type":"box","x":56,"y":127,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"c5","type":"box","x":86,"y":127,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":""},{"id":"r","type":"box","x":160,"y":137,"w":1.4,"d":1.4,"h":3.7,"t":"lime","name":"rides/h","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"1,500 requests/h","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"Always send somebody","m":[["Rides finished","!679 of 1,500"],["At the door after","!26 min"],["Driving empty","!64% of the time"],["More requests","!fewer rides"]],"o":{"c0":{"t":"gray"},"c1":{"t":"gray"},"c2":{"t":"gray"},"c3":{"t":"gray"},"r":{"t":"red","h":2.2,"p":"=679"},"k":{"t":"red","rows":["all cars busy → next free one","is far away → drives 15 min","→ is missing for longer","→ the next is even further"],"hl":{"2":"red","3":"red"}},"m":{"p":"=“wild goose chase”","pt":"red"}},"f":[],"what":"It sounds friendly: everyone gets a car, however far away. But if they’re short, the only free one is at the other end of town. It drives there empty for 15 minutes and is <b>missing<\/b> during this time. So the next one is even further away. In the end two thirds of all driving is empty, and fewer rides are finished than with only 900 requests (928).","say":"Unlimited dispatch radius under shortage wastes supply on long pickups and collapses throughput.","ask":["How do you notice that in operation?","The time to the passenger rises although the number of rides falls. This pair belongs on a graph for each area."]},{"title":"Only up to 3 km","m":[["Rides finished","1,077"],["At the door after","8.9 min"],["Driving empty","29%"],["To the others","“no car right now”"]],"o":{"c0":{"t":"amber"},"c1":{"t":"amber"},"c2":{"t":"amber"},"c3":{"t":"amber"},"c5":{"t":"gray"},"r":{"t":"lime","h":3.5,"p":"=1,077"},"k":{"t":"lime","nm":"at most 3 km","rows":["          679 → 1,077 rides","empty     64% → 29%","waiting   26 → 9 min","without a single extra car"],"hl":{"0":"lime","3":"lime"}},"m":{"p":"=saying no helps everybody","pt":"teal"}},"f":[],"what":"A limit: nobody’s sent further than 3 kilometres. Whoever has nobody nearby is told so <b>honestly<\/b>, or waits until a car gets free close by. The same city, the same cars: 59% more finished rides, and everybody who gets one waits 9 instead of 26 minutes.","say":"Capping pickup distance raises completed trips by more than half with the same fleet.","ask":["Is 3 km right everywhere?","No. In the country more, in the centre less. It’s set per area and can be learned from the data."]},{"title":"The price as a brake","m":[["Too few free","the price rises"],["Some","take the bus"],["Some drivers","come out"],["Give up","801, not 1,155"]],"o":{"r":{"h":4.2,"p":"=1,303"},"k":{"t":"purple","nm":"2,400 requests/h","rows":["always send      710 rides","up to 3 km     1,244","+ price        1,303","gave up  1,693 → 1,155 → 801"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=a few cars free everywhere","pt":"teal"}},"f":[],"what":"If fewer than about 5% of the cars in an area are free, the price goes up step by step. Some people wait or take the bus, some drivers come out. The aim isn’t a high price but that there are <b>always a few free ones nearby<\/b>. In the simulation it was 1.1 on average. An upper limit and honest display belong to it, and none at all in emergencies.","say":"Surge pricing keeps a small idle buffer per zone; cap it and disable it in emergencies.","ask":["Is that fair?","A real dispute. Alternatives: a queue with an honest waiting time, a bonus for drivers without a higher price. As an engineer build it so that the policy can be chosen."]}],"own":1},"tr":{"vb":[420,198],"label":"Trip integrity and GPS distance","mean":{"blue":"Passengers","amber":"Driver, measured points","red":"Trembling added up","lime":"Smoothed way"},"objects":[{"id":"a","type":"crowd","x":28,"y":66.8,"size":1.5,"n":1,"name":"Anna"},{"id":"b","type":"crowd","x":28,"y":166.8,"size":1.5,"n":1,"name":"Ben"},{"id":"d","type":"box","x":150,"y":118.8,"w":1.1,"d":1.1,"h":0.7,"t":"amber","name":"driver 77"},{"id":"p0","type":"box","x":28,"y":126.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p1","type":"box","x":54,"y":110.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p2","type":"box","x":80,"y":138.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p3","type":"box","x":106,"y":112.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p4","type":"box","x":132,"y":140.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p5","type":"box","x":158,"y":114.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"p6","type":"box","x":184,"y":126.8,"w":0.5,"d":0.5,"h":0.25,"t":"amber","name":"","off":1},{"id":"k","type":"card","x":212,"y":38.8,"w":200,"name":"who gets driver 77?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":176.8,"name":""}],"steps":[{"title":"One driver, two passengers","m":[["Look, then take","!24 double"],["UPDATE … WHERE free","0"],["Offer","10 s, then back"],["Driver silent","the next one"]],"o":{"k":{"t":"red","rows":["UPDATE driver","  SET state = offered","  WHERE … state = free","1 row? yours. 0? the next"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=the database decides","pt":"teal"}},"f":[{"p":["a","d"],"t":"blue","r":2},{"p":["b","d"],"t":"red","r":2,"x":1}],"what":"Two requests see the same free driver. As always: reading and taking in <b>one<\/b> command. The positions in memory only say “probably free”. Whether he really is is decided at the place where rides are stored. The offer is a loan with an expiry: if he doesn’t answer in 10 seconds, he’s free again.","say":"Claim the driver with a conditional update; the in-memory index is only a hint.","ask":["Can’t matching do this in memory?","If only one process is responsible for a city, yes. But after its crash two may run for a short time, so the check stays in the database."]},{"title":"Adding up GPS points","m":[["GPS","6 m next to it"],["Every second","a trembling step"],["Red light","the car “drives”"],["Measured","!+117%"]],"o":{"a":false,"b":false,"d":false,"p0":{"off":0,"t":"red"},"p1":{"off":0,"t":"red"},"p2":{"off":0,"t":"red"},"p3":{"off":0,"t":"red"},"p4":{"off":0,"t":"red"},"p5":{"off":0,"t":"red"},"p6":{"off":0,"t":"red"},"k":{"t":"red","nm":"200 rides, measured","rows":["every point       +117%","  worst ride      +214%","every 60th         −17%","  curves are cut off"],"hl":{"0":"red","2":"amber"}},"m":{"p":"=twice the price","pt":"red"}},"f":[{"p":["p0","p1"],"t":"red","r":1},{"p":["p1","p2"],"t":"red","r":1},{"p":["p2","p3"],"t":"red","r":1},{"p":["p3","p4"],"t":"red","r":1},{"p":["p4","p5"],"t":"red","r":1},{"p":["p5","p6"],"t":"red","r":1}],"what":"GPS is a few metres off, each time in a different direction. If you add up the steps between the points, the zigzag counts too, even when the car is standing at a red light. On average the rides were <b>twice<\/b> as long. Taking only every 60th point cuts off the curves: 17% too short.","say":"Summing raw GPS steps integrates noise; sparse sampling cuts corners.","ask":["Who does this hurt?","With every second ride billed by kilometres, people complain, and they’re right. That’s why the price is fixed beforehand."]},{"title":"Smooth and match to the road","m":[["Average of 5","no trembling"],["Only from 25 m on","standing is standing"],["Result","−2.9%"],["Better still","match it to roads"]],"o":{"p0":{"t":"lime"},"p1":{"t":"lime"},"p2":{"t":"lime"},"p3":{"t":"lime"},"p4":{"t":"lime"},"p5":{"t":"lime"},"p6":{"t":"lime"},"k":{"t":"lime","nm":"smoothed, from 25 m on","rows":["on average  −2.9%","worst       −10%","+ map matching: tunnels","price: fixed beforehand"],"hl":{"0":"lime","3":"teal"}},"m":{"p":"=the offer counts, not the GPS","pt":"teal"}},"f":[],"what":"Average over five points, and only count when the car has really moved 25 metres: −2.9% instead of +117%. Better still is <b>map matching<\/b>: which roads fit these points? This also bridges tunnels. In addition the price is agreed before the ride and only changes if the destination does. Then the measurement is only a check.","say":"Smooth, threshold and map-match; upfront pricing removes GPS from billing.","ask":["What happens if the driver’s phone dies on the way?","The ride goes on, that’s its state. At the end the driver or passenger finishes it, and the route is filled in from the start, the end and what’s there."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What are the four parts?","a":"Positions, matching, rides and prices. Each with different demands on storage and speed."},{"g":"Requirements","q":"How large are the positions of a million cars?","a":"250,000 changes a second, but only about 32 MB. So in memory."},{"g":"Requirements","q":"How do you split it up?","a":"By city. Rides hardly ever go beyond, and failures remain local."},{"g":"Positions","q":"Why no database for them?","a":"Each report would be a new row version plus index plus log, for something that’s out of date after 4 seconds."},{"g":"Positions","q":"Why is updating so cheap?","a":"The record is overwritten. Only 9% of reports lead to another cell."},{"g":"Positions","q":"Quadtree or fixed cells?","a":"Fixed cells, because cars move. A quadtree would have to split and merge all the time. It suits places that stand still."},{"g":"Positions","q":"What happens if a position server crashes?","a":"Another one takes over the city, and after 4 seconds all the cars have reported again."},{"g":"Matching","q":"How do you find the right driver?","a":"The 20 closest as the crow flies, then the real travelling time, then distribute the requests of a few seconds together."},{"g":"Matching","q":"What’s the “wild goose chase”?","a":"With a shortage cars are sent from further and further away, drive empty and are missing. Fewer rides are finished although demand rises."},{"g":"Matching","q":"What helps against it?","a":"An upper limit for the distance to the passenger, and honestly saying “no car”. 1,077 instead of 679 rides."},{"g":"Price","q":"What’s the rising price for?","a":"So that a few cars are always free in every area. Some people wait, some drivers come out."},{"g":"Price","q":"Which limits does it need?","a":"An upper limit, clearly visible beforehand, switched off in emergencies, and every offer explainable."},{"g":"Ride","q":"How do you prevent two rides for one driver?","a":"UPDATE … SET state = offered WHERE id = … AND state = free. The index in memory is only a hint."},{"g":"Ride","q":"Why don’t you add up the GPS points?","a":"They tremble by several metres, and the trembling is added up: +117%."},{"g":"Ride","q":"How do you measure it properly?","a":"Smooth, only count from 25 m on, match to the road map. And fix the price beforehand."},{"g":"Ride","q":"The connection to the driver’s phone breaks off during a ride. What happens?","a":"Nothing with the ride: its state is in the database. The phone buffers positions and sends them later."},{"g":"Leading","q":"In heavy rain your app collapses every time: waiting times of 40 minutes, angry drivers. The team wants bigger servers. What do you say?","a":"I’d ask to look at two curves together: the time to the passenger and the number of finished rides per hour. If the first goes up and the second goes down although the servers are at 30 percent, then it isn’t the servers but the city. The cars are driving around empty over long distances. Bigger servers would only make that happen quicker. I’d show the team the simulation: with a limit for the distance half as many rides again are finished, with the same cars. That’s a number in the configuration. I’d test it on the next rainy day in one city, with somebody who watches, and have a way back ready. The difficult part isn’t technical: product has to accept that we say “no car right now” to some people. I’d bring figures for this, namely how many of the people with 40 minutes of waiting cancel anyway, usually most of them. After that comes the price, and after that telling drivers in advance where rain is coming. And I’d put an alarm on the pair of curves, because this state gets worse by itself and doesn’t recover as long as it’s raining."},{"g":"Leading","q":"You’re supposed to launch in a new country with other rules: cash, no private drivers, prices set by the state. How do you prepare the system?","a":"I’d first make a list of what’s really different and what only looks like it. Cash changes the money flow: the driver has our share in his pocket, so he gets an account with debts, and that has to be in the ledger from the start. Prices from the state: the price service needs a second formula, a table instead of a calculation, chosen by the city. Only licensed drivers: another check when registering, but the matching doesn’t notice anything. Everything that differs by country should be configuration or an interchangeable module, and I’d forbid “if country ==” in the shared code, because with the tenth country nobody understands that any more. Then a cell of its own for the country, also because of the data that may have to stay there. I’d start in one middle-sized city, with 200 drivers and a person on the spot who rides along, because the surprises aren’t in the specification: addresses that nobody uses, phones that are five years old, a network that’s missing in the old town. For the first city I’d plan three months and for the second three weeks. If the second takes three months as well, we’ve built it wrongly, and I’d stop and repair it before the third."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uC","uR","uT","uD","uV","uP"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(c,r,t,d,v,p,f)=>{const go=d/v*60,cyc=t+go+1,cap=c*60/cyc,done=Math.min(r,cap),emp=go/(go+t);return [f(done)+' rides an hour',r>cap?f(r-cap)+' requests are left over':'everybody gets a car','Per ride '+f(go)+' min there and '+f(t)+' min with a passenger: <b>'+f(emp*100)+'% empty</b>.','The '+f(c)+' cars manage at most '+f(cap)+' rides an hour.',r>cap?'If the way to the passenger were half as long: '+f(c*60/(t+go/2+1))+' rides. <b>So limit the distance</b> instead of sending somebody from further away.':'There’s room for '+f((cap/r-1)*100)+'% more.','Positions: '+f(p/4)+'/s, '+f(p*32/1e6)+' MB in memory. Two cores manage 1.7 million/s.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
