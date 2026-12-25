@@ -1114,6 +1114,7 @@
   "C28": "pages/c28-maps-navigation.html",
   "C29": "pages/c29-video-conferencing.html",
   "C30": "pages/c30-distributed-file-system.html",
-  "C31": "pages/c31-ad-click-prediction.html"
+  "C31": "pages/c31-ad-click-prediction.html",
+  "C32": "pages/c32-matching-engine.html"
  }
 };

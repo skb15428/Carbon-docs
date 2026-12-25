@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exchange matching engine (stocks, crypto)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c32">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Advanced: specialist depth / Case study C32</p>
+  <h1>Exchange matching engine (stocks, crypto)</h1>
+  <p class="sub">“I’ll buy 100 at 101.54.” – “I’ll sell 60 at 101.50.” Somebody has to decide who trades with whom, strictly in order, a million times a second, and be able to prove it ten years later. The solution is a surprise: a single thread.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One thread: 49 million. Two: 28</h3><p>More hands, less done. And with two the result is different every time.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>20 ns to match, 70 µs to store</h3><p>The disk needs 3,500 times as long. So it never gets one order at a time.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The opposite of almost everything in this book: no spreading out, no waiting, no locks. A complete order book in Go is built and measured here, and set against one in PostgreSQL. Plus the question of how you store something a thousand times slower than you calculate.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#ob">3 Deep dive: the order book</a><a href="#st">4 Deep dive: one thread</a><a href="#jo">5 Deep dive: storing</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Who matches?</th><td>one thread per share, in memory</td><td>49 M/s and always the same result</td></tr><tr><th>Order book</th><td>array of prices + chain per price</td><td>20 ns, nothing allocated on the way</td></tr><tr><th>In a database?</th><td>no</td><td>4,252 orders/s, 12,000 × fewer</td></tr><tr><th>Safe before confirming</th><td>bundle to journal + second server</td><td>100 orders in 144 µs instead of 7,000</td></tr><tr><th>Failure</th><td>standby gets the same sequence</td><td>the same inputs → the same state</td></tr><tr><th>Many shares</th><td>share out by share</td><td>a share never needs two threads</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The order of arrival is the law. One place gives it, for ever.</li><li>One thread with everything in memory beats many with locks.</li><li>The matcher never waits for anything: no disk, no network, no memory.</li><li>Same inputs, same result. From this follow journal, standby and proof.</li><li>Confirm only when it’s safe in two places. In bundles.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>which orders, how many, fairness?</span></div><div><b>2. 8–18</b><span>gate → order → matcher → out</span></div><div><b>3. 18–33</b><span>order book, one thread, journal</span></div><div><b>4. 33–45</b><span>failure, shares, market data, checks</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Microservices, Kafka in between, and the order book in a sharded database.” Every hop costs a millisecond, and a millisecond here is 50,000 orders. The other trap: “several threads for the same share, with a lock.” Then the operating system decides who comes first, and on a second run somebody else gets the shares.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: strictly in order</h2>
+  <p class="lede">A queue at a market stall. Whoever pays the most comes first, and if two offer the same, whoever was there earlier. Nobody would accept it if the trader rolled a dice. And he has to be able to say in the evening why Mia got the last apples and not Ben.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Best price, then <b>earliest</b>.</li><li>20 ns of work: one core is enough.</li><li>The slowest counts, not the average.</li><li>Same inputs → same trades.</li><li>In doubt suspend trading.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: a funnel, one place, a fan</h2>
+  <p class="lede">A kitchen with one cook who’s incredibly quick. In front of her somebody sorts the orders into a row. Behind her several people carry out the plates. The cook never looks up, never fetches anything, never washes up.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Many gates, <b>one</b> sequence.</li><li>Journal, standby, matcher: at the same time.</li><li>Out only when it’s safe.</li><li>Accounts are booked afterwards.</li><li>Prices go to everybody at the same moment.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="ob">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: 20 nanoseconds for an order</h2>
+  <p class="lede">A shelf with a compartment for every cent. In each compartment there’s a queue. The best compartment has a flag. Nobody has to search, nobody has to sort: go to the flag, take the first one.</p>
+  <div class="scene" data-scene="ob"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>The price is the <b>place in the array</b>.</li><li>A chain per price, the oldest in front.</li><li>20 ns per order, also for cancelling.</li><li>Prices as whole cents, never float.</li><li>PostgreSQL: 4,252/s. Often enough.</li></ul></div>
+  <details class="code"><summary>Go: a complete order book, checked</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a complete order book. Whoever offers the best price comes first, with the same price whoever was earlier. One thread, everything in memory, nothing allocated on the way. How many orders a second, and is everything still right after 5 million?</span>
+package main
+
+import (
+	"fmt"
+	"math/rand"
+	"sort"
+	"sync"
+	"time"
+)
+
+const LEVELS = 20_000 <span class="c">// prices from 0.00 to 200.00 in cents: a simple array, no tree</span>
+
+type Order struct { id, qty, price int32; buy bool; next, prev int32 } <span class="c">// one after another at the same price: a chain with numbers instead of pointers</span>
+type Level struct { head, tail int32 }
+type Book struct { side [2][LEVELS]Level; pool []Order; where []int32; free []int32; bid, ask int32; trades int; volume int64; h uint64 }
+type Msg struct { kind byte; id, price, qty int32; buy bool } <span class="c">// L = limit order, C = cancel</span>
+
+func newBook(n int) *Book { b := &amp;Book{pool: make([]Order, 1, 1&lt;&lt;20), where: make([]int32, n), bid: -1, ask: LEVELS}; b.h = 14695981039346656037; return b }
+func (b *Book) note(a, c, p, q int32) { b.trades++; b.volume += int64(q); for _, x := range [4]int32{a, c, p, q} { b.h = (b.h ^ uint64(uint32(x))) * 1099511628211 } }
+func (b *Book) out(i int32) { o := &amp;b.pool[i]; s := 0; if o.buy { s = 1 }; l := &amp;b.side[s][o.price]; if o.prev != 0 { b.pool[o.prev].next = o.next } else { l.head = o.next }; if o.next != 0 { b.pool[o.next].prev = o.prev } else { l.tail = o.prev }; b.where[o.id] = 0; b.free = append(b.free, i) }
+func (b *Book) Do(m *Msg) {
+	if m.kind == 'C' { if i := b.where[m.id]; i != 0 { b.out(i) }; return }
+	q := m.qty
+	if m.buy { <span class="c">// buys from the cheapest offer upwards, as long as the price is all right</span>
+		for q &gt; 0 &amp;&amp; b.ask &lt; LEVELS &amp;&amp; b.ask &lt;= m.price { l := &amp;b.side[0][b.ask]; if l.head == 0 { b.ask++; continue }; o := &amp;b.pool[l.head]; f := min(q, o.qty); q -= f; o.qty -= f; b.note(m.id, o.id, b.ask, f); if o.qty == 0 { b.out(l.head) } }
+	} else { for q &gt; 0 &amp;&amp; b.bid &gt;= 0 &amp;&amp; b.bid &gt;= m.price { l := &amp;b.side[1][b.bid]; if l.head == 0 { b.bid--; continue }; o := &amp;b.pool[l.head]; f := min(q, o.qty); q -= f; o.qty -= f; b.note(o.id, m.id, b.bid, f); if o.qty == 0 { b.out(l.head) } } }
+	if q == 0 { return }
+	var i int32; if n := len(b.free); n &gt; 0 { i = b.free[n-1]; b.free = b.free[:n-1] } else { b.pool = append(b.pool, Order{}); i = int32(len(b.pool) - 1) } <span class="c">// the rest joins the queue at the back</span>
+	s := 0; if m.buy { s = 1 }; l := &amp;b.side[s][m.price]; b.pool[i] = Order{m.id, q, m.price, m.buy, 0, l.tail}; if l.tail != 0 { b.pool[l.tail].next = i } else { l.head = i }; l.tail = i; b.where[m.id] = i
+	if m.buy { b.bid = max(b.bid, m.price) } else { b.ask = min(b.ask, m.price) }
+}
+func messages(n int) []Msg { r := rand.New(rand.NewSource(1)); ms := make([]Msg, n); mid := 10_000.0
+	for i := range ms { mid += r.NormFloat64() * .3; if i &gt; 1000 &amp;&amp; r.Float64() &lt; .45 { ms[i] = Msg{kind: 'C', id: int32(i - 1 - int(r.ExpFloat64()*400)%i)}; continue }
+		buy := r.Intn(2) == 0; off := int(r.ExpFloat64()*12) - 2; p := int(mid) + off; if buy { p = int(mid) - off }; ms[i] = Msg{'L', int32(i), int32(min(max(p, 1), LEVELS-2)), int32(1 + r.Intn(100)), buy} }
+	return ms }
+func main() {
+	const N = 5_000_000; ms := messages(N); b := newBook(N); t := time.Now(); for i := range ms { b.Do(&amp;ms[i]) }; d := time.Since(t)
+	fmt.Printf("one thread:  %d million messages in %.2f s = %.1f million a second, %.0f ns each. %d trades\n", N/1_000_000, d.Seconds(), N/d.Seconds()/1e6, float64(d.Nanoseconds())/N, b.trades)
+	c := newBook(N); lat := make([]int64, N); for i := range ms { s := time.Now(); c.Do(&amp;ms[i]); lat[i] = time.Since(s).Nanoseconds() }; sort.Slice(lat, func(i, j int) bool { return lat[i] &lt; lat[j] }); fmt.Printf("             P50 %d ns, P99 %d ns, P99.99 %d ns, worst %d µs\n", lat[N/2], lat[N*99/100], lat[N/10000*9999], lat[N-1]/1000)
+	fmt.Printf("the same orders once more: the same %d trades in the same order: %v\n", c.trades, c.h == b.h)
+	best, worst := int32(-1), int32(LEVELS); ok := true
+	for s := 0; s &lt; 2; s++ { for p := range b.side[s] { last := int32(-1); for i := b.side[s][p].head; i != 0; i = b.pool[i].next { o := b.pool[i]; ok = ok &amp;&amp; o.id &gt; last; last = o.id; if o.buy { best = max(best, o.price) } else { worst = min(worst, o.price) } } } }
+	fmt.Printf("checked: best buyer %.2f &lt; best seller %.2f. At every price the earlier one first: %v\n", float64(best)/100, float64(worst)/100, ok)
+	e := newBook(N); var mu sync.Mutex; var wg sync.WaitGroup; t = time.Now(); for w := 0; w &lt; 2; w++ { wg.Add(1); go func(w int) { defer wg.Done(); for i := w; i &lt; N; i += 2 { mu.Lock(); e.Do(&amp;ms[i]); mu.Unlock() } }(w) }; wg.Wait(); d = time.Since(t)
+	fmt.Printf("two threads with a lock: %.1f million a second, and the trades are different every time: %v\n", N/d.Seconds()/1e6, e.h != b.h)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// one thread:  5 million messages in 0.10 s = 49.2 million a second, 20 ns each. 1969337 trades</span>
+<span class="c">//              P50 42 ns, P99 207 ns, P99.99 3910 ns, worst 159 µs</span>
+<span class="c">// the same orders once more: the same 1969337 trades in the same order: true</span>
+<span class="c">// checked: best buyer 101.53 &lt; best seller 101.54. At every price the earlier one first: true</span>
+<span class="c">// two threads with a lock: 27.6 million a second, and the trades are different every time: true</span></code></pre></details>
+  <details class="code"><summary>Python + PostgreSQL: the same as a table</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the same order book as a table in PostgreSQL, matched in a stored function. Correct, familiar, and how quick? And what happens when several connections trade the same share at the same time?</span>
+import random, threading, time, psycopg
+D = "host=/tmp port=5499 user=postgres"; A = psycopg.connect(D, autocommit=True)
+A.execute("DROP TABLE IF EXISTS book, deal; CREATE TABLE book(id bigserial PRIMARY KEY, share int, buy bool, price int, qty int); CREATE INDEX ON book(share, buy, price, id); CREATE TABLE deal(nr bigserial PRIMARY KEY, share int, a bigint, b bigint, price int, qty int)")
+A.execute("""CREATE OR REPLACE FUNCTION put(s int, is_buy bool, p int, q int) RETURNS void LANGUAGE plpgsql AS $$ DECLARE o record; f int; me bigint := nextval('book_id_seq'); BEGIN
+  PERFORM pg_advisory_xact_lock(s);                               -- one after another for each share, otherwise two take the same offer
+  WHILE q &gt; 0 LOOP
+    IF is_buy THEN SELECT * INTO o FROM book WHERE share = s AND NOT buy AND price &lt;= p ORDER BY price, id LIMIT 1;
+    ELSE SELECT * INTO o FROM book WHERE share = s AND buy AND price &gt;= p ORDER BY price DESC, id LIMIT 1; END IF;
+    EXIT WHEN NOT FOUND; f := least(q, o.qty); q := q - f; INSERT INTO deal(share, a, b, price, qty) VALUES (s, me, o.id, o.price, f);
+    IF f = o.qty THEN DELETE FROM book WHERE id = o.id; ELSE UPDATE book SET qty = qty - f WHERE id = o.id; END IF;
+  END LOOP;
+  IF q &gt; 0 THEN INSERT INTO book VALUES (me, s, is_buy, p, q); END IF; END $$""")
+def run(conns, shares, n=4000):
+    A.execute("TRUNCATE book, deal"); A.execute("INSERT INTO book(share, buy, price, qty) SELECT s, i %% 2 = 0, 10000 + (CASE WHEN i %% 2 = 0 THEN -1 ELSE 1 END) * (1 + i %% 40), 50 FROM generate_series(1, 2000) i, generate_series(1, %s) s", (shares,)); A.execute("VACUUM ANALYZE book")
+    def w(k):
+        c = psycopg.connect(D, autocommit=True); r = random.Random(k)
+        for _ in range(n // conns): b = r.random() &lt; .5; c.execute("SELECT put(%s, %s, %s, %s)", (r.randint(1, shares), b, 10000 + (1 if b else -1) * int(r.expovariate(1 / 8) - 4), r.randint(1, 100)))
+        c.close()
+    th = [threading.Thread(target=w, args=(k,)) for k in range(conns)]; t = time.perf_counter(); [x.start() for x in th]; [x.join() for x in th]; d = time.perf_counter() - t
+    crossed = A.execute("SELECT count(*) FROM (SELECT max(price) FILTER (WHERE buy) b, min(price) FILTER (WHERE NOT buy) s FROM book GROUP BY share) x WHERE b &gt;= s").fetchone()[0]; return n / d, crossed
+print(f"{'order book in PostgreSQL':44}{'orders/s':&gt;10}{'books that are wrong':&gt;22}")
+for c, s in ((1, 1), (16, 1), (16, 100)): v, x = run(c, s); print(f"{f'{c} connection(s), {s} share(s)':44}{v:10,.0f}{x:22}")
+
+<span class="c"># Output:</span>
+<span class="c"># order book in PostgreSQL                      orders/s  books that are wrong</span>
+<span class="c"># 1 connection(s), 1 share(s)                      4,252                     0</span>
+<span class="c"># 16 connection(s), 1 share(s)                     4,125                     0</span>
+<span class="c"># 16 connection(s), 100 share(s)                   6,009                     0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: why a single thread wins</h2>
+  <p class="lede">Two cooks at one stove with a single pan. Most of the time they hand each other the pan. And who’s got it at the moment depends on who was quicker with his hand, so in the evening nobody knows any more why table 4 got its food before table 3.</p>
+  <div class="scene" data-scene="st"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>1 thread 49 M/s, 2 with a lock <b>28 M/s</b>.</li><li>Two writers = chance decides.</li><li>Never wait, never allocate, a core of its own.</li><li>Share out by share, never within one.</li><li>Money is blocked at the gate.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="jo">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: storing without slowing down</h2>
+  <p class="lede">A ferry that crosses for each passenger singly brings 14 across in an hour. The same ferry, always leaving with everybody who’s standing there: a thousand. It isn’t quicker. It’s just never empty.</p>
+  <div class="scene" data-scene="jo"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>One at a time: 14,242/s. Bundles: <b>4.8 M/s</b>.</li><li>Second server: 7 µs instead of 70.</li><li>Confirm first → 112 gone on average.</li><li>The standby calculates along: same state.</li><li>Restart = snapshot + replay.</li></ul></div>
+  <details class="code"><summary>Go: disk, second server and a power failure</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: an order may only be confirmed when it's safe: on disk (fsync) or with a second server. That takes a thousand times longer than matching. How do you do it without slowing everything down? Real disk, real TCP. And what's lost if you confirm first?</span>
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sort"
+	"sync/atomic"
+	"time"
+)
+
+const REC = 64 <span class="c">// bytes per order in the journal</span>
+
+func p50(v []float64) float64 { sort.Float64s(v); return v[len(v)/2] }
+func main() {
+	f, _ := os.Create("/tmp/journal"); defer os.Remove("/tmp/journal"); l, _ := net.Listen("tcp", "127.0.0.1:0")
+	go func() { c, _ := l.Accept(); h := make([]byte, 8); for { if _, e := io.ReadFull(c, h); e != nil { return }; io.CopyN(io.Discard, c, int64(binary.LittleEndian.Uint64(h))); c.Write(h) } }() <span class="c">// the second server: “got it”</span>
+	c, _ := net.Dial("tcp", l.Addr().String()); h := make([]byte, 8)
+	fmt.Printf("%-22s%30s%36s\n%-22s%14s%16s%18s%18s\n", "orders in one bundle", "disk (write + fsync)", "second server (TCP, its memory)", "", "takes", "orders/s", "takes", "orders/s")
+	for _, n := range []int{1, 10, 100, 1000} {
+		buf := make([]byte, n*REC); var a, b []float64
+		for i := 0; i &lt; 400; i++ { t := time.Now(); f.Write(buf); f.Sync(); a = append(a, time.Since(t).Seconds()*1e6) }
+		for i := 0; i &lt; 2000; i++ { t := time.Now(); binary.LittleEndian.PutUint64(h, uint64(len(buf))); c.Write(h); c.Write(buf); io.ReadFull(c, h); b = append(b, time.Since(t).Seconds()*1e6) }
+		x, y := p50(a), p50(b); fmt.Printf("%-22d%11.0f µs%16.0f%15.0f µs%18.0f\n", n, x, float64(n)/x*1e6, y, float64(n)/y*1e6)
+	}
+	var matched, written int64; stop := time.Now().Add(time.Second); go func() { for { m := atomic.LoadInt64(&amp;matched); if w := atomic.LoadInt64(&amp;written); m &gt; w { f.Write(make([]byte, (m-w)*REC)); f.Sync(); atomic.StoreInt64(&amp;written, m) } } }()
+	t0 := time.Now(); worst, sum, k := int64(0), int64(0), int64(0) <span class="c">// confirm at once, 200,000 orders a second, and the disk comes along behind. The power fails at any moment</span>
+	for time.Now().Before(stop) { if due := int64(time.Since(t0).Seconds() * 200_000); due &gt; matched { atomic.StoreInt64(&amp;matched, due); d := due - atomic.LoadInt64(&amp;written); worst = max(worst, d); sum += d; k++ } }
+	fmt.Printf("\nconfirm first, write in the background: if the power fails, on average %d confirmed orders are gone, at worst %d\nconfirm after the bundle is written:     0, and nobody waits longer than two bundles\n", sum/k, worst)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// orders in one bundle            disk (write + fsync)     second server (TCP, its memory)</span>
+<span class="c">//                                takes        orders/s             takes          orders/s</span>
+<span class="c">// 1                              70 µs           14242              7 µs            140311</span>
+<span class="c">// 10                             96 µs          103733              7 µs           1435544</span>
+<span class="c">// 100                           144 µs          695294              7 µs          13923698</span>
+<span class="c">// 1000                          209 µs         4779749             11 µs          89134504</span>
+<span class="c">// </span>
+<span class="c">// confirm first, write in the background: if the power fails, on average 112 confirmed orders are gone, at worst 3342</span>
+<span class="c">// confirm after the bundle is written:     0, and nobody waits longer than two bundles</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design the matching engine of a stock exchange.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>kinds of orders, fairness, peak</span></div><div><b>2. Build</b><span>gates → number → one thread → out</span></div><div><b>3. Reason</b><span>in memory, no lock, deterministic</span></div><div><b>4. Safe</b><span>bundles, second server, replay</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The rule is price, then time. That means there has to be one sequence for each share, and therefore I match with a single thread per share. That sounds slow and is the quickest: everything’s in memory, prices are places in an array, and at each price there’s a queue. In my own version in Go an order took 20 nanoseconds, 49 million a second. With two threads and a lock it was 28 million, and the result was different each time. PostgreSQL managed 4,000 a second. In front there are gates in parallel for login, checking and blocking the money. Then a sequencer gives each message a number, and from then on everything follows this sequence. The important property is that it’s deterministic: the same messages always give the same trades. So I only have to store the inputs. A journal writes them, a standby gets the same and calculates along. Storing takes 70 microseconds with an fsync, that’s 3,500 times as long as matching. So not one by one but in bundles: a thousand orders in 209 microseconds. A second server answers from memory in 7. A confirmation only goes out when it’s safe. If I confirmed first, on average 112 confirmed orders would be gone in a power failure. If the server fails, the standby takes over, and it’s in the same state. Several shares are shared out over several cores. And the prices go to everybody at the same moment, because a lead of a millisecond is worth money.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why only one thread?</li><li>How do you make it safe without slowing it down?</li><li>What happens when the server fails?</li><li>How do you scale to 5,000 shares?</li><li>How do you prevent somebody from selling something he doesn’t have?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>When is a database enough?</th><td>Up to a few thousand orders a second in total: used cars, tickets, small crypto exchanges. A table, a lock per product, finished. Name the limit and only then build something special.</td></tr><tr><th>The clock is an input</th><td>“Valid until 5 p.m.” must not look at the clock in the matcher, otherwise a replay gives something else. The sequencer sends “it’s 5 p.m.” as a message with a number.</td></tr><tr><th>A new version</th><td>Let it calculate along for weeks with the real stream and compare every trade. One deviation in a billion is a reason to stop.</td></tr><tr><th>A risk limit</th><td>Before the matcher: how much may this trader lose at most? In 2012 a trading company lost 440 million dollars in 45 minutes with an old program. A switch “cancel everything from X” saves lives.</td></tr><tr><th>Emergency stop</th><td>If a price falls by 10% within minutes, trading pauses automatically. It’s laid down by law, and it’s a message in the sequence like any other.</td></tr><tr><th>Fairness at the entrance</th><td>Cables of the same length for all, no gate that’s closer. Some exchanges deliberately delay everybody by 350 µs.</td></tr><tr><th>Crypto is different</th><td>24 hours, no night for maintenance, and coins that are paid out can’t be brought back. The largest part of the money lies offline.</td></tr><tr><th>Ten years of proof</th><td>The journal of the inputs plus the version of the program. With these any second of the last ten years can be recalculated.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How quick does your exchange have to be?</h2>
+  <p class="lede">Orders, bundles, shares → cores, delay, restart.</p>
+  <div class="calc">
+   <div>
+    <label for="uO">Orders per second at the peak<input id="uO" type="number" inputmode="decimal" min="1" step="any" value="1000000"></label>
+    <label for="uH">Share of the busiest share (%)<input id="uH" type="number" inputmode="decimal" min="0.1" step="any" value="10"></label>
+    <label for="uN">Matching per order (ns)<input id="uN" type="number" inputmode="decimal" min="1" step="any" value="20"></label>
+    <label for="uF">Storing takes (µs)<input id="uF" type="number" inputmode="decimal" min="1" step="any" value="144"></label>
+    <label for="uB">Orders per bundle at most<input id="uB" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <label for="uD">Messages a day (millions)<input id="uD" type="number" inputmode="decimal" min="0" step="any" value="1000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000000,10,20,144,100,1000">Stock exchange</button><button class="chip" type="button" data-p="1000000,10,20,70,1,1000">One at a time</button><button class="chip" type="button" data-p="3000,10,235000,70,1,5">PostgreSQL</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>Price, then time</b><span>The whole rule</span></div><div><b>49 M/s</b><span>One thread, 20 ns each</span></div><div><b>28 M/s</b><span>Two threads with a lock</span></div><div><b>4,252/s</b><span>PostgreSQL</span></div><div><b>Array of cents</b><span>The price is the address</span></div><div><b>Half</b><span>Of all messages are cancellations</span></div><div><b>70 µs</b><span>fsync, 3,500 × matching</span></div><div><b>4.8 M/s</b><span>In bundles of 1,000</span></div><div><b>7 µs</b><span>Second server, from memory</span></div><div><b>112 gone</b><span>If you confirm first</span></div><div><b>Same in, same out</b><span>Journal, standby, proof</span></div><div><b>By share</b><span>That’s how it’s split up</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C32 in System Design, Volume 3. Next: C33, high-frequency trading: whoever’s a microsecond quicker gets the share, the other one gets nothing.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Single thread vs locks","objects":[{"id":"a","type":"box","x":92,"y":117.5,"w":1.4,"d":1.4,"h":3.8,"t":"lime","name":"1 thread"},{"id":"b","type":"box","x":204,"y":117.5,"w":1.4,"d":1.4,"h":2.2,"t":"red","name":"2 threads"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Matching vs fsync","objects":[{"id":"m","type":"server","x":70,"y":94.6,"w":1.2,"d":1.2,"h":1,"t":"lime","name":"match"},{"id":"q","type":"queue","x":124,"y":94.6,"dx":11,"dy":0,"t":"amber","n":6,"name":""},{"id":"d","type":"cyl","x":240,"y":94.6,"r":0.95,"h":1.1,"t":"teal","name":"journal","w":1.3}],"steps":[{"o":{"q":{"n":6}},"f":[{"p":["m","d"],"t":"amber","r":5}]}]},"rq":{"vb":[420,182],"label":"Price-time priority","mean":{"lime":"Buyers","red":"Sellers","amber":"Trade"},"objects":[{"id":"b0","type":"box","x":40,"y":135,"w":1.2,"d":1.2,"h":2.6,"t":"lime","name":".52","pb":1},{"id":"b1","type":"box","x":84,"y":135,"w":1.2,"d":1.2,"h":1.6,"t":"lime","name":".53","pb":1},{"id":"s0","type":"box","x":134,"y":135,"w":1.2,"d":1.2,"h":1.3,"t":"red","name":".55","pb":1},{"id":"s1","type":"box","x":178,"y":135,"w":1.2,"d":1.2,"h":2.8,"t":"red","name":".56","pb":1},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Place","price and amount"],["Cancel","before it’s traded"],["Match","price, then time"],["Tell","everybody, at once"]],"o":{"k":{"t":"blue","rows":["limit: “at most 101.54”","market: “at any price”","cancel (half of all orders!)","order book, prices, trades"],"hl":{"2":"amber"}},"m":{"p":"=price, then time","pt":"teal"}},"f":[],"what":"The rule is quickly said: the <b>best price<\/b> comes first, and with the same price whoever was earlier. The buyers are standing on the left, the sellers on the right, and in between there’s a gap. As soon as two overlap, there’s a trade. Ask about the kinds of orders: limit and market are enough, everything else is built from them.","say":"Price-time priority over limit, market and cancel messages; other types build on these.","ask":["What do you leave out?","Accounts, paying in, moving the shares afterwards (settlement, T+1), the app. I’d mention: before the matcher somebody checks whether the money’s there."]},{"title":"Numbers on the board","m":[["Orders","1 M/s at the peak"],["Shares","5,000"],["One share alone","100,000/s"],["Reaction","< 100 µs"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["1 bn messages a day","peak: the first minute","one share gets 10% of it","P99.9 below 100 µs"],"hl":{"1":"red","3":"amber"}},"m":{"p":"=time in microseconds","pt":"red"}},"f":[],"what":"A million orders a second sound like a large cluster. But one order is 64 bytes and 20 nanoseconds of work. So <b>one core<\/b> manages it on average. What’s demanding is something else: the slowest must be quick too, because whoever’s too late gets nothing.","say":"Throughput fits one core; tail latency and strict ordering are the hard parts.","ask":["Why is the first minute the peak?","At night orders collect. Exchanges open with an auction: collect everything, then find one price for all."]},{"title":"What it promises","m":[["Fair","order of arrival"],["Exact","never a cent"],["Provable","10 years later"],["Safe","confirmed = kept"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["same orders → same trades","confirmed = in two places","every decision explainable","in doubt: stop trading"],"hl":{"0":"lime","1":"lime"}},"m":{"p":"=rather stop than wrong","pt":"teal"}},"f":[],"what":"The first line is the most important one: the same orders in the same sequence always give <b>the same<\/b> trades. No chance, no clock, no thread that’s sometimes quicker. From this property follows everything that comes later: journal, standby, proof before a court.","say":"Determinism is the foundation: replay equals recovery, replication and audit.","ask":["And if something’s unclear?","Then trading in this share is suspended. An hour of standstill is in the newspaper, a wrong trade is in court."]}],"own":1},"bp":{"vb":[420,224],"label":"Matching engine architecture","mean":{"blue":"Gates: check, translate","amber":"Sequencer: gives the number","purple":"Matcher: one thread","teal":"Journal","lime":"Standby and outgoing"},"objects":[{"id":"u","type":"crowd","x":28,"y":114.8,"size":1.5,"n":3,"name":"traders"},{"id":"g0","type":"server","x":96,"y":74.8,"w":1,"d":1,"h":0.8,"t":"blue","name":"gates"},{"id":"g1","type":"server","x":96,"y":154.8,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"s","type":"box","x":168,"y":114.8,"w":1,"d":1,"h":0.8,"t":"amber","name":"order"},{"id":"m","type":"server","x":240,"y":114.8,"w":1.2,"d":1.2,"h":1.1,"t":"purple","name":"matcher"},{"id":"j","type":"cyl","x":168,"y":198.8,"r":0.95,"h":0.8,"t":"teal","name":"journal","w":1.1},{"id":"b","type":"server","x":240,"y":198.8,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"standby"},{"id":"o","type":"box","x":316,"y":66.8,"w":1,"d":1,"h":0.6,"t":"lime","name":"prices"},{"id":"r","type":"server","x":324,"y":158.8,"w":1,"d":1,"h":0.8,"t":"blue","name":"accounts"},{"id":"v","type":"crowd","x":392,"y":66.8,"size":1.5,"n":3,"name":"all"}],"steps":[{"title":"Into a row","m":[["Gates","login, check"],["Order","a number for each"],["1, 2, 3 …","for ever"],["All the rest","follows it"]],"o":{},"f":[{"p":["u","g0"],"t":"blue","r":3},{"p":["u","g1"],"t":"blue","r":3},{"p":["g0","s"],"t":"blue","r":3},{"p":["g1","s"],"t":"blue","r":3}],"what":"Many gates do the tedious part in parallel: login, encryption, is the format right, is there enough money? Then all of them go through <b>one<\/b> place that gives each message a number. From here on there’s an order, and nobody discusses it any more.","say":"Parallel gateways validate; a sequencer assigns a total order to every message.","ask":["Isn’t the sequencer a bottleneck?","It only counts and passes on, that’s 10 ns. And it’s usually the same thread as the matcher."]},{"title":"Safe and matched","m":[["Journal","in bundles"],["Standby","gets the same"],["Matcher","calculates meanwhile"],["Out","only when it’s safe"]],"o":{},"f":[{"p":["s","j"],"t":"teal","r":4},{"p":["s","b"],"t":"lime","r":4},{"p":["s","m"],"t":"purple","r":4}],"what":"From the ring in memory three read <b>at the same time<\/b>: one writes the journal, one sends it to the second server, one matches. The matcher waits for neither. Only at the exit is there a barrier: a confirmation goes out when all three have got this far.","say":"Journal, replicate and match in parallel off one ring; gate outputs on all three.","ask":["What’s the ring?","A fixed array in memory in which everything’s already been created. Every reader only remembers how far he’s got. Known as the Disruptor, from the LMAX exchange."]},{"title":"Out to everybody","m":[["Trade","to the two concerned"],["Prices","to all at once"],["Accounts","book it, in peace"],["Nobody","holds up the matcher"]],"o":{},"f":[{"p":["m","o"],"t":"lime","r":4},{"p":["m","r"],"t":"blue","r":2},{"p":["o","v"],"t":"lime","r":5},{"p":["m","g0"],"t":"purple","r":1}],"what":"The two people concerned get their confirmation. The new prices go to everybody <b>at the same time<\/b>, for quick customers by multicast (C33), for apps by WebSocket ten times a second. The accounts are booked afterwards from the stream of trades, in a ledger (C23).","say":"Publish fills privately, market data to all simultaneously, and settle asynchronously.","ask":["Why does “at the same time” matter?","Whoever hears a price 1 ms before the others makes money with it. Exchanges are punished for that."]}],"own":1},"ob":{"vb":[420,170],"label":"Price levels with FIFO queues","mean":{"lime":"Buyers, by price","red":"Sellers, by price","amber":"Traded right now","gray":"Empty compartment"},"objects":[{"id":"b00","type":"box","x":30,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b01","type":"box","x":30,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b02","type":"box","x":30,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b10","type":"box","x":60,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b11","type":"box","x":60,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b12","type":"box","x":60,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b20","type":"box","x":90,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b21","type":"box","x":90,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"b22","type":"box","x":90,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"lime","name":""},{"id":"s00","type":"box","x":130,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s01","type":"box","x":130,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s02","type":"box","x":130,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s10","type":"box","x":160,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s11","type":"box","x":160,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s12","type":"box","x":160,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s20","type":"box","x":190,"y":137,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s21","type":"box","x":190,"y":101,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"s22","type":"box","x":190,"y":65,"w":0.85,"d":0.85,"h":0.5,"t":"red","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"a shelf of cents","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"A compartment for every cent","m":[["Prices","an array of 20,000"],["In each","a queue"],["The best two","two numbers"],["Finding it","0 steps"]],"o":{"b01":{"t":"gray","g":1},"b02":{"t":"gray","g":1},"b12":{"t":"gray","g":1},"s02":{"t":"gray","g":1},"s12":{"t":"gray","g":1},"k":{"t":"blue","rows":["level[10154] → #7 → #12 …","best_buy  = 10153","best_sell = 10154","no tree, no sorting"],"hl":{"1":"lime","2":"red"}},"m":{"p":"=the price is the address","pt":"teal"}},"f":[],"what":"A share has perhaps 20,000 sensible prices, in cents. So take an <b>array<\/b>: the price is directly the place in memory. In each place there’s a chain, the oldest at the front. Two numbers remember the best buyer and the best seller. A tree would be more elegant and five times slower.","say":"Array-indexed price levels with intrusive FIFO lists give O(1) operations.","ask":["And if the prices range widely, as with Bitcoin?","A window around the current price as an array, the rest in a tree. 99% of what happens lies within a few cents."]},{"title":"An order comes in","m":[["Buy 100 at 101.54","60 + 40 from two"],["Rest","joins the queue"],["Each","20 ns"],["5 M messages","0.10 s"]],"o":{"b01":{"t":"gray","g":1},"b02":{"t":"gray","g":1},"s00":{"t":"amber","h":0.8},"s01":{"t":"amber","h":0.8},"k":{"t":"amber","nm":"buy 100 at ≤ 101.54","rows":["#7   60 → used up","#12  50 → 10 left","2 trades, both at 101.54","49 million a second"],"hl":{"0":"amber","3":"lime"}},"m":{"p":"=from the front, until full","pt":"teal"}},"f":[{"p":["b20","s00"],"t":"amber","r":3}],"what":"Take from the best compartment, always the <b>oldest<\/b> first, until the amount’s reached or the price no longer fits. What’s left over joins the queue on its own side. 5 million messages were through after a tenth of a second, and afterwards everything was right: best buyer below best seller, at every price the earlier one first.","say":"Walk the best level FIFO, emit trades, rest the remainder: about 20 ns each.","ask":["And cancelling?","An array “order number → place in the chain”, unhook it, finished. Half of all messages are cancellations, so this has to be just as quick."]},{"title":"The same in PostgreSQL","m":[["One connection","!4,252/s"],["16 at once","!4,125/s"],["In memory","49 M/s"],["Factor","12,000"]],"o":{"s00":{"t":"red","h":0.5},"s01":{"t":"red","h":0.5},"k":{"t":"red","nm":"orders per second","rows":["PostgreSQL          4,252","16 connections      4,125","in memory      49,000,000","where the time goes: waiting"],"hl":{"0":"red","2":"lime"}},"m":{"p":"=right, but 12,000 × slower","pt":"red"}},"f":[],"what":"Written properly as a stored function, a database does it <b>correctly<\/b> as well. But 4,000 a second, and 16 connections don’t change anything, because one share needs one sequence. For a marketplace for used cars it’s the best solution. For an exchange it isn’t.","say":"A DB-backed book is correct but serialises per symbol at a few thousand per second.","ask":["What takes so long?","Going there and back, parsing, locks, log. The matching itself is lost in it. With memory you only have the matching."]}],"own":1},"st":{"vb":[420,190],"label":"Single writer principle","mean":{"lime":"Matches","red":"Waits for the lock","amber":"Shares","gray":"Everything that would hold it up"},"objects":[{"id":"t1","type":"server","x":40,"y":70.6,"w":1.1,"d":1.1,"h":1,"t":"lime","name":"thread 1"},{"id":"t2","type":"server","x":40,"y":166.6,"w":1.1,"d":1.1,"h":1,"t":"red","name":"thread 2"},{"id":"b","type":"box","x":136,"y":118.6,"w":1.8,"d":1.8,"h":0.7,"t":"amber","name":"order book"},{"id":"k","type":"card","x":214,"y":30.6,"w":198,"name":"two and a lock","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":168.6,"name":""}],"steps":[{"title":"Two threads and a lock","m":[["One thread","49 M/s"],["Two","!28 M/s"],["Trades","!always different"],["Who’s first?","the operating system"]],"o":{"k":{"t":"red","rows":["1 thread      49.2 M/s","2 + lock      27.6 M/s","result: different each time","not provable"],"hl":{"0":"lime","1":"red","2":"red"}},"m":{"p":"=slower and unfair","pt":"red"}},"f":[{"p":["t1","b"],"t":"lime","r":2},{"p":["t2","b"],"t":"red","r":2,"x":1}],"what":"With two threads it’s almost only half as quick, because the lock wanders back and forth between the cores (topic 62). Worse: who gets it first is <b>chance<\/b>. With the same orders others get the shares each time. That can neither be proved nor repeated.","say":"Lock contention halves throughput and destroys determinism.","ask":["And with a lock-free structure?","Quicker, but the sequence is just as random. The problem isn’t the lock but two writers."]},{"title":"One, and nobody disturbs it","m":[["No waiting","disk, network, lock"],["Nothing new","memory prepared"],["Own core","only for it"],["P50 / P99","42 / 207 ns"]],"o":{"t2":{"t":"gray","g":1},"t1":{"t":"lime","h":1.6},"k":{"t":"lime","nm":"the quiet room","rows":["one core, reserved","everything in its cache","no allocation → no clean-up","P99.99: 3.9 µs"],"hl":{"3":"amber"}},"m":{"p":"=one writer, no lock","pt":"teal"}},"f":[{"p":["t1","b"],"t":"lime","r":5}],"what":"One thread that <b>never waits<\/b>. Everything it needs is in memory and has been created beforehand, so that no garbage collection comes in between. It has a core to itself. Other threads give it work and take away the results, by means of a ring, without a lock. That’s called the single-writer principle.","say":"A pinned single writer with preallocated memory achieves nanosecond medians.","ask":["What’s left in the tail?","P99.99 of 3.9 µs, worst 159 µs here: the operating system and the clean-up of Go. In C++ or with a reserved core even less (C33)."]},{"title":"5,000 shares","m":[["Each share","its own order book"],["Shared out","by share, fixed"],["8 cores","8 matchers"],["Never","two for one share"]],"o":{"t2":{"t":"lime","g":0,"h":1.6,"p":"=N – Z"},"t1":{"p":"=A – M"},"b":{"t":"amber"},"k":{"t":"purple","nm":"share out by share","rows":["core 1: A … M","core 2: N … Z","busy one? a core of its own","money: checked beforehand"],"hl":{"2":"amber"}},"m":{"p":"=many small worlds, once more","pt":"teal"}},"f":[{"p":["t1","b"],"t":"lime","r":3}],"what":"Apple and Tesla have nothing to do with one another. So several matchers, each with <b>its own<\/b> shares. A very busy share gets a core to itself. What connects them is the trader’s money. That’s why it’s blocked at the gate before the order gets to the matcher.","say":"Partition by symbol; reserve funds at the gateway so matchers stay independent.","ask":["And orders over two shares (“buy A only if I sell B”)?","Then both have to be with the same matcher. Such combinations are offered as a separate product with an order book of its own."]}],"own":1},"jo":{"vb":[420,180],"label":"Group commit and replication","mean":{"purple":"Matcher","teal":"Journal on disk","lime":"Second server","amber":"Bundle","red":"Confirmed and gone"},"objects":[{"id":"m","type":"server","x":34,"y":100.7,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"matcher"},{"id":"q0","type":"box","x":82,"y":100.7,"w":0.6,"d":0.6,"h":0.5,"t":"amber","name":""},{"id":"q1","type":"box","x":100,"y":100.7,"w":0.6,"d":0.6,"h":0.5,"t":"amber","name":""},{"id":"q2","type":"box","x":118,"y":100.7,"w":0.6,"d":0.6,"h":0.5,"t":"amber","name":""},{"id":"q3","type":"box","x":136,"y":100.7,"w":0.6,"d":0.6,"h":0.5,"t":"amber","name":""},{"id":"d","type":"cyl","x":180,"y":60.7,"r":0.95,"h":0.9,"t":"teal","name":"journal","w":1.1},{"id":"b","type":"server","x":180,"y":156.7,"w":1.1,"d":1.1,"h":0.9,"t":"lime","name":"standby"},{"id":"k","type":"card","x":216,"y":20.7,"w":196,"name":"one at a time","rows":["…"],"t":"gray"},{"id":"t","type":"tag","x":314,"y":158.7,"name":""}],"steps":[{"title":"One at a time","m":[["To disk (fsync)","70 µs"],["Orders/s","!14,242"],["Matching","20 ns"],["Factor","!3,500"]],"o":{"q1":{"g":1},"q2":{"g":1},"q3":{"g":1},"k":{"t":"red","rows":["match     0.02 µs","store    70    µs","→ 14,242 orders/s","the matcher is asleep"],"hl":{"1":"red","2":"red"}},"t":{"p":"=99.97% waiting","pt":"red"}},"f":[{"p":["m","d"],"t":"amber","r":1}],"what":"Before a confirmation goes out, the order has to be <b>safe<\/b>. Writing it to disk and waiting takes 70 microseconds, 3,500 times longer than matching. Whoever does this order by order gets 14,000 a second, no matter how quick the rest is.","say":"Synchronous fsync per order caps the engine at ~14k/s.","ask":["Can’t you leave out the fsync?","Then “stored” is only in the memory of the operating system, and gone if the power fails (topic 65)."]},{"title":"In bundles","m":[["100 orders","144 µs, not 7,000"],["1,000","209 µs"],["Orders/s","4.8 M"],["Whoever comes alone","goes at once"]],"o":{"q1":{"g":0},"q2":{"g":0},"q3":{"g":0},"k":{"t":"teal","nm":"whatever’s there, together","rows":["    1:  70 µs      14,242/s","  100: 144 µs     695,294/s","1,000: 209 µs   4,779,749/s","second server: 7 – 11 µs"],"hl":{"2":"lime","3":"lime"}},"t":{"p":"=335 × more, the same disk","pt":"teal"}},"f":[{"p":["m","d"],"t":"teal","r":4},{"p":["m","b"],"t":"lime","r":4}],"what":"While one bundle’s being written, the next orders collect, and then go <b>all together<\/b>. The higher the load, the larger the bundles, so the time per order falls. A second server answers even quicker from its memory: 7 microseconds. Many exchanges take that as “safe” and let the disk follow.","say":"Adaptive batching amortises fsync; synchronous replication to memory is faster still.","ask":["Isn’t memory on two servers unsafe?","If both lose power at the same time, yes. That’s why in different buildings with batteries, and the disk follows a millisecond later."]},{"title":"Confirmed first, stored later?","m":[["Power fails","at any moment"],["Gone","!112, at worst 3,342"],["Correct","0"],["Standby","takes over in < 1 s"]],"o":{"d":{"t":"red"},"b":{"t":"lime","h":1.4},"k":{"t":"red","nm":"“confirmed” and gone","rows":["confirm at once: 112 gone","                 (max 3,342)","confirm after: 0 gone","standby: same input → same"],"hl":{"0":"red","2":"lime","3":"lime"}},"t":{"p":"=a promise is a promise","pt":"amber"}},"f":[{"p":["m","b"],"t":"lime","r":4}],"what":"Confirming immediately and writing in the background looks elegant. If the power fails, on average <b>112 traders<\/b> have a confirmation for something that never happened. So first safe, then out. The standby gets the same messages and calculates along. As the result’s always the same, it can take over at once.","say":"Never acknowledge before durability; a deterministic hot standby takes over instantly.","ask":["How long does a restart from the journal take?","A snapshot from the night, then replay the day: 1 billion messages at 49 million a second are 20 seconds, plus reading."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What does price-time priority mean?","a":"The best price comes first. With the same price whoever was there earlier."},{"g":"Requirements","q":"Why is it so important that the result’s always the same?","a":"Then the journal of the inputs is enough: for a restart, for a second server and as proof."},{"g":"Requirements","q":"Consistent or available?","a":"Consistent. If something’s unclear, trading is suspended."},{"g":"Build","q":"What does the sequencer do?","a":"It gives each message a consecutive number. From then on that’s the only order that counts."},{"g":"Build","q":"What happens in front of the matcher?","a":"Login, format, risk limit, blocking the money. In parallel on several gates."},{"g":"Build","q":"What does the ring (Disruptor) do?","a":"A fixed array in memory from which journal, copy and matcher read at the same time, each at its own pace, without locks."},{"g":"Order book","q":"What does the data structure look like?","a":"An array of prices, at each one a chain of orders, plus the best buying and selling price and a map number → order."},{"g":"Order book","q":"Why not a tree?","a":"The price is directly the place, so nothing has to be searched. 20 ns per order."},{"g":"Order book","q":"How do you cancel quickly?","a":"Order number → place in the chain, unhook. That matters because half of all messages are cancellations."},{"g":"One thread","q":"Why isn’t it quicker with several threads?","a":"They argue about the same data. 28 instead of 49 million a second, and the order is chance."},{"g":"One thread","q":"How do you still use many cores?","a":"Share out by share. Each has its own order book and exactly one thread."},{"g":"One thread","q":"What must the matcher never do?","a":"Wait: no disk, no network, no lock, no new memory, no look at the clock."},{"g":"Storing","q":"How do you store without slowing down?","a":"In bundles: whatever has arrived is written together. 1,000 orders in 209 µs instead of 70 ms."},{"g":"Storing","q":"When may a confirmation go out?","a":"When the order is safe, in the journal or with the second server. Otherwise confirmed ones are lost in a failure."},{"g":"Storing","q":"How does the standby take over?","a":"It gets the same sequence and calculates along. As it’s deterministic, it’s in the same state."},{"g":"Storing","q":"How do you start again after a crash?","a":"Load a snapshot and replay the journal since then. 49 million messages a second."},{"g":"Leading","q":"Your crypto exchange has a matcher in PostgreSQL that’s at its limit with 3,000 orders a second. The team wants to rewrite it in Rust. What do you do?","a":"Rewriting is right in the end, but I’d first gain time. What’s slow with 3,000? Usually it isn’t the matching but everything that hangs on the transaction: booking balances, writing history, sending notifications. If we take that out and let it run behind via an outbox, it’s often three times as many within two weeks. That gives us half a year. Then the new one, but small: only limit, market and cancel, only one trading pair. Whether it’s Rust, Go or Java isn’t the decisive question. I’d take what three people in the team know well. What matters is that it’s a pure function: messages in, trades out, no clock, no database. Then we can test it as you can rarely test anything: it gets the real stream, and we compare each trade with those of the old one. For weeks. Only when there’s been no deviation for a month does the smallest trading pair change over, with a way back. In parallel somebody has to think about the money, because blocking and booking are the part where losses arise, not the matching. I’d have an outside auditor look at that. And I’d tell the management: the first pair in four months, all of them in nine. Whoever promises six weeks hasn’t thought about the comparison."},{"g":"Leading","q":"Trading in the most important share has stopped, the standby hasn’t taken over. Thousands of traders are waiting. You’re in charge. What do you do?","a":"First announce it: “Trading in X is suspended, no new orders, all existing ones are safe.” This is prepared text, and it goes out within two minutes. Suspended is an orderly state, and nobody’s in a worse position than anybody else. Then find out where the sequence ends: which number has the main server confirmed last, which has the standby got? If both have the same one, the standby can take over by hand. If not, the one with the higher number is the truth, and the missing messages are transferred from its journal. Under no circumstances do I start two at the same time or “just try it”. As long as we don’t know, it stays closed. An hour of standstill costs trust, two versions of the truth cost the licence. Before opening, a check: replay the journal, compare the state, do balances and trades match? Then we open in the prescribed way, first a phase in which orders can be cancelled, then an auction, not simply “on”. The time is announced 15 minutes in advance. Afterwards the question isn’t only why it stopped but why the standby didn’t take over. My suspicion: it had never been tried in real operation. So from now on we change over deliberately once a month, on a Saturday, until it’s boring."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uO","uH","uN","uF","uB","uD"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(o,h,n,s,b,d,f)=>{const cap=b/s*1e6,core=1e9/n,hot=o*h/100,use=hot/core*100;const ok=cap>=o;return [ok&&use<70?'that works':'not enough',ok?(use<70?'the busiest share uses '+f(use)+'% of one core':'one share is too much for a core'):'storing manages '+f(cap)+' orders/s','Storing: '+f(cap)+' orders/s'+(ok?'.':' – <b>larger bundles</b>. You’d need at least '+f(Math.ceil(o*s/1e6))+' orders per bundle.'),'Matching: '+f(core/1e6)+' million/s per core, so '+f(Math.max(1,Math.ceil(o/core/.5)))+' core(s) for all the shares.','A confirmation takes about '+f(s*1.5+n/1000)+' µs plus network. Of these '+f(n/1000)+' µs are matching.','Restart: replaying '+f(d)+' million messages takes '+f(d*1e6*n/1e9)+' s.'+(d*1e6*n/1e9>60?' <b>Take snapshots more often.</b>':'')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
