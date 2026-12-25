@@ -1079,6 +1079,7 @@
   "103": "pages/103-solid.html",
   "104": "pages/104-creational-patterns.html",
   "105": "pages/105-structural-patterns.html",
-  "106": "pages/106-behavioral-patterns.html"
+  "106": "pages/106-behavioral-patterns.html",
+  "107": "pages/107-lld-interview.html"
  }
 };
