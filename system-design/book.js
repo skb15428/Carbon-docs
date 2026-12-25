@@ -1063,6 +1063,7 @@
   "87": "pages/87-distributed-locks.html",
   "88": "pages/88-distributed-transactions.html",
   "89": "pages/89-delivery-guarantees.html",
-  "90": "pages/90-unique-ids-at-scale.html"
+  "90": "pages/90-unique-ids-at-scale.html",
+  "91": "pages/91-kafka-internals.html"
  }
 };
