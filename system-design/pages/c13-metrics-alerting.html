@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metrics and alerting (like Datadog)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#sd-c13">← Carbon Docs</a><span>System Design</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">System Design / Volume 3: High-level design case studies / Warm-up: one main idea each / Case study C13</p>
+  <h1>Metrics and alerting (like Datadog)</h1>
+  <p class="sub">100,000 servers report how they’re doing every ten seconds. That’s a million numbers a second, almost all of them boring. Your system should store them so cheaply that nobody minds, draw 30 days in a flash, and make exactly one phone call when something really burns.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>16 bytes become 2.6</h3><p>The same time gap? One bit. The same value? One bit.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>3,221 alarms or one</h3><p>The database is down. 150 services scream. One call is enough.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">This is about building the monitoring system itself. How to use one (SLOs, burn rates, percentiles) is in topics 42 and 99. Measured here: a small time-series database written in Go, downsampling over 52 million points, and an alarm engine over 24 hours.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rq">1 Requirements</a><a href="#bp">2 The big picture</a><a href="#co">3 Deep dive: storing</a><a href="#ds">4 Deep dive: downsampling</a><a href="#al">5 Deep dive: alarms</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Decision</th><th>Chosen</th><th>Why</th></tr></thead><tbody><tr><th>Storing</th><td>delta + XOR, blocks of 2 hours</td><td>2.6 instead of 16 bytes, no loss</td></tr><tr><th>Collecting</th><td>pull, or push with a dead man’s rule</td><td>8 s until a dead server is noticed</td></tr><tr><th>Splitting up</th><td>hash(name + labels)</td><td>a series always lives in one place</td></tr><tr><th>Old data</th><td>5 min and 1 h: min, max, sum, count</td><td>7.9 instead of 164 TB for two years</td></tr><tr><th>Alarms</th><td>lasts, group, mute consequences</td><td>1 instead of 3,221 calls</td></tr><tr><th>The biggest risk</th><td>number of series</td><td>an upper limit per team</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Load isn’t the problem: one core takes in 34 million points a second.</li><li>The number of series is: every label multiplies.</li><li>Newest data in memory, two-hour blocks on disk, old ones in object storage.</li><li>Downsampling keeps min, max, sum and count. Never only the average.</li><li>The alarm engine must be simpler and more reliable than everything it watches.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">The 45 minutes at a glance</h3>
+  <div class="frame"><div><b>1. 0–8</b><span>which questions, how many series?</span></div><div><b>2. 8–18</b><span>collect, distribute, store, ask</span></div><div><b>3. 18–33</b><span>compression, downsampling, series</span></div><div><b>4. 33–45</b><span>alarms, and who watches the watcher</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I store it in PostgreSQL / Cassandra, one row per value.” A million rows a second at 50 to 100 bytes each, 8 TB a day. For numbers that nobody will ever look at on their own. The task calls for a storage that’s only good at one thing: millions of short number sequences that grow at the end.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Requirements: many numbers, few questions</h2>
+  <p class="lede">An electricity meter counts day and night, and somebody looks at it once a year. If it stood still, though, you’d want to know at once. A monitoring system is a hundred million electricity meters.</p>
+  <div class="scene" data-scene="rq"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Series = name + labels.</li><li>1 M points/s are easy, <b>10 M series</b> are not.</li><li>A missing point is allowed, a missing alarm isn’t.</li><li>225 GB a day instead of 1.4 TB.</li><li>Never use it for billing.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>The big picture: collect, hold, put away, ask</h2>
+  <p class="lede">In an archive, today’s post is on the desk, last week’s in the cupboard, and the rest in the basement. Whoever asks for something gets it from wherever it is, and doesn’t notice the difference.</p>
+  <div class="scene" data-scene="bp"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>A series always goes to the same nodes.</li><li>Newest: RAM + log. After 2 h: finished blocks.</li><li>S3 is the archive, nothing is changed there.</li><li>Query puts new and old together.</li><li>Alarms take the <b>shortest</b> way.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Deep dive 1: from 16 to 2.6 bytes, without losing anything</h2>
+  <p class="lede">“What’s the time?” – “Ten past.” – “And now?” – “Ten minutes later.” – “And now?” – “Same again.” Whoever only says what’s <i>different</i> is finished quickly.</p>
+  <div class="scene" data-scene="co"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Time: change of the gap, usually <b>1 bit</b>.</li><li>Value: XOR with the last one.</li><li>2.6 instead of 16 bytes, no loss.</li><li>34 M points/s in, 51 M out, per core.</li><li>Only works in order.</li></ul></div>
+  <details class="code"><summary>Go: a small time-series database with Gorilla compression</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c">// Purpose: a small time-series database. Store time and value in as few bits as possible (as Facebook's Gorilla does), check that nothing is lost, and measure how much one core takes in.</span>
+package main
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+	"math/rand"
+	"time"
+)
+
+type W struct{ b []byte; free uint } <span class="c">// writes single bits</span>
+func (w *W) put(v uint64, n uint) {
+	for n &gt; 0 {
+		if w.free == 0 { w.b = append(w.b, 0); w.free = 8 }
+		k := min(n, w.free); w.b[len(w.b)-1] |= byte(v&gt;&gt;(n-k)&amp;(1&lt;&lt;k-1)) &lt;&lt; (w.free - k); w.free -= k; n -= k
+	}
+}
+type R struct{ b []byte; pos uint }
+func (r *R) get(n uint) (v uint64) {
+	for n &gt; 0 { k := min(n, 8-r.pos%8); v = v&lt;&lt;k | uint64(r.b[r.pos/8]&gt;&gt;(8-r.pos%8-k))&amp;(1&lt;&lt;k-1); r.pos += k; n -= k }
+	return
+}
+type Series struct{ w W; n int; t, d int64; v uint64; lead, tail uint }
+func (s *Series) Add(t int64, x float64) {
+	v := math.Float64bits(x)
+	if s.n == 0 { s.w.put(uint64(t), 64); s.w.put(v, 64); s.lead = 99 } else {
+		d := t - s.t; dd := d - s.d <span class="c">// time: only the change of the gap, usually 0 = one single bit</span>
+		switch { case dd == 0: s.w.put(0, 1); case dd &gt;= -63 &amp;&amp; dd &lt;= 64: s.w.put(0b10, 2); s.w.put(uint64(dd+63), 7); default: s.w.put(0b11, 2); s.w.put(uint64(d), 32) }
+		if x := v ^ s.v; x == 0 { s.w.put(0, 1) } else { <span class="c">// value: only the bits that are different from the last one</span>
+			l, tz := min(uint(bits.LeadingZeros64(x)), 31), uint(bits.TrailingZeros64(x))
+			if s.lead != 99 &amp;&amp; l &gt;= s.lead &amp;&amp; tz &gt;= s.tail { s.w.put(0b10, 2) } else { s.lead, s.tail = l, tz; s.w.put(0b11, 2); s.w.put(uint64(l), 5); s.w.put(uint64(64-l-tz-1), 6) }
+			s.w.put(x&gt;&gt;s.tail, 64-s.lead-s.tail)
+		}
+		s.d = d
+	}
+	s.t, s.v = t, v; s.n++
+}
+func (s *Series) Read(f func(int64, float64)) {
+	r := R{b: s.w.b}; t := int64(r.get(64)); v := r.get(64); var d int64; var l, tz uint; f(t, math.Float64frombits(v))
+	for i := 1; i &lt; s.n; i++ {
+		if r.get(1) == 1 { if r.get(1) == 0 { d += int64(r.get(7)) - 63 } else { d = int64(r.get(32)) } }
+		t += d
+		if r.get(1) == 1 { if r.get(1) == 1 { l = uint(r.get(5)); tz = 64 - l - uint(r.get(6)) - 1 }; v ^= r.get(64-l-tz) &lt;&lt; tz }
+		f(t, math.Float64frombits(v))
+	}
+}
+func main() {
+	const N = 720 <span class="c">// two hours, every 10 s</span>
+	kinds := []struct{ name string; next func(i int, last float64) float64 }{
+		{"does the server live? (1, 1, 1 …)", func(int, float64) float64 { return 1 }},
+		{"memory in MB, changes slowly", func(i int, l float64) float64 { if i == 0 { return 4096 }; if rand.Intn(4) &gt; 0 { return l }; return l + float64(rand.Intn(9)-4) }},
+		{"counter of requests, +500 ± 60", func(i int, l float64) float64 { return l + math.Round(500+60*rand.NormFloat64()) }},
+		{"CPU in % with one decimal", func(int, float64) float64 { return math.Round((40+8*rand.NormFloat64())*10) / 10 }},
+	}
+	fmt.Printf("%-38s%16s\n", "two hours, one value every 10 s", "bytes per point"); sum := 0.0
+	for _, k := range kinds {
+		var s Series; var in []float64; last := 0.0; t := int64(1767225600)
+		for i := 0; i &lt; N; i++ { last = k.next(i, last); in = append(in, last); s.Add(t+int64(i*10), last) }
+		i, ok := 0, true; s.Read(func(a int64, b float64) { ok = ok &amp;&amp; a == t+int64(i*10) &amp;&amp; b == in[i]; i++ })
+		b := float64(len(s.w.b)) / N; sum += b; fmt.Printf("%-38s%16.2f   read back without loss: %v\n", k.name, b, ok &amp;&amp; i == N)
+	}
+	fmt.Printf("%-38s%16.2f   instead of 16 (8 time + 8 value), %.1f × smaller\n\n", "average", sum/4, 16/(sum/4))
+	const S = 200_000; all := make([]Series, S); start := time.Now(); n := 0
+	for i := 0; i &lt; 60; i++ { for s := range all { all[s].Add(int64(1767225600+i*10), float64(i*500+s%97*i)); n++ } }
+	d := time.Since(start).Seconds(); fmt.Printf("taking in: %d million points into %d,000 series, 1 core: %.1f million points/s\n", n/1e6, S/1000, float64(n)/d/1e6)
+	start = time.Now(); p, x := 0, 0.0; for s := range all[:50_000] { all[s].Read(func(_ int64, v float64) { p++; x += v }) }
+	fmt.Printf("reading:   %d million points, 1 core: %.0f million points/s\n", p/1e6, float64(p)/time.Since(start).Seconds()/1e6)
+}
+
+<span class="c">// Output:</span>
+<span class="c">// two hours, one value every 10 s        bytes per point</span>
+<span class="c">// does the server live? (1, 1, 1 …)                 0.27   read back without loss: true</span>
+<span class="c">// memory in MB, changes slowly                      0.49   read back without loss: true</span>
+<span class="c">// counter of requests, +500 ± 60                    2.44   read back without loss: true</span>
+<span class="c">// CPU in % with one decimal                         7.24   read back without loss: true</span>
+<span class="c">// average                                           2.61   instead of 16 (8 time + 8 value), 6.1 × smaller</span>
+<span class="c">// </span>
+<span class="c">// taking in: 12 million points into 200,000 series, 1 core: 34.5 million points/s</span>
+<span class="c">// reading:   3 million points, 1 core: 51 million points/s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ds">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Deep dive 2: 30 days in a flash, and what gets lost</h2>
+  <p class="lede">Of last summer’s weather you know: “hot in July, a storm on the 12th.” Not the temperature at 14:03:20. The hail on the 12th shouldn’t get lost, though, just because the day was nice on average.</p>
+  <div class="scene" data-scene="ds"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>30 days: 144,000 instead of 52 M values.</li><li>Keep <b>min, max, sum, count</b>.</li><li>Average of averages: 215 instead of 26 ms.</li><li>15 days fine, 90 days medium, 2 years coarse.</li><li>The cheapest series is the one nobody sends.</li></ul></div>
+  <details class="code"><summary>Python: raw, 5 minutes, 1 hour</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: one graph “CPU of 200 servers, last 30 days”. From the raw values or from sums prepared in advance (downsampling)? How quick, how large, and what do you lose if you only keep the average?</span>
+import time
+import numpy as np
+r = np.random.default_rng(1); S, DAY = 200, 8640; T = 30 * DAY                      <span class="c"># a value every 10 s</span>
+raw = np.clip(40 + 15 * np.sin(np.arange(T) / DAY * 2 * np.pi) + r.normal(0, 6, (S, T)), 0, 100).astype("f4"); at = 20 * DAY + 4321; raw[17, at:at + 4] = 100   <span class="c"># one server: 40 seconds at 100%</span>
+def roll(x, k): y = x.reshape(S, -1, k); return {"min": y.min(2), "max": y.max(2), "sum": y.sum(2, dtype="f8"), "n": np.full(y.shape[:2], k)}
+five, hour = roll(raw, 30), roll(raw, 360)
+def graph_raw(): m = raw.reshape(S, 720, 360); return m.mean((0, 2)), m.max((0, 2))   <span class="c"># 720 dots on the screen = one per hour</span>
+def graph(q, k): f = lambda n: q[n].reshape(S, 720, k); return f("sum").sum((0, 2)) / f("n").sum((0, 2)), f("max").max((0, 2))
+print(f"{'30 days, 200 servers, 720 dots':34}{'points read':&gt;13}{'time':&gt;10}{'space (2.6 B)':&gt;15}{'same picture?':&gt;15}"); base = None
+for name, f, pts, col in (("raw, every 10 s", graph_raw, S * T, 1), ("5 minutes: min max sum count", lambda: graph(five, 12), S * T // 30, 4), ("1 hour: min max sum count", lambda: graph(hour, 1), S * T // 360, 4)):
+    best = 9; [(lambda t: (f(), globals().__setitem__("best", min(best, time.perf_counter() - t))))(time.perf_counter()) for _ in range(5)]; g = f(); base = base or g; same = np.allclose(g[0], base[0], atol=.01) and np.allclose(g[1], base[1]); print(f"{name:34}{pts:13,}{best * 1e3:8.1f} ms{pts * col * 2.6 / 1e6:12.1f} MB{'yes' if same else 'no':&gt;15}")
+h = at // 360; print(f"\n40 seconds at 100% on server 17, in this hour: average {hour['sum'][17, h] / 360:.1f}%, maximum {hour['max'][17, h]:.0f}%")
+lat = [r.lognormal(3, .4, 9000), r.lognormal(6, .3, 100)]; print(f"average of the averages: {np.mean([x.mean() for x in lat]):.0f} ms, right (sum ÷ count): {np.concatenate(lat).mean():.0f} ms  (server A 9,000 requests, B 100)")
+gb = lambda pts: pts * 2.6 / 1e9; n = 10_000_000; print(f"\n{n // 10**6} million series: raw 15 days {gb(n * DAY * 15) / 1e3:.1f} TB | raw for 2 years {gb(n * DAY * 730) / 1e3:.0f} TB | raw 15 days + 5 min for 90 days + 1 h for 2 years {gb(n * (DAY * 15 + 4 * 288 * 90 + 4 * 24 * 730)) / 1e3:.1f} TB")
+
+<span class="c"># Output:</span>
+<span class="c"># 30 days, 200 servers, 720 dots      points read      time  space (2.6 B)  same picture?</span>
+<span class="c"># raw, every 10 s                      51,840,000    29.1 ms       134.8 MB            yes</span>
+<span class="c"># 5 minutes: min max sum count          1,728,000     7.1 ms        18.0 MB            yes</span>
+<span class="c"># 1 hour: min max sum count               144,000     0.1 ms         1.5 MB            yes</span>
+<span class="c"># </span>
+<span class="c"># 40 seconds at 100% on server 17, in this hour: average 38.4%, maximum 100%</span>
+<span class="c"># average of the averages: 215 ms, right (sum ÷ count): 26 ms  (server A 9,000 requests, B 100)</span>
+<span class="c"># </span>
+<span class="c"># 10 million series: raw 15 days 3.4 TB | raw for 2 years 164 TB | raw 15 days + 5 min for 90 days + 1 h for 2 years 7.9 TB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="al">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Deep dive 3: push or pull, and one call instead of 3,221</h2>
+  <p class="lede">A smoke detector that beeps at every slice of toast gets its battery taken out. And one that silently has an empty battery is no better. A good one beeps seldom, but then rightly, and says when it’s broken itself.</p>
+  <div class="scene" data-scene="al"></div>
+  
+  
+  <div class="remember"><h3>Remember</h3><ul><li>Pull: 8 s. Push: silence needs a rule.</li><li>Lasting + whole service: 3,221 → 151.</li><li>Group + mute: <b>→ 1</b>.</li><li>Two engines, rather twice than never.</li><li>Somebody outside watches the watcher.</li></ul></div>
+  <details class="code"><summary>Python: an alarm engine over 24 hours, push vs pull</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: from millions of measured values to one phone call. A small alarm engine over 24 hours: 300 services with 5 copies each, short spikes, and one evening a dead database that all of them need.</span>
+import random, collections
+r = random.Random(1); SVC, COP, STEP, DAY = 300, 5, 30, 86400; NEEDS = {s for s in range(SVC) if s % 2 == 0}; DEAD = (72_000, 73_800); LATE = [r.randrange(0, 600) for _ in range(SVC)]   <span class="c"># 20:00 to 20:30: the database is gone. Services notice it sooner or later (caches)</span>
+spike = collections.defaultdict(set)                              <span class="c"># harmless spikes: 30 to 90 seconds, on one copy only</span>
+for _ in range(2500): t, k = r.randrange(0, DAY, STEP), (r.randrange(SVC), r.randrange(COP)); [spike[t + i * STEP].add(k) for i in range(r.choice((1, 1, 2, 3)))]
+def bad(t): return spike[t] | ({(s, c) for s in NEEDS if t &gt;= DEAD[0] + LATE[s] for c in range(COP)} if DEAD[0] &lt;= t &lt; DEAD[1] else set())
+def run(per, wait, group, inhibit, twins=1):                      <span class="c"># per: what an alarm is about | wait: how long it has to last | group: put together | inhibit: cause mutes consequences</span>
+    since, fired, calls, first = {}, set(), 0, None
+    for t in range(0, DAY, STEP):
+        b = bad(t); count = collections.Counter(s for s, _ in b); now = {k if per == "copy" else (k[0],) for k in b if per == "copy" or count[k[0]] &gt;= 3}; db = DEAD[0] &lt;= t &lt; DEAD[1]
+        if db: now.add(("DB",))
+        for k in list(since):
+            if k not in now: del since[k]; fired.discard(k)
+        new = []
+        for k in now:
+            since.setdefault(k, t)
+            if k not in fired and t - since[k] &gt;= wait: fired.add(k); new.append(k)
+        if inhibit and db and ("DB",) in fired: new = [k for k in new if k == ("DB",)]
+        n = (1 if group and new else len(new)) * twins; calls += n
+        if n and db and first is None: first = t - DEAD[0]
+    return calls, first
+print(f"{'rule':58}{'calls in 24 h':&gt;14}{'database noticed':&gt;18}")
+for name, a in (("every copy, at once", ("copy", 0, 0, 0)), ("every copy, lasts 2 minutes", ("copy", 120, 0, 0)), ("whole service (3 of 5 copies), lasts 2 minutes", ("svc", 120, 0, 0)), ("+ what comes together is one message", ("svc", 120, 1, 0)), ("+ the cause mutes the consequences", ("svc", 120, 1, 1)), ("+ two alarm engines that don't know about each other", ("svc", 120, 1, 1, 2))):
+    c, f = run(*a); print(f"{name:58}{c:14,}{f'after {f} s':&gt;18}")
+print("\na server dies without a word. When does somebody notice (10,000 tries)?"); D = [r.uniform(0, 10) for _ in range(10_000)]; pull = sorted(10 - d + 3 for d in D); push = sorted(30 - d + r.uniform(0, 10) for d in D)
+print(f"  pull every 10 s: the next visit fails (3 s of waiting)          P50 {pull[5000]:4.1f} s   worst {pull[-1]:4.1f} s\n  push every 10 s: three messages in a row are missing            P50 {push[5000]:4.1f} s   worst {push[-1]:4.1f} s   without this rule: never")
+jit = collections.Counter(int(t * 10) for t in (0.05 + r.expovariate(50) for _ in range(20_000))); even = collections.Counter(int(r.uniform(0, 10) * 10) for _ in range(20_000)); print(f"  20,000 senders, all at :00, :10, :20: {max(jit.values()):,} in the busiest 100 ms, spread evenly: {max(even.values())}")
+
+<span class="c"># Output:</span>
+<span class="c"># rule                                                       calls in 24 h  database noticed</span>
+<span class="c"># every copy, at once                                                3,221         after 0 s</span>
+<span class="c"># every copy, lasts 2 minutes                                          751       after 120 s</span>
+<span class="c"># whole service (3 of 5 copies), lasts 2 minutes                       151       after 120 s</span>
+<span class="c"># + what comes together is one message                                  21       after 120 s</span>
+<span class="c"># + the cause mutes the consequences                                     1       after 120 s</span>
+<span class="c"># + two alarm engines that don't know about each other                   2       after 120 s</span>
+<span class="c"># </span>
+<span class="c"># a server dies without a word. When does somebody notice (10,000 tries)?</span>
+<span class="c">#   pull every 10 s: the next visit fails (3 s of waiting)          P50  8.1 s   worst 13.0 s</span>
+<span class="c">#   push every 10 s: three messages in a row are missing            P50 30.0 s   worst 40.0 s   without this rule: never</span>
+<span class="c">#   20,000 senders, all at :00, :10, :20: 18,356 in the busiest 100 ms, spread evenly: 237</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a metrics and alerting platform for 100,000 servers.”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>series, resolution, how long?</span></div><div><b>2. Build</b><span>collect → ingester → blocks → query</span></div><div><b>3. Go deeper</b><span>compression, downsampling, series</span></div><div><b>4. Alarms</b><span>last, group, mute, watch the watcher</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Let me start with a number that decides the rest. 100,000 servers with 100 series each are ten million series. Every ten seconds that’s a million points a second. One point is allowed to be lost, an alarm isn’t. Collectors fetch the values and send each series by hash of name and labels to three ingesters. There the newest hours are in memory, with a log against crashes. After two hours it’s a finished block that goes to object storage. In a normal database a point would need 50 to 100 bytes. I store the time as the change of the gap, which is usually one bit, and the value as an XOR with the one before. In my own small implementation that was 2.6 bytes on average, without loss, and one core managed 34 million points a second. So points aren’t the bottleneck, series are: every label multiplies, and a user ID as a label kills the system. That’s why there’s an upper limit per team. For old data I calculate 5-minute and 1-hour values in the background, and always min, max, sum and count, because an average hides a spike of 40 seconds. A graph over 30 days then reads 144,000 values instead of 52 million, and two years need 8 instead of 164 terabytes. The alarm engine gets the shortest way: only memory, no other services. In my simulation of a day, a simple rule made 3,221 calls. Lasting two minutes, whole service, put together, and the cause mutes the consequences: one. And somebody outside our system watches whether the alarm engine is still alive.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not a normal database?</li><li>Push or pull?</li><li>What’s the problem with a user ID as a label?</li><li>What do you lose with downsampling?</li><li>Who monitors the monitoring?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same question, answered with decisions, failure modes and the path to get there.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Buy or run?</th><td>Datadog costs about as much as a small team from a few hundred servers on, and is there tomorrow. Prometheus + Mimir/Thanos costs people. The point to change is usually at a bill of several hundred thousand a year, not before.</td></tr><tr><th>Series as a budget</th><td>Every team gets, for example, 200,000 active series, sees them in a table, and the 200,001st is refused with a clear message. Without that, one careless label takes away the monitoring from all.</td></tr><tr><th>Refuse, don’t collapse</th><td>If a tenant sends ten times as much, his ingester must not run out of memory. Limits at the distributor, and shuffle sharding: each tenant only on a few nodes.</td></tr><tr><th>The monitoring must not hang on what it watches</th><td>Not in the same cluster, not behind the same login, not with the same DNS. Several large outages lasted longer because the dashboards were down as well.</td></tr><tr><th>Change of names</th><td>Whoever renames a metric breaks alarms silently: the rule finds nothing and stays quiet. A test in the pipeline checks that every rule finds data.</td></tr><tr><th>OpenTelemetry as the way in</th><td>Measure with an open standard, then you can change the system behind it without touching 300 services.</td></tr><tr><th>A review of the alarms</th><td>Once a month: which alarms rang, which led to an action? Whatever nobody reacted to three times gets deleted. More than two calls per shift is a fault of the system.</td></tr><tr><th>Clock of the servers</th><td>Points from the future or an hour too late: refuse and count. If the collector sets the time (pull), this problem doesn’t exist.</td></tr></tbody></table></div>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Plan your metrics system</h2>
+  <p class="lede">Servers, series, resolution → points, memory, storage.</p>
+  <div class="calc">
+   <div>
+    <label for="uS">Servers<input id="uS" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="uM">Series per server<input id="uM" type="number" inputmode="decimal" min="1" step="any" value="100"></label>
+    <label for="uI">Every … seconds<input id="uI" type="number" inputmode="decimal" min="1" step="any" value="10"></label>
+    <label for="uL">Values of an additional label<input id="uL" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="uD">Raw kept (days)<input id="uD" type="number" inputmode="decimal" min="1" step="any" value="15"></label>
+    <label for="uB">Bytes per point<input id="uB" type="number" inputmode="decimal" min="0.3" step="any" value="2.6"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100000,100,10,1,15,2.6">This page</button><button class="chip" type="button" data-p="100000,100,10,50,15,2.6">+ label “user”</button><button class="chip" type="button" data-p="200,300,15,1,30,2.6">Small company</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers to know</h2>
+  <div class="tiles"><div><b>10 M series</b><span>1 M points/s</span></div><div><b>34 M/s</b><span>One core takes in</span></div><div><b>1 bit</b><span>Time with a steady gap</span></div><div><b>16 → 2.6 bytes</b><span>Without loss</span></div><div><b>2 hours</b><span>Then the block is finished</span></div><div><b>min max sum count</b><span>Never only the average</span></div><div><b>52 M → 144,000</b><span>Values for 30 days</span></div><div><b>164 → 7.9 TB</b><span>Two years in stages</span></div><div><b>8 s / 30 s</b><span>Pull / push notices death</span></div><div><b>3,221 → 1</b><span>Calls in 24 hours</span></div><div><b>Series limit</b><span>Per team, with a message</span></div><div><b>Dead man’s switch</b><span>Watches the watcher</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Case study C13 in System Design, Volume 3. Next: C14, a chat like WhatsApp: a message that waits on a phone in the underground, and two ticks.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Time-series compression","objects":[{"id":"a","type":"box","x":92,"y":116.1,"w":1.4,"d":1.4,"h":3.6,"t":"red","name":"16 B"},{"id":"b","type":"box","x":204,"y":116.1,"w":1.4,"d":1.4,"h":0.6,"t":"lime","name":"2.6 B"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Alert grouping","objects":[{"id":"s1","type":"server","x":84,"y":40.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s2","type":"server","x":67.8,"y":49.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s3","type":"server","x":51.6,"y":59.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s4","type":"server","x":35.4,"y":68.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s5","type":"server","x":19.2,"y":77.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s6","type":"server","x":100.2,"y":49.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s7","type":"server","x":84,"y":59.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s8","type":"server","x":67.8,"y":68.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s9","type":"server","x":51.6,"y":77.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s10","type":"server","x":35.4,"y":87.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s11","type":"server","x":116.4,"y":59.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s12","type":"server","x":100.2,"y":68.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s13","type":"server","x":84,"y":77.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s14","type":"server","x":67.8,"y":87.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s15","type":"server","x":51.6,"y":96.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s16","type":"server","x":132.6,"y":68.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s17","type":"server","x":116.4,"y":77.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s18","type":"server","x":100.2,"y":87.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s19","type":"server","x":84,"y":96.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s20","type":"server","x":67.8,"y":106,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s21","type":"server","x":148.8,"y":77.9,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s22","type":"server","x":132.6,"y":87.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s23","type":"server","x":116.4,"y":96.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s24","type":"server","x":100.2,"y":106,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"s25","type":"server","x":84,"y":115.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"red"},{"id":"e","type":"box","x":176,"y":95.9,"w":1.2,"d":1.2,"h":1,"t":"purple","name":"engine"},{"id":"u","type":"crowd","x":254,"y":95.9,"size":1.5,"n":1,"name":"on call"}],"steps":[{"o":{},"f":[{"p":["s13","e"],"t":"red","r":6},{"p":["e","u"],"t":"lime","r":1}]}]},"rq":{"vb":[420,182],"label":"Metrics workload","mean":{"blue":"Written: all the time","amber":"Read: seldom","red":"Alarms: must not fail"},"objects":[{"id":"w","type":"box","x":34,"y":135,"w":1.2,"d":1.2,"h":3.8,"t":"blue","name":"written","pb":1},{"id":"r","type":"box","x":104,"y":135,"w":1.2,"d":1.2,"h":0.4,"t":"amber","name":"read","pb":1},{"id":"a","type":"box","x":172,"y":135,"w":1.2,"d":1.2,"h":0.9,"t":"red","name":"alarms","pb":1},{"id":"k","type":"card","x":212,"y":11,"w":200,"name":"what’s wanted","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":312,"y":149,"name":""}],"steps":[{"title":"What should it be able to do?","m":[["Take in","numbers with labels"],["Draw","last hour, last year"],["Wake up","by rules"],["Not","logs, traces, money"]],"o":{"k":{"t":"blue","rows":["http_requests{svc,pod,code}","graph: 1 h … 2 years","rule: “5% errors for 2 min”","losing a point: allowed"],"hl":{"2":"red","3":"lime"}},"m":{"p":"=a missing point is no drama","pt":"teal"}},"f":[],"what":"A measured value consists of a name, <b>labels<\/b>, a time and a number. Name plus labels is a series. The relief: a single missing point doesn’t matter, so you don’t need any transactions. What must not fail is the alarm, and exactly then when everything else is failing.","say":"A series is name plus labels; points may be lost, alerting may not.","ask":["Why not logs in the same system?","Logs are text, large, and are searched by words. Metrics are numbers, tiny, and are added up. Topic 99 shows the difference."]},{"title":"Numbers on the board","m":[["Servers","100,000 × 100 series"],["Series","10 M active"],["Every 10 s","1 M points/s"],["Per day","225 GB at 2.6 B"]],"o":{"k":{"t":"purple","nm":"numbers","rows":["10 M series ÷ 10 s = 1 M/s","× 16 B = 1.4 TB a day","× 2.6 B = 225 GB a day","15 days = 3.4 TB (× 3 copies)"],"hl":{"1":"red","2":"lime"}},"m":{"p":"=that fits on a few machines","pt":"teal"}},"f":[],"what":"A million points a second sounds like a lot. But a single core takes in 34 million (measured further down), so computing isn’t the bottleneck. What counts is the <b>number of series<\/b>: every active one needs a place in the index and in memory, about 1 to 3 kB. 10 million are 10 to 30 GB of RAM.","say":"Active series, not points per second, drive memory and cost.","ask":["What makes the number explode?","A label with too many values: user ID, URL with an ID in it, IP. Ten thousand users × 5 codes × 20 pods is a million series from one line of code."]},{"title":"What it promises","m":[["Visible after","15 s"],["Alarm after","the rule + 30 s"],["Raw","15 days"],["Coarse","2 years"]],"o":{"k":{"t":"lime","nm":"the promise","rows":["graph of 1 h: below 200 ms","graph of 1 year: below 2 s","one zone down: goes on","one point lost: all right"],"hl":{"2":"lime"}},"m":{"p":"=available before exact","pt":"teal"}},"f":[],"what":"In terms of CAP (topic 83) this is a clear case: <b>available before consistent<\/b>. Better a graph with a gap than no graph during the outage. So write to three copies, two are enough, and when reading put together what’s there.","say":"Choose availability: accept gaps rather than blocking during incidents.","ask":["Is billing from these numbers allowed?","No. Points can be lost or counted twice. For money you need the events (topic 95)."]}],"own":1},"bp":{"vb":[420,209],"label":"Metrics platform architecture","mean":{"blue":"Servers","purple":"Collect and distribute","amber":"Newest hours, in memory","teal":"Blocks for years","lime":"Questions","red":"Alarm engine"},"objects":[{"id":"s0","type":"server","x":34,"y":72.1,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":"servers"},{"id":"s1","type":"server","x":34,"y":120.1,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"s2","type":"server","x":34,"y":168.1,"w":0.9,"d":0.9,"h":0.8,"t":"blue","name":""},{"id":"c","type":"box","x":112,"y":120.1,"w":1.2,"d":1.2,"h":0.8,"t":"purple","name":"collect"},{"id":"i0","type":"box","x":200,"y":68.1,"w":1,"d":1,"h":0.7,"t":"amber","name":"ingesters"},{"id":"i1","type":"box","x":200,"y":120.1,"w":1,"d":1,"h":0.7,"t":"amber","name":""},{"id":"i2","type":"box","x":200,"y":172.1,"w":1,"d":1,"h":0.7,"t":"amber","name":""},{"id":"o","type":"cyl","x":300,"y":184.1,"r":0.95,"h":1,"t":"teal","name":"S3 blocks","w":1.2},{"id":"q","type":"box","x":300,"y":92.1,"w":1.1,"d":1.1,"h":0.8,"t":"lime","name":"query"},{"id":"a","type":"box","x":380,"y":56.1,"w":1,"d":1,"h":0.8,"t":"red","name":"alarms"},{"id":"u","type":"crowd","x":380,"y":148.1,"size":1.5,"n":1,"name":"graphs"}],"steps":[{"title":"From the server to memory","m":[["Collect","every 10 s"],["Distribute","hash(name + labels)"],["To","3 ingesters, 2 do"],["Stored","in RAM + log"]],"o":{},"f":[{"p":["s0","c"],"t":"blue","r":2},{"p":["s1","c"],"t":"blue","r":2},{"p":["s2","c"],"t":"blue","r":2},{"p":["c","i0"],"t":"purple","r":3},{"p":["c","i1"],"t":"purple","r":3},{"p":["c","i2"],"t":"purple","r":2}],"what":"Collectors fetch the values or receive them, add labels such as region and team, and send every series by hash to always the <b>same<\/b> three nodes. There the newest hours are in memory, and a log on disk (WAL) protects against a crash.","say":"Distributors hash each series to three ingesters holding recent data in memory plus a WAL.","ask":["Why the same node for a series each time?","Because compression only works with the previous value. If the points are scattered, nothing is left of it."]},{"title":"Putting it away","m":[["Every 2 hours","one block, finished"],["Contents","index + values"],["To","object storage"],["Then","merge, make coarser"]],"o":{},"f":[{"p":["i0","o"],"t":"amber","r":3},{"p":["i1","o"],"t":"amber","r":2},{"p":["i2","o"],"t":"amber","r":2}],"what":"After two hours a block is complete and is <b>never changed again<\/b>. It goes to object storage, which costs almost nothing and doesn’t lose anything. In the background small blocks become big ones, duplicates from the three copies are removed, and coarse versions are calculated for old data.","say":"Immutable two-hour blocks go to object storage; compactors merge, dedupe and downsample.","ask":["Which systems do it this way?","Prometheus with Thanos or Mimir, also VictoriaMetrics with small differences. Datadog’s own storage follows similar ideas."]},{"title":"Asking and watching","m":[["Query","knows both places"],["New","from the ingesters"],["Old","from the blocks"],["Alarms","only ask memory"]],"o":{},"f":[{"p":["i0","q"],"t":"lime","r":3},{"p":["o","q"],"t":"teal","r":2},{"p":["q","u"],"t":"lime","r":2},{"p":["i0","a"],"t":"red","r":2}],"what":"A question goes to the <b>query<\/b> service. It splits it up by day, fetches the new things from memory and the old ones from blocks, and puts them together. The alarm engine has its own way: only memory, no S3, no login service. The fewer parts it needs, the more likely it still works in an outage.","say":"Queriers merge recent and historical data; the alert path avoids non-essential dependencies.","ask":["What if somebody opens a graph with a million series?","A limit per question (series, points, time) and per team. Otherwise one colleague takes the monitoring away from all the others."]}],"own":1},"co":{"vb":[420,170],"label":"Delta and XOR compression","mean":{"blue":"Time","amber":"Value","lime":"1 bit: same as before"},"objects":[{"id":"t0","type":"box","x":24,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":"time"},{"id":"t1","type":"box","x":55,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":""},{"id":"t2","type":"box","x":86,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":""},{"id":"t3","type":"box","x":117,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":""},{"id":"t4","type":"box","x":148,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":""},{"id":"t5","type":"box","x":179,"y":71,"w":1,"d":1,"h":1.4,"t":"blue","name":""},{"id":"v0","type":"box","x":24,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":"value"},{"id":"v1","type":"box","x":55,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"v2","type":"box","x":86,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"v3","type":"box","x":117,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"v4","type":"box","x":148,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"v5","type":"box","x":179,"y":143,"w":1,"d":1,"h":1.4,"t":"amber","name":""},{"id":"k","type":"card","x":214,"y":11,"w":198,"name":"written out","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":313,"y":149,"name":""}],"steps":[{"title":"Each point written out","m":[["Time","8 bytes"],["Value","8 bytes"],["1 M points/s","1.4 TB a day"],["Most of it","!repeats itself"]],"o":{"k":{"t":"red","rows":["1767225600   4096.0","1767225610   4096.0","1767225620   4096.0","1767225630   4097.0"],"hl":{"2":"red"}},"m":{"p":"=16 bytes, always the same","pt":"red"}},"f":[],"what":"64 bits for the time, 64 for the number. But the time always grows by 10, and the memory usage of a server barely changes. Almost everything you store here is <b>already known<\/b>.","say":"Raw samples cost 16 bytes, but timestamps and values are highly predictable.","ask":["Why not simply zip?","It would work for old blocks. But for the newest hours you want to append a single value and read immediately, without unpacking 100 kB."]},{"title":"Time: how does the gap change?","m":[["Gap","10, 10, 10, 10"],["Change of the gap","0, 0, 0"],["Stored","1 bit"],["If delayed","9 bits"]],"o":{"t1":{"t":"lime","h":0.2},"t2":{"t":"lime","h":0.2},"t3":{"t":"lime","h":0.2},"t4":{"t":"lime","h":0.2},"t5":{"t":"lime","h":0.2},"k":{"t":"blue","nm":"delta of delta","rows":["1767225600 → 64 bits, once","+10   change 0 → “0”","+10   change 0 → “0”","+11   change 1 → 9 bits"],"hl":{"1":"lime","2":"lime"}},"m":{"p":"=64 bits become 1","pt":"teal"}},"f":[],"what":"Don’t store the time but how the <b>gap<\/b> changes. If it’s measured every ten seconds, the change is 0, and for that one bit is enough. If a value is a second late, it’s nine bits. Regular collecting pays off here directly.","say":"Delta-of-delta timestamps cost one bit when the scrape interval is steady.","ask":["What if points arrive in the wrong order?","Then this doesn’t work. That’s why late points are rejected or go into a separate small area and are sorted in later."]},{"title":"Value: what’s different?","m":[["XOR with the last","same → 0"],["Same","1 bit"],["Otherwise","the changed bits"],["On average","2.6 bytes"]],"o":{"v1":{"t":"lime","h":0.2},"v2":{"t":"lime","h":0.2},"v4":{"t":"lime","h":0.2},"v5":{"t":"lime","h":0.2},"v3":{"h":0.6},"k":{"t":"lime","nm":"bytes per point, measured","rows":["up = 1, 1, 1 …     0.27","memory in MB       0.49","request counter    2.44","CPU with decimals  7.24"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=6 × smaller, no loss","pt":"teal"}},"f":[],"what":"Put the new number over the old one bit by bit (XOR). Same? One bit. Slightly different? Then only the few bits in the middle are stored. On average <b>2.6 bytes<\/b>, and when reading back every number was exactly right. Decimals are the most expensive: CPU as a whole number costs a fraction.","say":"XOR against the previous value stores only changed bits: about 2.6 bytes per sample.","ask":["How quick is it?","34 million points a second written and 51 million read, on one core. It’s all shifting bits, so the CPU likes it."]}],"own":1},"ds":{"vb":[420,184],"label":"Downsampling tiers","mean":{"amber":"Every 10 s: 15 days","purple":"5 minutes: 90 days","teal":"1 hour: 2 years","red":"40 seconds at 100%"},"objects":[{"id":"a","type":"box","x":42,"y":135,"w":1.5,"d":1.5,"h":4.2,"t":"amber","name":"raw","pb":1},{"id":"b","type":"box","x":110,"y":135,"w":1.5,"d":1.5,"h":1.3,"t":"purple","name":"5 min","pb":1},{"id":"c","type":"box","x":176,"y":135,"w":1.5,"d":1.5,"h":0.4,"t":"teal","name":"1 h","pb":1},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"one graph, 30 days","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Nobody has 52 million dots on screen","m":[["30 days, 200 servers","52 M points"],["Screen","720 dots"],["Raw","29 ms + unpacking"],["From 1 h values","0.1 ms"]],"o":{"k":{"t":"amber","rows":["raw     51,840,000   29 ms","5 min    1,728,000    7 ms","1 h        144,000  0.1 ms","all three: the same picture"],"hl":{"2":"lime","3":"lime"}},"m":{"p":"=360 × fewer points","pt":"teal"}},"f":[],"what":"For a graph over 30 days, 52 million values have to be read and squeezed into 720 dots. If the sums for each hour are <b>already there<\/b>, it’s 144,000 values and exactly the same picture. The query service chooses the coarsest version that’s still fine enough.","say":"Queries pick the coarsest rollup that still satisfies the requested resolution.","ask":["When do you calculate it?","While merging the blocks, in the background. Not while taking in, because then late points would be missing."]},{"title":"What you keep","m":[["Average only","!spike is gone"],["40 s at 100%","average 38.4%"],["So keep","min, max, sum, count"],["Percentiles","need compartments"]],"o":{"c":{"t":"red"},"k":{"t":"red","nm":"server 17, one hour","rows":["average    38.4%","maximum   100%   ← there!","sum ÷ count: right","average of averages: wrong"],"hl":{"1":"lime","3":"red"}},"m":{"p":"=26 ms, not 215 ms","pt":"red"}},"f":[],"what":"If you only keep the average, 40 seconds of standstill <b>disappear<\/b>. And you can’t average averages: from server A (9,000 requests) and B (100) you got 215 ms instead of 26. So always keep four numbers: min, max, sum, count. From them you can go on calculating correctly.","say":"Store min, max, sum and count; averages of averages are wrong.","ask":["And P99?","It can’t be calculated from other P99s. Keep the histogram compartments, they can be added up (topic 99)."]},{"title":"What it costs","m":[["2 years, raw","!164 TB"],["In stages","7.9 TB"],["Raw","15 days"],["Deleting","whole blocks"]],"o":{"c":{"t":"teal"},"k":{"t":"teal","nm":"10 M series","rows":["10 s   15 days     3.4 TB","5 min  90 days     2.7 TB","1 h    2 years     1.8 TB","together 7.9 instead of 164"],"hl":{"3":"lime"}},"m":{"p":"=21 × cheaper","pt":"teal"}},"f":[],"what":"Nobody asks for ten-second values from two years ago. So <b>stages<\/b>: fine for 15 days, 5 minutes for 90 days, an hour for two years. 7.9 instead of 164 TB. Delete whole blocks, never single points. For special series (audits) a team can order longer.","say":"Tiered retention cuts two years of data from 164 TB to about 8 TB.","ask":["What else saves a lot?","Not taking them in at all. In most companies 30 to 60% of the series are never queried. A weekly list “expensive and unused” per team works wonders."]}],"own":1},"al":{"vb":[420,171],"label":"Alert pipeline","mean":{"red":"Reports a fault","purple":"Alarm engine","lime":"The one message"},"objects":[{"id":"s1","type":"server","x":70,"y":53.7,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s2","type":"server","x":56.5,"y":61.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s3","type":"server","x":42.9,"y":69.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s4","type":"server","x":29.4,"y":77.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s5","type":"server","x":15.8,"y":85,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s6","type":"server","x":83.5,"y":61.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s7","type":"server","x":70,"y":69.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s8","type":"server","x":56.5,"y":77.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s9","type":"server","x":42.9,"y":85,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s10","type":"server","x":29.4,"y":92.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s11","type":"server","x":97.1,"y":69.4,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s12","type":"server","x":83.5,"y":77.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s13","type":"server","x":70,"y":85,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s14","type":"server","x":56.5,"y":92.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s15","type":"server","x":42.9,"y":100.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s16","type":"server","x":110.6,"y":77.2,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s17","type":"server","x":97.1,"y":85,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s18","type":"server","x":83.5,"y":92.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s19","type":"server","x":70,"y":100.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s20","type":"server","x":56.5,"y":108.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s21","type":"server","x":124.2,"y":85,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s22","type":"server","x":110.6,"y":92.8,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s23","type":"server","x":97.1,"y":100.6,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s24","type":"server","x":83.5,"y":108.5,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"s25","type":"server","x":70,"y":116.3,"w":0.85,"d":0.85,"h":0.4,"name":"","t":"gray"},{"id":"e","type":"box","x":158,"y":63,"w":1,"d":1,"h":0.9,"t":"purple","name":"engine"},{"id":"u","type":"crowd","x":170,"y":147,"size":1.5,"n":1,"name":"on call"},{"id":"k","type":"card","x":216,"y":11,"w":196,"name":"who starts talking?","rows":["…"],"t":"gray"},{"id":"m","type":"tag","x":314,"y":149,"name":""}],"steps":[{"title":"Push or pull?","m":[["Pull","the collector visits"],["Dead server","noticed after 8 s"],["Push","the server reports"],["Dead server","!silence"]],"o":{"s7":{"t":"red","dead":1},"k":{"t":"blue","rows":["pull: visit fails → up = 0","push: nothing comes …","  rule “3 missing” → 30 s","  without it → never"],"hl":{"0":"lime","3":"red"}},"m":{"p":"=silence isn’t good news","pt":"red"}},"f":[{"p":["e","s13"],"t":"purple","r":3}],"what":"With <b>pull<\/b> the collector visits every server and notices at once if somebody doesn’t open. With <b>push<\/b> a dead server simply says nothing, so you need a rule against silence. In return push also works through firewalls and for jobs that only live for five seconds. Large systems do both.","say":"Pull detects dead targets natively; push needs an absence rule but suits short-lived jobs.","ask":["What’s the trap with push?","All send at :00, :10, :20. In the test 18,356 of 20,000 came within 100 ms, spread evenly it would be 237. So a random shift."]},{"title":"Not every twitch","m":[["Every copy, at once","!3,221"],["Lasts 2 minutes","751"],["Whole service","151"],["Noticed after","120 s"]],"o":{"s1":{"t":"red"},"s2":{"t":"red"},"s4":{"t":"red"},"s5":{"t":"red"},"s8":{"t":"red"},"s9":{"t":"red"},"s12":{"t":"red"},"s13":{"t":"red"},"s15":{"t":"red"},"s18":{"t":"red"},"s19":{"t":"red"},"s21":{"t":"red"},"s22":{"t":"red"},"s24":{"t":"red"},"s7":{"t":"gray","dead":0},"k":{"t":"amber","nm":"calls in 24 hours","rows":["every copy, at once   3,221","lasts 2 minutes         751","3 of 5 copies           151","price: 2 minutes later"],"hl":{"0":"red","3":"amber"}},"m":{"p":"=one copy may stumble","pt":"amber"}},"f":[{"p":["s13","e"],"t":"red","r":6}],"what":"A single copy with a spike of 30 seconds isn’t a reason to wake anybody up: Kubernetes takes care of it. So the condition has to <b>last<\/b>, and it applies to the service, not to a copy. That reduces 3,221 to 151, and costs two minutes.","say":"Require a duration and alert on service-level symptoms, not single replicas.","ask":["Isn’t two minutes too long?","For a total failure yes. That’s why there are two rules: very bad → quickly, slightly bad → slowly (burn rate, topic 99)."]},{"title":"One cause, one call","m":[["Put together","21"],["Cause mutes the rest","1"],["Two engines","!2 if not agreed"],["A person","sleeps"]],"o":{"k":{"t":"lime","nm":"20:00, database down","rows":["together within 30 s     21","“DB down” mutes them      1","2 engines, no agreement   2","message: what, since, link"],"hl":{"1":"lime","2":"red"}},"m":{"p":"=3,221 → 1","pt":"teal"}},"f":[{"p":["e","u"],"t":"lime","r":1}],"what":"Services fail one after the other, so even put together there are still 21 messages. If the engine knows that they all <b>need<\/b> the database, its alarm mutes the rest: one call. The engine runs twice, and the two agree on who’s calling. If they can’t, both call: rather twice than never.","say":"Group by cause, inhibit downstream alerts and deduplicate across redundant engines.","ask":["And who watches the engine?","A dead man’s switch at another provider: the engine sends “I’m alive” every minute. If that stops, <b>they<\/b> call."]}],"own":1}};
+const QA=[{"g":"Requirements","q":"What’s a series?","a":"A name plus labels, for example http_requests{service=\"cart\", pod=\"a1\", code=\"500\"}. Every combination is one of its own."},{"g":"Requirements","q":"What limits a metrics system?","a":"The number of active series, because of index and memory. Not the points per second."},{"g":"Requirements","q":"Is losing data allowed?","a":"A few points yes, so available before consistent. But not the alarms."},{"g":"Build","q":"How are the data distributed?","a":"By hash of name and labels, always to the same three ingesters. Otherwise the compression doesn’t work."},{"g":"Build","q":"Where are the newest and where are the old data?","a":"Newest hours in memory with a log on disk. After two hours as finished blocks in object storage."},{"g":"Build","q":"Why are blocks never changed?","a":"So they can be cached, copied and deleted easily. Corrections and merging create new blocks."},{"g":"Storing","q":"How is the time stored?","a":"As a change of the gap. With a regular interval it’s zero and costs one bit."},{"g":"Storing","q":"How is the value stored?","a":"XOR with the last one. The same: one bit. Otherwise only the changed bits in the middle."},{"g":"Storing","q":"What does a point cost then?","a":"About 1.3 to 3 bytes. Here 2.6 on average, instead of 16."},{"g":"Downsampling","q":"What do you keep per hour?","a":"Min, max, sum and count. For percentiles the compartments of the histogram."},{"g":"Downsampling","q":"Why not the average?","a":"It hides spikes, and averages can’t be averaged: 215 instead of 26 ms in the example."},{"g":"Downsampling","q":"What does it bring?","a":"A graph over 30 days reads 360 times fewer points, and two years need 8 instead of 164 TB."},{"g":"Alarms","q":"Push or pull?","a":"Pull notices dead servers by itself and sets the pace. Push goes through firewalls and suits short jobs, but needs a rule against silence."},{"g":"Alarms","q":"How do you get from thousands of alarms to one?","a":"Condition has to last, per service instead of per copy, group what comes together, cause mutes consequences."},{"g":"Alarms","q":"Why does the engine run twice?","a":"So that it doesn’t fail with a machine. Both calculate, they agree on who sends. In doubt both send."},{"g":"Alarms","q":"Who watches the monitoring?","a":"A dead man’s switch at another provider. If the regular sign of life stops, it calls."},{"g":"Leading","q":"The Datadog bill has tripled in a year to 1.2 million. The CFO asks you to halve it. What do you do?","a":"First I look at where it comes from, because it’s almost never spread evenly. Usually three things make up 70 percent: a few metrics with a label like customer or URL, logs at debug level, and services that send much more than anyone looks at. For metrics I take the list of all of those that appear in no dashboard and no alarm. In many companies that’s about half. Then I don’t switch it off centrally but give each team its number: this is your share, this is what you never use, you have four weeks. Along with it a limit for the number of series, so it doesn’t grow back. That usually brings 30 to 50 percent in one quarter. At the same time I negotiate the contract for the year with these new numbers. Leaving Datadog I’d calculate, but honestly: two to three people permanently plus machines plus a year of moving. At 600,000 that’s no longer worthwhile, at 5 million it is. What I wouldn’t cut are the alarms and the traces for the important paths. One bad outage costs more than the savings."},{"g":"Leading","q":"Your on-call people get 40 alarms a night and ignore most of them. How do you solve this?","a":"That’s dangerous, because the real one goes under among the 40. I’d take two weeks of alarms and sort them: did somebody do anything? For most the answer is no, and those are deleted or become a ticket for the morning. That’s a decision I take as the lead, because nobody else dares to delete an alarm. Then I turn it around: what do our users notice? For each important service there are two or three alarms on that, such as errors and slowness against an agreed target, and nothing about CPU or memory. Consequences are muted if the cause is already known. Each alarm gets an owner and a page with what to do. After that a rule: more than two calls a night, and on the next day this comes before new features. It’s important that the team sees that this is meant seriously, so I take on-call shifts myself. And once a month we look at the ones that rang. Within six weeks you usually get from 40 to 2 or 3, and people answer the phone again."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["uS","uM","uI","uL","uD","uB"];
+const fmt=n=>n.toLocaleString('en-US',n>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:3});
+const work=(s,m,i,l,d,b,f)=>{const n=s*m*l,p=n/i,raw=p*86400*d*b,ram=n*2000*3,ing=Math.max(3,Math.ceil(ram/48e9));const roll=n*(4*288*90+4*24*730)*b;return [f(n/1e6)+' M series',f(p)+' points per second','Memory for the active series: '+f(n*2000/1e9)+' GB × 3 copies ≈ <b>'+f(ing)+' ingesters</b> with 64 GB each.','Raw for '+f(d)+' days: '+f(raw/1e12)+' TB. In an ordinary table with 80 bytes per point it would be '+f(raw/b*80/1e12)+' TB.','5 minutes for 90 days + 1 hour for 2 years: another '+f(roll/1e12)+' TB. Two years raw: '+f(p*86400*730*b/1e12)+' TB.',l>5?'<b>This one label multiplies everything by '+f(l)+'.</b> Put such details into logs or traces.':'Taking in needs '+(p/34e6<1?'less than one core':f(p/34e6)+' cores')+' for the pure compression. The rest is network, index and log.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return Math.max(+e.min||0,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split(',').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

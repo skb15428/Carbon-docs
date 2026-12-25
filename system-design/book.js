@@ -1095,6 +1095,7 @@
   "C9": "pages/c9-key-value-store.html",
   "C10": "pages/c10-message-queue-design.html",
   "C11": "pages/c11-job-scheduler.html",
-  "C12": "pages/c12-leaderboard.html"
+  "C12": "pages/c12-leaderboard.html",
+  "C13": "pages/c13-metrics-alerting.html"
  }
 };
