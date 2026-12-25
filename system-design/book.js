@@ -1106,6 +1106,7 @@
   "C20": "pages/c20-proximity-service.html",
   "C21": "pages/c21-ride-hailing.html",
   "C22": "pages/c22-dating-app.html",
-  "C23": "pages/c23-payment-system.html"
+  "C23": "pages/c23-payment-system.html",
+  "C24": "pages/c24-cloud-storage.html"
  }
 };
