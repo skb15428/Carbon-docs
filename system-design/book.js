@@ -1084,6 +1084,7 @@
   "108": "pages/108-clean-hexagonal-architecture.html",
   "109": "pages/109-domain-driven-design.html",
   "110": "pages/110-idempotency-in-code.html",
-  "C1": "pages/c1-url-shortener.html"
+  "C1": "pages/c1-url-shortener.html",
+  "C2": "pages/c2-pastebin.html"
  }
 };
