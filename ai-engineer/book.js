@@ -3463,6 +3463,11 @@
   "31": "pages/31-the-full-transformer-block.html",
   "32": "pages/32-long-context.html",
   "33": "pages/33-mixture-of-experts.html",
-  "34": "pages/34-beyond-the-transformer.html"
+  "34": "pages/34-beyond-the-transformer.html",
+  "35": "pages/35-from-scores-to-text.html",
+  "36": "pages/36-the-kv-cache.html",
+  "37": "pages/37-constrained-decoding.html",
+  "38": "pages/38-reasoning-models.html",
+  "39": "pages/39-why-models-hallucinate.html"
  }
 };
