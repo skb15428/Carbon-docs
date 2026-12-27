@@ -3468,6 +3468,14 @@
   "36": "pages/36-the-kv-cache.html",
   "37": "pages/37-constrained-decoding.html",
   "38": "pages/38-reasoning-models.html",
-  "39": "pages/39-why-models-hallucinate.html"
+  "39": "pages/39-why-models-hallucinate.html",
+  "40": "pages/40-pretraining-data.html",
+  "41": "pages/41-pretraining-and-scaling-laws.html",
+  "42": "pages/42-instruction-tuning-sft.html",
+  "43": "pages/43-preference-tuning.html",
+  "44": "pages/44-rl-for-reasoning-and-agents.html",
+  "45": "pages/45-distillation-and-small-models.html",
+  "46": "pages/46-benchmarks-and-model-cards.html",
+  "47": "pages/47-how-to-read-an-ai-paper.html"
  }
 };
