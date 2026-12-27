@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PyTorch in practice</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-23">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 1: How models work / 1.3 Neural networks / Topic 23</p>
+  <h1>PyTorch in practice</h1>
+  <p class="sub">PyTorch is the workshop in which nearly all modern models are built. You don’t need every tool in it, but about twenty of them have to be in your hand without looking. This page is about those, and about the traps next to them.</p>
+  <div class="chips"><span class="c1">11 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Keep the GPU fed</h3><p>Workers prepare, the GPU never waits.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Five lines by heart</h3><p>Forward, loss, backward, step, clear.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Timings were measured on a small computer with 2 CPU cores and PyTorch 2.16; on a GPU the ratios are different. The 100 ms step and the loading times in the scenes are examples. As of December 2026.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ten">1 Tensors</a><a href="#aut">2 Autograd</a><a href="#mod">3 nn.Module</a><a href="#loa">4 DataLoader</a><a href="#loo">5 Training loop</a><a href="#mix">6 Mixed precision</a><a href="#com">7 compile</a><a href="#sha">8 Shape bugs, NaN</a><a href="#pro">9 Profiling</a><a href="#tfj">10 TensorFlow, JAX</a><a href="#kit">11 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Tool</th><th>What for</th><th>Trap</th></tr></thead><tbody><tr><th>shape, dtype, device</th><td>Always print first</td><td>Tensor on the CPU, model on the GPU</td></tr><tr><th>no_grad() + eval()</th><td>Using a model</td><td>Only one of the two</td></tr><tr><th>nn.ModuleList</th><td>List of layers</td><td>Normal list: layers don’t learn</td></tr><tr><th>DataLoader</th><td>Shuffle, pack, prepare</td><td>GPU waits: more workers</td></tr><tr><th>autocast (bfloat16)</th><td>Half the memory, faster</td><td>float16 without a scaler</td></tr><tr><th>torch.compile</th><td>Fuse operations</td><td>New shapes compile again</td></tr><tr><th>Profiler</th><td>Find the biggest block</td><td>Guessing instead of measuring</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Shape, dtype, device: print these three before you search.</li><li>Loop: forward, loss, backward, step, zero_grad. Validate with eval() and no_grad().</li><li>nn.ModuleList and register_buffer, otherwise PyTorch doesn’t see it.</li><li>bfloat16: range like float32, 3 digits, no scaler.</li><li>Measure first. Usually the loading is slow and not the model.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Write a training loop, then make it fast”</h3>
+  <div class="frame"><div><b>1. Correct</b><span>loop, 10-example test</span></div><div><b>2. Measure</b><span>load / forward / back</span></div><div><b>3. Biggest block</b><span>workers, bfloat16</span></div><div><b>4. Then</b><span>compile, measure again</span></div></div>
+  <p class="trap"><b>Common trap:</b> “My GPU shows 100%, so it’s used well.” That number only says that <b>something</b> was running, not how much. A GPU with batches of 1 can show 100% and still work at 5% of its power. Count examples per second, that’s the only honest number.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ten">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 11</p>
+  <h2>Tensors, devices and dtypes</h2>
+  <p class="lede">For every parcel three things are on the label: how big, what’s inside, and which warehouse it’s in.</p>
+  <div class="scene" data-scene="ten"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Each tensor has a <b>shape</b>, a <b>dtype</b> (kind of number) and a <b>device</b> (CPU or GPU). Nearly all errors come from one of the three.</p>
+  <p style="max-width:78ch;color:var(--body)">Model and data have to be on the same device. New tensors inside forward() must be created there too.</p>
+  <p style="max-width:78ch;color:var(--body)">view() and slices share memory: change one, and you change both. clone() makes a real copy.</p>
+  <div class="scroll"><table><thead><tr><th>Kind</th><th>Bytes</th><th>Largest number</th><th>Digits</th><th>What for</th></tr></thead><tbody><tr><th>float32</th><td>4</td><td>3.4 × 10³⁸</td><td>7</td><td>Weights in training</td></tr><tr><th>bfloat16</th><td>2</td><td>3.4 × 10³⁸</td><td>2–3</td><td>LLM training and use</td></tr><tr><th>float16</th><td>2</td><td>65,504</td><td>3–4</td><td>Use, older GPUs</td></tr><tr><th>int8</th><td>1</td><td>127</td><td>whole numbers</td><td>Compressed models</td></tr><tr><th>int64</th><td>8</td><td>9 × 10¹⁸</td><td>whole numbers</td><td>Token numbers, labels</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how much memory does a batch need?</h3>
+  <ol class="oneline"><li>32 pictures, 3 colours, 224 × 224, float32.</li><li>32 × 3 × 224 × 224 = 4.8 million numbers.</li><li>× 4 bytes = <b>19.3 MB</b>. In bfloat16 9.6 MB.</li><li>The same pictures as uint8 (0 to 255): 4.8 MB. So send them to the GPU as uint8 and convert there.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>print(x.shape, x.dtype, x.device).</li><li>x = x.to(device); model.to(device).</li><li>device=x.device for new tensors.</li><li>reshape instead of view after transpose.</li><li>Labels: int64 for CrossEntropyLoss.</li></ul></div>
+  <details class="code"><summary>PyTorch: the number traps and shared memory</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows the limits of the 16-bit formats and the effect of shared memory, so that you recognise them when they appear in your own code.</span>
+import torch
+for d in (torch.float32, torch.bfloat16, torch.float16):
+    t = lambda v: torch.tensor(v, dtype=d); print(f"{str(d)[6:]:9} pi {t(3.14159265).item():.7f}   300*300 {(t(300.) * t(300.)).item():&gt;8}   1000+1 {(t(1000.) + 1).item():.0f}   0.00000001 -&gt; {t(1e-8).item():.1e}")
+x = torch.arange(6); y = x.view(2, 3); c = x.clone(); y[0, 0] = 99; print("view changed, original:", x.tolist(), "| clone:", c.tolist())
+m = torch.arange(6).view(2, 3).t()
+try: m.view(6)
+except RuntimeError as e: print("view after transpose:", str(e)[:58], "...")
+print("reshape works:", m.reshape(6).tolist(), "&lt;- note the order"); print("add an axis:", x[None].shape, x[:, None].shape, "| remove:", torch.zeros(1, 3, 1).squeeze().shape)
+
+<span class="c"># Output:</span>
+<span class="c"># float32   pi 3.1415927   300*300  90000.0   1000+1 1001   0.00000001 -&gt; 1.0e-08</span>
+<span class="c"># bfloat16  pi 3.1406250   300*300  90112.0   1000+1 1000   0.00000001 -&gt; 1.0e-08</span>
+<span class="c"># float16   pi 3.1406250   300*300      inf   1000+1 1001   0.00000001 -&gt; 0.0e+00</span>
+<span class="c"># view changed, original: [99, 1, 2, 3, 4, 5] | clone: [0, 1, 2, 3, 4, 5]</span>
+<span class="c"># view after transpose: view size is not compatible with input tensor's size and s ...</span>
+<span class="c"># reshape works: [0, 3, 1, 4, 2, 5] &lt;- note the order</span>
+<span class="c"># add an axis: torch.Size([1, 6]) torch.Size([6, 1]) | remove: torch.Size([3])</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="aut">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 11</p>
+  <h2>Autograd and no_grad</h2>
+  <p class="lede">A diary writes along with everything, so that you can later find out who was to blame. Sometimes you put it away.</p>
+  <div class="scene" data-scene="aut"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Tensors with <b>requires_grad</b> remember every operation. backward() goes back and fills .grad, then throws the graph away.</p>
+  <p style="max-width:78ch;color:var(--body)">With <b>no_grad()</b> nothing is recorded: for answers, validation and when you change weights by hand.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>detach()</b> cuts at one place. On purpose for freezing, by mistake a bug that’s hard to find.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: which layers learn?</h3>
+  <ol class="oneline"><li>Model: base (frozen) → head. For the base requires_grad = False.</li><li>Trained: 2,048 × 10 + 10 = <b>20,490</b> numbers of 25.6 million (ResNet-50).</li><li>backward() stops at the head: faster, much less memory.</li><li>Give the optimiser only [p for p in model.parameters() if p.requires_grad].</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Weights: automatically requires_grad.</li><li>backward() adds up.</li><li>Second backward(): error, graph is gone.</li><li>no_grad() ≠ eval().</li><li>grad_fn missing? Graph is cut.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="mod">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 11</p>
+  <h2>nn.Module</h2>
+  <p class="lede">A box with a list of contents and a recipe. Boxes can lie inside boxes.</p>
+  <div class="scene" data-scene="mod"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">In <b>__init__</b> you list the parts, in <b>forward</b> you write what happens with the input.</p>
+  <p style="max-width:78ch;color:var(--body)">Everything you assign to self. as a layer is registered: it’s trained, moved and saved. A normal Python list isn’t! For that there’s <b>nn.ModuleList</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Save the state_dict, not the object. Load foreign files only as safetensors or with weights_only.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what’s in the state_dict of a small model?</h3>
+  <ol class="oneline"><li>Linear(784, 32), Linear(32, 10), plus a buffer “mask” (10).</li><li>a.weight 25,088, a.bias 32, b.weight 320, b.bias 10 = 25,450 learned numbers.</li><li>Buffer: 10 more, saved, but not trained.</li><li>File: 25,460 × 4 bytes = <b>102 KB</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>super().__init__() first.</li><li>model(x), not model.forward(x).</li><li>ModuleList / ModuleDict / Sequential.</li><li>nn.Parameter: learned. register_buffer: fixed.</li><li>strict=False when loading hides missing names. Look at the list!</li></ul></div>
+  <details class="code"><summary>PyTorch: the list trap, buffers, and saving</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows what PyTorch registers and what it overlooks. The model with the normal list runs without an error, but has nothing to learn.</span>
+import torch, torch.nn as nn, os, tempfile
+class Model(nn.Module):
+    def __init__(s, trap):
+        super().__init__(); L = [nn.Linear(16, 16) for _ in range(3)]; s.layers = L if trap else nn.ModuleList(L); s.out = nn.Linear(16, 2)
+        s.scale = nn.Parameter(torch.ones(1)); s.register_buffer("mean", torch.zeros(16)); s.lost = torch.zeros(16)          <span class="c"># learned / fixed but saved / neither</span>
+    def forward(s, x):
+        x = x - s.mean
+        for l in s.layers: x = torch.relu(l(x))
+        return s.out(x) * s.scale
+for trap in (True, False): m = Model(trap); print(f"{'normal list' if trap else 'ModuleList ':12} runs: {tuple(m(torch.randn(4, 16)).shape)}, learned numbers: {sum(p.numel() for p in m.parameters()):4}, names: {len(m.state_dict())}")
+print("buffer saved:", "mean" in m.state_dict(), "| normal tensor saved:", "lost" in m.state_dict())
+f = os.path.join(tempfile.mkdtemp(), "m.pt"); torch.save(m.state_dict(), f); new = Model(False); new.load_state_dict(torch.load(f, weights_only=True)); m.eval(); new.eval(); x = torch.randn(4, 16)
+print(f"file {os.path.getsize(f) / 1000:.1f} KB, same answers after loading: {torch.equal(m(x), new(x))}"); r = Model(True).load_state_dict(torch.load(f), strict=False); print("strict=False silently drops:", len(r.unexpected_keys), "names")
+
+<span class="c"># Output:</span>
+<span class="c"># normal list  runs: (4, 2), learned numbers:   35, names: 4</span>
+<span class="c"># ModuleList   runs: (4, 2), learned numbers:  851, names: 10</span>
+<span class="c"># buffer saved: True | normal tensor saved: False</span>
+<span class="c"># file 6.8 KB, same answers after loading: True</span>
+<span class="c"># strict=False silently drops: 6 names</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="loa">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 11</p>
+  <h2>Dataset and DataLoader</h2>
+  <p class="lede">The chef (GPU) is expensive and fast. If only one assistant cuts vegetables, the chef stands around.</p>
+  <div class="scene" data-scene="loa"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Dataset</b>: “how many?” and “give me number i”. <b>DataLoader</b>: shuffles, packs batches, prepares in advance.</p>
+  <p style="max-width:78ch;color:var(--body)">Texts of different length need a collate_fn that pads them, plus a mask.</p>
+  <p style="max-width:78ch;color:var(--body)">If the GPU waits, take more workers and do expensive preparation once beforehand.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how many workers do you need?</h3>
+  <ol class="oneline"><li>Preparing: 80 ms per batch and worker. GPU: 20 ms per batch.</li><li>80 ÷ 20 = <b>4 workers</b>, so that one batch is ready every 20 ms.</li><li>With 1: 10,000 batches × 80 ms = 13.3 minutes. With 4: 3.3 minutes.</li><li>At an example price of ₹200 per GPU hour and 100 epochs: ₹4,400 instead of ₹1,100.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>shuffle=True only for training.</li><li>collate_fn for texts.</li><li>num_workers: measure.</li><li>pin_memory=True with a GPU.</li><li>persistent_workers=True for short epochs.</li></ul></div>
+  <details class="code"><summary>PyTorch: texts of different length in batches</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: writes a Dataset and the collate function that you need for every text project: padding, mask and labels. Also shows how much sorting by length saves.</span>
+import torch, random
+from torch.utils.data import Dataset, DataLoader
+random.seed(0); torch.manual_seed(0)
+class Texts(Dataset):
+    def __init__(s, n): s.data = [([random.randint(1, 999) for _ in range(random.choice((8, 20, 60, 200)))], random.randint(0, 1)) for _ in range(n)]
+    def __len__(s): return len(s.data)
+    def __getitem__(s, i): return s.data[i]
+def collate(batch):
+    n = max(len(t) for t, _ in batch); x = torch.zeros(len(batch), n, dtype=torch.long); mask = torch.zeros(len(batch), n, dtype=torch.bool)
+    for i, (t, _) in enumerate(batch): x[i, :len(t)] = torch.tensor(t); mask[i, :len(t)] = True
+    return x, mask, torch.tensor([y for _, y in batch])
+ds = Texts(1000); x, mask, y = next(iter(DataLoader(ds, 4, shuffle=True, collate_fn=collate))); print("batch:", tuple(x.shape), "| real lengths:", mask.sum(1).tolist(), "| labels:", y.tolist())
+def waste(order): b = [order[i:i + 32] for i in range(0, 1000, 32)]; full = sum(len(q) * max(len(ds[i][0]) for i in q) for q in b); real = sum(len(ds[i][0]) for q in b for i in q); return 1 - real / full
+print(f"padding: random order {waste(random.sample(range(1000), 1000)):.0%} wasted, similar lengths together {waste(sorted(range(1000), key=lambda i: len(ds[i][0]))):.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># batch: (4, 200) | real lengths: [8, 20, 60, 200] | labels: [0, 1, 1, 0]</span>
+<span class="c"># padding: random order 63% wasted, similar lengths together 2%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="loo">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 11</p>
+  <h2>The training loop from memory</h2>
+  <p class="lede">Every musician can play one piece in his sleep. For AI engineers it’s these 15 lines.</p>
+  <div class="scene" data-scene="loo"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The heart has five lines: forward, loss, backward, step, zero_grad.</p>
+  <p style="max-width:78ch;color:var(--body)">Around it: train() per epoch, data to the device, clipping before the step, schedule after it, logging with .item().</p>
+  <p style="max-width:78ch;color:var(--body)">Then validation with eval() and no_grad(), averaged over examples, and saving the best.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why not average over batches?</h3>
+  <ol class="oneline"><li>1,000 examples, batches of 300: 300, 300, 300, 100.</li><li>Right: 270, 270, 270, 50 → in percent 90, 90, 90, 50.</li><li>Average of the batches: 80%. Correct: 860 ÷ 1,000 = <b>86%</b>.</li><li>So count right answers and examples, and divide at the end.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>forward, loss, backward, step, zero_grad.</li><li>train() at the start of every epoch.</li><li>Optimiser after model.to(device).</li><li>.item() for logging.</li><li>Practise until it takes 5 minutes.</li></ul></div>
+  <details class="code"><summary>PyTorch: the complete loop to learn by heart</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: the version you should be able to write in an interview without looking: training, validation, best model, and the expected loss at the start.</span>
+import copy, math, torch, torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset, random_split
+from sklearn.datasets import load_digits
+torch.manual_seed(0); torch.set_num_threads(2); device = "cuda" if torch.cuda.is_available() else "cpu"
+X, y = load_digits(return_X_y=True); data = TensorDataset(torch.tensor(X / 16 - .5, dtype=torch.float32), torch.tensor(y)); train_set, val_set = random_split(data, [1400, len(data) - 1400])
+train_loader, val_loader = DataLoader(train_set, 64, shuffle=True, drop_last=True), DataLoader(val_set, 256)
+model = nn.Sequential(nn.Linear(64, 128), nn.GELU(), nn.Dropout(.1), nn.Linear(128, 10)).to(device)
+loss_fn, epochs = nn.CrossEntropyLoss(), 15; opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=.01); sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=epochs * len(train_loader)); best = (0, None)
+for epoch in range(epochs):
+    model.train(); total = 0
+    for x, t in train_loader:
+        x, t = x.to(device), t.to(device)
+        loss = loss_fn(model(x), t)
+        if epoch == 0 and total == 0: print(f"first loss {loss.item():.2f}, expected {math.log(10):.2f}")
+        loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.); opt.step(); sched.step(); opt.zero_grad(set_to_none=True); total += loss.item()
+    model.eval(); right = n = 0
+    with torch.no_grad():
+        for x, t in val_loader: right += (model(x.to(device)).argmax(1) == t.to(device)).sum().item(); n += len(t)
+    if right / n &gt; best[0]: best = (right / n, copy.deepcopy(model.state_dict()))
+    if epoch % 5 == 4: print(f"epoch {epoch + 1:2}: training loss {total / len(train_loader):.3f}, validation {right / n:.1%}")
+model.load_state_dict(best[1]); print(f"best model: {best[0]:.1%}")
+
+<span class="c"># Output:</span>
+<span class="c"># first loss 2.31, expected 2.30</span>
+<span class="c"># epoch  5: training loss 0.367, validation 91.9%</span>
+<span class="c"># epoch 10: training loss 0.136, validation 94.7%</span>
+<span class="c"># epoch 15: training loss 0.113, validation 95.2%</span>
+<span class="c"># best model: 95.5%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="mix">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 11</p>
+  <h2>Mixed precision</h2>
+  <p class="lede">In the shop you round to rupees, in the bank you calculate to the paisa. Each where it fits.</p>
+  <div class="scene" data-scene="mix"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">16 instead of 32 bit: half the memory, and two to three times as fast on GPUs. But only 3 digits.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Mixed</b>: matrix products in 16 bit, sums, norms and loss in 32 bit, weights kept in 32 bit. autocast does that.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>bfloat16</b> has the range of float32 and needs no scaler. With float16 you need a GradScaler, otherwise small gradients become 0.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why weights stay in 32 bit</h3>
+  <ol class="oneline"><li>Weight 1.0, step 0.0003 (usual with Adam).</li><li>bfloat16 near 1 has steps of 0.0078. 1.0 − 0.0003 → rounded: <b>1.0</b>. Nothing learned.</li><li>In float32: 0.9997.</li><li>So: add up in 32 bit, multiply in 16. 1,000 such steps would otherwise be lost.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>autocast around forward and loss.</li><li>backward() and step() outside.</li><li>bfloat16: no scaler.</li><li>float16: GradScaler, unscale before clipping.</li><li>On the GPU autocast keeps norms and softmax in 32 bit; on the CPU (see the output) LayerNorm runs in 16.</li></ul></div>
+  <details class="code"><summary>PyTorch: lost steps, and mixed precision done right</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: shows with numbers why weights are kept in 32 bit and why float16 needs a scaler, and then trains with autocast.</span>
+import torch, torch.nn as nn, torch.nn.functional as F
+for d in (torch.float32, torch.bfloat16):
+    w = torch.tensor(1., dtype=d)
+    for _ in range(1000): w -= .0003
+    print(f"1.0 minus 1,000 times 0.0003 in {str(d)[6:]:8}: {w.item():.4f} (right: 0.7000)")
+g = torch.tensor(2e-8); print("gradient 0.00000002 in float16:", g.half().item(), "| scaled by 65,536 and back:", f"{((g * 65536).half().float() / 65536).item():.2e}")
+torch.manual_seed(0); net = nn.Sequential(nn.Linear(32, 64), nn.LayerNorm(64), nn.GELU(), nn.Linear(64, 1)); opt = torch.optim.AdamW(net.parameters(), lr=1e-3); kinds = {}
+[m.register_forward_hook(lambda m, i, o: kinds.__setitem__(type(m).__name__, str(o.dtype)[6:])) for m in net]
+for _ in range(200):
+    x = torch.randn(64, 32)
+    with torch.autocast("cpu", dtype=torch.bfloat16): out = net(x); loss = F.mse_loss(out.float(), x[:, :4].sum(1, keepdim=True))
+    loss.backward(); opt.step(); opt.zero_grad()
+print("inside autocast:", kinds, "| weights:", str(net[0].weight.dtype)[6:], f"| loss {loss.item():.3f}")
+
+<span class="c"># Output:</span>
+<span class="c"># 1.0 minus 1,000 times 0.0003 in float32 : 0.7000 (right: 0.7000)</span>
+<span class="c"># 1.0 minus 1,000 times 0.0003 in bfloat16: 1.0000 (right: 0.7000)</span>
+<span class="c"># gradient 0.00000002 in float16: 0.0 | scaled by 65,536 and back: 2.00e-08</span>
+<span class="c"># inside autocast: {'Linear': 'bfloat16', 'LayerNorm': 'bfloat16', 'GELU': 'bfloat16'} | weights: float32 | loss 0.210</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="com">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 11</p>
+  <h2>torch.compile</h2>
+  <p class="lede">Instead of walking to the kitchen for every single ingredient, you take a tray and fetch everything at once.</p>
+  <div class="scene" data-scene="com"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">torch.compile looks at your function once and builds one fused program from many small operations. One line of code.</p>
+  <p style="max-width:78ch;color:var(--body)">The first call is slow (seconds to minutes), and new shapes can trigger compiling again.</p>
+  <p style="max-width:78ch;color:var(--body)">It doesn’t always help. In my test 15.0 → 6.0 ms with many small operations, but 3.0 → 5.4 ms with pure matrix products on the CPU.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: from when on is it worth it?</h3>
+  <ol class="oneline"><li>Compiling: 20 s. Gain per step: 9 ms.</li><li>20 s ÷ 0.009 s = <b>2,222 steps</b> until it pays off.</li><li>A training with 100,000 steps saves 100,000 × 9 ms − 20 s = 14.7 minutes.</li><li>A test with 50 steps: 20 s lost. So switch it off for debugging.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>model = torch.compile(model).</li><li>Fixed shapes, or a few lengths.</li><li>Avoid graph breaks: print, .item().</li><li>For debugging: off.</li><li>Measure before and after.</li></ul></div>
+  
+ </div>
+</section>
+
+<section class="band topic" id="sha">
+ <div class="wrap">
+  <p class="num">Subtopic 8 of 11</p>
+  <h2>Finding NaNs and shape bugs</h2>
+  <p class="lede">Two connectors that seem to fit, but a wire too many. No bang, only the lamp glows a bit strangely.</p>
+  <div class="scene" data-scene="sha"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Loud shape bugs are harmless: they crash. The <b>silent</b> ones are dangerous, above all (32, 1) with (32) → (32, 32).</p>
+  <p style="max-width:78ch;color:var(--body)">Write the shape as a comment behind each line, and put an assert before the loss.</p>
+  <p style="max-width:78ch;color:var(--body)">NaN comes from log(0), ÷ 0, √0 on the way back and overflow. Use safe versions and check with isfinite().</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reading an error message</h3>
+  <ol class="oneline"><li>“mat1 and mat2 shapes cannot be multiplied (64x288 and 128x10)”.</li><li>mat1 = your data: 64 examples with 288 numbers. mat2 = weight of the layer, turned: 128 → 10.</li><li>Inside: 288 ≠ 128.</li><li>Repair: nn.Linear(<b>288</b>, 10). Or the flattening before it is wrong.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>assert out.shape == y.shape.</li><li>Comments: # (B, T, C).</li><li>Dry run with 2 random examples on the CPU.</li><li>CUDA assert: usually an index too large.</li><li>log_softmax, + 1e-8, clamp.</li></ul></div>
+  <details class="code"><summary>PyTorch: a shape spy, and four sources of NaN</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a small tool that prints the shape after each layer, plus the four operations that most often produce NaN, each with its safe version.</span>
+import torch, torch.nn as nn, warnings
+warnings.filterwarnings("ignore")
+def spy(net, x):
+    H = [m.register_forward_hook(lambda m, i, o, n=n: print(f"   {n:3} {type(m).__name__:12} {tuple(i[0].shape)} -&gt; {tuple(o.shape)}")) for n, m in net.named_children()]
+    try: net(x)
+    except RuntimeError as e: print("   ERROR:", str(e).splitlines()[0])
+    finally: [h.remove() for h in H]
+spy(nn.Sequential(nn.Conv2d(1, 32, 3), nn.ReLU(), nn.MaxPool2d(2), nn.Flatten(), nn.Linear(128, 10)), torch.randn(2, 1, 8, 8))
+out, y = torch.randn(32, 1), torch.randn(32); print("silent bug:", tuple((out - y).shape), f"| wrong loss {((out - y) ** 2).mean():.2f}, right loss {((out.squeeze(1) - y) ** 2).mean():.2f}")
+def grad(f, v): t = torch.tensor(v, requires_grad=True); r = f(t); r.sum().backward(); return [round(q, 2) for q in t.grad.tolist()]
+print("sqrt(0):   way back", grad(torch.sqrt, [0., 4.]), "| safe:", grad(lambda t: (t + 1e-8).sqrt(), [0., 4.]))
+s = torch.tensor([200., 0., -200.]); print("log(softmax):", torch.log(s.softmax(0)).tolist(), "| log_softmax:", s.log_softmax(0).tolist())
+m = torch.tensor([float("-inf")] * 3); print("softmax of a fully masked row:", m.softmax(0).tolist()); print("0/0:", (torch.tensor(0.) / 0).item(), "| safe:", (torch.tensor(0.) / (0 + 1e-8)).item())
+
+<span class="c"># Output:</span>
+<span class="c">#    0   Conv2d       (2, 1, 8, 8) -&gt; (2, 32, 6, 6)</span>
+<span class="c">#    1   ReLU         (2, 32, 6, 6) -&gt; (2, 32, 6, 6)</span>
+<span class="c">#    2   MaxPool2d    (2, 32, 6, 6) -&gt; (2, 32, 3, 3)</span>
+<span class="c">#    3   Flatten      (2, 32, 3, 3) -&gt; (2, 288)</span>
+<span class="c">#    ERROR: addmm: mat1 and mat2 shapes cannot be multiplied (2x288 and 128x10)</span>
+<span class="c"># silent bug: (32, 32) | wrong loss 2.56, right loss 2.75</span>
+<span class="c"># sqrt(0):   way back [inf, 0.25] | safe: [5000.0, 0.25]</span>
+<span class="c"># log(softmax): [0.0, -inf, -inf] | log_softmax: [0.0, -200.0, -400.0]</span>
+<span class="c"># softmax of a fully masked row: [nan, nan, nan]</span>
+<span class="c"># 0/0: nan | safe: 0.0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pro">
+ <div class="wrap">
+  <p class="num">Subtopic 9 of 11</p>
+  <h2>Profiling a slow step</h2>
+  <p class="lede">If the way to work takes an hour and 40 minutes of it are the queue at the car park, a faster car doesn’t help.</p>
+  <div class="scene" data-scene="pro"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Measure what a step consists of: load, forward, backward, optimiser. Then repair the <b>largest</b> block.</p>
+  <p style="max-width:78ch;color:var(--body)">Often it’s loading. Other hidden brakes: .item(), print(), copies between CPU and GPU, Python loops over examples.</p>
+  <p style="max-width:78ch;color:var(--body)">Then measure again: now something else is the bottleneck.</p>
+  
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how much can a repair bring at most?</h3>
+  <ol class="oneline"><li>Step 100 ms: load 62, forward 12, backward 20, step 6.</li><li>Loading perfect: 100 ÷ 38 = at most <b>2.6 times</b> faster.</li><li>Forward and backward twice as fast: 100 − 16 = 84 ms, only 1.2 times.</li><li>Rule: gain ≤ 1 ÷ (1 − share of this part).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Count examples per second.</li><li>First batch separately: warm-up, compiling.</li><li>GPU: torch.cuda.synchronize() before timing.</li><li>torch.profiler for tables and timelines.</li><li>Repair the biggest block, measure, repeat.</li></ul></div>
+  <details class="code"><summary>PyTorch: finding the brake with the profiler</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a training step with a hidden brake (a Python loop over the examples). The profiler shows it, one line repairs it.</span>
+import time, torch, torch.nn as nn, torch.nn.functional as F
+from torch.profiler import profile, ProfilerActivity
+torch.manual_seed(0); torch.set_num_threads(2); net = nn.Sequential(nn.Linear(256, 512), nn.ReLU(), nn.Linear(512, 10)); opt = torch.optim.AdamW(net.parameters()); X, y = torch.randn(256, 256), torch.randint(10, (256,))
+def slow(x): return torch.stack([(row - row.mean()) / row.std() for row in x])            <span class="c"># normalises example by example</span>
+def fast(x): return (x - x.mean(1, keepdim=True)) / x.std(1, keepdim=True)
+def step(prep):
+    t = [time.perf_counter()]; x = prep(X); t.append(time.perf_counter()); loss = F.cross_entropy(net(x), y); t.append(time.perf_counter()); loss.backward(); t.append(time.perf_counter()); opt.step(); opt.zero_grad(); t.append(time.perf_counter())
+    return [(b - a) * 1000 for a, b in zip(t, t[1:])]
+for name, prep in (("with the loop", slow), ("one operation", fast)):
+    [step(prep) for _ in range(5)]; m = torch.tensor([step(prep) for _ in range(30)]).median(0).values.tolist(); s = sum(m)
+    print(f"{name:14}" + "  ".join(f"{n} {v / s:4.0%}" for n, v in zip(("prepare", "forward", "backward", "step"), m)))
+print("same result:", torch.allclose(slow(X), fast(X), atol=1e-5))
+with profile(activities=[ProfilerActivity.CPU]) as p: step(slow)
+print("most frequent operations with the loop:", ", ".join(f"{e.key[6:]} x{e.count}" for e in sorted(p.key_averages(), key=lambda e: -e.count)[:4]))
+
+<span class="c"># Output:</span>
+<span class="c"># with the loop prepare  64%  forward  12%  backward  14%  step  10%</span>
+<span class="c"># one operation prepare  12%  forward  30%  backward  34%  step  24%</span>
+<span class="c"># same result: True</span>
+<span class="c"># most frequent operations with the loop: as_strided x1036, fill_ x771, copy_ x534, to x533</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tfj">
+ <div class="wrap">
+  <p class="num">Subtopic 10 of 11</p>
+  <h2>Reading TensorFlow and JAX code</h2>
+  <p class="lede">If you speak Hindi, you understand a good part of a Marathi newspaper. The letters are the same, some words differ.</p>
+  <div class="scene" data-scene="tfj"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">All three do the same: forward, error, gradient, step. Only the wording differs.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>TensorFlow</b>: a GradientTape records, gradients come back as a result. <b>JAX</b>: pure functions; jax.grad(f) makes a new function, weights go in and out as arguments.</p>
+  <p style="max-width:78ch;color:var(--body)">In foreign code look for three lines: where is the loss, where the gradient, where the step?</p>
+  <div class="scroll"><table><thead><tr><th></th><th>PyTorch</th><th>TensorFlow</th><th>JAX</th></tr></thead><tbody><tr><th>Gradient</th><td>loss.backward()</td><td>tape.gradient(loss, W)</td><td>jax.grad(loss)(W)</td></tr><tr><th>Clear</th><td>zero_grad()</td><td>not needed</td><td>not needed</td></tr><tr><th>Compile</th><td>torch.compile</td><td>@tf.function</td><td>jax.jit</td></tr><tr><th>Batch from single</th><td>torch.vmap</td><td>tf.vectorized_map</td><td>jax.vmap</td></tr><tr><th>Pictures</th><td>(B, C, H, W)</td><td>(B, H, W, C)</td><td>your choice</td></tr><tr><th>Random</th><td>global seed</td><td>global seed</td><td>key, split yourself</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: converting a Dense layer from Keras</h3>
+  <ol class="oneline"><li>Keras: kernel (784, 128) = (in, out). PyTorch: weight (128, 784) = (out, in).</li><li>So: weight = kernel<b>.T</b>.</li><li>If in = out (for example 512 × 512), forgetting .T gives <b>no</b> error, only nonsense.</li><li>Test: same input, outputs must agree to about 0.00001.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Find loss, gradient, step.</li><li>TF: with tf.GradientTape() as tape.</li><li>JAX: arrays don’t change: x.at[i].set(v).</li><li>Keras: model.compile + model.fit.</li><li>Compare layer by layer after converting.</li></ul></div>
+  <details class="code"><summary>Python: the same training in PyTorch, TensorFlow and JAX</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: one and the same linear regression in three frameworks, line by line comparable. All three must end at the same numbers.</span>
+import os; os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"; os.environ["JAX_PLATFORMS"] = "cpu"
+import numpy as np, torch, tensorflow as tf, jax, jax.numpy as jnp
+r = np.random.default_rng(0); X = r.normal(size=(200, 3)).astype("float32"); y = (X @ [2., -1., .5] + 3).astype("float32")
+w, b = torch.zeros(3, requires_grad=True), torch.zeros(1, requires_grad=True)                      <span class="c"># PyTorch: gradients collect in .grad</span>
+for _ in range(100):
+    loss = ((torch.tensor(X) @ w + b - torch.tensor(y)) ** 2).mean(); loss.backward()
+    with torch.no_grad(): w -= .1 * w.grad; b -= .1 * b.grad; w.grad = b.grad = None
+print("PyTorch   ", w.detach().numpy().round(3), b.item().__round__(3))
+w, b = tf.Variable(tf.zeros(3)), tf.Variable(0.)                                                   <span class="c"># TensorFlow: a tape records</span>
+for _ in range(100):
+    with tf.GradientTape() as tape: loss = tf.reduce_mean((tf.linalg.matvec(X, w) + b - y) ** 2)
+    gw, gb = tape.gradient(loss, [w, b]); w.assign_sub(.1 * gw); b.assign_sub(.1 * gb)
+print("TensorFlow", w.numpy().round(3), round(float(b.numpy()), 3))
+def loss_fn(p, X, y): return ((X @ p["w"] + p["b"] - y) ** 2).mean()                               <span class="c"># JAX: weights go in, new ones come out</span>
+@jax.jit
+def step(p, X, y): g = jax.grad(loss_fn)(p, X, y); return jax.tree.map(lambda v, d: v - .1 * d, p, g)
+p = {"w": jnp.zeros(3), "b": jnp.zeros(())}
+for _ in range(100): p = step(p, X, y)
+print("JAX       ", np.array(p["w"]).round(3), round(float(p["b"]), 3))
+print("vmap: one example's function over a batch:", jax.vmap(lambda x: jnp.dot(x, p["w"]) + p["b"])(X[:3]).round(2))
+
+<span class="c"># Output:</span>
+<span class="c"># PyTorch    [ 2.  -1.   0.5] 3.0</span>
+<span class="c"># TensorFlow [ 2.  -1.   0.5] 3.0</span>
+<span class="c"># JAX        [ 2.  -1.   0.5] 3.0</span>
+<span class="c"># vmap: one example's function over a batch: [3.6999998 3.9299998 4.31     ]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 11 of 11</p>
+  <h2>Interview kit: “write a training loop, then make it twice as fast”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Write</b><span>15 lines, from memory</span></div><div><b>2. Verify</b><span>ln(C), 10 examples</span></div><div><b>3. Measure</b><span>4 blocks of a step</span></div><div><b>4. Speed up</b><span>loader, bf16, compile</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I write the loop first: model to the device, then the optimiser. For every epoch model.train(), for every batch data to the device, forward, loss, backward, clip, step, zero_grad. Then validation with model.eval() and torch.no_grad(), counted over examples. I note the shapes in comments and check that the first loss is about the logarithm of the number of classes. To make it faster I measure before I change anything: how long do loading, forward, backward and step take? If loading dominates, I raise num_workers, pin memory and tokenise once beforehand. If the calculation dominates, I use autocast with bfloat16, which halves memory and has the same range as float32, so unlike float16 it doesn’t need a loss scaler. Then torch.compile, with fixed shapes, because every new shape can trigger a recompile. I also look for hidden synchronisation, such as calling item in every step, and for Python loops over examples. After every change I measure again, in examples per second, and compare the validation result, so that faster doesn’t mean worse. Two traps I always check: layers in a normal Python list aren’t registered, that needs nn.ModuleList, and a prediction of shape 32 by 1 minus a label of shape 32 silently gives a 32 by 32 matrix.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why bfloat16 rather than float16?</li><li>What does pin_memory do?</li><li>What’s the difference between a parameter and a buffer?</li><li>Your GPU is at 20%. What do you check?</li><li>Read this JAX function aloud and explain it.</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Reproducible speed numbers</th><td>Skip the first 20 steps, report the median, examples per second, with batch size, number format and GPU. “2 × faster” without these is worthless.</td></tr><tr><th>Beyond one GPU</th><td>DistributedDataParallel copies the model and averages gradients; FSDP splits the weights as well. Same loop, a few extra lines (topic 122).</td></tr><tr><th>Loading at large scale</th><td>A million small files kill every network drive. Pack them into large shards (WebDataset, Parquet, tokenised binary files) and read in sequence.</td></tr><tr><th>Memory puzzles</th><td>torch.cuda.max_memory_allocated() for the peak, memory snapshots for the course. Out of memory despite free memory: fragmentation, often through changing shapes.</td></tr><tr><th>Security of model files</th><td>A .pt or .pkl file can execute code when loading. Company rule: only safetensors or weights_only, from checked sources.</td></tr><tr><th>Pin versions</th><td>PyTorch, CUDA driver, compiler, model code: one container per project. “Works on my machine” costs more than any GPU.</td></tr><tr><th>When not to write your own loop</th><td>For standard tasks take Hugging Face Trainer, Lightning or torchtitan. Your own loop if you need special things. But you should be able to read what’s inside.</td></tr><tr><th>Rewrite old TensorFlow?</th><td>Only with a reason: missing features, nobody can maintain it any more. Converting via ONNX often suffices for using the model, and costs days instead of months.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Take the complete loop from subtopic 5 and add: a <b>save-and-continue</b> function. A training that was interrupted after epoch 5 and continued must end with exactly the same weights as one that ran through.</p>
+  <p style="max-width:78ch;color:var(--body)">What do you have to save for that? (More than you think.)</p>
+  <details class="code"><summary>Solution: interrupt and continue, bit for bit the same</summary><div class="codebar"><button class="btn copy" type="button">Copy</button></div><pre><code><span class="c"># Purpose: a checkpoint that really allows an exact continuation: weights, optimiser, schedule, epoch and the state of the random generator. Shows what happens if one is missing.</span>
+import torch, torch.nn as nn, os, tempfile
+from sklearn.datasets import load_digits
+torch.set_num_threads(1); X, y = load_digits(return_X_y=True); X, y = torch.tensor(X / 16 - .5, dtype=torch.float32), torch.tensor(y); path = os.path.join(tempfile.mkdtemp(), "ck.pt")
+def build():
+    m = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Dropout(.2), nn.Linear(64, 10)); o = torch.optim.AdamW(m.parameters(), lr=3e-3); return m, o, torch.optim.lr_scheduler.CosineAnnealingLR(o, 10)
+def epoch(m, o, s):
+    m.train()
+    for i in torch.randperm(len(X)).split(64): loss = nn.functional.cross_entropy(m(X[i]), y[i]); o.zero_grad(); loss.backward(); o.step()
+    s.step()
+def train(until, resume=(), stop_and_save=False):
+    torch.manual_seed(0); m, o, s = build(); start = 0
+    if resume:
+        c = torch.load(path, weights_only=True); m.load_state_dict(c["model"]); start = c["epoch"]
+        if "opt" in resume: o.load_state_dict(c["opt"])
+        if "sched" in resume: s.load_state_dict(c["sched"])
+        if "random" in resume: torch.set_rng_state(c["random"])
+    for e in range(start, until): epoch(m, o, s)
+    if stop_and_save: torch.save({"model": m.state_dict(), "opt": o.state_dict(), "sched": s.state_dict(), "epoch": until, "random": torch.get_rng_state()}, path)
+    return m
+whole = train(10); train(5, stop_and_save=True); a = torch.cat([p.flatten() for p in whole.parameters()])
+for r in (("opt", "sched", "random"), ("opt", "sched"), ("sched", "random"), ("model only",)):
+    b = torch.cat([p.flatten() for p in train(10, resume=r).parameters()]); print(f"loaded: weights + {', '.join(r):20} -&gt; biggest difference to the uninterrupted run {(a - b).abs().max().item():.6f}{'   identical' if torch.equal(a, b) else ''}")
+
+<span class="c"># Output:</span>
+<span class="c"># loaded: weights + opt, sched, random   -&gt; biggest difference to the uninterrupted run 0.000000   identical</span>
+<span class="c"># loaded: weights + opt, sched           -&gt; biggest difference to the uninterrupted run 0.018693</span>
+<span class="c"># loaded: weights + sched, random        -&gt; biggest difference to the uninterrupted run 0.116107</span>
+<span class="c"># loaded: weights + model only           -&gt; biggest difference to the uninterrupted run 0.203582</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Where is the time lost?</h2>
+  <p class="lede">Loading per worker, calculating per batch, number of workers and steps → time, GPU use and cost.</p>
+  <div class="calc">
+   <div>
+    <label for="qL">Loading a batch, one worker (ms)<input id="qL" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="qG">GPU time per batch (ms)<input id="qG" type="number" inputmode="decimal" min="0.1" step="any" value="20"></label>
+    <label for="qW">Workers<input id="qW" type="number" inputmode="decimal" min="1" step="any" value="1"></label>
+    <label for="qN">Batches in total<input id="qN" type="number" inputmode="decimal" min="1" step="any" value="100000"></label>
+    <label for="qP">Price per GPU hour (₹)<input id="qP" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="80|20|1|100000|200">One worker</button><button class="chip" type="button" data-p="80|20|4|100000|200">Four workers</button><button class="chip" type="button" data-p="80|10|4|100000|200">+ bfloat16</button><button class="chip" type="button" data-p="2|20|2|100000|200">Already prepared</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>shape, dtype, device</b><span>Print first</span></div><div><b>65,504</b><span>End of float16</span></div><div><b>1000 + 1 = 1000</b><span>bfloat16</span></div><div><b>ModuleList</b><span>not a normal list</span></div><div><b>5 lines</b><span>Heart of training</span></div><div><b>.item()</b><span>for logging</span></div><div><b>(32,1) − (32)</b><span>= (32, 32)</span></div><div><b>80 ÷ 20 = 4</b><span>Workers needed</span></div><div><b>15 → 6 ms</b><span>compile, many small ops</span></div><div><b>3.0 → 5.4 ms</b><span>compile, no gain</span></div><div><b>1 ÷ (1 − share)</b><span>Highest possible gain</span></div><div><b>jax.grad(f)</b><span>Function → function</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 23 in AI Engineer, Volume 1. Next: topic 24, convolutional networks. How a computer sees.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Data flows through workers into the GPU","objects":[{"id":"d","type":"cyl","x":58,"y":88,"r":0.95,"h":1.1,"t":"teal","name":""},{"id":"w1","type":"server","x":122,"y":40,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"w2","type":"server","x":122,"y":88,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"w3","type":"server","x":122,"y":136,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"b","type":"box","x":180,"y":88,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":""},{"id":"g","type":"server","x":240,"y":100,"w":1.35,"d":1.35,"h":1.4,"t":"purple","name":""}],"steps":[{"o":{},"f":[{"p":["d","w1","b","g"],"t":"teal","r":3},{"p":["d","w2","b","g"],"t":"teal","r":3},{"p":["d","w3","b","g"],"t":"teal","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"The five lines of the training loop","objects":[{"id":"s1","type":"box","x":134,"y":20,"w":0.85,"d":0.85,"h":0.4,"t":"lime","name":"get a batch","pa":"r"},{"id":"s2","type":"box","x":116,"y":48,"w":0.85,"d":0.85,"h":0.4,"t":"lime","name":"out, loss","pa":"r"},{"id":"s3","type":"box","x":98,"y":76,"w":0.85,"d":0.85,"h":0.4,"t":"lime","name":"backward()","pa":"r"},{"id":"s4","type":"box","x":80,"y":104,"w":0.85,"d":0.85,"h":0.4,"t":"lime","name":"clip, step()","pa":"r"},{"id":"s5","type":"box","x":62,"y":132,"w":0.85,"d":0.85,"h":0.4,"t":"lime","name":"zero_grad()","pa":"r"}],"steps":[{"o":{},"f":[]}]},"ten":{"own":1,"vb":[420,236],"label":"A tensor lives on the CPU or on the GPU","mean":{"teal":"Tensor","blue":"CPU memory","purple":"GPU memory","red":"Error","lime":"Works","gray":"Not used"},"objects":[{"id":"c","type":"box","x":58,"y":112,"w":2,"d":2,"h":1.3,"t":"blue","name":"CPU"},{"id":"g","type":"box","x":176,"y":146,"w":2,"d":2,"h":1.6,"t":"purple","name":"GPU"},{"id":"t","type":"box","x":58,"y":186,"w":1,"d":1,"h":0.8,"t":"teal","name":"tensor","pa":"r"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"three properties","rows":["shape    (32, 784)","dtype    float32","device   cpu"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":190,"name":""}],"steps":[{"title":"Three things you always print","m":[["shape","which form"],["dtype","which kind of number"],["device","where it lives"],["90% of errors","one of the three"]],"o":{"g":{"g":1},"z":{"p":"=shape, dtype, device","pt":"gray"}},"f":[],"what":"A tensor has three properties: its <b>shape<\/b>, the kind of number (<b>dtype<\/b>) and the place where it lives (<b>device<\/b>). Nearly every error message of PyTorch is about one of these three. So print them first.","say":"Shape, dtype and device explain most PyTorch errors.","ask":["How do you print them all?","print(x.shape, x.dtype, x.device). Or install a helper such as lovely-tensors."]},{"title":"Not in the same place: error","m":[["Weights","on the GPU"],["Data","!on the CPU"],["Message","“same device”"],["Remedy","x = x.to(device)"]],"o":{"g":{"g":0,"t":"red","p":"model"},"c":{"t":"red","p":"data"},"k":{"t":"red","nm":"RuntimeError","rows":["Expected all tensors","to be on the same","device"],"hl":{"2":"red"}},"z":{"p":"=the most common one","pt":"red"}},"f":[{"p":["c","g"],"t":"red","r":3,"x":1}],"what":"The model is on the graphics card, the data still in normal memory. A GPU can’t calculate with numbers that lie elsewhere. x.to(device) brings them over. <b>Attention<\/b>: for tensors you must write x = x.to(…), for modules model.to(…) is enough.","say":"Model and data must live on the same device.","ask":["Which hidden cases are there?","Tensors that you create yourself in forward(): torch.arange(n) lies on the CPU. Write torch.arange(n, device=x.device)."]},{"title":"Kinds of numbers","m":[["float32","4 bytes, 7 digits"],["bfloat16","2 bytes, 3 digits"],["float16","!only up to 65,504"],["int8","1 byte, −128…127"]],"o":{"c":{"t":"gray","p":""},"g":{"t":"purple","p":""},"k":{"t":"purple","nm":"300²  and 1000 + 1","rows":["float32   90,000  1001","bfloat16  90,112  1000","float16      inf  1001"],"hl":{"1":"lime","2":"red"}},"z":{"p":"=fewer bytes, less exact","pt":"purple"}},"f":[],"what":"float32 is exact but large. <b>bfloat16<\/b> has the same huge range but only 3 digits: 1000 + 1 stays 1000. <b>float16<\/b> is more exact but ends at 65,504: 300² is already infinity. That’s why LLMs are trained in bfloat16.","say":"bfloat16 keeps float32’s range with less precision; float16 overflows at 65,504.","ask":["Which kind for labels and tokens?","int64 (long). CrossEntropyLoss insists on it."]},{"title":"Same memory, other glasses","m":[["view, transpose, x[0]","no copying"],["Change one","!changes both"],["After transpose","not in one piece"],["Then",".contiguous() / reshape"]],"o":{"t":{"t":"teal","h":1.2,"p":"2 names"},"k":{"t":"teal","nm":"y = x.view(3, 4)","rows":["y[0, 0] = 99","print(x[0]) → 99 !","real copy: x.clone()"],"hl":{"1":"red"}},"z":{"p":"=a view, not a copy","pt":"teal"}},"f":[],"what":"view(), transpose() and slices don’t copy anything, they only look at the same memory through other <b>glasses<\/b>. That’s fast, but if you change one, the other changes too. If you need your own copy: clone().","say":"Views share memory; clone() makes an independent copy.","ask":["view or reshape?","reshape copies if necessary, view gives an error then. After transpose you need reshape or contiguous()."]}]},"aut":{"own":1,"vb":[420,236],"label":"A calculation that remembers itself, and the way back","mean":{"teal":"Data","blue":"Calculated and remembered","amber":"Gradient","red":"Problem","lime":"Without a memory","gray":"Empty"},"objects":[{"id":"x","type":"box","x":36,"y":120,"w":1,"d":1,"h":0.7,"t":"teal","name":"x"},{"id":"w","type":"server","x":94,"y":88,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"w · x"},{"id":"l","type":"server","x":150,"y":120,"w":1.2,"d":1.2,"h":1,"t":"blue","name":"loss"},{"id":"g","type":"box","x":94,"y":176,"w":1.2,"d":1.2,"h":0.3,"t":"gray","name":"w.grad"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"requires_grad=True","rows":["PyTorch notes every","operation on it"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":190,"name":""}],"steps":[{"title":"PyTorch writes along","m":[["w","requires_grad=True"],["Each result","knows its parents"],["grad_fn","MulBackward0"],["Name","autograd"]],"o":{"z":{"p":"=a diary of operations","pt":"gray"}},"f":[{"p":["x","w","l"],"t":"teal","r":3}],"what":"As soon as a tensor has requires_grad=True, PyTorch notes everything that’s done with it. In the background the graph from topic 19 is created. Weights of nn.Module have it automatically, data don’t.","say":"Autograd records operations on tensors that require gradients.","ask":["How do you see it?","print(loss) shows grad_fn=<…>. If it’s missing, the graph has been cut."]},{"title":"backward() fills .grad","m":[["loss.backward()","goes the way back"],["Result","in w.grad"],["Then","the graph is thrown away"],["2nd backward","!error"]],"o":{"g":{"t":"amber","h":1.1,"p":"0.8"},"k":{"t":"amber","nm":"loss.backward()","rows":["w.grad = 0.8","graph is freed","again? → error","(retain_graph=True)"],"hl":{"0":"amber"}},"z":{"p":"=blame arrives in .grad","pt":"amber"}},"f":[{"p":["l","w","g"],"t":"amber","r":3}],"what":"backward() goes back and puts the gradients into .grad, added to what’s there already. After that the graph is <b>deleted<\/b> to save memory. That’s why a second backward() gives an error message.","say":"backward() accumulates into .grad and frees the graph.","ask":["“Trying to backward through the graph a second time”. What’s usually behind it?","A value from the last step is still attached, for example a hidden state of an RNN or a running loss. Use .detach()."]},{"title":"no_grad: don’t write along","m":[["When","answer, validate"],["Also","change weights yourself"],["Saves","memory and time"],["inference_mode","even stricter"]],"o":{"g":{"t":"gray","h":0.3,"p":""},"w":{"t":"lime"},"l":{"t":"lime"},"k":{"t":"lime","nm":"with torch.no_grad():","rows":["out = model(x)","out.requires_grad","→ False"],"hl":{"2":"lime"}},"z":{"p":"=no diary, less memory","pt":"lime"}},"f":[{"p":["x","w","l"],"t":"lime","r":4}],"what":"If you don’t want to learn, tell PyTorch to put the diary away. You also need it when you change weights <b>by hand<\/b> (own optimiser): otherwise PyTorch would record that too, or refuse.","say":"Wrap inference and manual weight updates in no_grad.","ask":["What’s the difference to eval()?","eval() changes the behaviour of dropout and BatchNorm. no_grad() switches off the recording. Two different switches."]},{"title":"detach: cut exactly here","m":[["h.detach()","same number, no way back"],["Use","freeze a part"],["Or","keep values for plotting"],["By mistake","!layer doesn’t learn"]],"o":{"w":{"t":"red"},"l":{"t":"blue"},"g":{"t":"red","h":0.1,"p":"None"},"k":{"t":"red","nm":"three ways to freeze","rows":["h.detach()","p.requires_grad=False","not in the optimiser"],"hl":{"1":"lime"}},"z":{"p":"=scissors in the graph","pt":"red"}},"f":[{"p":["l","w"],"t":"amber","r":2,"x":1}],"what":"detach() cuts the graph at exactly one place. On purpose, if a part should stay as it is (a frozen base model), by mistake one of the most annoying bugs. For freezing, <b>requires_grad = False<\/b> is clearer.","say":"detach() stops gradients at one point; requires_grad=False freezes parameters.","ask":["A frozen layer with BatchNorm, what do you still have to do?","Leave it in eval(), otherwise its averages keep changing."]}]},"mod":{"own":1,"vb":[420,242],"label":"A model as a box that contains other boxes","mean":{"purple":"The model (nn.Module)","blue":"Layer with weights","gray":"Saved numbers","red":"Not found","lime":"Registered"},"objects":[{"id":"p","type":"box","x":50,"y":60,"w":1.5,"d":1.5,"h":1,"t":"purple","name":"MyModel","pa":"r"},{"id":"a","type":"box","x":72,"y":116,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"layer 1","pa":"r"},{"id":"b","type":"box","x":72,"y":160,"w":1.1,"d":1.1,"h":0.7,"t":"blue","name":"layer 2","pa":"r"},{"id":"s","type":"box","x":72,"y":206,"w":1,"d":1,"h":0.4,"t":"gray","name":"state_dict","pa":"r"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"class MyModel(Module)","rows":["def __init__: what","  do I have?","def forward: what","  do I do?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":196,"name":""}],"steps":[{"title":"A box with two methods","m":[["__init__","which parts?"],["forward","what happens with x?"],["Call","model(x), not .forward"],["Nested","boxes inside boxes"]],"o":{"z":{"p":"=parts and a recipe","pt":"gray"}},"f":[],"what":"Every model is a class with two methods: in __init__ you list the <b>parts<\/b>, in forward you write the <b>recipe<\/b>. Always call model(x) and not model.forward(x), otherwise hooks are skipped.","say":"nn.Module: define layers in __init__, computation in forward.","ask":["What must be the first line in __init__?","super().__init__(). If it’s missing: “cannot assign module before Module.__init__() call”."]},{"title":"PyTorch finds the weights itself","m":[["self.a = nn.Linear","registered"],["model.parameters()","finds all"],["model.to(gpu)","moves all"],["Nested ones","too"]],"o":{"a":{"t":"lime"},"b":{"t":"lime"},"k":{"t":"lime","nm":"model.parameters()","rows":["a.weight  (32, 784)","a.bias    (32)","b.weight  (10, 32)","b.bias    (10)"],"hl":{}},"z":{"p":"=because of “self.”","pt":"lime"}},"f":[],"what":"As soon as you write self.a = nn.Linear(…), the layer is <b>registered<\/b>: parameters() finds it, to() moves it, state_dict() saves it. That also works for boxes within boxes.","say":"Assigning a layer to self registers its parameters automatically.","ask":["Weights of your own?","nn.Parameter(torch.randn(…)). A normal tensor isn’t found."]},{"title":"The list trap","m":[["self.layers = [ … ]","!not found"],["Optimiser","!doesn’t know them"],["Error","!doesn’t fall, no message"],["Right","nn.ModuleList([…])"]],"o":{"a":{"t":"red"},"b":{"t":"red"},"k":{"t":"red","nm":"a normal list","rows":["self.L = [Linear, …]","parameters() → empty!","right: nn.ModuleList"],"hl":{"1":"red","2":"lime"}},"z":{"p":"=invisible layers","pt":"red"}},"f":[],"what":"If you put the layers into a normal Python <b>list<\/b>, PyTorch doesn’t see them. The model runs, but these layers never learn and stay on the CPU. A favourite planted bug in interviews. nn.ModuleList is the answer.","say":"Use nn.ModuleList, not a plain list, or the layers aren’t registered.","ask":["And fixed numbers that aren’t learned, such as a mask?","self.register_buffer(\"mask\", …). It moves along with to(), is saved, but isn’t trained."]},{"title":"Saving and loading","m":[["Save","state_dict"],["Not","the whole object"],["When loading","same class needed"],["Then","model.eval()"]],"o":{"a":{"t":"blue"},"b":{"t":"blue"},"s":{"t":"lime","h":0.9,"p":"saved"},"k":{"t":"lime","nm":"save / load","rows":["d = m.state_dict()","torch.save(d, \"m.pt\")","m.load_state_dict(","  torch.load(\"m.pt\"))"],"hl":{}},"z":{"p":"=names → numbers","pt":"lime"}},"f":[{"p":["a","s"],"t":"blue","r":2},{"p":["b","s"],"t":"blue","r":2}],"what":"Save the <b>state_dict<\/b>: a dictionary from names to numbers. Not the whole object, because that breaks when your code changes. Foreign files: only load with weights_only=True (the default today) or in the safetensors format, since old files can contain code.","say":"Save the state_dict, prefer safetensors, and never unpickle untrusted files.","ask":["To continue training later you also need …?","State of the optimiser, the schedule, the step number and the random generator."]}]},"loa":{"own":1,"vb":[420,242],"label":"Workers fetch examples and pack them into batches for the GPU","mean":{"teal":"Data on disk","blue":"Worker (process)","amber":"Finished batch","purple":"GPU","red":"Waiting","gray":"Not used","lime":"Busy"},"objects":[{"id":"d","type":"cyl","x":36,"y":120,"r":0.95,"h":1.1,"t":"teal","name":"data"},{"id":"w1","type":"server","x":100,"y":72,"w":1,"d":1,"h":0.8,"t":"blue","name":"worker"},{"id":"w2","type":"server","x":100,"y":120,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"w3","type":"server","x":100,"y":168,"w":1,"d":1,"h":0.8,"t":"blue","name":""},{"id":"b","type":"box","x":158,"y":120,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"batch"},{"id":"g","type":"server","x":218,"y":132,"w":1.35,"d":1.35,"h":1.4,"t":"purple","name":"GPU"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"two small helpers","rows":["Dataset:  example i","DataLoader: batches"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":196,"name":""}],"steps":[{"title":"Dataset: how do I get example i?","m":[["__len__","how many?"],["__getitem__(i)","the i-th"],["More","isn’t needed"],["Returns","tensors"]],"o":{"w1":{"g":1},"w2":{"g":1},"w3":{"g":1},"b":{"g":1},"z":{"p":"=two methods","pt":"gray"}},"f":[],"what":"A Dataset only answers two questions: “how many are you?” and “give me number i”. Loading a picture, cutting text, all that happens there, for <b>one<\/b> example.","say":"A Dataset needs __len__ and __getitem__ for one example.","ask":["And data that are too large or endless?","IterableDataset: gives one after the other, without a number."]},{"title":"DataLoader: shuffle and pack","m":[["batch_size","64"],["shuffle","True for training"],["collate_fn","puts them together"],["Last batch","smaller (drop_last?)"]],"o":{"w2":{"g":0},"b":{"g":0},"k":{"t":"amber","nm":"DataLoader(ds, 64,","rows":["  shuffle=True,","  num_workers=4,","  pin_memory=True)","→ x (64, …), y (64)"],"hl":{"3":"amber"}},"z":{"p":"=64 at a time, shuffled","pt":"amber"}},"f":[{"p":["d","w2","b","g"],"t":"teal","r":3}],"what":"The DataLoader shuffles, fetches 64 examples and packs them into one tensor. If the examples have different lengths (texts), you write your own <b>collate_fn<\/b> that pads them.","say":"The DataLoader shuffles, batches and collates; custom collate handles variable lengths.","ask":["Why does the last batch cause trouble sometimes?","It’s smaller. With BatchNorm and only 1 example there’s an error. drop_last=True for training."]},{"title":"GPU waits for data","m":[["Loading","!80 ms"],["Calculating","20 ms"],["GPU busy","!20%"],["Clue","nvidia-smi jumps"]],"o":{"w2":{"t":"red","p":"80 ms"},"g":{"t":"red","p":"=20%"},"k":{"t":"red","nm":"one worker","rows":["load      80 ms","calculate 20 ms","GPU waits 80% of time"],"hl":{"2":"red"}},"z":{"p":"=expensive waiting","pt":"red"}},"f":[{"p":["d","w2","b","g"],"t":"red","r":1}],"what":"If preparing takes longer than calculating, the expensive GPU <b>waits<\/b>. 20% busy means: you pay for five hours and use one. The most common reason for slow training isn’t the model.","say":"Low GPU utilisation usually means the input pipeline is the bottleneck.","ask":["Fastest test?","Always use the same batch from memory. If it’s suddenly fast, it was the loading."]},{"title":"Several workers in parallel","m":[["Workers","4"],["Batches ready","in advance"],["GPU busy","95%"],["Also","pin_memory, prepare once"]],"o":{"w1":{"g":0,"t":"lime"},"w2":{"t":"lime","p":""},"w3":{"g":0,"t":"lime"},"g":{"t":"lime","p":"=95%"},"k":{"t":"lime","nm":"num_workers=4","rows":["4 × 80 ms side by side","= 20 ms per batch","GPU 95% busy"],"hl":{"1":"lime"}},"z":{"p":"=four helpers cook","pt":"lime"}},"f":[{"p":["d","w1","b","g"],"t":"teal","r":3},{"p":["d","w2","b","g"],"t":"teal","r":3},{"p":["d","w3","b","g"],"t":"teal","r":3}],"what":"With 4 workers four batches are prepared at the same time: one every 20 ms, just as fast as the GPU. Even better: do expensive things <b>once<\/b> beforehand and store the result (tokenised texts!).","say":"Parallel workers prefetch batches so the GPU never waits.","ask":["How many workers?","Start with the number of CPU cores per GPU, and measure. Too many slow each other down and eat memory."]}]},"loo":{"own":1,"vb":[420,242],"label":"Five stations of the training loop","mean":{"gray":"Not yet","amber":"Current step","lime":"Done","red":"Forgotten","blue":"Validation"},"objects":[{"id":"s1","type":"box","x":124,"y":44,"w":1,"d":1,"h":0.55,"t":"gray","name":"get a batch","pa":"r"},{"id":"s2","type":"box","x":106,"y":80,"w":1,"d":1,"h":0.55,"t":"gray","name":"out, loss","pa":"r"},{"id":"s3","type":"box","x":88,"y":116,"w":1,"d":1,"h":0.55,"t":"gray","name":"backward()","pa":"r"},{"id":"s4","type":"box","x":70,"y":152,"w":1,"d":1,"h":0.55,"t":"gray","name":"clip, step()","pa":"r"},{"id":"s5","type":"box","x":52,"y":188,"w":1,"d":1,"h":0.55,"t":"gray","name":"zero_grad()","pa":"r"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"from memory","rows":["about 15 lines,","5 minutes"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":196,"name":""}],"steps":[{"title":"The heart: five lines","m":[["Forward","out = model(x)"],["Error","loss = f(out, y)"],["Backward","loss.backward()"],["Step","opt.step(), zero_grad()"]],"o":{"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"lime"},"s5":{"t":"lime"},"k":{"t":"lime","nm":"the heart","rows":["out = model(x)","loss = f(out, y)","loss.backward()","opt.step()","opt.zero_grad()"],"hl":{}},"z":{"p":"=learn it like a song","pt":"lime"}},"f":[],"what":"You have to be able to write these five lines <b>in your sleep<\/b>. They’re the same for a digit network and for a model with 70 billion weights. Everything else is packaging.","say":"forward, loss, backward, step, zero_grad: the core of every training loop.","ask":["zero_grad at the end or at the beginning?","Doesn’t matter, as long as it lies between step() and the next backward(). At the end it also frees memory (set_to_none)."]},{"title":"Before it: the preparation","m":[["model.train()","each epoch"],["x, y → device","each batch"],["Optimiser","AFTER model.to(device)"],["Seed","for repeating"]],"o":{"s1":{"t":"amber"},"s2":{"t":"gray"},"s3":{"t":"gray"},"s4":{"t":"gray"},"s5":{"t":"gray"},"k":{"t":"amber","nm":"before the heart","rows":["model.to(device)","opt = AdamW(…)","model.train()","x, y = x.to(device),…"],"hl":{"0":"amber"}},"z":{"p":"=everything in place?","pt":"amber"}},"f":[],"what":"Before: put the model on the device, <b>then<\/b> create the optimiser, switch to train(), send each batch to the device. The usual mistake is a forgotten device or a forgotten train().","say":"Move the model first, then build the optimizer; call train() every epoch.","ask":["Which loss for what?","One of many: CrossEntropyLoss (logits, int64 labels). Yes/no: BCEWithLogitsLoss (float labels, same shape!). Numbers: MSELoss."]},{"title":"Around it: safety and logging","m":[["Clip","before step()"],["Schedule","after step()"],["Log","loss.item()"],["Save","the best"]],"o":{"s1":{"t":"gray"},"s4":{"t":"amber"},"k":{"t":"amber","nm":"extended","rows":["clip_grad_norm_(P, 1)","opt.step()","scheduler.step()","total += loss.item()"],"hl":{"3":"amber"}},"z":{"p":"=.item(), or it leaks","pt":"amber"}},"f":[],"what":"Then the extras: clip before the step, move the schedule after it, and log with loss<b>.item()<\/b>. If you forget .item(), every loss keeps its whole graph, and the memory fills up (topic 19).","say":"Clip before step, step the scheduler after, log with .item().","ask":["How often do you log?","Not every step: .item() makes the GPU wait. Every 10 to 100 steps is enough."]},{"title":"And validation","m":[["model.eval()","+ no_grad()"],["Whole set","weighted average"],["Best model","save it"],["Then","model.train() again"]],"o":{"s1":{"t":"blue"},"s2":{"t":"blue"},"s3":{"t":"blue"},"s4":{"t":"blue"},"s5":{"t":"blue"},"k":{"t":"blue","nm":"validate","rows":["model.eval()","with torch.no_grad():","  p = out.argmax(1)","  right += (p==y).sum()"],"hl":{"0":"blue","1":"blue"}},"z":{"p":"=honest, on new data","pt":"blue"}},"f":[],"what":"After every epoch: eval(), no_grad(), count over all validation data, divide by the number of <b>examples<\/b> (not batches; the last one is smaller). Save the best model. The next epoch starts with train() again.","say":"Validate with eval and no_grad, average over examples, keep the best checkpoint.","ask":["How do you say all this in the interview?","Speak along while writing: “now I’d check the shape”, “here I expect 2.30 at the start”."]}]},"mix":{"own":1,"vb":[420,242],"label":"Two kinds of numbers share the work","mean":{"blue":"32 bit: exact, large","purple":"16 bit: half as large, fast","lime":"Good choice","red":"Danger","gray":"Not decided"},"objects":[{"id":"w","type":"box","x":58,"y":70,"w":1.5,"d":1.5,"h":1.8,"t":"blue","name":"float32"},{"id":"b","type":"box","x":150,"y":86,"w":1.5,"d":1.5,"h":0.9,"t":"purple","name":"bfloat16"},{"id":"n","type":"box","x":50,"y":190,"w":1.3,"d":1.3,"h":0.5,"t":"gray","name":"norms"},{"id":"m","type":"box","x":162,"y":190,"w":1.3,"d":1.3,"h":0.5,"t":"gray","name":"matrices"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"8 billion weights","rows":["32 bit   32 GB","16 bit   16 GB"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":196,"name":""}],"steps":[{"title":"Half the bytes","m":[["Memory","half"],["Speed","2–3 × on a GPU"],["Digits","7 → 3"],["Danger","small steps get lost"]],"o":{"z":{"p":"=4 bytes or 2?","pt":"gray"}},"f":[],"what":"With 16 instead of 32 bit everything needs <b>half<\/b> the memory, and modern GPUs calculate two to three times as fast. The price: only 3 digits. Fine for many things, not for all.","say":"Half precision halves memory and roughly doubles GPU speed.","ask":["What gets lost?","1.0 + 0.001 = 1.0 in bfloat16. A small training step simply disappears."]},{"title":"Mixed: each where it fits","m":[["Matrix products","16 bit"],["Sums, norms, loss","32 bit"],["Weights","kept in 32 bit"],["In PyTorch","autocast"]],"o":{"m":{"t":"purple","h":0.9,"p":"=16 bit","pt":"purple"},"n":{"t":"blue","h":0.9,"p":"=32 bit"},"k":{"t":"lime","nm":"with autocast(","rows":["  \"cuda\", bfloat16):","  loss = f(model(x),y)","loss.backward()","  ↑ outside!"],"hl":{"0":"lime","1":"lime"}},"z":{"p":"=mixed precision","pt":"lime"}},"f":[],"what":"<b>Mixed<\/b> precision: the expensive matrix products in 16 bit, delicate sums and norms in 32 bit, and the weights themselves stay in 32 bit, so that small steps aren’t lost. autocast decides that for you.","say":"Autocast runs matmuls in 16-bit and sensitive ops in 32-bit, keeping master weights in float32.","ask":["Does backward() belong inside?","No, only forward and the loss. The way back automatically uses the same kinds of numbers."]},{"title":"float16 needs a scaler","m":[["Smallest number","0.00000006"],["Gradients","!often smaller → 0"],["Trick","loss × 65,536"],["Then","divide again"]],"o":{"b":{"t":"red","p":"=float16"},"k":{"t":"red","nm":"GradScaler","rows":["0.00000001 → 0 !","× 65,536 → 0.00066","…backward…","÷ 65,536 before step"],"hl":{"0":"red","1":"lime"}},"z":{"p":"=magnify, then shrink","pt":"red"}},"f":[],"what":"<b>float16<\/b> can’t represent very small numbers: 0.00000001 becomes 0, and the gradient is gone. So you multiply the loss by a large number, go back, and divide again before the step. That’s what GradScaler does.","say":"float16 training needs loss scaling to avoid gradient underflow.","ask":["And if infinity comes out in between?","Then the scaler skips the step and halves its factor. Normal at the start."]},{"title":"bfloat16: usually the answer","m":[["Range","like float32"],["Scaler","not needed"],["Digits","only 3"],["Needs","GPU from about 2020"]],"o":{"b":{"t":"lime","p":"=bfloat16"},"k":{"t":"lime","nm":"which one?","rows":["new GPU  → bfloat16","old GPU  → float16","           + scaler","newest   → 8 bit parts"],"hl":{"0":"lime"}},"z":{"p":"=no scaler, no worries","pt":"lime"}},"f":[],"what":"<b>bfloat16<\/b> has the same range as float32, so nothing overflows or vanishes and you need no scaler. Every data-centre GPU from about 2020 on can do it (A100, H100). It’s the default for LLMs. The newest GPUs even train partly in 8 bits.","say":"Prefer bfloat16: float32’s range, no scaler needed.","ask":["Do results get worse?","Usually not measurably. Do compare once at the beginning with 32 bit on a small version."]}]},"com":{"own":1,"vb":[420,236],"label":"Many small operations become one large one","mean":{"blue":"Single operation","lime":"Compiled","red":"Break or slow","gray":"Not used yet","teal":"Result"},"objects":[{"id":"a","type":"box","x":42,"y":70,"w":1,"d":1,"h":0.7,"t":"blue","name":"sin"},{"id":"b","type":"box","x":42,"y":122,"w":1,"d":1,"h":0.7,"t":"blue","name":"× 1.01"},{"id":"c","type":"box","x":42,"y":174,"w":1,"d":1,"h":0.7,"t":"blue","name":"+ cos"},{"id":"k1","type":"server","x":138,"y":122,"w":1.7,"d":1.7,"h":1.6,"t":"gray","name":"one kernel"},{"id":"o","type":"box","x":216,"y":150,"w":1,"d":1,"h":0.6,"t":"teal","name":"result"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"normally: one by one","rows":["Python calls each","operation singly"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":190,"name":""}],"steps":[{"title":"Normally: one after the other","m":[["Python","calls each one"],["Each","reads and writes memory"],["20 rounds","15.0 ms"],["Good","easy to debug"]],"o":{"k1":{"g":1},"z":{"p":"=eager mode","pt":"gray"}},"f":[{"p":["a","b","c","o"],"t":"blue","r":3}],"what":"Normally Python calls every operation singly. Each reads its data from memory and writes them back. That’s nice for debugging, but a lot of <b>running to and fro<\/b>. My example: 15 ms.","say":"Eager mode dispatches op by op, paying overhead and extra memory traffic.","ask":["How large is Python’s share?","With large matrices on the GPU small. With many small operations large."]},{"title":"torch.compile: one piece","m":[["First call","watches and builds"],["Then","one fused kernel"],["Now","6.0 ms"],["Gain","2.5 times"]],"o":{"a":{"t":"gray"},"b":{"t":"gray"},"c":{"t":"gray"},"k1":{"g":0,"t":"lime","p":"6.0 ms"},"k":{"t":"lime","nm":"f = torch.compile(f)","rows":["before  15.0 ms","after    6.0 ms","one line of code"],"hl":{"1":"lime"}},"z":{"p":"=2.5 × in my test","pt":"lime"}},"f":[{"p":["a","k1","o"],"t":"lime","r":3},{"p":["b","k1"],"t":"lime","r":3},{"p":["c","k1"],"t":"lime","r":3}],"what":"<b>torch.compile<\/b> watches the function once and builds a single piece out of it: read once, calculate everything, write once. 15 becomes 6 ms, with one line of code.","say":"torch.compile traces the function and fuses ops into fewer kernels.","ask":["Does it change the results?","Only in the last digits. Compare briefly after switching it on."]},{"title":"The first call is slow","m":[["Compiling","20 s in my test"],["Large model","minutes"],["New shape","!again"],["So","fixed shapes"]],"o":{"k1":{"t":"red","p":"20 s"},"k":{"t":"red","nm":"1st call: 20 seconds","rows":["batch (64, 128)  built","batch (64, 131) again!","→ pad to fixed sizes","→ dynamic=True"],"hl":{"1":"red","2":"lime"}},"z":{"p":"=pay once, not each time","pt":"red"}},"f":[{"p":["a","k1"],"t":"red","r":1}],"what":"The price: the first call takes 20 seconds in my test, minutes with large models. And if the <b>shape<\/b> changes (other text length), it may compile again. So pad to a few fixed lengths.","say":"Compilation costs time up front, and new shapes can trigger recompiles.","ask":["When is it not worth it?","For short jobs, tiny scripts, or if shapes keep changing."]},{"title":"It doesn’t always help","m":[["Large matrices only","!3.0 → 5.4 ms"],["Reason","nothing to fuse"],["Graph break","print, .item(), if"],["So","measure!"]],"o":{"k1":{"t":"red","p":"5.4 ms"},"k":{"t":"red","nm":"honest: my 2nd test","rows":["3 layers, CPU","before   3.0 ms","after    5.4 ms","→ slower!"],"hl":{"3":"red"}},"z":{"p":"=measure, don’t believe","pt":"red"}},"f":[{"p":["a","k1","o"],"t":"red","r":1}],"what":"Honestly: my small 3-layer network became <b>slower<\/b> on the CPU, 5.4 instead of 3.0 ms. The matrix products were already perfect, there was nothing to fuse. On GPUs with transformers the gain is typically 10 to 50%. Always measure.","say":"Gains depend on the workload; benchmark before and after.","ask":["What’s a graph break?","A place that can’t be compiled (print, .item(), certain ifs). It falls back to Python there. fullgraph=True turns it into an error, so that you find it."]}]},"sha":{"own":1,"vb":[420,236],"label":"Two shapes meet and give a surprising third one","mean":{"teal":"Input","red":"Silent mistake","lime":"Correct","amber":"Check","gray":"Unknown"},"objects":[{"id":"a","type":"box","x":48,"y":96,"w":1.6,"d":1.6,"h":1,"t":"teal","name":"(32, 1)"},{"id":"b","type":"box","x":48,"y":176,"w":1.6,"d":1.6,"h":0.4,"t":"teal","name":"(32)"},{"id":"r","type":"box","x":158,"y":136,"w":2.4,"d":2.4,"h":0.4,"t":"gray","name":"result"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"prediction - label","rows":["(32, 1) - (32)","what comes out?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":190,"name":""}],"steps":[{"title":"A silent disaster","m":[["Expected","32 differences"],["You get","!32 × 32 = 1,024"],["Error message","!none"],["Learns","only the average"]],"o":{"r":{"t":"red","h":1.3,"p":"(32, 32)"},"k":{"t":"red","nm":"broadcasting","rows":["(32, 1)","(    32)","(32, 32)  ← oops","only a warning"],"hl":{"2":"red"}},"z":{"p":"=no crash, only wrong","pt":"red"}},"f":[{"p":["a","r"],"t":"red","r":3},{"p":["b","r"],"t":"red","r":3}],"what":"(32, 1) minus (32) isn’t 32 numbers but a table of 32 × 32: PyTorch stretches both (broadcasting, topic 1). The loss is then <b>wrong<\/b>, and the model only learns the average. No crash.","say":"Broadcasting (32,1) with (32) silently yields (32,32).","ask":["How do you write it safely?","out.squeeze(1), or y.unsqueeze(1), and before that: assert out.shape == y.shape."]},{"title":"Write the shapes next to it","m":[["Comment","# (B, T, C)"],["assert","at important places"],["Names","B batch, T length, C width"],["einops","says what it does"]],"o":{"r":{"t":"lime","h":0.4,"p":"(32)"},"k":{"t":"lime","nm":"like this","rows":["q = x @ Wq    # B T C","q = q.view(B,T,H,C//H)","     # B T H D","assert q.shape == …"],"hl":{"3":"lime"}},"z":{"p":"=read it like a story","pt":"lime"}},"f":[],"what":"Professionals write the <b>shape<\/b> behind each line: # (B, T, C). B is the batch, T the length, C the width. It costs seconds and saves hours. In an interview it shows that you know what you’re doing.","say":"Annotate shapes in comments and assert them at boundaries.","ask":["Read this message: “mat1 and mat2 shapes cannot be multiplied (32x100 and 128x64)”.","The input has 100 columns, the layer expects 128. The two inner numbers must be equal."]},{"title":"Catch NaN at the source","m":[["torch.isfinite","at each boundary"],["detect_anomaly","names the operation"],["Typical","log, ÷, √, softmax"],["Remedy","safe versions"]],"o":{"a":{"t":"amber","p":"NaN?"},"b":{"t":"amber","p":"inf?"},"r":{"t":"amber","h":0.4,"p":"check"},"k":{"t":"amber","nm":"unsafe → safe","rows":["log(softmax) → log_","  softmax","x / n  → x / (n+1e-8)","sqrt(x)→ sqrt(x+1e-8)"],"hl":{"0":"lime"}},"z":{"p":"=a pinch of 0.00000001","pt":"amber"}},"f":[],"what":"NaN comes from a few operations: log(0), ÷ 0, the slope of √0, overflow. For each there’s a <b>safe<\/b> version. For searching: set_detect_anomaly(True), which names the line. In production: isfinite() on input and output.","say":"Replace unsafe ops with stable versions and check isfinite at boundaries.","ask":["Why is √0 dangerous, when it’s 0?","Its slope is 1 ÷ (2√0) = infinity. The forward pass is fine, but on the way back infinity × 0 makes NaN."]},{"title":"Walk through with a dummy","m":[["Input","2 examples, random"],["Print","shape after each layer"],["On","the CPU: clear messages"],["Time","1 minute"]],"o":{"a":{"t":"lime","p":""},"b":{"t":"gray","p":""},"r":{"t":"lime","p":"(2, 10)"},"k":{"t":"lime","nm":"model(torch.randn(2,…","rows":["layer 1   (2, 32, 6,6)","pool      (2, 32, 3,3)","flatten   (2, 288)","layer 2   (2, 10)  ok"],"hl":{"3":"lime"}},"z":{"p":"=2 examples are enough","pt":"lime"}},"f":[{"p":["a","r"],"t":"lime","r":3}],"what":"Before any training send two random examples through and print the shape after each layer. Do it on the <b>CPU<\/b>: there the error messages are precise. On the GPU they often come late and only say “device-side assert triggered”.","say":"Dry-run with a tiny random batch on CPU to get clear shape errors.","ask":["“CUDA error: device-side assert triggered”. What’s that usually?","An index out of range: a label ≥ number of classes or a token number ≥ vocabulary. On the CPU you see it at once."]}]},"pro":{"own":1,"vb":[420,236],"label":"Where does the time of one step go?","mean":{"amber":"Loading data","blue":"Forward","purple":"Backward","gray":"Rest","red":"Biggest block","lime":"After the repair"},"objects":[{"id":"p1","type":"box","x":44,"y":84,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":""},{"id":"p2","type":"box","x":74.9,"y":101.9,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":""},{"id":"p3","type":"box","x":105.8,"y":119.7,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":""},{"id":"p4","type":"box","x":136.7,"y":137.6,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":""},{"id":"a","type":"tag","x":44,"y":170,"name":"load, forward, back, step","t":"gray"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one step: 100 ms","rows":["where does it go?","don’t guess"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":190,"name":""}],"steps":[{"title":"Measure first","m":[["Feeling","“the model is slow”"],["Measured","often something else"],["Whole step","100 ms"],["Tool","torch.profiler"]],"o":{"p1":{"t":"gray","h":0.8},"p2":{"t":"gray","h":0.8},"p3":{"t":"gray","h":0.8},"p4":{"t":"gray","h":0.8},"z":{"p":"=don’t guess, measure","pt":"gray"}},"f":[],"what":"“Training is slow”, so people make the model smaller. But often the time is lost elsewhere. So <b>measure<\/b> before you change anything: how long does each part of a step take?","say":"Profile before optimising.","ask":["Simplest measurement without a tool?","time.perf_counter() around each part. On the GPU call torch.cuda.synchronize() beforehand, otherwise you only measure the sending."]},{"title":"The result surprises","m":[["Loading data","!62 ms"],["Forward","12"],["Backward","20"],["Step","6"]],"o":{"p1":{"t":"red","h":2.5},"p2":{"t":"blue","h":0.5},"p3":{"t":"purple","h":0.8},"p4":{"t":"gray","h":0.25},"k":{"t":"red","nm":"100 ms (example)","rows":["load      62 ms","forward   12 ms","backward  20 ms","step       6 ms"],"hl":{"0":"red"}},"z":{"p":"=62% is waiting","pt":"red"}},"f":[],"what":"62 of 100 ms are <b>loading<\/b>. A model that calculates twice as fast would only save 16 ms. Always repair the biggest block first (Amdahl’s law): anything else is wasted effort.","say":"Fix the largest block first; Amdahl’s law caps everything else.","ask":["How much can you gain at most by a perfect model?","100 ÷ (100 − 32) = 1.47 times. By perfect loading: 100 ÷ 38 = 2.6 times."]},{"title":"Typical brakes on the GPU","m":[[".item(), print","!GPU must wait"],["Many small copies","CPU ↔ GPU"],["Python loops","instead of one tensor op"],["Too small batch","GPU is bored"]],"o":{"p1":{"t":"red","h":0.5},"p2":{"t":"red","h":1.4},"p3":{"t":"purple","h":0.8},"p4":{"t":"gray","h":0.25},"k":{"t":"red","nm":"hidden brakes","rows":["if loss.item() > 3:","for i in range(B): …","x.cpu().numpy()","→ each one: wait!"],"hl":{"3":"red"}},"z":{"p":"=synchronising costs","pt":"red"}},"f":[],"what":"The GPU works <b>ahead<\/b>: Python only hands in orders. But .item(), print() and .cpu() force Python to wait until everything is finished. In a loop that slows everything down. Likewise: loops over single examples instead of one operation.","say":"Sync points like .item() and Python loops stall the GPU.","ask":["How do you see them?","In the profiler’s timeline: gaps in the GPU line, and “aten::item” or “_local_scalar_dense” in the table."]},{"title":"After it: 2.4 times faster","m":[["4 workers","62 → 4 ms"],["bfloat16","32 → 32 on CPU, ÷ 2 on GPU"],["Now","42 ms"],["Next block","backward"]],"o":{"p1":{"t":"lime","h":0.18},"p2":{"t":"blue","h":0.5},"p3":{"t":"purple","h":0.8},"p4":{"t":"gray","h":0.25},"k":{"t":"lime","nm":"42 ms (example)","rows":["load       4 ms","forward   12 ms","backward  20 ms","step       6 ms"],"hl":{"0":"lime"}},"z":{"p":"=measure again","pt":"lime"}},"f":[],"what":"With 4 workers loading is as good as gone: 100 → 42 ms, 2.4 times faster, without touching the model. Then measure <b>again<\/b>: now backward is the largest block, and only now are mixed precision and compile worth it.","say":"Re-profile after each fix; the bottleneck moves.","ask":["When do you stop?","When the hour of your work costs more than the GPU time it saves."]}]},"tfj":{"own":1,"vb":[420,242],"label":"Three frameworks solve the same small task","mean":{"red":"PyTorch","amber":"TensorFlow / Keras","blue":"JAX","lime":"The same everywhere","gray":"Not in focus"},"objects":[{"id":"p","type":"server","x":60,"y":80,"w":1.5,"d":1.5,"h":1.4,"t":"red","name":"PyTorch"},{"id":"t","type":"server","x":146,"y":112,"w":1.5,"d":1.5,"h":1.4,"t":"amber","name":"TensorFlow"},{"id":"j","type":"server","x":72,"y":176,"w":1.5,"d":1.5,"h":1.4,"t":"blue","name":"JAX"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the same 5 steps","rows":["forward, error, grad,","step, repeat"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":196,"name":""}],"steps":[{"title":"Three dialects, one language","m":[["PyTorch","research, most LLMs"],["TensorFlow","older products, phones"],["JAX","Google, TPUs"],["Maths","identical"]],"o":{"z":{"p":"=same maths","pt":"gray"}},"f":[],"what":"Most new projects use PyTorch. But in companies you meet older <b>TensorFlow<\/b> code, and Google’s models are written in <b>JAX<\/b>. You don’t have to write them fluently, but you should be able to read them.","say":"PyTorch dominates; you still need to read TensorFlow and JAX.","ask":["Which one do you learn first?","PyTorch, thoroughly. The others you understand after a day of comparing."]},{"title":"TensorFlow: a tape records","m":[["GradientTape","records"],["tape.gradient","way back"],["@tf.function","builds a graph"],["Keras","fit() does everything"]],"o":{"p":{"t":"gray"},"j":{"t":"gray"},"t":{"t":"amber"},"k":{"t":"amber","nm":"TensorFlow","rows":["with GradientTape() t:","  l = f(m(x), y)","g = t.gradient(l, W)","opt.apply_gradients(…"],"hl":{"0":"amber","2":"amber"}},"z":{"p":"=turn the tape on","pt":"amber"}},"f":[],"what":"In TensorFlow you switch a <b>tape<\/b> on yourself, and only what happens inside is recorded. Gradients don’t collect in .grad but come back as a result. So there’s no zero_grad. Keras hides all this behind model.fit().","say":"TensorFlow records inside a GradientTape and returns gradients explicitly.","ask":["Which shape trap when converting?","Pictures: TensorFlow (batch, height, width, colours), PyTorch (batch, colours, height, width). And Dense weights are transposed."]},{"title":"JAX: everything is a function","m":[["No hidden state","weights are passed in"],["jax.grad(f)","makes a new function"],["jit, vmap","compile, whole batch"],["Random","with a key"]],"o":{"t":{"t":"gray"},"j":{"t":"blue"},"k":{"t":"blue","nm":"JAX","rows":["g = jax.grad(loss)","W = W - lr * g(W,x,y)","jit(f)   compile","vmap(f)  over a batch"],"hl":{"0":"blue"}},"z":{"p":"=functions of functions","pt":"blue"}},"f":[],"what":"JAX is NumPy with superpowers. There are no objects with a hidden state: the weights go <b>in<\/b> as an argument and new ones come <b>out<\/b>. grad, jit and vmap turn a function into a new function.","say":"JAX is functional: grad, jit and vmap transform pure functions.","ask":["What’s the strangest thing for PyTorch people?","Arrays can’t be changed: x = x.at[0].set(5) instead of x[0] = 5. And random numbers need a key that you split yourself."]},{"title":"A dictionary for reading","m":[["zero_grad","not needed there"],[".to(device)","automatic"],["no_grad","is the normal state"],["Models","can be converted"]],"o":{"p":{"t":"red"},"t":{"t":"amber"},"j":{"t":"blue"},"k":{"t":"lime","nm":"look for 3 lines","rows":["1. where’s the loss?","2. where’s the grad?","3. where’s the step?","→ rest is packaging"],"hl":{"3":"lime"}},"z":{"p":"=find the 3 lines","pt":"lime"}},"f":[],"what":"If you have to read foreign code, look for <b>three lines<\/b>: where is the error calculated, where the gradient, where the step? Everything around it is packaging. That way you’ll find your way in any framework within minutes.","say":"To read any framework, find the loss, the gradient and the update.","ask":["How do you check a converted model?","Same input into both, compare the outputs after each layer. Differences under 0.0001 are normal."]}]}};
+const QA=[{"g":"Tensors","q":"Which three properties do you check first?","a":"Shape, dtype and device."},{"g":"Tensors","q":"Why bfloat16 instead of float16 for training?","a":"Same range as float32, so no overflow and no loss scaler. float16 ends at 65,504 and loses small gradients."},{"g":"Tensors","q":"view or reshape?","a":"view never copies and needs contiguous memory; reshape copies if necessary."},{"g":"Autograd","q":"What does no_grad() do that eval() doesn’t?","a":"It stops recording the graph. eval() only changes the behaviour of dropout and BatchNorm."},{"g":"Autograd","q":"“Trying to backward through the graph a second time.” Usual cause?","a":"Something from the last step is still attached to the graph. Use detach()."},{"g":"nn.Module","q":"Why doesn’t a layer in a Python list learn?","a":"It isn’t registered, so parameters() doesn’t return it. Use nn.ModuleList."},{"g":"nn.Module","q":"Parameter or buffer?","a":"A parameter is trained. A buffer is saved and moved along, but not trained (mask, averages)."},{"g":"DataLoader","q":"The GPU is only 20% busy. What first?","a":"Test with a fixed batch in memory. If it’s fast then, loading is slow: more workers, prepare beforehand, pin_memory."},{"g":"DataLoader","q":"What do you need collate_fn for?","a":"To make a tensor from examples of different length: padding and mask."},{"g":"Training loop","q":"Write the five core lines.","a":"out = model(x); loss = loss_fn(out, y); loss.backward(); opt.step(); opt.zero_grad()"},{"g":"Training loop","q":"Where do clipping and the schedule belong?","a":"Clipping between backward() and step(), schedule after step()."},{"g":"Mixed precision","q":"What belongs inside autocast?","a":"Forward pass and loss. Not backward() and step()."},{"g":"Mixed precision","q":"Why do weights stay in float32?","a":"Small steps such as 0.0003 would be lost in bfloat16 near 1.0, because the next number is 0.0078 away."},{"g":"compile","q":"When doesn’t torch.compile help?","a":"Short jobs, changing shapes, many graph breaks, or if large matrix products dominate that are already optimal."},{"g":"Shape bugs, NaN","q":"(32, 1) − (32) gives which shape?","a":"(32, 32), silently by broadcasting. The loss is wrong then."},{"g":"Shape bugs, NaN","q":"“device-side assert triggered” on the GPU. What do you do?","a":"Repeat on the CPU for a clear message. Usually a label or token index that’s too large."},{"g":"Profiling","q":"Loading takes 62 of 100 ms. How much faster can you get by perfect loading?","a":"100 ÷ 38 = 2.6 times."},{"g":"TensorFlow, JAX","q":"How do gradients work in JAX?","a":"jax.grad(f) returns a new function that computes the gradient with respect to the first argument. No hidden state."},{"g":"Leading","q":"A colleague wants to order four more GPUs because training takes three days. What do you say?","a":"“Let us measure for one hour first.” I look at examples per second, GPU use, and the time per block. In my experience at least one of the usual brakes is active: loading with one worker, float32, batches that are too small, or logging in every step. Often that alone brings factor 2 to 4. Then I calculate: four GPUs cost so-and-so much a month, and they only help if the calculation is the bottleneck; if loading is, we would have four waiting GPUs. If after the optimisation three days are still too long and the calculation dominates, more GPUs are right, and then I’d rent them first instead of buying. I’d present it with a table before and after, so that the decision isn’t a matter of belief."},{"g":"Leading","q":"You take over a project: TensorFlow 1, nobody understands it, but it runs in production. What do you do?","a":"First nothing on the model itself. I make sure we can repeat its behaviour: 1,000 real inputs with their outputs as a test. Then a container that freezes the old environment, so that it doesn’t break with the next update. Then I ask how important it is and what’s supposed to come next. If only security updates are needed, I export it to ONNX and serve that, a few days of work. If it should be developed further, I’d rather train a new model in PyTorch with today’s methods than translate the old one line by line, and compare both on the 1,000 inputs and on fresh labels. The switch runs in parallel for some weeks. What I’d avoid is a six-month rewrite with no visible benefit for the users."},{"g":"Leading","q":"How do you set PyTorch standards for a team of eight?","a":"As few as possible, but binding. One template project with a loop, tests, logging and saving, which everybody copies. Rules that a tool can check: shapes as comments in model files, assert before the loss, no .pt files from outside, fixed versions in a container. Every training automatically logs code version, data version and settings. For discussions about style I take a formatter, not a meeting. New people get two days in which they write the loop themselves and find three planted bugs, because afterwards they understand the template. And once a quarter we ask which rule nobody needs, and delete it."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["qL","qG","qW","qN","qP"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(l,g,w,n,p,f)=>{const R=v=>f(Math.round(v*10)/10),q=l/w,s=Math.max(q,g),H=s*n/36e5,b=g*n/36e5,need=Math.ceil(l/g);return [R(H)+' hours','A batch is ready every '+R(q)+' ms, the GPU needs '+R(g)+' ms → one step takes <b>'+R(s)+' ms</b>.','GPU busy: <b>'+Math.round(g/s*100)+'%</b>. Cost: ₹'+f(Math.round(H*p))+', of which waiting ₹'+f(Math.round((H-b)*p))+'.',q>g?'<b>Loading is the bottleneck.</b> From '+f(need)+' workers on the GPU never waits. A faster model wouldn’t help now.':'The GPU is the bottleneck. Now bfloat16, compile or a larger batch are worth it.','At best (no waiting): '+R(b)+' hours.']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

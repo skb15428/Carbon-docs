@@ -3446,6 +3446,14 @@
   "14": "pages/14-naive-bayes-and-support-vector-machines.html",
   "15": "pages/15-explaining-a-prediction.html",
   "16": "pages/16-clustering-neighbours-and-dimensionality-reduction.html",
-  "17": "pages/17-classic-text-processing-nlp.html"
+  "17": "pages/17-classic-text-processing-nlp.html",
+  "18": "pages/18-neurons-layers-and-activations.html",
+  "19": "pages/19-backpropagation.html",
+  "20": "pages/20-optimisers-and-learning-rate-schedules.html",
+  "21": "pages/21-making-deep-networks-trainable.html",
+  "22": "pages/22-debugging-a-training-run.html",
+  "23": "pages/23-pytorch-in-practice.html",
+  "24": "pages/24-convolutional-networks-and-computer-vision-basics.html",
+  "25": "pages/25-sequence-models-before-transformers.html"
  }
 };
