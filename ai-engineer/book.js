@@ -3429,5 +3429,11 @@
    ]
   }
  ],
- "pages": {}
+ "pages": {
+  "1": "pages/01-vectors-matrices-and-tensors.html",
+  "2": "pages/02-matrix-structure-rank-eigenvectors-and-svd.html",
+  "3": "pages/03-derivatives-and-the-chain-rule.html",
+  "4": "pages/04-probability-and-information.html",
+  "5": "pages/05-statistics-for-experiments.html"
+ }
 };
