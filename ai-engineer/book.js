@@ -3454,6 +3454,15 @@
   "22": "pages/22-debugging-a-training-run.html",
   "23": "pages/23-pytorch-in-practice.html",
   "24": "pages/24-convolutional-networks-and-computer-vision-basics.html",
-  "25": "pages/25-sequence-models-before-transformers.html"
+  "25": "pages/25-sequence-models-before-transformers.html",
+  "26": "pages/26-tokenization.html",
+  "27": "pages/27-embeddings.html",
+  "28": "pages/28-self-attention.html",
+  "29": "pages/29-multi-head-attention-and-its-cheaper-versions.html",
+  "30": "pages/30-positional-information.html",
+  "31": "pages/31-the-full-transformer-block.html",
+  "32": "pages/32-long-context.html",
+  "33": "pages/33-mixture-of-experts.html",
+  "34": "pages/34-beyond-the-transformer.html"
  }
 };
