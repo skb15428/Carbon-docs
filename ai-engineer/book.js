@@ -3434,6 +3434,11 @@
   "2": "pages/02-matrix-structure-rank-eigenvectors-and-svd.html",
   "3": "pages/03-derivatives-and-the-chain-rule.html",
   "4": "pages/04-probability-and-information.html",
-  "5": "pages/05-statistics-for-experiments.html"
+  "5": "pages/05-statistics-for-experiments.html",
+  "6": "pages/06-what-learning-from-data-means.html",
+  "7": "pages/07-preparing-messy-data-and-features.html",
+  "8": "pages/08-loss-functions-and-gradient-descent.html",
+  "9": "pages/09-overfitting-bias-and-variance.html",
+  "10": "pages/10-evaluation-metrics.html"
  }
 };
