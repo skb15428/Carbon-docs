@@ -3483,6 +3483,10 @@
   "51": "pages/51-structured-outputs.html",
   "52": "pages/52-context-engineering.html",
   "53": "pages/53-prompt-versioning-and-optimisation.html",
-  "54": "pages/54-product-patterns-for-ai-features.html"
+  "54": "pages/54-product-patterns-for-ai-features.html",
+  "55": "pages/55-embedding-models.html",
+  "56": "pages/56-similarity-search.html",
+  "57": "pages/57-vector-index-internals.html",
+  "58": "pages/58-vector-databases.html"
  }
 };
