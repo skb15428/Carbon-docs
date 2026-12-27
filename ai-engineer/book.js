@@ -3476,6 +3476,13 @@
   "44": "pages/44-rl-for-reasoning-and-agents.html",
   "45": "pages/45-distillation-and-small-models.html",
   "46": "pages/46-benchmarks-and-model-cards.html",
-  "47": "pages/47-how-to-read-an-ai-paper.html"
+  "47": "pages/47-how-to-read-an-ai-paper.html",
+  "48": "pages/48-model-apis.html",
+  "49": "pages/49-choosing-a-model.html",
+  "50": "pages/50-prompt-engineering.html",
+  "51": "pages/51-structured-outputs.html",
+  "52": "pages/52-context-engineering.html",
+  "53": "pages/53-prompt-versioning-and-optimisation.html",
+  "54": "pages/54-product-patterns-for-ai-features.html"
  }
 };
