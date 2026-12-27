@@ -3439,6 +3439,13 @@
   "7": "pages/07-preparing-messy-data-and-features.html",
   "8": "pages/08-loss-functions-and-gradient-descent.html",
   "9": "pages/09-overfitting-bias-and-variance.html",
-  "10": "pages/10-evaluation-metrics.html"
+  "10": "pages/10-evaluation-metrics.html",
+  "11": "pages/11-tuning-and-choosing-a-model.html",
+  "12": "pages/12-linear-and-logistic-regression.html",
+  "13": "pages/13-trees-forests-and-gradient-boosting.html",
+  "14": "pages/14-naive-bayes-and-support-vector-machines.html",
+  "15": "pages/15-explaining-a-prediction.html",
+  "16": "pages/16-clustering-neighbours-and-dimensionality-reduction.html",
+  "17": "pages/17-classic-text-processing-nlp.html"
  }
 };
