@@ -1,0 +1,10 @@
+# Purpose: which actions should a person look at? For each action: how often, how often wrong, what does a mistake cost, can it be undone? Compares three ways per action and takes the cheapest: let it run, let it run with an undo period, ask first.
+LOOK, CATCH = 15, .8                                                          # ₹ for one minute of a person at ₹900 per hour; share of mistakes that a careful person finds
+A = [("search the handbook", 2000, .02, 0, 1), ("draft a reply (not sent)", 400, .08, 5, 1), ("send a standard reply", 300, .02, 150, 0), ("change a delivery address", 60, .03, 400, .9), ("cancel an order", 40, .03, 900, .9), ("refund under ₹3,000", 50, .02, 1200, .5), ("refund over ₹3,000", 10, .03, 9000, .5), ("mail to all customers", .2, .05, 200000, 0), ("delete customer data", .1, .05, 500000, 0)]
+total = {"let everything run": 0, "ask about everything": 0, "best for each": 0}; asked = 0
+print(f"{'action':27} per day | ₹ per mistake | let it run | with undo | ask first | best")
+for name, n, err, dmg, undo in A:                                            # undo: share of the damage that's avoided if there's 10 minutes to take it back
+    run, und, ask = err * dmg, err * dmg * (1 - undo * .7), LOOK + err * dmg * (1 - CATCH); w = min((run, "run"), (und + .2, "undo"), (ask, "ask")) if undo not in (0, 1) else min((run, "run"), (ask, "ask"))      # 0.7: how many notice in time; ₹0.20: building and showing it
+    print(f"{name:27} {n:7} | {dmg:13,} | {run:10.2f} | {und + .2 if 0 < undo < 1 else float('nan'):9.2f} | {ask:9.2f} | {w[1]}".replace("nan", "  –")); total["let everything run"] += n * run; total["ask about everything"] += n * ask; total["best for each"] += n * w[0]; asked += n * (w[1] == "ask")
+print("\n₹ per day (mistakes + people): " + ", ".join(f"{k} {v:,.0f}" for k, v in total.items())); print(f"questions per day: {sum(a[1] for a in A):,.0f} if everything is asked about, {asked:.0f} at the best choice")
+print(f"rule of thumb: ask if  error rate × damage × {CATCH} > ₹{LOOK}, that is from ₹{LOOK / CATCH / .02:,.0f} damage at 2% mistakes")

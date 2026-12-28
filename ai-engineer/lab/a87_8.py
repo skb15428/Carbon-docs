@@ -1,0 +1,11 @@
+# Purpose: how much does an agent have to read to change one function in foreign code? The same task ("urlsplit should also accept …") by five ways of getting closer: everything, a map of the project, a search, the file, only the function.
+import ast, tiktoken
+from a87_1 import LIB, SRC
+enc = tiktoken.get_encoding("o200k_base"); n = lambda t: len(enc.encode(t, disallowed_special=())); f, name = "urllib/parse.py", "urlsplit"; src = SRC[f]; tree = ast.parse(src)
+DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+def outline(s): return "\n".join(f"  {type(x).__name__[:5].lower()} {x.name}({', '.join(a.arg for a in x.args.args) if hasattr(x, 'args') else ''}) line {x.lineno}" for x in ast.parse(s).body if isinstance(x, DEFS) and not x.name.startswith("_"))
+full = "\n".join(f"{k}\n{outline(s)}" for k, s in SRC.items()); short = "\n".join(f"{k}: " + ", ".join(x.name for x in ast.parse(s).body if isinstance(x, DEFS) and not x.name.startswith("_")) for k, s in SRC.items())
+hits = [f"{k}:{i}: {l.strip()}" for k, s in SRC.items() for i, l in enumerate(s.split("\n"), 1) if name in l]; node = next(x for x in tree.body if getattr(x, "name", "") == name); part = "\n".join(src.split("\n")[node.lineno - 1:node.end_lineno]); used = sorted({x.func.id for x in ast.walk(node) if isinstance(x, ast.Call) and isinstance(x.func, ast.Name)} & {x.name for x in tree.body if isinstance(x, DEFS)})
+near = "\n".join("\n".join(src.split("\n")[x.lineno - 1:x.end_lineno]) for x in tree.body if getattr(x, "name", "") in used)
+rows = [(f"all {len(SRC)} files", n("".join(SRC.values()))), ("map: files, functions, lines", n(full)), ("short map: files and names", n(short)), (f"search for “{name}”: {len(hits)} lines", n("\n".join(hits))), ("the one file", n(src)), ("the function alone", n(part)), (f"+ what it calls ({len(used)} functions)", n(part) + n(near))]
+print(f"{'what is read':38} tokens   | share of a window of 200,000"); [print(f"{k:38} {v:8,} | {v / 2000:6.1f}%") for k, v in rows]; way = rows[3][1] + rows[6][1]; print(f"\nthe usual way: search ({rows[3][1]:,}) + function with what it calls ({rows[6][1]:,}) = {way:,} tokens, {rows[0][1] / way:.0f} times less than everything"); print("calls:", ", ".join(used))

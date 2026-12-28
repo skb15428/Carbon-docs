@@ -1,0 +1,13 @@
+# Purpose: an instruction file for the agent (AGENTS.md). Three rules nobody can guess from the code. Are they kept better with no file, a short one, or a long one in which they stand among 60 other lines? 16 small functions by the tiny model, checked by program.
+import re, tiktoken
+from lab import chat
+enc = tiktoken.get_encoding("o200k_base"); n = lambda t: len(enc.encode(t))
+RULES = ["Every function name begins with kh_.", "Every function has a docstring in one line.", "Never use print, use log(...) instead."]
+CHECK = [lambda c: bool(re.findall(r"def (\w+)", c)) and all(f.startswith("kh_") for f in re.findall(r"def (\w+)", c)), lambda c: bool(re.search(r'def [^\n]+:\n\s+("""|\'\'\'|")', c)), lambda c: not re.search(r"\bprint\(", c)]
+OBVIOUS = ["This is a Python project.", "The code is in the folder src.", "Tests are in the folder tests.", "We use Python 3.13.", "Write readable code.", "Use meaningful names.", "Keep functions short.", "Run the tests before you finish.", "The README explains the project.", "requirements.txt lists the packages.", "Use git for version control.", "Don't commit large files.", "Handle errors properly.", "Think about edge cases.", "Avoid duplicated code."]
+SHORT = "# AGENTS.md\n" + "\n".join("- " + r for r in RULES); LONG = "# AGENTS.md\n" + "\n".join("- " + r for r in OBVIOUS * 2 + [RULES[0]] + OBVIOUS[::-1] + [RULES[1]] + OBVIOUS + [RULES[2]] + OBVIOUS[::-1])
+J = ["adds tax to a price", "says hello to a customer by name", "prints a list of orders", "counts the words of a text", "warns if stock is under 5", "turns rupees into paise", "finds the cheapest product in a dict", "shows the total of an order", "checks whether an e-mail contains @", "reverses a list", "reports how many parcels are late", "sorts products by price", "removes blanks from a phone number", "writes the status of an order", "sums up the prices in a list", "formats a price with two decimals"]
+code_of = lambda t: (re.search(r"```(?:python)?\s*\n(.*?)(```|$)", t, re.S) or [0, t])[1]
+print(f"{'16 functions':26} tokens | kh_ in front | docstring | no print | all three")
+for name, f in (("no file", ""), ("short: 3 rules", SHORT), ("long: 3 rules among 60", LONG), ("short + shown once", SHORT + "\n\nExample:\ndef kh_double(x):\n    \"\"\"Doubles a number.\"\"\"\n    log(x)\n    return 2 * x")):
+    R = [[c(code_of(chat(([{"role": "system", "content": f}] if f else []) + [{"role": "user", "content": f"Write a Python function that {j}. Only the code."}], max_tokens=200))) for c in CHECK] for j in J]; print(f"{name:26} {n(f):6} | " + " | ".join(f"{sum(r[k] for r in R):{w}}" for k, w in ((0, 12), (1, 9), (2, 8))) + f" | {sum(all(r) for r in R):9}")

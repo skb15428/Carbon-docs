@@ -1,0 +1,17 @@
+# Purpose: too many tools. The same 24 requests, but among 7, 30 or 100 tools; which one does the tiny model take first? And what if a search picks out five of the 100 beforehand? Also counts the tokens that the descriptions cost with every call.
+import json, numpy as np
+from desk import TASKS, TOOLS
+from lab import chat, embed
+MINE = {n: d for n, (_, d) in TOOLS.items()}
+VERB = {"create": "create a new", "find": "look up a", "update": "change a", "delete": "remove a", "export": "download as a file: a"}; THING = {"invoice": "invoice", "supplier": "supplier", "shift": "shift of an employee", "campaign": "advertising campaign", "coupon": "discount coupon", "warehouse_slot": "place in the warehouse", "vehicle": "delivery vehicle", "contract": "contract", "applicant": "job applicant", "meeting": "meeting", "ticket": "IT ticket", "budget": "budget of a department", "survey": "customer survey", "backup": "backup", "user_account": "user account of an employee", "price_list": "price list", "photo": "product photo", "newsletter": "newsletter", "audit": "audit"}
+OTHER = {f"{v}_{t}": f"{dv} {dt}" for t, dt in THING.items() for v, dv in VERB.items()}
+FIRST = ["find_order", "track", "stock", "stock", "find_order", "find_order", "find_order", "handbook", "find_order", "cancel find_order", "cancel find_order", "refund find_order", "find_order", "find_order", "find_order", "cancel find_order", "find_order", "find_order", "find_order", "find_order", "find_order handbook", "find_order handbook", "find_order", "note"]     # which first steps are sensible
+def pick(task, tools): return json.loads(chat([{"role": "system", "content": "You are the service agent of a shop. Choose the tool for the first step.\n" + "\n".join(f"- {n}: {d}" for n, d in tools.items()) + "\nReply with JSON: {\"tool\": name}"}, {"role": "user", "content": task}], max_tokens=20, response_format={"type": "json_object", "schema": {"type": "object", "properties": {"tool": {"type": "string", "enum": list(tools)}}, "required": ["tool"]}}))["tool"]
+def many(n): names = [str(x) for x in np.random.default_rng(1).permutation(list(MINE) + [str(x) for x in np.random.default_rng(0).choice(list(OTHER), n - 7, replace=False)])]; return {k: (MINE | OTHER)[k] for k in names}
+size = lambda T: sum(len(n) + len(d) for n, d in T.items()) // 4 + 35 * len(T)       # with a full schema about 35 tokens more per tool
+H = many(100); names = list(H); V = embed([f"{n.replace('_', ' ')}: {d}" for n, d in H.items()])
+def found(task, k=5): s = V @ embed([task], kind="query")[0]; return {names[i]: H[names[i]] for i in np.argsort(-s)[:k]}
+print(f"{'':34} first tool right | tokens of the descriptions")
+for n in (7, 30, 100): T = many(n); print(f"{n:3} tools, all in the prompt {'':6} {sum(pick(t, T) in f.split() for (t, *_), f in zip(TASKS, FIRST)):8} of 24 | {size(T):6,}")
+for k in (5, 10): F = [found(t, k) for t, *_ in TASKS]; print(f"100 tools, search finds {k:2}{'':9} {sum(pick(t, S) in f.split() for (t, *_), S, f in zip(TASKS, F, FIRST)):8} of 24 | {size(F[0]) + 80:6,}   (a sensible one among the {k}: {sum(bool(set(S) & set(f.split())) for S, f in zip(F, FIRST))})")
+C = {n: MINE[n] for n in ("find_order", "handbook", "note")}; print(f"3 always there + 5 found {'':9} {sum(pick(t, C | S) in f.split() for (t, *_), S, f in zip(TASKS, [found(t) for t, *_ in TASKS], FIRST)):8} of 24 | {size(C | found(TASKS[0][0])) + 80:6,}")

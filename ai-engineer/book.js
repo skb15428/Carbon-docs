@@ -3501,6 +3501,22 @@
   "69": "pages/69-multimodal-rag.html",
   "70": "pages/70-permissions-freshness-deletion.html",
   "71": "pages/71-rag-vs-long-context-vs-fine-tuning.html",
-  "72": "pages/72-debugging-a-rag-system.html"
+  "72": "pages/72-debugging-a-rag-system.html",
+  "73": "pages/73-what-an-agent-is.html",
+  "74": "pages/74-workflow-patterns.html",
+  "75": "pages/75-tool-calling.html",
+  "76": "pages/76-mcp.html",
+  "77": "pages/77-agent-state-and-langgraph.html",
+  "78": "pages/78-agent-frameworks-compared.html",
+  "79": "pages/79-agent-memory.html",
+  "80": "pages/80-planning-and-reflection.html",
+  "81": "pages/81-multi-agent-systems.html",
+  "82": "pages/82-the-agent-harness.html",
+  "83": "pages/83-durable-execution.html",
+  "84": "pages/84-human-in-the-loop.html",
+  "85": "pages/85-sandboxing-and-code-execution.html",
+  "86": "pages/86-browser-and-computer-use-agents.html",
+  "87": "pages/87-coding-agents.html",
+  "88": "pages/88-making-agents-reliable.html"
  }
 };
