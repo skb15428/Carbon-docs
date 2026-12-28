@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token rate limits, quotas and billing</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-118">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.3 The LLM application stack / Topic 118</p>
+  <h1>Token rate limits, quotas and billing</h1>
+  <p class="sub">“60 requests a minute” lets one customer spend ₹4 and the next one ₹150. You limit tokens although nobody knows beforehand how long the answer will be, divide fairly between unequal customers, and keep a book that’s right to the last millionth of a rupee, although messages arrive twice.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>A bucket that fills evenly</h3><p>Small waves yes, large ones no.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Each answer one line</h3><p>Never changed, never counted twice.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Limits, queues and credits are simulated; the comparison of counter and book really ran with SQLite, 20,000 answers and deliberately bad delivery. State of the providers’ rules: December 2026.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#li">1 Requests and tokens</a><a href="#re">2 Reserve, then settle</a><a href="#fa">3 Fairness</a><a href="#pr">4 Priority and queueing</a><a href="#cr">5 Expiring credits</a><a href="#le">6 A usage ledger</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>Limit on what?</th><td>50 requests: ₹4 or ₹150</td><td>tokens and requests, as a bucket</td></tr><tr><th>Length unknown?</th><td>afterwards +43%, set aside + settle +5%</td><td>reserve an estimate, settle up</td></tr><tr><th>Who gets how much?</th><td>by requests 3 : 97, by tokens 49 : 51</td><td>weights, pass on what’s unused</td></tr><tr><th>Too much comes?</th><td>fifo 25%, by deadline 87%</td><td>sort by usefulness, drop the late</td></tr><tr><th>Several pots?</th><td>wrong order: ₹3,113 expired</td><td>what expires first</td></tr><tr><th>The bill?</th><td>counter +4%, book −0.2%, compared 0</td><td>one line per request number</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Requests say nothing about work.</li><li>Set aside, run, settle up.</li><li>Shares are guarantees, not walls.</li><li>Don’t work for people who’ve gone.</li><li>Whole numbers, own lines, nightly comparison.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Design rate limiting and billing for an LLM API.”</h3>
+  <div class="frame"><div><b>1. Meter</b><span>tokens in/out, reserve → settle</span></div><div><b>2. Share</b><span>weighted, work-conserving</span></div><div><b>3. Overload</b><span>deadline, shed, Retry-After</span></div><div><b>4. Ledger</b><span>append-only, idempotent</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We count the tokens when the answer’s finished.” By then dozens of others are running that also saw “still enough left”. In the simulation the limit was exceeded by 43%, and with a budget it’s real money. Set something aside at the start.</p>
+ </div>
+</section>
+
+<section class="band topic" id="li">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Limits on requests and on tokens</h2>
+  <p class="lede">“At most 10 items at this till.” One has ten chewing gums, the next one ten washing machines.</p>
+  <div class="scene" data-scene="li"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The same number of requests can be 70 times as much work: ₹4 against ₹150. So limit <b>tokens per minute</b> and requests per minute.</p>
+  <p style="max-width:78ch;color:var(--body)">A count that starts anew with each full minute lets through nearly <b>double</b>: 180,851 instead of 100,000.</p>
+  <p style="max-width:78ch;color:var(--body)">The <b>token bucket</b> fills up evenly: at most 9,529 tokens in one second instead of 48,339.</p>
+  <div class="scroll"><table><thead><tr><th>Limit 100,000 a minute</th><th>Most in any 60 s</th><th>Most in 1 s</th><th>Remembers per customer</th></tr></thead><tbody><tr><td>from zero each full minute</td><td><b>180,851</b></td><td>48,339</td><td>1 number</td></tr><tr><td>the last 60 seconds exactly</td><td><b>99,995</b></td><td>19,718</td><td>every request</td></tr><tr><td><b>bucket, holds 20,000</b></td><td>118,893</td><td><b>9,529</b></td><td><b>2 numbers</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the bucket, second by second</h3>
+  <ol class="oneline"><li>Full: 20,000. A request with 12,000 → 8,000 left.</li><li>2 seconds later: + 2 × 1,667 = 11,333. A request with 10,000 → 1,333.</li><li>Now one with 5,000: 3,667 are missing ÷ 1,667 = <b>2.2 seconds</b> to wait.</li><li>Answer: 429, Retry-After: 3. No table, no list, just level and time.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>RPM, TPM; reading and writing often separately.</li><li>In a shared store (Redis), otherwise each copy counts for itself.</li><li>Per customer, per key, and for everybody together.</li><li>Read the headers “remaining” and “reset”.</li><li>Bucket ≥ the largest permitted request.</li></ul></div>
+  <details class="code"><summary>Python: three ways to count a minute</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_1.py</a></div><pre><code><span class="c"># Purpose: “60 requests per minute” is the usual limit. What does it say about language models? Two customers who both keep to it. And three ways of counting a minute: which one really keeps the limit?</span>
+import numpy as np
+from collections import deque
+LIMIT = 100_000          <span class="c"># tokens per minute</span>
+class Window:          <span class="c"># a new count begins with each full minute</span>
+    def __init__(s): s.m, s.u = -1, 0
+    def ok(s, t, n): s.m, s.u = (int(t // 60), 0) if int(t // 60) != s.m else (s.m, s.u); f = s.u + n &lt;= LIMIT; s.u += n * f; return f
+class Sliding:          <span class="c"># the last 60 seconds, counted exactly</span>
+    def __init__(s): s.q, s.u = deque(), 0
+    def ok(s, t, n):
+        while s.q and s.q[0][0] &lt;= t - 60: s.u -= s.q.popleft()[1]
+        f = s.u + n &lt;= LIMIT; f and s.q.append((t, n)); s.u += n * f; return f
+class Bucket:          <span class="c"># fills up evenly, 1,667 tokens a second; holds at most `room`</span>
+    def __init__(s, room=20_000): s.room = s.b = room; s.t = 0.
+    def ok(s, t, n): s.b = min(s.room, s.b + (t - s.t) * LIMIT / 60); s.t = t; f = n &lt;= s.b; s.b -= n * f; return f
+def worst(L, T, N): ok = [(t, n) for t, n in zip(T, N) if L.ok(t, n)]; t, n = np.array([x[0] for x in ok]), np.array([x[1] for x in ok]); return max(n[(t &gt;= a) &amp; (t &lt; a + 60)].sum() for a in t), max(n[(t &gt;= a) &amp; (t &lt; a + 1)].sum() for a in t), n.sum() / (LIMIT * (T[-1] - T[0]) / 60)
+if __name__ == "__main__":
+    print("both send 50 requests in a minute, limit 60\n         | tokens per request | tokens in the minute | cost at ₹80 / ₹400"); [print(f"{n} | {i:7,} + {o:5,} | {50 * (i + o):20,} | ₹{50 * (i * 80 + o * 400) / 1e6:.2f}") for n, i, o in (("Asha    ", 300, 150), ("Ravi    ", 30000, 1500))]
+    r = np.random.default_rng(0); T = np.sort(np.concatenate([r.uniform(0, 600, 900), *[r.uniform(60 * k - 3, 60 * k + 3, 90) for k in range(1, 10)]])); N = r.integers(500, 3000, len(T))          <span class="c"># a program that sends a lot just around each full minute</span>
+    print("\nlimit 100,000 tokens a minute, a customer who always wants more, mostly around the full minute\nhow it's counted            | most in any 60 s | most in 1 second | of the limit used"); [print(f"{n:27} | {a:16,.0f} | {b:16,.0f} | {c:.0%}") for n, L in (("each full minute", Window()), ("the last 60 seconds", Sliding()), ("bucket that fills evenly", Bucket())) for a, b, c in [worst(L, T, N)]]
+
+<span class="c"># Output:</span>
+<span class="c"># both send 50 requests in a minute, limit 60</span>
+<span class="c">#          | tokens per request | tokens in the minute | cost at ₹80 / ₹400</span>
+<span class="c"># Asha     |     300 +   150 |               22,500 | ₹4.20</span>
+<span class="c"># Ravi     |  30,000 + 1,500 |            1,575,000 | ₹150.00</span>
+<span class="c"># </span>
+<span class="c"># limit 100,000 tokens a minute, a customer who always wants more, mostly around the full minute</span>
+<span class="c"># how it's counted            | most in any 60 s | most in 1 second | of the limit used</span>
+<span class="c"># each full minute            |          180,851 |           48,339 | 100%</span>
+<span class="c"># the last 60 seconds         |           99,995 |           19,718 | 99%</span>
+<span class="c"># bucket that fills evenly    |          118,893 |            9,529 | 102%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="re">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>You don’t know the output length yet, reserve then settle</h2>
+  <p class="lede">At the hotel they take a deposit for the minibar. When you leave, they look, and you get the rest back.</p>
+  <div class="scene" data-scene="re"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Counting afterwards: dozens are running that aren’t in the books yet. <b>43% over</b> the limit.</p>
+  <p style="max-width:78ch;color:var(--body)">Setting aside the longest and never giving it back: 80% unused.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Set aside an estimate, settle up at the end</b>: 5% over in the worst minute, full use, fewest turned away.</p>
+  <div class="scroll"><table><thead><tr><th>Limit 100,000</th><th>Worst minute</th><th>Average</th><th>Turned away</th></tr></thead><tbody><tr><td>count when it’s finished</td><td><b>143,341</b></td><td>99,941</td><td>62%</td></tr><tr><td>set aside 4,000, keep it</td><td>24,522</td><td><b>19,147</b></td><td>91%</td></tr><tr><td>set aside 4,000, settle up</td><td>111,490</td><td>99,955</td><td>62%</td></tr><tr><td><b>set aside 600, settle up</b></td><td><b>105,013</b></td><td><b>100,046</b></td><td><b>56%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one request with a deposit</h3>
+  <ol class="oneline"><li>Question 800 tokens, estimate 600 → set aside 1,400. Level 9,000 → 7,600.</li><li>The answer gets 210 long. Real: 1,010.</li><li>Settle up: 1,400 − 1,010 = <b>390 back</b>. Level + 390.</li><li>Next one: answer 900 instead of 600 → 300 more are taken, perhaps below zero. Then the next waits 0.2 s.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Estimate: what 9 of 10 answers of this program stay below.</li><li>Money: set aside the maximum; tokens: an estimate.</li><li>Deposits expire after 2 minutes (crash).</li><li>The same number twice: only one deposit.</li><li>Cancelled: settle up what’s been written.</li></ul></div>
+  <details class="code"><summary>Python: four ways to keep a limit</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_2.py</a></div><pre><code><span class="c"># Purpose: at the start nobody knows how long the answer will be. How do you keep a limit all the same? Four ways: count afterwards, set aside the longest possible, set aside an estimate, and settle up at the end. Limit 100,000 tokens a minute, wanted is nearly three times as much.</span>
+import heapq, numpy as np
+LIMIT = 100_000
+def play(way, sec=1800, seed=0, crash=0.):
+    r = np.random.default_rng(seed); n = sec * 4; T = np.sort(r.uniform(0, sec, n)); I = r.integers(200, 1500, n); O = np.minimum(4000, r.lognormal(5.3, .8, n)).astype(int); level, last, held, end, done, over = float(LIMIT) / 4, 0., 0, [], [], 0          <span class="c"># bucket with room for 15 seconds</span>
+    top = LIMIT / 4; no = 0
+    for t, i, o in zip(T, I, O):
+        while end and end[0][0] &lt;= t:          <span class="c"># an answer is finished: settle up</span>
+            e, real, put = heapq.heappop(end); level = min(top, level + (e - last) * LIMIT / 60); last = e
+            if way == "afterwards": level -= real
+            elif put is not None: level = min(top, level + put - real)          <span class="c"># give back what wasn't needed (or take a little more)</span>
+        level = min(top, level + (t - last) * LIMIT / 60); last = t
+        put = {"afterwards": 0, "longest": i + 4000, "estimate": i + 600, "keeps": i + 4000}[way]
+        if (level &lt;= 0) if way == "afterwards" else (level &lt; put): no += 1; continue
+        level -= put; done.append((t, i + o)); heapq.heappush(end, (t + 2 + o / 40, i + o, None if way == "keeps" else put))
+    a = np.array(done); per = [a[(a[:, 0] &gt;= s) &amp; (a[:, 0] &lt; s + 60), 1].sum() for s in range(60, sec - 60, 10)]; return max(per), np.mean(per), no / n
+if __name__ == "__main__":
+    print("how it's counted                                  | worst minute | average | turned away")
+    for w, n in (("afterwards", "only when the answer's finished"), ("keeps", "set aside the longest (4,000), never give back"), ("longest", "set aside the longest, settle up at the end"), ("estimate", "set aside an estimate (600), settle up at the end")): a, b, c = play(w); print(f"{n:49} | {a:12,.0f} | {b:7,.0f} | {c:.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># how it's counted                                  | worst minute | average | turned away</span>
+<span class="c"># only when the answer's finished                   |      143,341 |  99,941 | 62%</span>
+<span class="c"># set aside the longest (4,000), never give back    |       24,522 |  19,147 | 91%</span>
+<span class="c"># set aside the longest, settle up at the end       |      111,490 |  99,955 | 62%</span>
+<span class="c"># set aside an estimate (600), settle up at the end |      105,013 | 100,046 | 56%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fa">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Fairness between tenants</h2>
+  <p class="lede">Reserved rows in the cinema: if nobody’s come by the time the film starts, those who are standing may sit down.</p>
+  <div class="scene" data-scene="fa"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">In turn by <b>requests</b>: 3 against 97%. By <b>tokens</b>: 49 against 51.</p>
+  <p style="max-width:78ch;color:var(--body)">Fixed shares per plan leave half unused while others are waiting.</p>
+  <p style="max-width:78ch;color:var(--body)">Better: shares as a <b>guarantee</b>. What somebody doesn’t need goes to the others, by the same weights.</p>
+  <div class="scroll"><table><thead><tr><th>Wanted: gold / silver / free (6 : 3 : 1)</th><th>Fixed shares</th><th>Used</th><th>Pass on</th><th>Used</th></tr></thead><tbody><tr><td>100 / 100 / 100</td><td>60 / 30 / 10</td><td>100</td><td>60 / 30 / 10</td><td>100</td></tr><tr><td>10 / 100 / 100</td><td>10 / 30 / 10</td><td><b>50</b></td><td>10 / 68 / 22</td><td><b>100</b></td></tr><tr><td>0 / 0 / 80</td><td>0 / 0 / 10</td><td><b>10</b></td><td>0 / 0 / 80</td><td><b>80</b></td></tr><tr><td>20 / 20 / 20</td><td>20 / 20 / 10</td><td>50</td><td>20 / 20 / 20</td><td>60</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: dividing 100 by hand</h3>
+  <ol class="oneline"><li>Gold wants 10, silver 100, free 100. Weights 6 : 3 : 1.</li><li>First round: gold’s share would be 60, needs only 10 → gets 10, done. 90 left.</li><li>Second round among silver and free, 3 : 1 → 67.5 and 22.5.</li><li>Both want more than that → done. Sum <b>100</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Max-min fairness, weighted.</li><li>Memory of only a minute.</li><li>Upper limits in addition, against accidents.</li><li>Written tokens count more.</li><li>Show customers their share and their use.</li></ul></div>
+  <details class="code"><summary>Python: by requests, by tokens, with weights</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_3.py</a></div><pre><code><span class="c"># Purpose: two customers want more than there is. Who gets how much? Fair by number of requests or by tokens, with different plans, and what happens to the share of somebody who's asleep.</span>
+import numpy as np
+def share(want, weight, cap):          <span class="c"># max-min fair with weights: whoever needs less than his share gets everything, the rest is divided among the others</span>
+    got, open_, left = {k: 0. for k in want}, set(want), float(cap)
+    while open_ and left &gt; 1e-9:
+        w = sum(weight[k] for k in open_); full = [k for k in open_ if want[k] - got[k] &lt;= left * weight[k] / w + 1e-9]
+        if not full: [got.__setitem__(k, got[k] + left * weight[k] / w) for k in open_]; break
+        for k in full: left -= want[k] - got[k]; got[k] = want[k]; open_.discard(k)
+    return got
+def turns(size, by, cap=1_000_000):          <span class="c"># who's next? By number of requests so far or by tokens so far, divided by the weight</span>
+    used = {k: 0. for k in size}; tok = dict(used)
+    while sum(tok.values()) &lt; cap: k = min(used, key=used.get); used[k] += 1 if by == "requests" else size[k]; tok[k] += size[k]
+    s = sum(tok.values()); return {k: tok[k] / s for k in tok}
+if __name__ == "__main__":
+    size = dict(Asha=500, Ravi=15000); print("both always want more. Asha asks short questions (500 tokens), Ravi sends contracts (15,000)"); [print(f"  fair by {b:9} → " + ", ".join(f"{k} {v:.0%} of the capacity" for k, v in turns(size, b).items())) for b in ("requests", "tokens")]
+    W = dict(gold=6, silver=3, free=1); print("\ncapacity 100, weights 6 : 3 : 1\nwants (gold, silver, free) | fixed shares → used   | share out what's left → used")
+    for want in (dict(gold=100, silver=100, free=100), dict(gold=10, silver=100, free=100), dict(gold=0, silver=0, free=80), dict(gold=20, silver=20, free=20)): f = {k: min(want[k], 10. * W[k]) for k in W}; s = share(want, W, 100); fmt = lambda d: " / ".join(f"{d[k]:.0f}" for k in W); print(f"{fmt(want):26} | {fmt(f):13} → {sum(f.values()):4.0f} | {fmt(s):13} → {sum(s.values()):.0f}")
+
+<span class="c"># Output:</span>
+<span class="c"># both always want more. Asha asks short questions (500 tokens), Ravi sends contracts (15,000)</span>
+<span class="c">#   fair by requests  → Asha 3% of the capacity, Ravi 97% of the capacity</span>
+<span class="c">#   fair by tokens    → Asha 49% of the capacity, Ravi 51% of the capacity</span>
+<span class="c"># </span>
+<span class="c"># capacity 100, weights 6 : 3 : 1</span>
+<span class="c"># wants (gold, silver, free) | fixed shares → used   | share out what's left → used</span>
+<span class="c"># 100 / 100 / 100            | 60 / 30 / 10  →  100 | 60 / 30 / 10  → 100</span>
+<span class="c"># 10 / 100 / 100             | 10 / 30 / 10  →   50 | 10 / 68 / 22  → 100</span>
+<span class="c"># 0 / 0 / 80                 | 0 / 0 / 10    →   10 | 0 / 0 / 80    → 80</span>
+<span class="c"># 20 / 20 / 20               | 20 / 20 / 10  →   50 | 20 / 20 / 20  → 60</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pr">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Priority and queueing</h2>
+  <p class="lede">In a casualty department it doesn’t go by who came first. And nobody calls out a patient who went home an hour ago.</p>
+  <div class="scene" data-scene="pr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One queue for all: 25% of the live answers in time, <b>9,782 answers for nobody</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Live always first: 100%, but the work in the middle starves (52%).</p>
+  <p style="max-width:78ch;color:var(--body)">By the <b>latest useful time</b>, and don’t start what’s too late: 87 / 100 / 100%.</p>
+  <div class="scroll"><table><thead><tr><th>Ten minutes with 160%</th><th>Live (8 s)</th><th>Work (60 s)</th><th>Night (1 h)</th><th>Produced for nobody</th></tr></thead><tbody><tr><td>first come, first served</td><td><b>25%</b></td><td>33%</td><td>100%</td><td><b>9,782</b></td></tr><tr><td>full at 40: refuse</td><td>81%</td><td>81%</td><td>80%</td><td><b>0</b></td></tr><tr><td>live, work, night</td><td><b>100%</b></td><td><b>52%</b></td><td>100%</td><td>1,847</td></tr><tr><td>by time</td><td>55%</td><td>58%</td><td>100%</td><td>5,908</td></tr><tr><td><b>by time, drop the late</b></td><td>87%</td><td><b>100%</b></td><td><b>100%</b></td><td>667</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: who’s next at 12:03:20?</h3>
+  <ol class="oneline"><li>Live, came 12:03:15 → worthless from 12:03:23.</li><li>Work, came 12:02:30 → until 12:03:30. Night, came 11:40 → until 12:40.</li><li>Another live one, came 12:03:05 → worthless since 12:03:13: <b>drop it</b>, don’t calculate.</li><li>Order: live (:23), work (:30), night (12:40).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Limit the queue by patience × speed.</li><li>Too late → don’t start.</li><li>Classes need a way up (aging).</li><li>429 + Retry-After + a sentence for people.</li><li>The peak’s over when the queue’s empty, not before.</li></ul></div>
+  <details class="code"><summary>Python: five rules for a queue</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_4.py</a></div><pre><code><span class="c"># Purpose: more is wanted than there is. Refuse, let everybody wait, or let the right ones wait? A queue with three classes, a peak of ten minutes. Who gets his answer in good time, and how many answers are produced that nobody's waiting for any more?</span>
+import heapq, numpy as np
+PATIENCE = dict(live=8., work=60., night=3600.)          <span class="c"># seconds until somebody gives up, or until it's worthless</span>
+def play(way, sec=1800, cap=10., seed=0):
+    r = np.random.default_rng(seed); rate = lambda t: 8 if not 600 &lt; t &lt; 1200 else 16; J = []
+    for t in np.sort(r.uniform(0, sec, 16 * sec)):
+        if r.random() &lt; rate(t) / 16: J.append((t, r.choice(["live", "work", "night"], p=[.5, .2, .3])))
+    Q, i, t, good, waste, no, n, done, W = [], 0, 0., {k: 0 for k in PATIENCE}, 0, 0, {k: 0 for k in PATIENCE}, [], []; rank = dict(live=0, work=1, night=2)
+    while i &lt; len(J) or Q:
+        while i &lt; len(J) and J[i][0] &lt;= t:
+            a, c = J[i]; i += 1; n[c] += 1; key = {"fifo": a, "refuse": a, "class": (rank[c], a), "aging": a + dict(live=0, work=45, night=1200)[c], "deadline": a + dict(live=0, work=45, night=1200)[c]}[way]
+            if way == "refuse" and len(Q) &gt;= 40: no += 1; continue
+            heapq.heappush(Q, (key, a, c))
+        if not Q: t = J[i][0] if i &lt; len(J) else t; continue
+        _, a, c = heapq.heappop(Q)
+        if way == "deadline" and t - a &gt; PATIENCE[c]: continue          <span class="c"># nobody's waiting for it any more: don't even start</span>
+        t += 1 / cap
+        if t - a &lt;= PATIENCE[c]: good[c] += 1
+        else: waste += 1
+        c == "night" and W.append(t - a)
+    return [good[k] / n[k] for k in PATIENCE], waste, max(W) / 60
+if __name__ == "__main__":
+    print("10 a second are possible, 8 come, for ten minutes 16\nrule                                   | in good time: live | work | night | produced for nobody | longest wait of a night job")
+    for n, w in (("one queue, first come first served", "fifo"), ("full at 40: refuse at once", "refuse"), ("live first, then work, then night", "class"), ("by the latest useful time", "aging"), ("the same, drop what's too late", "deadline")): g, x, m = play(w); print(f"{n:38} | {g[0]:18.0%} | {g[1]:4.0%} | {g[2]:5.0%} | {x:19,} | {m:.0f} min")
+
+<span class="c"># Output:</span>
+<span class="c"># 10 a second are possible, 8 come, for ten minutes 16</span>
+<span class="c"># rule                                   | in good time: live | work | night | produced for nobody | longest wait of a night job</span>
+<span class="c"># one queue, first come first served     |                25% |  33% |  100% |               9,782 | 6 min</span>
+<span class="c"># full at 40: refuse at once             |                81% |  81% |   80% |                   0 | 0 min</span>
+<span class="c"># live first, then work, then night      |               100% |  52% |  100% |               1,847 | 14 min</span>
+<span class="c"># by the latest useful time              |                55% |  58% |  100% |               5,908 | 14 min</span>
+<span class="c"># the same, drop what's too late         |                87% | 100% |  100% |                 667 | 12 min</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Credits that expire</h2>
+  <p class="lede">Three yoghurts in the fridge, three dates. A sensible person eats the one first that goes off first.</p>
+  <div class="scene" data-scene="cr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Customers have several <b>pots</b>: gifts, purchases, compensation, each with an end date.</p>
+  <p style="max-width:78ch;color:var(--body)">Take first what expires first. The wrong order let <b>₹3,113</b> expire in a year.</p>
+  <p style="max-width:78ch;color:var(--body)">Broken off? Back into exactly the pots it came from. And calculate in <b>whole millionths</b> of a rupee.</p>
+  <div class="scroll"><table><thead><tr><th>A year, ₹15 a day</th><th>Used</th><th>Expired</th><th>Left of the bought money</th></tr></thead><tbody><tr><td>from the largest pot</td><td>₹5,486</td><td><b>₹3,113</b></td><td>₹0</td></tr><tr><td>what was bought first</td><td>₹5,370</td><td><b>₹3,229</b></td><td>₹0</td></tr><tr><td><b>what expires first</b></td><td>₹5,553</td><td><b>₹0</b></td><td><b>₹3,046</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: 31 March, 23:59</h3>
+  <ol class="oneline"><li>Pots: gift ₹2 (until today), bought ₹100. An answer needs ₹5.</li><li>Taken: gift ₹2, bought ₹3. Written into the booking: [(gift, 2), (bought, 3)].</li><li>0:01: the answer breaks off, nothing came. Back: gift ₹2, bought ₹3.</li><li>The gift has expired → grace until <b>8 April</b>. Otherwise the customer would’ve lost ₹2 through your fault.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Balance = sum of the valid pots.</li><li>All or nothing: never take half.</li><li>Write down the pots with every booking.</li><li>Days end in the customer’s time zone.</li><li>Warn before expiry.</li></ul></div>
+  <details class="code"><summary>Python: three orders, a refund, decimals</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_5.py</a></div><pre><code><span class="c"># Purpose: customers have several pots of credit: given for free until the end of the month, bought until next year. From which one is taken first? And where does the money go back to if an answer breaks off? Counted in whole millionths of a rupee, not with decimals.</span>
+import datetime as D, random
+M = 1_000_000          <span class="c"># a rupee in millionths</span>
+class Credit:
+    def __init__(s, order="expiry"): s.pots, s.order, s.book = [], order, []
+    def add(s, day, amount, until, kind): s.pots.append(dict(id=len(s.pots), left=amount * M, bought=day, until=until, kind=kind))
+    def have(s, day): return sum(p["left"] for p in s.pots if p["until"] &gt;= day)
+    def take(s, day, amount):          <span class="c"># returns from which pots it was taken, or None if there isn't enough: never half</span>
+        if s.have(day) &lt; amount: return None
+        parts, live = [], [p for p in s.pots if p["until"] &gt;= day and p["left"]]; live.sort(key=lambda p: (p["until"], p["kind"] != "gift") if s.order == "expiry" else p["bought"] if s.order == "bought" else -p["left"])
+        for p in live:
+            x = min(p["left"], amount); p["left"] -= x; amount -= x; x and parts.append((p["id"], x))
+            if not amount: break
+        return parts
+    def back(s, day, parts):          <span class="c"># back into the same pots; if one has run out in the meantime, seven days of grace</span>
+        for i, x in parts: p = s.pots[i]; p["left"] += x; p["until"] = max(p["until"], day + D.timedelta(7)) if p["until"] &lt; day else p["until"]
+def year(order, seed=0):
+    r = random.Random(seed); C = Credit(order); d0 = D.date(2026, 1, 1); used = lost = 0; dead = set()
+    C.add(d0, 5000, D.date(2027, 6, 30), "bought")
+    for k in range(365):
+        d = d0 + D.timedelta(k)
+        if d.day == 1: C.add(d, 300, (d.replace(day=28) + D.timedelta(4)).replace(day=1) - D.timedelta(1), "gift")
+        p = C.take(d, int(r.uniform(5, 25) * M)); used += sum(x for _, x in p or [])
+        for q in C.pots:
+            if q["until"] &lt;= d and q["id"] not in dead: dead.add(q["id"]); lost += q["left"]
+    return used // M, lost // M, sum(p["left"] for p in C.pots if p["kind"] == "bought") // M
+if __name__ == "__main__":
+    print("a year: ₹5,000 bought, ₹300 a month as a gift (until the end of the month), use about ₹15 a day\ntaken first …                  | used    | expired | of the bought money left"); [print(f"{n:30} | ₹{a:6,} | ₹{b:6,} | ₹{c:,}") for o, n in (("large", "from the largest pot"), ("bought", "what was bought first"), ("expiry", "what expires first")) for a, b, c in [year(o)]]
+    C = Credit(); t = D.date(2026, 3, 31); C.add(t, 2, t, "gift"); C.add(t, 100, D.date(2027, 1, 1), "bought"); p = C.take(t, 5 * M); n = t + D.timedelta(1); C.back(n, p); print(f"\nan answer for ₹5 breaks off after midnight: taken from {[(C.pots[i]['kind'], x / M) for i, x in p]}, and back into the same pots; the gift may be used until {C.pots[0]['until']}")
+    add = 0.
+    for _ in range(1_000_000): add += .0137
+    print("\n0.1 + 0.2 =", .1 + .2, "; a million answers of ₹0.0137 with decimals:", round(add, 9), " with whole millionths:", 13700 * 1_000_000 / M)
+
+<span class="c"># Output:</span>
+<span class="c"># a year: ₹5,000 bought, ₹300 a month as a gift (until the end of the month), use about ₹15 a day</span>
+<span class="c"># taken first …                  | used    | expired | of the bought money left</span>
+<span class="c"># from the largest pot           | ₹ 5,486 | ₹ 3,113 | ₹0</span>
+<span class="c"># what was bought first          | ₹ 5,370 | ₹ 3,229 | ₹0</span>
+<span class="c"># what expires first             | ₹ 5,553 | ₹     0 | ₹3,046</span>
+<span class="c"># </span>
+<span class="c"># an answer for ₹5 breaks off after midnight: taken from [('gift', 2.0), ('bought', 3.0)], and back into the same pots; the gift may be used until 2026-04-08</span>
+<span class="c"># </span>
+<span class="c"># 0.1 + 0.2 = 0.30000000000000004 ; a million answers of ₹0.0137 with decimals: 13699.999999925  with whole millionths: 13700.0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="le">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>A correct usage ledger</h2>
+  <p class="lede">A slate with chalk marks behind the bar, or a cash book in ink. Which one do you believe when there’s an argument?</p>
+  <div class="scene" data-scene="le"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Messages come twice, a worker crashes, some get lost. A <b>counter</b> ends up 4% too high for everybody.</p>
+  <p style="max-width:78ch;color:var(--body)">A <b>book</b> with one line per request number: twice does no harm, −0.2%.</p>
+  <p style="max-width:78ch;color:var(--body)">Compare every night with the gateway’s log, and enter what’s missing: difference <b>₹0</b>.</p>
+  <div class="scroll"><table><thead><tr><th>20,000 answers</th><th>Right</th><th>Counter</th><th>Book</th><th>After comparing</th></tr></thead><tbody><tr><td>milo</td><td>₹1,002.33</td><td>+4.1%</td><td>−0.32%</td><td>0</td></tr><tr><td>kite</td><td>₹1,015.74</td><td>+4.3%</td><td>−0.21%</td><td>0</td></tr><tr><td>zara</td><td>₹973.89</td><td><b>+4.5%</b></td><td>−0.23%</td><td><b>0</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one line, field by field</h3>
+  <ol class="oneline"><li>id = req-812 (from the gateway, the same with every attempt).</li><li>who = kite, app = chatbot, model = fast, tokens in 812, out 190, from the cache 0.</li><li>price 80 / 400 → 812 × 80 + 190 × 400 = <b>140,960</b> millionths = ₹0.14.</li><li>“insert or ignore”: whoever sends req-812 a second time changes nothing.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Append only, corrections as new lines.</li><li>The number’s created at the front, not in the worker.</li><li>The price in the line.</li><li>Three comparisons: log, book, provider’s bill.</li><li>Quick number for limits, book for money.</li></ul></div>
+  <details class="code"><summary>Python: counter against book, with SQLite</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_6.py</a></div><pre><code><span class="c"># Purpose: at the end of the month the bill has to be right. 20,000 answers, and the usual trouble: messages arrive twice, a worker crashes in the middle, some get lost. A simple counter against a book in which nothing's ever changed (SQLite, really run). And: how do you find what's missing?</span>
+import os, random, sqlite3, tempfile
+def events(n=20000, seed=0): r = random.Random(seed); return [(f"req-{i}", r.choice(["kite", "milo", "zara"]), int(r.lognormvariate(6.5, .8)), int(r.lognormvariate(5, .7))) for i in range(n)]
+price = lambda i, o: i * 80 + o * 400          <span class="c"># millionths of a rupee, whole numbers</span>
+def deliver(E, seed=1, lost=.002, twice=.03): r = random.Random(seed); q = [e for e in E if r.random() &gt; lost]; q += [e for e in q if r.random() &lt; twice]; r.shuffle(q); return q          <span class="c"># as message services do it: at least once, in any order, now and then a gap</span>
+class Counter:
+    def __init__(s, f): s.d = sqlite3.connect(f); s.d.executescript("create table if not exists total(who text primary key, amount integer)")
+    def add(s, e, crash=False): s.d.execute("insert into total values(?, ?) on conflict(who) do update set amount = amount + excluded.amount", (e[1], price(e[2], e[3]))); s.d.commit(); return not crash          <span class="c"># crash: it's written, but nobody has confirmed the message, so it comes again</span>
+    def sum(s): return dict(s.d.execute("select who, amount from total"))
+class Ledger:
+    def __init__(s, f): s.d = sqlite3.connect(f); s.d.executescript("create table if not exists entry(id text primary key, who text, tin integer, tout integer, price_in integer, price_out integer, amount integer, kind text)")
+    def add(s, e, crash=False, kind="use"): s.d.execute("insert or ignore into entry values(?,?,?,?,?,?,?,?)", (e[0], e[1], e[2], e[3], 80, 400, price(e[2], e[3]), kind)); s.d.commit(); return not crash          <span class="c"># the same request number a second time: nothing happens</span>
+    def sum(s): return dict(s.d.execute("select who, sum(amount) from entry group by who"))
+def run(K, E):
+    f = tempfile.mktemp(); b = K(f); r = random.Random(2)
+    for e in deliver(E):
+        while not b.add(e, crash=r.random() &lt; .01): pass
+    return b
+if __name__ == "__main__":
+    E = events(); true = {}; [true.__setitem__(e[1], true.get(e[1], 0) + price(e[2], e[3])) for e in E]; A, B = run(Counter, E), run(Ledger, E); a, b = A.sum(), B.sum(); print("20,000 answers; 3% of the messages arrive twice, 1% after a crash again, 0.2% get lost\n     | right     | counter              | book"); [print(f"{w} | ₹{true[w] / 1e6:8.2f} | ₹{a[w] / 1e6:8.2f} ({a[w] / true[w] - 1:+.1%}) | ₹{b[w] / 1e6:8.2f} ({b[w] / true[w] - 1:+.2%})") for w in true]
+    have = {x for x, in B.d.execute("select id from entry")}; miss = [e for e in E if e[0] not in have]; print(f"\ncompared with the gateway's log: {len(miss)} request numbers are missing, ₹{sum(price(e[2], e[3]) for e in miss) / 1e6:.2f}"); [B.add(e, kind="late") for e in miss]; print("entered later, difference now: ₹", sum(B.sum().values()) - sum(true.values()))
+    B.add(("fix-1", "kite", -1000, 0), kind="credit note"); print("a mistake is never changed, it gets an entry of its own:", B.d.execute("select id, who, amount, kind from entry where kind = 'credit note'").fetchone())
+
+<span class="c"># Output:</span>
+<span class="c"># 20,000 answers; 3% of the messages arrive twice, 1% after a crash again, 0.2% get lost</span>
+<span class="c">#      | right     | counter              | book</span>
+<span class="c"># milo | ₹ 1002.33 | ₹ 1043.51 (+4.1%) | ₹  999.16 (-0.32%)</span>
+<span class="c"># kite | ₹ 1015.74 | ₹ 1059.23 (+4.3%) | ₹ 1013.63 (-0.21%)</span>
+<span class="c"># zara | ₹  973.89 | ₹ 1017.67 (+4.5%) | ₹  971.67 (-0.23%)</span>
+<span class="c"># </span>
+<span class="c"># compared with the gateway's log: 49 request numbers are missing, ₹7.51</span>
+<span class="c"># entered later, difference now: ₹ 0</span>
+<span class="c"># a mistake is never changed, it gets an entry of its own: ('fix-1', 'kite', -80000, 'credit note')</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “rate limiting and billing for an LLM API”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Limit</b><span>TPM + RPM, token bucket</span></div><div><b>2. Unknown size</b><span>reserve, settle, lease</span></div><div><b>3. Contention</b><span>weights, deadlines, shedding</span></div><div><b>4. Money</b><span>ledger, reconcile</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Requests aren’t a useful unit here: two customers with fifty requests each can differ by seventy times in tokens, so I limit tokens per minute as well as requests, with a token bucket in a shared store, because fixed windows let through nearly twice the limit at the boundary. The difficulty is that the output length isn’t known at admission. If you meter afterwards, concurrent requests overshoot, forty-three percent in my simulation. If you reserve max tokens and don’t return them, eighty percent of the quota is wasted. So I reserve an estimate, such as the route’s ninetieth percentile, and settle the difference at the end, with a lease so a crashed worker doesn’t hold it forever. For money I reserve the maximum. Between tenants I use weighted max-min fairness on tokens, so plans are guarantees and idle share is lent out. Under overload I order by deadline and drop work nobody’s waiting for any more; plain FIFO delivered twenty-five percent of live answers in time and computed almost ten thousand for people who’d left. Rejections carry a Retry-After. Billing is separate from limiting: an append-only ledger with the request ID as idempotency key, integer micro-units, the price stored in each entry, and corrections as new entries. With duplicate deliveries a simple counter overbilled by four percent; the ledger was only short by what was lost, and a nightly reconciliation against the gateway log brought it to zero.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not a sliding window?</li><li>What if the output is longer than reserved?</li><li>How do you run this across ten gateway replicas?</li><li>Exactly-once billing?</li><li>Who pays for a cancelled stream?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Limits in several places</th><td>Per key, customer, model, and for everything together. The strictest wins, and the answer says which one it was.</td></tr><tr><th>Ten copies, one bucket</th><td>Exactly in Redis costs 1 ms each time. Or each copy borrows 1,000 tokens at a time: quicker, slightly less exact.</td></tr><tr><th>If Redis is gone</th><td>Each copy continues with a tenth of the limit by itself. Not zero, not infinite.</td></tr><tr><th>Terms first</th><td>Who pays for broken-off answers, thinking tokens, attempts after an error? Decide it before the code.</td></tr><tr><th>Surprise bills</th><td>Forecast in the customer’s dashboard, message at 80%, upper limit that he sets himself.</td></tr><tr><th>Tax and accounting</th><td>Prepaid credit is a debt, not income, until it’s used. Talk to finance before you build pots.</td></tr><tr><th>Abuse</th><td>Free plan: limit per person and device, not only per e-mail address. Watch for a hundred new accounts with the same pattern.</td></tr><tr><th>Numbers that matter</th><td>Share of 429 per customer, used of the limit, difference between book and provider’s bill, open deposits, produced for nobody.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a limiter for requests and tokens per minute: <code>start</code> sets aside question + estimate, <code>end</code> settles up. If there isn’t enough, it says after how many seconds it’s worth trying again.</p>
+  <p style="max-width:78ch;color:var(--body)">And the traps: deposits of crashed workers are released by themselves; the same request number doesn’t count twice; whoever can never fit is told so at once, without a waiting time.</p>
+  <details class="code"><summary>Solution: a limiter with deposits</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a118_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a118_7.py</a></div><pre><code><span class="c"># Purpose: a limit for tokens as an exercise: requests and tokens per minute, set aside an estimate, settle up at the end, give back what a crashed worker left behind, and tell the customer when it's worth trying again.</span>
+class Limiter:
+    def __init__(s, rpm, tpm, burst=.25, lease=120.): s.rate = dict(req=rpm / 60, tok=tpm / 60); s.top = dict(req=max(1, rpm * burst), tok=tpm * burst); s.level = dict(s.top); s.t, s.lease, s.held = 0., lease, {}
+    def fill(s, now):
+        for k in s.level: s.level[k] = min(s.top[k], s.level[k] + (now - s.t) * s.rate[k])
+        s.t = now
+        for i, (put, until) in list(s.held.items()):
+            if until &lt;= now: del s.held[i]; s.level["tok"] = min(s.top["tok"], s.level["tok"] + put)          <span class="c"># nobody has reported back: release it</span>
+    def start(s, id_, inp, guess, now):          <span class="c"># → (allowed, seconds until it's worth trying again)</span>
+        s.fill(now)
+        if id_ in s.held: return True, 0.          <span class="c"># the same request again: don't count it twice</span>
+        need = inp + guess
+        if need &gt; s.top["tok"]: return False, None          <span class="c"># never fits: too long for this limit</span>
+        wait = max((1 - s.level["req"]) / s.rate["req"], (need - s.level["tok"]) / s.rate["tok"], 0.)
+        if wait &gt; 0: return False, wait
+        s.level["req"] -= 1; s.level["tok"] -= need; s.held[id_] = (need, now + s.lease); return True, 0.
+    def end(s, id_, inp, out, now):
+        s.fill(now); h = s.held.pop(id_, None)
+        if h: s.level["tok"] = min(s.top["tok"], s.level["tok"] + h[0] - inp - out)          <span class="c"># may go below zero if it got longer than expected</span>
+if __name__ == "__main__":
+    L = Limiter(rpm=60, tpm=60_000); assert [L.start(f"a{i}", 100, 100, 0.)[0] for i in range(16)] == [True] * 15 + [False]; print("15 at once are all right (a quarter of a minute), the 16th has to wait", f"{L.start('a16', 100, 100, 0.)[1]:.1f} s")
+    L = Limiter(600, 60_000); assert L.start("x", 5000, 9000, 0.)[0]; ok, w = L.start("y", 2000, 1000, 0.); assert not ok and abs(w - 2.) &lt; 1e-6; L.end("x", 5000, 400, 1.); assert L.start("y", 2000, 1000, 1.)[0]; print(f"tokens set aside: y would have had to wait {w:.1f} s; x got shorter than expected, so y may go after 1 s")
+    L = Limiter(600, 60_000, lease=30); L.start("crash", 5000, 9000, 0.); assert not L.start("z", 14_000, 900, 10.)[0]; before = L.level["tok"]; L.fill(31.); assert not L.held; print("a crashed worker never reports back: released after 30 s")
+    assert L.start("big", 20_000, 0, 40.) == (False, None); print("larger than the limit ever allows: say so at once, without a waiting time")
+    L = Limiter(600, 60_000); L.start("k", 1000, 1000, 0.); v = L.level["tok"]; L.start("k", 1000, 1000, 0.); assert L.level["tok"] == v; print("the same number a second time: not counted twice")
+
+<span class="c"># Output:</span>
+<span class="c"># 15 at once are all right (a quarter of a minute), the 16th has to wait 1.0 s</span>
+<span class="c"># tokens set aside: y would have had to wait 2.0 s; x got shorter than expected, so y may go after 1 s</span>
+<span class="c"># a crashed worker never reports back: released after 30 s</span>
+<span class="c"># larger than the limit ever allows: say so at once, without a waiting time</span>
+<span class="c"># the same number a second time: not counted twice</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does a limit really let through?</h2>
+  <p class="lede">Limits, question, answer, max_tokens → requests per minute, waiting time, cost.</p>
+  <div class="calc">
+   <div>
+    <label for="bR">Limit: requests a minute<input id="bR" type="number" inputmode="decimal" min="0" step="any" value="60"></label>
+    <label for="bT">Limit: tokens a minute<input id="bT" type="number" inputmode="decimal" min="0" step="any" value="100000"></label>
+    <label for="bI">Question, tokens<input id="bI" type="number" inputmode="decimal" min="0" step="any" value="2000"></label>
+    <label for="bO">Answer, tokens<input id="bO" type="number" inputmode="decimal" min="0" step="any" value="300"></label>
+    <label for="bM">max_tokens you set<input id="bM" type="number" inputmode="decimal" min="0" step="any" value="4000"></label>
+    <label for="bL">One answer takes, seconds<input id="bL" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="60|100000|2000|300|4000|8">Chat</button><button class="chip" type="button" data-p="60|100000|300|150|64000|5">Careless max_tokens</button><button class="chip" type="button" data-p="500|2000000|30000|1500|2000|40">Contracts</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>₹4 / ₹150</b><span>50 requests each</span></div><div><b>180,851</b><span>limit 100,000, counted per minute</span></div><div><b>9,529</b><span>bucket: most in one second</span></div><div><b>+43%</b><span>if you count afterwards</span></div><div><b>+5%</b><span>set aside, settle up</span></div><div><b>3 : 97 → 49 : 51</b><span>requests → tokens</span></div><div><b>50 → 100</b><span>used: fixed, passed on</span></div><div><b>9,782 → 667</b><span>answers for nobody</span></div><div><b>₹3,113 → 0</b><span>expired in a year</span></div><div><b>80</b><span>millionths of a rupee per token</span></div><div><b>+4.5%</b><span>counter with double messages</span></div><div><b>₹0</b><span>difference after comparing</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 118 in AI Engineer, Volume 3. Next: topic 119, caching LLM answers. The cheapest answer is one you already have, unless it’s the wrong one.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A bucket that fills evenly","objects":[{"id":"b","type":"box","x":150,"y":112,"w":2.4,"d":2.4,"h":1.7,"t":"blue","name":""},{"id":"a","type":"box","x":62,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"lime","name":""},{"id":"c","type":"box","x":238,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["a","b"],"t":"lime","r":3},{"p":["b","c"],"t":"blue","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Each answer one line in the book","objects":[{"id":"l0","type":"box","x":150,"y":108,"w":4,"d":4,"h":0.25,"t":"cream","name":""},{"id":"l1","type":"box","x":150,"y":90,"w":3.8,"d":3.8,"h":0.25,"t":"blue","name":""},{"id":"l2","type":"box","x":150,"y":72,"w":3.6,"d":3.6,"h":0.25,"t":"cream","name":""},{"id":"l3","type":"box","x":150,"y":54,"w":3.4,"d":3.4,"h":0.25,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"li":{"own":1,"vb":[420,236],"label":"60 requests a minute: says what?","mean":{"blue":"Asha: short questions","red":"Ravi: contracts, too much","lime":"Keeps the limit","amber":"With gaps","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Asha","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Ravi","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"clock","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"bucket","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"tokens in a minute, thousands"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"limit: 60 a minute","rows":["both send 50"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"50 requests: 22,500 or 1.6 million","m":[["Asha, 50 questions","22,500 tokens"],["Ravi, 50 contracts","!1,575,000"],["Cost","₹4 and ₹150"],["Limit on requests","both within it"]],"o":{"x1":{"t":"blue","h":0.05},"x2":{"t":"red","h":3},"x3":false,"x4":false,"k":{"t":"red","nm":"50 requests each","rows":["Asha     22,500 tokens","         ₹4.20","Ravi  1,575,000","         ₹150"],"hl":{"2":"red"}},"z":{"p":"=“one item” at the till","pt":"red"}},"f":[],"what":"“At most 60 requests a minute” comes from the world of web pages. Asha asks 50 short questions, Ravi sends 50 contracts. Both keep to it, but Ravi uses <b>70 times<\/b> as many tokens. So with language models you limit <b>tokens<\/b>, and requests as well.","say":"Limit tokens per minute, not only requests.","ask":["Why requests as well?","Because very many tiny ones also cost something: connections, checks, places. The usual pair: RPM and TPM."]},{"title":"Each full minute from zero: double","m":[["Limit","100,000 a minute"],["11:59:57 to 12:00:03","twice the full amount"],["In 60 seconds","!180,851"],["In 1 second","48,339"]],"o":{"x1":false,"x2":false,"x3":{"t":"red","h":2.7},"x4":{"t":"gray"},"n":{"p":"=most in any 60 s, thousands"},"k":{"t":"red","nm":"new count each minute","rows":["11:59:57  all of it","12:00:00  → zero","12:00:03  all again","= 180,851 in 60 s"],"hl":{"3":"red"}},"z":{"p":"=happy hour, twice","pt":"red"}},"f":[],"what":"The simplest count: a counter that goes back to zero with each full minute. Whoever sends everything just <b>before and just after<\/b> the full minute gets nearly double: 180,851 tokens within 60 seconds. Exactly the wave the limit was meant to prevent.","say":"Fixed windows allow 2× bursts at the boundary.","ask":["Does anybody do that?","Not even on purpose: programs with a timetable all start at the full minute."]},{"title":"A bucket that fills up evenly","m":[["Every second","+1,667 tokens"],["Bucket holds","20,000"],["Most in 1 second","9,529"],["Most in 60 s","118,893"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":1.78},"k":{"t":"lime","nm":"most in 60 s / 1 s","rows":["minute  180,851 48,339","60 s     99,995 19,718","bucket  118,893  9,529",""],"hl":{"2":"lime"}},"z":{"p":"=water butt, not a tap","pt":"lime"}},"f":[],"what":"The <b>token bucket<\/b>: it fills up evenly, each request takes something out, if there isn’t enough in it you wait. Small waves are fine (as much as the bucket holds), large ones aren’t. That’s how nearly all the big providers do it. It only needs two numbers per customer.","say":"Token bucket: smooth rate + bounded burst, O(1) state.","ask":["How large should the bucket be?","At least one large request, usually 10 to 30 seconds’ worth. Too small: long texts never get through."]},{"title":"Read what your provider counts","m":[["Claude","reading and writing separately"],["Written","only what’s really written"],["OpenAI, Azure","max_tokens counts beforehand"],["From the cache","with Claude mostly not at all"]],"o":{"x4":{"t":"gray"},"k":{"t":"amber","nm":"max_tokens: 64,000","rows":["Claude  costs no limit","OpenAI  counts it all","","→ set it to fit"],"hl":{"1":"red"}},"z":{"p":"=read the small print","pt":"amber"}},"f":[],"what":"The rules differ. With Claude only tokens that were <b>really written<\/b> count, and whatever comes from the cache mostly doesn’t count. With OpenAI and Azure the <b>max_tokens you asked for<\/b> counts as soon as the request arrives. Whoever puts 64,000 there “to be on the safe side” quickly blocks himself.","say":"Know the counting rule: max_tokens may be charged against TPM.","ask":["How do I see how much is left?","In the headers of each answer: remaining and reset. A good client reads them and slows down by itself."]}]},"re":{"own":1,"vb":[420,236],"label":"How long will the answer be?","mean":{"red":"Limit broken or wasted","lime":"Good","amber":"Set aside","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"after","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"keep","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"longest","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"guess","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"worst minute, thousands"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"limit: 100,000","rows":["answers: 5 to 4,000","  tokens"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Count afterwards: 143,341","m":[["Question","known"],["Answer","known in 20 seconds"],["Until then","more and more come in"],["Worst minute","!143,341"]],"o":{"x1":{"t":"red","h":2.15},"k":{"t":"red","nm":"worst minute/average","rows":["after  143,341  99,941"],"hl":{"0":"red"}},"z":{"p":"=open bar tab","pt":"red"}},"f":[],"what":"You only know what an answer costs <b>when it’s finished<\/b>. Whoever only counts then lets in dozens that are still running and not in the books yet: 143,341 instead of 100,000. The same with budgets: 50 agents check at the same time, all see “still ₹10 left”, all start.","say":"Post-hoc metering overshoots with concurrency.","ask":["Is 43% bad?","At a provider it means: everybody else gets 429. With money it means: 43% over the budget."]},{"title":"Set aside the longest: only 24,522","m":[["Set aside","question + 4,000"],["Really needed","270 on average"],["Never given back","most is blocked"],["Average","!19,147 of 100,000"]],"o":{"x1":{"t":"gray"},"x2":{"t":"red","h":0.37},"k":{"t":"red","nm":"worst minute/average","rows":["after  143,341  99,941","keep    24,522  19,147","","→ 80% unused"],"hl":{"1":"red"}},"z":{"p":"=table for 20, two come","pt":"red"}},"f":[],"what":"The careful way: set aside the longest possible answer right at the start. The limit holds, but <b>80% stays unused<\/b>, because hardly any answer is 4,000 long. That’s what happens to you with providers that count max_tokens.","say":"Reserving the maximum without settling wastes most of the quota.","ask":["So always set max_tokens low?","As low as the task allows, with room to spare. But not so low that answers break off (topic 48)."]},{"title":"Set aside, then settle up","m":[["1. Set aside","question + something"],["2. Answer","runs"],["3. Settle up","give back what’s left"],["Worst minute","111,490"]],"o":{"x2":{"t":"gray"},"x3":{"t":"amber","h":1.67},"k":{"t":"amber","nm":"worst minute/average","rows":["after  143,341  99,941","keep    24,522  19,147","longest 111,490 99,955",""],"hl":{"2":"amber"}},"z":{"p":"=deposit at the hotel","pt":"amber"}},"f":[],"what":"<b>Reserve, then settle<\/b>: like the deposit at a hotel. At the start 4,000 are set aside, at the end only 270 are kept and the rest comes back at once. The limit practically holds, and nothing’s wasted: 99,955 on average.","say":"Reserve → run → settle the difference.","ask":["And if the program crashes in between?","Then the deposit would stay blocked forever. So it needs an end date: after two minutes it’s released by itself."]},{"title":"Set aside an estimate: the best","m":[["Estimate","600 instead of 4,000"],["Worst minute","105,013"],["Turned away","56 instead of 62%"],["From","what was usual so far"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":1.58},"k":{"t":"lime","nm":"worst minute/refused","rows":["after     143,341  62%","keep       24,522  91%","longest   111,490  62%","estimate  105,013  56%"],"hl":{"3":"lime"}},"z":{"p":"=deposit that fits the guest","pt":"lime"}},"f":[],"what":"Even better: set aside an <b>estimate<\/b>, for example what 9 of 10 answers of this program stay below. Fewer are turned away (56 instead of 62%), and the limit holds. If one gets longer than expected, the bucket goes slightly below zero and the next ones wait a moment.","say":"Estimate from the per-route p90, let the balance go briefly negative.","ask":["And with money instead of tokens?","There rather the longest: nobody’s allowed to spend more than they have."]}]},"fa":{"own":1,"vb":[420,236],"label":"Two customers want more than there is","mean":{"blue":"Asha: short","amber":"Ravi: long","lime":"Used","red":"Unused or unfair","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Asha","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Ravi","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"fixed","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"shared","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"share of the capacity, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"both always want more","rows":["Asha 500 tokens each","Ravi 15,000"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Fair by requests: 3 against 97%","m":[["In turn","one request each"],["Asha","!3%"],["Ravi","97%"],["Because","his are 30 times as large"]],"o":{"x1":{"t":"blue","h":0.09},"x2":{"t":"amber","h":2.9},"x3":false,"x4":false,"k":{"t":"red","nm":"one each, in turn","rows":["Asha     500  →   3%","Ravi  15,000  →  97%","","“fair”?"],"hl":{"0":"red"}},"z":{"p":"=one shopping bag, one van","pt":"red"}},"f":[],"what":"One request each in turn sounds fair. But if Ravi’s are 30 times as large, he gets <b>97%<\/b> of the calculating power. The same trap as with the load balancer (topic 115): count requests and you count the wrong thing.","say":"Request-fair ≠ token-fair.","ask":["Does Ravi do anything wrong?","No. The rule’s wrong."]},{"title":"Fair by tokens: 49 against 51%","m":[["Next one","who’s had fewest tokens"],["Asha","49%"],["Ravi","51%"],["Written tokens","count more"]],"o":{"x1":{"t":"blue","h":1.47},"x2":{"t":"amber","h":1.53},"k":{"t":"lime","nm":"by tokens so far","rows":["Asha  →  49%","Ravi  →  51%","","written ones × 5 to 8"],"hl":{"0":"lime","1":"lime"}},"z":{"p":"=weigh the bags","pt":"lime"}},"f":[],"what":"Next is whoever has had the <b>fewest tokens so far<\/b>. Now both get half. Written tokens should count more than read ones, because they’re more work: at the price ratio about 5 times, on your own cards about 8.","say":"Weighted fair queueing on token cost.","ask":["Since when “so far”?","Only for a short time, for example a minute. Otherwise somebody who was asleep all night has the whole house to himself in the morning."]},{"title":"Fixed shares: half stays unused","m":[["Gold 60, silver 30, free 10","fixed"],["Gold only needs 10","50 stay unused"],["Silver, free","want more, may not"],["Used","!50 of 100"]],"o":{"x1":false,"x2":false,"x3":{"t":"red","h":1.5},"x4":{"t":"gray"},"n":{"p":"=used of 100"},"k":{"t":"red","nm":"gold / silver / free","rows":["want   10 /100 /100","get    10 / 30 / 10","used   50 of 100",""],"hl":{"2":"red"}},"z":{"p":"=reserved, but empty","pt":"red"}},"f":[],"what":"Different plans: gold 60, silver 30, free 10. As a <b>fixed<\/b> limit that means: when gold customers are asleep, their 60 are unused, and the others may not have them although they’d like to. 50 of 100 stand idle.","say":"Static quotas waste idle capacity.","ask":["But that’s how providers do it?","As an upper limit against accidents. For distributing your own cards it’s too rigid."]},{"title":"Pass on what isn’t needed","m":[["Gold needs 10","gets 10"],["The rest, 90","3 : 1 to silver and free"],["Silver 68, free 22","used 100"],["Gold wakes up","gets its 60 again"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":3},"k":{"t":"lime","nm":"gold / silver / free","rows":["want   10 /100 /100","get    10 / 68 / 22","used  100 of 100","all want: 60/30/10"],"hl":{"2":"lime"}},"z":{"p":"=empty seats for the queue","pt":"lime"}},"f":[],"what":"<b>Pass on what isn’t needed<\/b>, by the same weights: silver 68, free 22, nothing stands idle. If gold wakes up, it gets its 60 back at once, because the shares are guarantees, not walls. This is called max-min fairness.","say":"Work-conserving weighted max-min fairness.","ask":["And if a free customer’s long answer’s running just then?","It may finish; only new ones wait. That’s why nobody gets infinitely long answers in the free plan."]}]},"pr":{"own":1,"vb":[420,236],"label":"Ten minutes with twice as much as possible","mean":{"red":"Live suffers","amber":"So-so","lime":"Good","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"fifo","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"full","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"class","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"time","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"+drop","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"live answers in good time, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"10 a second possible","rows":["8 come, at the peak 16"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One queue: 9,782 answers for nobody","m":[["Everybody queues up","up to 6 minutes"],["Live, 8 s patience","!25%"],["Produced for nobody","!9,782"],["Long after the peak","still full"]],"o":{"x1":{"t":"red","h":0.75},"k":{"t":"red","nm":"live / work / night","rows":["fifo    25 / 33 /100%","","for nobody:     9,782"],"hl":{"2":"red"}},"z":{"p":"=soup for guests who left","pt":"red"}},"f":[],"what":"Everybody into one queue. After a few minutes it’s so long that everybody at the front <b>has already given up<\/b>. The servers calculate 9,782 answers that nobody’s reading any more, even long after the peak. A queue without a limit turns a peak into an outage.","say":"Unbounded queues → goodput collapse.","ask":["How long may a queue be?","At most as long as the most impatient person’s patience: 8 s × 10 a second = 80."]},{"title":"Full: say no. Or live first?","m":[["Full at 40","81% each, nothing wasted"],["Live first","live 100%"],["Work","!52%"],["So","classes alone starve others"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":2.43},"x3":{"t":"amber","h":3},"k":{"t":"amber","nm":"live / work / night","rows":["fifo    25 / 33 /100%","full    81 / 81 / 80%","class  100 / 52 /100%",""],"hl":{"2":"amber"}},"z":{"p":"=business class only","pt":"amber"}},"f":[],"what":"<b>Refuse<\/b> when 40 are waiting: 81% for everybody, and nothing’s produced in vain. Simple and robust. Or <b>classes<\/b>: live first, then work, then night. Live gets 100%, but work falls to 52%: whoever comes later in the order starves at the peak.","say":"Load shedding is robust; strict priority starves.","ask":["What do I say when refusing?","429 with Retry-After: the number of seconds after which it’s worth it. And in the app a sentence, not an error code."]},{"title":"By usefulness, and drop the rest","m":[["Live","now, for 8 s"],["Work","within 60 s"],["Night","within an hour"],["Too late?","don’t even start"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"amber","h":1.65},"x5":{"t":"lime","h":2.61},"k":{"t":"lime","nm":"live / work / night","rows":["time    55 / 58 /100%","+ drop  87 /100 /100%","","for nobody:      667"],"hl":{"1":"lime"}},"z":{"p":"=who has to catch a train?","pt":"lime"}},"f":[],"what":"Each request says <b>until when it’s useful<\/b>. Sort by that, and don’t even start what’s too late anyway. 87% live, 100% work, 100% night. The dropping is the important part: without it only 55%, because the servers work for people who’ve gone.","say":"Deadline-aware scheduling + drop expired work.","ask":["Where does the time come from?","From the program: live 8 s, e-mail a minute, reports an hour. As a field in the request."]},{"title":"Say how long it’ll take","m":[["Queue 300 long","10 a second → 30 s"],["Live","“busy, please try again”"],["Work","“about 30 seconds”"],["Night","“by 6 o’clock”"]],"o":{"x4":{"t":"gray"},"x5":{"t":"lime"},"k":{"t":"lime","nm":"an honest answer","rows":["HTTP 429","Retry-After: 30","“About 30 s. I’ll send","  it when it’s ready.”"],"hl":{"1":"lime"}},"z":{"p":"=“table free at 8:30”","pt":"lime"}},"f":[],"what":"You know the length of the queue and the speed, so you know <b>how long it’ll take<\/b>. Say it. People accept 30 seconds that have been announced; a turning wheel without an end they don’t. And programs wait the right length instead of knocking every second.","say":"Return Retry-After; surface ETA in the UI.","ask":["Everybody comes back after 30 seconds, all at once?","Add a random amount: 30 plus 0 to 10 (topic 123)."]}]},"cr":{"own":1,"vb":[420,236],"label":"Three pots of credit","mean":{"lime":"Gift, expires soon","blue":"Bought","red":"Expired","amber":"In the wrong order","gray":"Empty"},"objects":[{"id":"a","type":"box","x":50,"y":140,"w":1.7,"d":1.7,"h":0.6,"t":"lime","name":"31 Mar","pb":1},{"id":"b","type":"box","x":122,"y":140,"w":1.7,"d":1.7,"h":2.4,"t":"blue","name":"Jun 27","pb":1},{"id":"c","type":"box","x":194,"y":140,"w":1.7,"d":1.7,"h":0.6,"t":"lime","name":"30 Apr","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"credit and when it expires"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"customer Kite","rows":["₹5,000 bought","₹300 a month as a gift"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"From which pot first?","m":[["Gift March","until 31 March"],["Gift April","until 30 April"],["Bought","until June 2027"],["Rule","what expires first"]],"o":{"a":{"t":"lime","h":0.3},"k":{"t":"lime","nm":"take ₹200","rows":["1. March gift   until","               31 Mar","2. April gift","3. bought"],"hl":{"0":"lime"}},"z":{"p":"=eat the yoghurt first","pt":"lime"}},"f":[],"what":"A customer rarely has “a balance” but several pots: gifts, purchases, compensation, each with an <b>end date<\/b>. The fair rule for him: first what expires first. As with the yoghurts in the fridge.","say":"Consume grants in expiry order.","ask":["And if two expire on the same day?","First the gift, then the bought money. Write such rules into the terms."]},{"title":"The wrong order costs ₹3,046","m":[["From the largest pot","₹3,113 expired"],["What was bought first","₹3,229"],["What expires first","₹0"],["Left of the bought money","₹0 against 3,046"]],"o":{"a":{"t":"red","h":0.6},"b":{"t":"gray","h":0.1},"c":{"t":"red","h":0.6},"k":{"t":"red","nm":"expired / left","rows":["largest pot  3,113   0","bought first 3,229   0","expires first   0","               3,046"],"hl":{"0":"red","2":"lime"}},"z":{"p":"=mouldy yoghurt, new milk gone","pt":"red"}},"f":[],"what":"Simulated over a year: if you take from the <b>largest<\/b> pot first, the bought money’s used up and ₹3,113 of gifts expire. In the right order nothing expires, and at the end ₹3,046 of the bought money are still there. The customer notices that, at the latest with a calculator.","say":"Wrong consumption order silently costs customers.","ask":["Isn’t it good for the company if things expire?","In the short run. After the first complaint, or the first inspection by the consumer protection office, no longer."]},{"title":"Broken off: back into the same pots","m":[["Taken","₹2 gift, ₹3 bought"],["Answer breaks off","after midnight"],["Back","into exactly those pots"],["Gift expired?","7 days of grace"]],"o":{"a":{"t":"lime","h":0.3},"b":{"t":"blue","h":2.4},"c":{"t":"lime","h":0.6},"k":{"t":"lime","nm":"31 March, 23:59","rows":["taken  gift    ₹2","       bought  ₹3","back   the same pots","gift until 8 April"],"hl":{"2":"lime"}},"z":{"p":"=change in the same coins","pt":"lime"}},"f":[],"what":"An answer breaks off, the customer gets his money back. But into <b>which pot<\/b>? Into exactly the ones it came from. So write down with each booking from which pots how much was taken. If the gift has run out in the meantime, give a few days of grace.","say":"Track grant-level allocations to make refunds exact.","ask":["Who pays for a broken-off answer?","You decide: usually the customer pays what he’s received. If nothing came, nothing."]},{"title":"Whole numbers, never decimals","m":[["0.1 + 0.2","!0.30000000000000004"],["A million × ₹0.0137","!13,699.999999925"],["In millionths of a rupee","13,700 exactly"],["One answer","often below a paisa"]],"o":{"k":{"t":"red","nm":"a million × ₹0.0137","rows":["decimals","      13699.999999925","whole millionths","      13700"],"hl":{"1":"red","3":"lime"}},"z":{"p":"=count coins, not crumbs","pt":"red"}},"f":[],"what":"Computers calculate 0.1 + 0.2 slightly wrong. With millions of tiny amounts it adds up, and the bill doesn’t match any more. So calculate in <b>whole numbers<\/b>, in millionths of a rupee: one token at ₹80 per million is exactly 80 of them. Round only once, on the bill.","say":"Integer micro-units; round once at invoicing.","ask":["Why millionths and not paise?","One answer often costs less than a paisa. Rounded each time, it’d be free or double."]}]},"le":{"own":1,"vb":[420,256],"label":"20,000 answers become a bill","mean":{"red":"Wrong","lime":"Right","amber":"Being checked","blue":"Message","gray":"Not looked at"},"objects":[{"id":"q","type":"box","x":40,"y":132,"w":1.3,"d":1.3,"h":0.5,"t":"blue","name":"gateway","pb":1},{"id":"m","type":"box","x":112,"y":132,"w":1.6,"d":1.6,"h":0.4,"t":"gray","name":"messages","pb":1},{"id":"l","type":"box","x":194,"y":96,"w":1.7,"d":1.7,"h":0.8,"t":"gray","name":"counter","pb":1},{"id":"b","type":"box","x":194,"y":180,"w":1.7,"d":1.7,"h":0.8,"t":"gray","name":"book","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"usage → bill"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"in the real world","rows":["messages come twice,","late, or never"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":236,"name":""}],"steps":[{"title":"A counter: 4% too much","m":[["3% of messages","arrive twice"],["1% crash","come again"],["Counter","adds each time"],["Bills","!+4.1 to +4.5%"]],"o":{"l":{"t":"red","h":1},"k":{"t":"red","nm":"right / counter","rows":["milo  1,002   +4.1%","kite  1,016   +4.3%","zara    974   +4.5%","→ too much for all"],"hl":{"3":"red"}},"z":{"p":"=billed twice","pt":"red"}},"f":[{"p":["q","m","l"],"t":"red","r":5}],"what":"The obvious way: one number per customer, and each message adds to it. But messages arrive <b>at least once<\/b>, sometimes twice, and after a crash again. Really run with 20,000 answers: every customer pays 4% too much. And afterwards nobody can say why.","say":"Counters over at-least-once delivery overbill.","ask":["Can’t one make sure it’s exactly once?","Not on the way. Only at the goal: by recognising what’s already there."]},{"title":"A book: each answer one line","m":[["Each line","has the request’s number"],["Comes twice","nothing happens"],["Never changed","only added to"],["Bills","−0.2 to −0.3%"]],"o":{"l":{"t":"gray"},"b":{"t":"lime","h":1},"k":{"t":"lime","nm":"right / book","rows":["milo  1,002   −0.32%","kite  1,016   −0.21%","zara    974   −0.23%","insert or ignore"],"hl":{"3":"lime"}},"z":{"p":"=a cash book, not a slate","pt":"lime"}},"f":[{"p":["q","m","b"],"t":"lime","r":5}],"what":"Instead a <b>book<\/b>: one line per answer, with the number of the request as its key. If the same one comes again, nothing happens. The balance is the sum of the lines. Only what got lost on the way is missing: 0.2 to 0.3%.","say":"Append-only ledger with idempotency keys.","ask":["Isn’t adding up slow?","For the bill no. For the limit during operation you keep a quick number beside it, and compare the two every night."]},{"title":"Find what’s missing: compare","m":[["Gateway’s log","20,000 numbers"],["Book","19,951"],["Missing","49, ₹7.51"],["Entered later","difference ₹0"]],"o":{"b":{"t":"amber","h":1},"q":{"t":"amber"},"k":{"t":"amber","nm":"every night","rows":["log − book: 49 gone","₹7.51 entered later","difference now ₹0","then: provider’s bill"],"hl":{"2":"lime"}},"z":{"p":"=count the till at night","pt":"amber"}},"f":[{"p":["q","b"],"t":"amber","r":3}],"what":"Every night: which numbers are in the gateway’s log but not in the book? 49 are missing, they’re entered. Then the second comparison, with the <b>provider’s bill<\/b>: do his tokens match ours? A growing difference is a mistake in one of the two.","say":"Reconcile gateway log ↔ ledger ↔ provider invoice.","ask":["What differences are normal?","Broken-off answers, thinking tokens, cache prices. More than 1% should be looked into."]},{"title":"Correct with a new line","m":[["Mistake found","kite paid too much"],["Never","change the old line"],["But","credit note as its own line"],["Price","stands in each line"]],"o":{"b":{"t":"lime","h":1.2},"q":{"t":"blue"},"k":{"t":"lime","nm":"the book","rows":["req-812  kite  +0.14","fix-1    kite  −0.08","         credit note","price: 80 / 400"],"hl":{"1":"lime"}},"z":{"p":"=ink, not pencil","pt":"lime"}},"f":[{"p":["q","m","b"],"t":"lime","r":3}],"what":"If something was wrong, the old line isn’t changed; a <b>credit note<\/b> comes as a line of its own. So you can always see what happened and when. And the price stands in each line: if it changes on the 1st, old bills stay right.","say":"Immutable entries; corrections are new entries; store the price applied.","ask":["Who’s allowed to write a credit note?","Two people, above a certain amount. Like in any bookkeeping."]}]}};
+const QA=[{"g":"Limits","q":"Why isn’t a limit on requests enough?","a":"The same number can be 70 times as many tokens and cost."},{"g":"Limits","q":"What’s wrong with counting per full minute?","a":"Just before and just after it nearly double gets through."},{"g":"Limits","q":"Explain the token bucket.","a":"Fills up evenly, each request takes from it; small waves are possible up to its size."},{"g":"Reserve","q":"Why not count afterwards?","a":"Everything that’s running isn’t counted yet: 43% over the limit."},{"g":"Reserve","q":"What do you set aside?","a":"Question plus an estimate (p90 of this program), and settle up at the end."},{"g":"Reserve","q":"What if the worker crashes?","a":"The deposit has an end date and is released by itself."},{"g":"Fairness","q":"By requests or tokens?","a":"Tokens: by requests the one with the large ones got 97%."},{"g":"Fairness","q":"What’s wrong with fixed shares?","a":"What isn’t needed stays idle although others are waiting."},{"g":"Fairness","q":"Max-min in one sentence?","a":"Whoever needs less than his share gets everything, the rest is divided among the others by weight."},{"g":"Queue","q":"Why is a long queue dangerous?","a":"You produce answers for people who’ve given up: 9,782 here."},{"g":"Queue","q":"What’s better than classes?","a":"Sort by the latest useful time and drop what’s too late."},{"g":"Queue","q":"What belongs in a 429?","a":"Retry-After with an honest number, plus a sentence for people."},{"g":"Credits","q":"In which order do you take?","a":"What expires first; for the same day gifts before purchases."},{"g":"Credits","q":"Where does a refund go?","a":"Into the same pots, with a period of grace if they’ve expired."},{"g":"Credits","q":"Why no decimals?","a":"0.1 + 0.2 isn’t 0.3; millions of small amounts add up. Whole millionths instead."},{"g":"Book","q":"Counter or book?","a":"Book: one line per request number, twice does nothing; the counter was 4% too high."},{"g":"Book","q":"How do you find what’s missing?","a":"Every night compare the numbers with the gateway’s log, and monthly with the provider’s bill."},{"g":"Book","q":"How do you correct a mistake?","a":"With a new line (credit note), never by changing the old one."},{"g":"Leading","q":"A large customer says the bill’s 6% too high. How do you proceed?","a":"Compare his lines with the gateway’s log, show him the numbers, credit note for the difference, look for the cause for all customers."},{"g":"Leading","q":"Product wants “unlimited” for ₹999. What do you say?","a":"Unlimited needs small print: fair share, slower beyond a certain use. Show the distribution: a few percent use most of it."},{"g":"Leading","q":"Should the limiter be exact or quick?","a":"For tokens quick and 5% inexact, for money exact. Two systems, compared every night."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["bR","bT","bI","bO","bM","bL"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(r,t,i,o,m,l,f)=>{const a=Math.min(r,t/(i+o)),b=Math.min(r,t/(i+m)),c=a*(i*80+o*400)/1e6;return ['Counts what’s really written: <b>'+a.toFixed(0)+' requests a minute</b> ('+(a>=r-1e-9?'the request limit':'the token limit')+' decides)','Counts max_tokens beforehand: <b>'+b.toFixed(b<10?1:0)+' a minute</b>'+(b<a*.99?', '+Math.round(100*(1-b/a))+'% fewer. Set max_tokens to about '+f(Math.ceil(o*2/100)*100):''),'At the same time running: '+(a*l/60).toFixed(1)+'; if you only count at the end, up to '+f(Math.round(a*l/60*(i+o)))+' tokens aren’t in the books yet','At full use: ₹'+c.toFixed(2)+' a minute, ₹'+f(Math.round(c*60*24*30))+' a month']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backend design for AI apps</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-124">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.3 The LLM application stack / Topic 124</p>
+  <h1>Backend design for AI apps</h1>
+  <p class="sub">An AI backend mostly waits: for the model, for the search, for people in tunnels. You see a single wrong line bring a whole server to a standstill, continue an answer after a dropped connection without a second call, lose 167 of 200 messages without an error, and make “stop” really mean stop.</p>
+  <div class="chips"><span class="c1">8 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One waiter, 60 tables</h3><p>await instead of blocking.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Tab closed, answer saved</h3><p>Writing doesn’t hang on the line.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything really ran: FastAPI servers, SQLite, up to 60 connections at the same time, a file of 200 MB. The model’s played by a pretend one with waiting times.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#as">1 Async FastAPI</a><a href="#ss">2 Streaming with SSE</a><a href="#jo">3 Background jobs</a><a href="#st">4 Storing conversations</a><a href="#ca">5 Cancelling</a><a href="#up">6 File uploads</a><a href="#di">7 Disconnects</a><a href="#kit">8 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>How to wait?</th><td>blocking: health check 3,065 ms, await 8</td><td>never block in async</td></tr><tr><th>Send piece by piece?</th><td>back after a tunnel, 1 call</td><td>SSE with numbers</td></tr><tr><th>Takes minutes?</th><td>20 orders, a crash, 20 reports</td><td>number at once, queue with deadlines</td></tr><tr><th>Save conversations?</th><td>JSON: 167 of 200 lost, rows 0</td><td>one line per message, question first</td></tr><tr><th>“Stop”?</th><td>380 tokens on, or 5 places gone</td><td>with, finally, close the line</td></tr><tr><th>200 MB?</th><td>446 or 49 MB of memory</td><td>in pieces, or past the server</td></tr><tr><th>Tab closed?</th><td>nothing, 20 or 100 words saved</td><td>closing isn’t stopping</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>A waiter doesn’t stare at the oven.</li><li>Every piece has a number.</li><li>Save the question before you ask the model.</li><li>What isn’t in finally gets forgotten.</li><li>The writing doesn’t hang on the line.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Design the backend of a chat app like ChatGPT.”</h3>
+  <div class="frame"><div><b>1. Request</b><span>async, save turn, job</span></div><div><b>2. Stream</b><span>SSE, IDs, heartbeat</span></div><div><b>3. State</b><span>rows, status machine</span></div><div><b>4. Lifecycle</b><span>stop, disconnect, resume</span></div></div>
+  <p class="trap"><b>Common trap:</b> “It’s all async, so it scales.” One ordinary call inside an async function (requests, time.sleep, a long calculation), and the whole server stands still. In the test even “are you alive?” took three seconds, and the platform would have restarted it.</p>
+ </div>
+</section>
+
+<section class="band topic" id="as">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 8</p>
+  <h2>Async FastAPI for slow calls</h2>
+  <p class="lede">A waiter who, after each order, stands in front of the oven until the dish is ready. Behind him 59 people with the menu in their hands.</p>
+  <div class="scene" data-scene="as"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>async + a blocking call</b>: everybody stands still, even the health check (3 s).</p>
+  <p style="max-width:78ch;color:var(--body)">Ordinary <code>def</code>: into threads, but only 40 at the same time.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>async + await</b>: 60 people in 0.7 s, and thousands are possible. What really calculates goes out of the server.</p>
+  <div class="scroll"><table><thead><tr><th>60 people at once, 0.5 s each</th><th>The last one waits</th><th>“Are you alive?”</th></tr></thead><tbody><tr><td><b>async def + time.sleep</b> (0.05 s!)</td><td>3.1 s</td><td><b>3,065 ms</b></td></tr><tr><td>def (40 threads)</td><td>1.2 s</td><td>14 ms</td></tr><tr><td><b>async def + await</b></td><td><b>0.7 s</b></td><td>8 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how many people can one process take?</h3>
+  <ol class="oneline"><li>One answer: 20 s of waiting, together 15 ms of calculating (translating 300 pieces, JSON, writing).</li><li>One core: 1,000 ms ÷ 15 = 66 answers a second would be possible.</li><li>66 × 20 s = <b>1,300 people at the same time</b>. With threads: 40.</li><li>So two copies, each with 600, and you’ve got room and a reserve.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>httpx.AsyncClient, one for everything.</li><li>Async database drivers.</li><li>Over 50 ms of calculating: threadpool, process, queue.</li><li>Watch the event loop’s delay as a metric.</li><li>One process per core.</li></ul></div>
+  <details class="code"><summary>Python: three handlers, 60 people</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_1.py</a></div><pre><code><span class="c"># Purpose: 60 people ask at the same moment, each answer means 0.5 seconds of waiting for the model. Three ways to write the same handler in FastAPI. How long does the last one wait, and does the server still answer “are you alive?” meanwhile?</span>
+import asyncio, time, httpx
+from fastapi import FastAPI
+from provider import serve
+app = FastAPI()
+@app.get("/blocks")
+async def blocks(): time.sleep(.05); return "ok"          <span class="c"># async, but waits with a blocking call: nobody else gets a turn (0.05 s, otherwise it would take half a minute)</span>
+@app.get("/threads")
+def threads(): time.sleep(.5); return "ok"          <span class="c"># an ordinary function: FastAPI puts it into a thread, of which there are 40</span>
+@app.get("/waits")
+async def waits(): await asyncio.sleep(.5); return "ok"          <span class="c"># await: “wake me when it's there”, meanwhile the others go on</span>
+@app.get("/health")
+async def health(): return "alive"
+async def main():
+    url = serve(app); print("60 people at once; waiting time for the model 0.5 s (first line: 0.05)\nhandler                         | the last one waits | “are you alive?” meanwhile")
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=200), timeout=60) as h:
+        for p, n in (("blocks", "async def + time.sleep"), ("threads", "def (threads)"), ("waits", "async def + await")):
+            t = time.perf_counter(); jobs = [asyncio.create_task(h.get(f"{url}/{p}")) for _ in range(60)]; await asyncio.sleep(.02); a = time.perf_counter(); await h.get(f"{url}/health"); b = time.perf_counter() - a; await asyncio.gather(*jobs); print(f"{n:31} | {time.perf_counter() - t:16.1f} s | {b * 1000:,.0f} ms")
+if __name__ == "__main__": asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 60 people at once; waiting time for the model 0.5 s (first line: 0.05)</span>
+<span class="c"># handler                         | the last one waits | “are you alive?” meanwhile</span>
+<span class="c"># async def + time.sleep          |              3.1 s | 3,065 ms</span>
+<span class="c"># def (threads)                   |              1.2 s | 14 ms</span>
+<span class="c"># async def + await               |              0.7 s | 8 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ss">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 8</p>
+  <h2>Streaming with SSE</h2>
+  <p class="lede">A long letter, sent in numbered postcards. If one gets lost on the way, you write: “I’ve got everything up to 8”.</p>
+  <div class="scene" data-scene="ss"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Server-sent events</b>: an ordinary web answer that stays open. Each piece: a number, a line of data, an empty line.</p>
+  <p style="max-width:78ch;color:var(--body)">Line gone? The browser reports the last number, the server sends the rest. <b>One call</b> to the model.</p>
+  <p style="max-width:78ch;color:var(--body)">Switch off collecting in proxies, send signs of life, and always a clear end.</p>
+  <div class="scroll"><table><thead><tr><th>Line</th><th>Means</th></tr></thead><tbody><tr><td><code>id: 8</code></td><td>number, for coming back</td></tr><tr><td><code>data: {"text": "costs"}</code></td><td>the piece</td></tr><tr><td><code>event: tool</code></td><td>kind: text, tool, error, done</td></tr><tr><td><code>: still there</code></td><td>sign of life, the browser ignores it</td></tr><tr><td>empty line</td><td>end of this piece</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: through the tunnel</h3>
+  <ol class="oneline"><li>Pieces 0 to 8 are there. The line breaks.</li><li>Meanwhile the writer goes on: 9 to 25 lie in the memory.</li><li>Browser: GET /answer/a1, Last-Event-ID: 8.</li><li>Server: 9, 10, … 25, done. <b>17 words, none double, none missing.</b></li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>X-Accel-Buffering: no, no compression.</li><li>Sign of life every 15 s.</li><li>Mistakes as an event, the 200 is already out.</li><li>Text one way: SSE. Voice: WebSocket, WebRTC.</li><li>The pieces live in Redis if there are several copies.</li></ul></div>
+  <details class="code"><summary>Python: SSE with numbers, and a tunnel</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_2.py</a></div><pre><code><span class="c"># Purpose: an answer piece by piece over an ordinary web connection (server-sent events). What does it look like on the line? What happens if a proxy collects first? And if the train goes through a tunnel: can the person get the rest without everything beginning again?</span>
+import asyncio, json, time, httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from provider import WORDS, serve
+app = FastAPI(); LOG, calls = {}, [0]          <span class="c"># everything that's been written, by number of the answer</span>
+async def writer(k):
+    calls[0] += 1; LOG[k] = []
+    for i, w in enumerate(WORDS): LOG[k].append(w); await asyncio.sleep(.02)
+    LOG[k].append(None)
+@app.get("/answer/{k}")
+async def answer(k: str, req: Request):
+    if k not in LOG: app.state.job = asyncio.create_task(writer(k)); await asyncio.sleep(0)
+    async def out(i):
+        quiet = 0.
+        while True:
+            if i &lt; len(LOG[k]):
+                w = LOG[k][i]
+                if w is None: yield f"id: {i}\nevent: done\ndata: {{}}\n\n"; return
+                yield f"id: {i}\ndata: {json.dumps({'text': w})}\n\n"; i += 1; quiet = 0.
+            else:
+                await asyncio.sleep(.005); quiet += .005
+                if quiet &gt; 1.: yield ": still there\n\n"; quiet = 0.          <span class="c"># a sign of life, so that no proxy closes the line</span>
+    return StreamingResponse(out(int(req.headers.get("last-event-id", -1)) + 1), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+async def main():
+    url = serve(app)
+    async with httpx.AsyncClient() as h:
+        got, last = [], None
+        async with h.stream("GET", f"{url}/answer/a1") as r:
+            raw = []
+            async for line in r.aiter_lines():
+                raw.append(line); last = line[4:] if line.startswith("id: ") else last
+                if line.startswith("data: "): got.append(json.loads(line[6:])["text"])
+                if len(got) == 9: break          <span class="c"># the tunnel</span>
+        print("on the line:\n  " + "\n  ".join(raw[:6])); print(f"\ntunnel after {len(got)} words, last number seen: {last}"); await asyncio.sleep(.2)
+        async with h.stream("GET", f"{url}/answer/a1", headers={"Last-Event-ID": last}) as r:
+            rest = [json.loads(l[6:]).get("text") async for l in r.aiter_lines() if l.startswith("data: ")]
+        text = got + [w for w in rest if w]; print(f"back again: {len(text) - len(got)} words more, complete: {text == WORDS}, calls to the model: {calls[0]}")
+        def seen(block, n=25, per=.02): return [((i // block + 1) * block) * per for i in range(n)]
+        print(f"\na proxy that collects 4 kB first: first word after {seen(25)[0]:.1f} s instead of {seen(1)[0]:.2f} s: from outside there's no streaming any more")
+if __name__ == "__main__": asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># on the line:</span>
+<span class="c">#   id: 0</span>
+<span class="c">#   data: {"text": "The"}</span>
+<span class="c">#   </span>
+<span class="c">#   id: 1</span>
+<span class="c">#   data: {"text": "kettle"}</span>
+<span class="c">#   </span>
+<span class="c"># </span>
+<span class="c"># tunnel after 9 words, last number seen: 8</span>
+<span class="c"># back again: 17 words more, complete: True, calls to the model: 1</span>
+<span class="c"># </span>
+<span class="c"># a proxy that collects 4 kB first: first word after 0.5 s instead of 0.02 s: from outside there's no streaming any more</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="jo">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 8</p>
+  <h2>Background jobs for long tasks</h2>
+  <p class="lede">At the dry cleaner’s you don’t wait at the counter. You get a ticket, and come back at five.</p>
+  <div class="scene" data-scene="jo"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Longer than 30 seconds: give back a <b>number at once</b> (202), work elsewhere, ask for the state with the number.</p>
+  <p style="max-width:78ch;color:var(--body)">Workers take jobs with a <b>deadline</b>. If one crashes, it runs out and somebody else takes over.</p>
+  <p style="max-width:78ch;color:var(--body)">Really run with a crash: 20 orders, 20 reports, none lost, none double.</p>
+  <div class="scroll"><table><thead><tr><th>State</th><th>Meaning</th><th>The person sees</th></tr></thead><tbody><tr><td>waiting</td><td>nobody’s taken it yet</td><td>“3 before you, about 5 min”</td></tr><tr><td>running</td><td>worker A until 14:05</td><td>“page 14 of 40”</td></tr><tr><td>done</td><td>result in the store</td><td>download, message</td></tr><tr><td>failed</td><td>3 attempts, put aside</td><td>“we’re looking into it”</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: worker C and the power cut</h3>
+  <ol class="oneline"><li>14:00 C takes job 7: worker = C, until = 14:05.</li><li>14:02 C crashes. In the table it still says “running”.</li><li>14:05:01 B looks for work: “waiting <b>or</b> running with a deadline that’s over” → job 7.</li><li>14:08 B is done: state = done, where worker = B. If C came back now, its result wouldn’t be accepted.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Key per order: clicked twice, made once.</li><li>Only tables at first: Postgres is enough for a long time.</li><li>At most 3 attempts, then aside.</li><li>Long agents: checkpoints (topic 83).</li><li>Cancelling: a column that the worker looks at.</li></ul></div>
+  <details class="code"><summary>Python: a queue in SQLite, with a crash</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_3.py</a></div><pre><code><span class="c"># Purpose: a report takes three minutes. Nobody keeps a web connection open for that. Order → number → fetch it later. A queue in SQLite with several workers, of which one crashes in the middle: is each report made exactly once?</span>
+import sqlite3, tempfile, threading, time, uuid
+F = tempfile.mktemp()
+def db(): d = sqlite3.connect(F, timeout=10, isolation_level=None); d.execute("pragma journal_mode=wal"); return d
+db().execute("create table job(id text primary key, key text unique, input text, state text default 'waiting', worker text, until real default 0, tries int default 0, result text)")
+def order(text, key):          <span class="c"># returns the number at once (in the web: 202); the same key again gives the same number</span>
+    d = db(); i = uuid.uuid4().hex[:8]; d.execute("insert or ignore into job(id, key, input) values(?,?,?)", (i, key, text)); return d.execute("select id from job where key = ?", (key,)).fetchone()[0]
+def take(d, w, lease=.4): return d.execute("update job set state = 'running', worker = ?, until = ?, tries = tries + 1 where id = (select id from job where state = 'waiting' or (state = 'running' and until &lt; ?) limit 1) returning id, input, tries", (w, time.time() + lease, time.time())).fetchone()          <span class="c"># whoever has no longer reported before `until` loses the job</span>
+DONE = []
+def worker(w, crash=False):
+    d = db()
+    for _ in range(200):
+        j = take(d, w)
+        if not j: time.sleep(.02); continue
+        if crash: return          <span class="c"># power cut in the middle of the third job</span>
+        time.sleep(.05); DONE.append(j[0]); d.execute("update job set state = 'done', result = ? where id = ? and worker = ?", (j[1].upper(), j[0], w)); crash = crash or (w == "C" and len(DONE) &gt; 6)
+        if d.execute("select count(*) from job where state != 'done'").fetchone()[0] == 0: return
+if __name__ == "__main__":
+    ids = [order(f"report {i}", f"asha-{i}") for i in range(20)]; assert order("report 3", "asha-3") == ids[3]; print("20 orders, one of them clicked twice: still", db().execute("select count(*) from job").fetchone()[0], "jobs; the number comes back at once:", ids[0]); T = [threading.Thread(target=worker, args=(w,)) for w in "ABC"]; t = time.time(); [x.start() for x in T]; [x.join() for x in T]
+    r = db().execute("select state, count(*), max(tries) from job group by state").fetchall(); print(f"three workers, C crashes in the middle: after {time.time() - t:.1f} s {r[0][1]} {r[0][0]}, one was taken {r[0][2]} times; results made {len(DONE)}, different ones {len(set(DONE))}")
+    print("status for the person:", db().execute("select id, state, result from job where id = ?", (ids[7],)).fetchone())
+
+<span class="c"># Output:</span>
+<span class="c"># 20 orders, one of them clicked twice: still 20 jobs; the number comes back at once: 5d50583b</span>
+<span class="c"># three workers, C crashes in the middle: after 4.3 s 20 done, one was taken 2 times; results made 20, different ones 20</span>
+<span class="c"># status for the person: ('e81d3db7', 'done', 'REPORT 7')</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 8</p>
+  <h2>Storing conversations</h2>
+  <p class="lede">A visitors’ book in which everybody adds a line. And next to it a slate that everybody copies out, adds to and hangs up again.</p>
+  <div class="scene" data-scene="st"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The whole conversation as <b>one JSON text</b>: 167 of 200 messages lost, without an error.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>One line per message</b> with a running number: all 200 there.</p>
+  <p style="max-width:78ch;color:var(--body)">Save the question first, the answer has a state: running, done, stopped, broken off.</p>
+  <div class="scroll"><table><thead><tr><th>Column</th><th>Example</th><th>What for?</th></tr></thead><tbody><tr><td>conv, seq</td><td>c1, 14</td><td>order, no duplicates</td></tr><tr><td>role, text</td><td>assistant, “You have 45 days”</td><td>the conversation</td></tr><tr><td><b>state</b></td><td>running / done / stopped / broken off</td><td>after a crash everybody knows</td></tr><tr><td>model, prompt version</td><td>fast@2026-11, v12</td><td>explain, compare</td></tr><tr><td>tokens, ₹, ms</td><td>3,407 / 251</td><td>cost, limits</td></tr><tr><td>parent</td><td>13</td><td>branches when a question’s changed</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why does the slate lose something?</h3>
+  <ol class="oneline"><li>Tab A reads [1, 2, 3]. Tab B reads [1, 2, 3].</li><li>A writes [1, 2, 3, <b>4</b>]. B writes [1, 2, 3, <b>5</b>].</li><li>Left: [1, 2, 3, 5]. The 4 is gone, and nobody got an error.</li><li>With lines: A inserts (c1, 4). B too: refused → takes (c1, 5). Both there.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Append, don’t rewrite.</li><li>Unique key (conv, seq).</li><li>Archive ≠ what the model sees.</li><li>Load the last 20, the rest when scrolling.</li><li>Deadlines for deletion from the start.</li></ul></div>
+  <details class="code"><summary>Python: 8 writers, two ways to save</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_4.py</a></div><pre><code><span class="c"># Purpose: where do conversations live? The obvious way: one JSON text per conversation: read it, add something, write it back. What happens if two tabs write at the same time? Against a table with one line per message. Really run with SQLite and 8 threads.</span>
+import json, sqlite3, tempfile, threading
+F = tempfile.mktemp(); N, K = 8, 25
+def db(): d = sqlite3.connect(F, timeout=20, isolation_level=None); d.execute("pragma journal_mode=wal"); return d
+d = db(); d.executescript("create table blob(id text primary key, msgs text); insert into blob values('c1', '[]'); create table message(conv text, seq int, role text, text text, state text, tokens int, version text, primary key(conv, seq))")
+def as_blob(w):
+    d = db()
+    for i in range(K): m = json.loads(d.execute("select msgs from blob where id = 'c1'").fetchone()[0]); m.append([w, i]); d.execute("update blob set msgs = ? where id = 'c1'", (json.dumps(m),))
+def as_rows(w):
+    d = db()
+    for i in range(K):
+        while True:
+            s = d.execute("select coalesce(max(seq), 0) + 1 from message where conv = 'c1'").fetchone()[0]
+            try: d.execute("insert into message values('c1', ?, 'user', ?, 'done', 12, 'v12')", (s, f"{w}-{i}")); break
+            except sqlite3.IntegrityError: pass          <span class="c"># somebody else had this number: take the next one</span>
+def go(f): T = [threading.Thread(target=f, args=(w,)) for w in range(N)]; [t.start() for t in T]; [t.join() for t in T]
+if __name__ == "__main__":
+    go(as_blob); go(as_rows); a = len(json.loads(d.execute("select msgs from blob").fetchone()[0])); b, s = d.execute("select count(*), max(seq) from message").fetchone(); print(f"{N} writers, {K} messages each = {N * K}\none JSON text per conversation: {a} left, {N * K - a} lost without an error\none line per message:           {b} left, numbered 1 to {s} without a gap")
+    d.execute("insert into message values('c2', 1, 'user', 'How long can I return a kettle?', 'done', 9, 'v12'), ('c2', 2, 'assistant', 'You have 45', 'running', 4, 'v12')"); print("\nafter a crash in the middle of an answer:", d.execute("select role, text, state from message where conv = 'c2' order by seq").fetchall()); d.execute("update message set state = 'broken off' where state = 'running'"); print("the question's saved, the answer's marked when the server starts again:", d.execute("select state from message where conv = 'c2' and seq = 2").fetchone()[0])
+
+<span class="c"># Output:</span>
+<span class="c"># 8 writers, 25 messages each = 200</span>
+<span class="c"># one JSON text per conversation: 33 left, 167 lost without an error</span>
+<span class="c"># one line per message:           200 left, numbered 1 to 200 without a gap</span>
+<span class="c"># </span>
+<span class="c"># after a crash in the middle of an answer: [('user', 'How long can I return a kettle?', 'done'), ('assistant', 'You have 45', 'running')]</span>
+<span class="c"># the question's saved, the answer's marked when the server starts again: broken off</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ca">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 8</p>
+  <h2>Cancelling and cleaning up</h2>
+  <p class="lede">You turn the radio off. In the studio the band plays on, the bill for the musicians comes at the end of the month.</p>
+  <div class="scene" data-scene="ca"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Whoever only stops listening pays on: <b>380 tokens</b> for nothing, places occupied.</p>
+  <p style="max-width:78ch;color:var(--body)">Whoever breaks off but forgets to tidy up loses a place each time. After five stops <b>nothing works any more</b>.</p>
+  <p style="max-width:78ch;color:var(--body)"><code>with</code> and <code>finally</code>: close the line to the model, give back the place, save the text so far.</p>
+  <div class="scroll"><table><thead><tr><th>5 people press “stop”</th><th>Tokens written on</th><th>Free places</th><th>Next question</th></tr></thead><tbody><tr><td>listens no more, lets it run</td><td><b>380</b></td><td>0</td><td>waits</td></tr><tr><td>breaks off, forgets the place</td><td>0</td><td><b>0</b></td><td><b>waits forever</b></td></tr><tr><td><b>breaks off and tidies up</b></td><td><b>0</b></td><td><b>5</b></td><td>at once</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one “stop” on its way through the system</h3>
+  <ol class="oneline"><li>Browser: POST /stop/a1. The server finds the task for a1 and calls it off.</li><li>In the task: CancelledError at the next await → finally: close the connection to the provider.</li><li>Leaving “with”: place back. Text so far → state “stopped”.</li><li>If the server runs in 4 copies: the “stop” has to reach the <b>right one</b>, through Redis.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>TaskGroup instead of loose create_task.</li><li>Never swallow CancelledError.</li><li>Stop between effects, not inside one.</li><li>Metric “in use” back at 0 at night?</li><li>Test it: stop, then count tokens.</li></ul></div>
+  <details class="code"><summary>Python: three programs, five stops</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_5.py</a></div><pre><code><span class="c"># Purpose: somebody presses “stop”. Does everything behind it really stop? Three programs: listens no more but lets it go on, breaks off but forgets to tidy up, and does both. Counted: tokens written for nothing, and whether the 5 places are free again afterwards.</span>
+import asyncio
+class World:
+    def __init__(s): s.places, s.written, s.log = asyncio.Semaphore(5), 0, []
+    async def model(s, n=100):
+        try:
+            for i in range(n): await asyncio.sleep(.002); s.written += 1; yield i
+        finally: s.log.append("line to the model closed")
+async def lets_run(W):          <span class="c"># starts a task and forgets about it</span>
+    async def job():
+        async with W.places:
+            async for _ in W.model(): pass
+    W.t = asyncio.create_task(job()); await asyncio.shield(W.t)
+async def forgets(W):          <span class="c"># takes a place and only gives it back at the regular end</span>
+    await W.places.acquire(); 
+    async for _ in W.model(): pass
+    W.places.release()
+async def tidy(W):          <span class="c"># “with” and “finally”: whatever happens, it's tidied up</span>
+    async with W.places:
+        g = W.model()
+        try:
+            async for _ in g: pass
+        finally: await g.aclose()
+async def main():
+    print("5 places; 5 people press “stop” after 20 tokens each\nprogram                         | tokens written afterwards | free places afterwards | next question")
+    for n, f in (("listens no more, lets it run", lets_run), ("breaks off, forgets the place", forgets), ("breaks off and tidies up", tidy)):
+        W = World(); T = [asyncio.create_task(f(W)) for _ in range(5)]; await asyncio.sleep(.055); [t.cancel() for t in T]; await asyncio.gather(*T, return_exceptions=True); w = W.written; free = W.places._value
+        try: await asyncio.wait_for(W.places.acquire(), .05); nxt = "is answered at once"
+        except asyncio.TimeoutError: nxt = "waits"
+        await asyncio.sleep(.4); print(f"{n:31} | {W.written - w:25} | {free:22} | {nxt if free or W.places._value else 'waits forever'}")
+if __name__ == "__main__": asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 5 places; 5 people press “stop” after 20 tokens each</span>
+<span class="c"># program                         | tokens written afterwards | free places afterwards | next question</span>
+<span class="c"># listens no more, lets it run    |                       380 |                      0 | waits</span>
+<span class="c"># breaks off, forgets the place   |                         0 |                      0 | waits forever</span>
+<span class="c"># breaks off and tidies up        |                         0 |                      5 | is answered at once</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="up">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 8</p>
+  <h2>Large file uploads</h2>
+  <p class="lede">A melon through the letterbox? In slices. Or right away to the back door.</p>
+  <div class="scene" data-scene="up"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Read whole: 200 MB of file become <b>399 MB</b> of memory. Ten people, and the server’s dead.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Piece by piece</b> onto the disk: +2 MB, however large the file is.</p>
+  <p style="max-width:78ch;color:var(--body)">Look at the first bytes, not at the name. And for large files: a signed address, directly into the store.</p>
+  <div class="scroll"><table><thead><tr><th>Way</th><th>Highest memory (200 MB)</th><th>Good for</th></tr></thead><tbody><tr><td>all of it into memory</td><td><b>446 MB</b> (+399)</td><td>up to 1 MB</td></tr><tr><td><b>piece by piece onto disk</b></td><td><b>49 MB</b> (+2)</td><td>up to about 100 MB</td></tr><tr><td>directly into the object store</td><td>0</td><td>everything above that</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what happens to “report.pdf”?</h3>
+  <ol class="oneline"><li>First piece: begins with %PDF- ✓. Size so far 64 kB.</li><li>… 3,125 pieces later: 200 MB, fingerprint 9f2c…. Already known? Then finished.</li><li>Into the store, line in the table “uploaded”, job into the queue.</li><li>Worker in a closed-off box: virus check, read, cut up, embed (topic 60). State: “ready to ask”.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Limits: size, pages, unpacked size.</li><li>Refuse early: 413, 415.</li><li>Multipart: repeat single parts.</li><li>Names from outside never as a path.</li><li>Show progress and say what’s happening.</li></ul></div>
+  <details class="code"><summary>Python: 200 MB, two ways, memory measured</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_6.py</a></div><pre><code><span class="c"># Purpose: somebody uploads a file of 200 MB. Read it whole, or piece by piece onto the disk? The memory of the server process, really measured. And what has to be checked before anything touches the file?</span>
+import asyncio, hashlib, multiprocessing as mp, os, tempfile, threading, time, httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+KIND = {b"%PDF-": "pdf", b"\x89PNG": "png", b"PK\x03\x04": "docx/xlsx/zip", b"\xff\xd8\xff": "jpg"}; LIMIT = 300_000_000
+def rss(): return int(open("/proc/self/statm").read().split()[1]) * 4096 / 1e6
+def server(q):
+    app = FastAPI(); peak = [0.]; threading.Thread(target=lambda: [(peak.__setitem__(0, max(peak[0], rss())), time.sleep(.005)) for _ in iter(int, 1)], daemon=True).start()
+    @app.post("/whole")
+    async def whole(req: Request): b = await req.body(); return {"size": len(b), "sha": hashlib.sha256(b).hexdigest()[:8]}
+    @app.post("/pieces")
+    async def pieces(req: Request):
+        n, h, first = 0, hashlib.sha256(), b""
+        with tempfile.NamedTemporaryFile(dir=".") as f:
+            async for c in req.stream():
+                first = first or c[:8]; n += len(c)
+                if n == len(c) and not any(first.startswith(k) for k in KIND): return JSONResponse({"error": "only pdf, png, jpg, docx"}, 415)          <span class="c"># looks at the beginning of the file, not at its name</span>
+                if n &gt; LIMIT: return JSONResponse({"error": "too large"}, 413)
+                h.update(c); f.write(c)
+        return {"size": n, "sha": h.hexdigest()[:8]}
+    @app.get("/peak")
+    async def p(): x = peak[0]; await asyncio.sleep(.05); peak[0] = rss(); return x
+    from provider import serve; q.put(serve(app)); time.sleep(120)
+def data(mb, head=b"%PDF-1.7"):
+    yield head
+    for _ in range(mb): yield os.urandom(1_000_000)
+if __name__ == "__main__":
+    q = mp.Queue(); p = mp.Process(target=server, args=(q,), daemon=True); p.start(); url = q.get()
+    with httpx.Client(timeout=120) as h:
+        base = h.get(url + "/peak").json(); print(f"server before: {base:.0f} MB\nway                       | highest memory while uploading 200 MB")
+        for w, n in (("pieces", "piece by piece onto disk"), ("whole", "all of it into memory")): h.get(url + "/peak"); a = h.post(f"{url}/{w}", content=data(200)).json(); x = h.get(url + "/peak").json(); print(f"{n:25} | {x:.0f} MB (+{x - base:.0f})")
+        print("\n“invoice.pdf” that's really a program:", end=" ")
+        try: r = h.post(url + "/pieces", content=data(3, b"MZ\x90\x00abcd")); print(r.status_code, r.json()["error"])
+        except httpx.HTTPError: print("refused, connection closed")
+    p.kill()
+
+<span class="c"># Output:</span>
+<span class="c"># server before: 47 MB</span>
+<span class="c"># way                       | highest memory while uploading 200 MB</span>
+<span class="c"># piece by piece onto disk  | 49 MB (+2)</span>
+<span class="c"># all of it into memory     | 446 MB (+399)</span>
+<span class="c"># </span>
+<span class="c"># “invoice.pdf” that's really a program: 415 only pdf, png, jpg, docx</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="di">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 8</p>
+  <h2>Handling a client that disconnects</h2>
+  <p class="lede">A guest leaves the table while the food’s being cooked. Has he gone, or is he only on the phone outside?</p>
+  <div class="scene" data-scene="di"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Nobody notices: 100 words written, <b>none saved</b>, she asks again.</p>
+  <p style="max-width:78ch;color:var(--body)">Break off: 20 written, 20 saved, “continue?”. The cheapest.</p>
+  <p style="max-width:78ch;color:var(--body)">Go on writing: 100 written, <b>100 saved</b>, she finds everything, on the phone too. <b>Closing isn’t stopping.</b></p>
+  <div class="scroll"><table><thead><tr><th>Tab closed after 20 of 100 words</th><th>Written</th><th>Saved</th><th>When she comes back</th></tr></thead><tbody><tr><td>notices nothing</td><td>100</td><td><b>0</b></td><td>nothing, asks again</td></tr><tr><td>breaks off, keeps what’s there</td><td><b>20</b></td><td>20</td><td>the beginning, “continue?”</td></tr><tr><td><b>goes on, keeps it all</b></td><td>100</td><td><b>100</b></td><td><b>the whole answer</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what does it cost to go on?</h3>
+  <ol class="oneline"><li>30,000 answers a day, 4% of the tabs are closed in the middle: 1,200.</li><li>Going on: on average 150 tokens more each = 180,000 tokens × ₹400 per million = <b>₹72 a day</b>.</li><li>Half of them come back. If they’d have to ask again: 600 × ₹0.35 = ₹210.</li><li>Going on is even cheaper here.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Writing and sending: two tasks.</li><li>The sending one may die, the writing one not.</li><li>Grace of 10 s before breaking off.</li><li>Long tasks: message when it’s finished.</li><li>Several devices read the same answer.</li></ul></div>
+  <details class="code"><summary>Python: a closed tab, three servers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_7.py</a></div><pre><code><span class="c"># Purpose: Asha closes the tab in the middle of an answer. Three ways to deal with it, really run: notice nothing, break off, or go on writing and keep it for her. What does the model write, what's saved, what does she see when she comes back?</span>
+import asyncio, httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from provider import serve
+S = dict(written=0, saved={}); app = FastAPI()
+async def model(n=100):
+    for i in range(n): await asyncio.sleep(.004); S["written"] += 1; yield f"w{i} "
+@app.get("/ignore")
+async def ignore():
+    q = asyncio.Queue()
+    async def job(): [await q.put(x) async for x in model()]; await q.put(None)          <span class="c"># writes into a queue that nobody empties any more</span>
+    S["t"] = asyncio.create_task(job())
+    async def out():
+        while (x := await q.get()) is not None: yield x
+    return StreamingResponse(out())
+@app.get("/stop")
+async def stop():
+    async def out():
+        text = ""; g = model()
+        try:
+            async for x in g: text += x; yield x
+            S["saved"]["stop"] = (text, "done")
+        except asyncio.CancelledError: S["saved"]["stop"] = (text, "broken off"); raise
+        finally: await g.aclose()
+    return StreamingResponse(out())
+@app.get("/keep")
+async def keep():
+    q = asyncio.Queue()
+    async def job():
+        text = ""
+        async for x in model(): text += x; await q.put(x)
+        S["saved"]["keep"] = (text, "done"); await q.put(None)
+    S["t"] = asyncio.create_task(job())
+    async def out():
+        while (x := await q.get()) is not None: yield x
+    return StreamingResponse(out())
+async def main():
+    url = serve(app); print("answer of 100 words, the tab's closed after 20\nway                              | model writes | saved for later | when she comes back")
+    async with httpx.AsyncClient() as h:
+        for w, n in (("ignore", "notices nothing"), ("stop", "breaks off, keeps what's there"), ("keep", "goes on writing, keeps it all")):
+            S["written"] = 0; k = 0
+            async with h.stream("GET", f"{url}/{w}") as r:
+                async for x in r.aiter_text():
+                    k += x.count(" ")
+                    if k &gt;= 20: break
+            await asyncio.sleep(.7); t = S["saved"].get(w); print(f"{n:32} | {S['written']:12} | {len(t[0].split()) if t else 0:15} | {'nothing, asks again' if not t else 'the whole answer' if t[1] == 'done' else 'the beginning, “continue?”'}")
+if __name__ == "__main__": asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># answer of 100 words, the tab's closed after 20</span>
+<span class="c"># way                              | model writes | saved for later | when she comes back</span>
+<span class="c"># notices nothing                  |          100 |               0 | nothing, asks again</span>
+<span class="c"># breaks off, keeps what's there   |           20 |              20 | the beginning, “continue?”</span>
+<span class="c"># goes on writing, keeps it all    |          100 |             100 | the whole answer</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 8 of 8</p>
+  <h2>Interview kit: “backend for a chat app”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Ingest</b><span>persist turn, idempotent send</span></div><div><b>2. Generate</b><span>task separate from socket</span></div><div><b>3. Deliver</b><span>SSE + IDs + resume</span></div><div><b>4. Control</b><span>cancel, leases, limits</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The backend is I/O-bound, so I use async handlers with non-blocking clients, and I’m strict about it: one blocking call in an async handler froze my test server so badly that the health check took three seconds. CPU work goes to a thread pool or a worker. When a message arrives I persist the user’s turn first, with a client-generated ID so a double click is harmless, and create an assistant row in state running. Generation runs as its own task, not inside the request. It appends numbered chunks to a store, and the HTTP response is only a reader of that store. That gives me resume for free: the browser reconnects with the last event ID and gets the rest without a second model call, also on another device. I stream with server-sent events, with proxy buffering off, heartbeats, and an explicit done or error event. Conversations are append-only rows keyed by conversation and sequence. When I stored them as one JSON blob, concurrent writers lost a hundred and sixty-seven of two hundred messages without an error. Stop and disconnect are different: stop cancels immediately, closes the upstream connection and releases the slot in a finally block; a closed tab doesn’t cancel long answers. Anything over about thirty seconds becomes a job with a lease, so a crashed worker’s job is picked up again. Large uploads go straight to object storage with a presigned URL, and are parsed in a sandboxed worker.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>SSE or WebSockets?</li><li>What if the server crashes mid-answer?</li><li>How does “stop” reach the right replica?</li><li>How do you prevent two answers in one conversation?</li><li>Where does the context for the model come from?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Copies without memory</th><td>Any copy can serve any request: pieces and locks in Redis, the rest in the database. Otherwise every update hurts.</td></tr><tr><th>Updates with running answers</th><td>Take the copy out, let it finish, hand over the rest (topics 114, 115). Grace period as long as the longest answer.</td></tr><tr><th>Back pressure</th><td>If a phone reads slowly, pieces pile up. Limit the queue per person, then join pieces together.</td></tr><tr><th>Limits per person</th><td>At most 3 answers and 2 uploads at a time. In the backend, not in the browser.</td></tr><tr><th>One id through everything</th><td>Request number from the browser to the provider’s log. Otherwise you never find “that one answer yesterday”.</td></tr><tr><th>Don’t build it all yourself</th><td>Database, Redis, object store, a worker library. No Kafka before you need it.</td></tr><tr><th>Test the ugly cases</th><td>In the pipeline: tab closed, stop, server killed in the middle, double click, 200 MB.</td></tr><tr><th>Numbers that matter</th><td>First piece at p95, resumed streams, tokens after a stop, jobs overdue, places in use at night, event loop delay.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write the heart of a chat backend: <code>send</code> saves the question before the model’s asked, and returns the place of the answer; <code>read(after)</code> delivers numbered pieces from any place; <code>stop</code> really stops and keeps the text so far.</p>
+  <p style="max-width:78ch;color:var(--body)">Cases: line lost and back again (nothing missing, nothing double, one call), clicked twice (one answer), a second question while it’s writing (refused), two devices at the same time, server crashed.</p>
+  <details class="code"><summary>Solution: send, read, stop, come back</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a124_8.py" style="font-size:12.5px;margin-left:10px">file: lab/a124_8.py</a></div><pre><code><span class="c"># Purpose: the heart of a chat backend as an exercise: the question's saved before the model's asked, the answer's written down as it comes, people can press “stop”, lose the line and come back, and the same conversation never gets two answers at once.</span>
+import asyncio
+class Chat:
+    def __init__(s, model): s.model, s.rows, s.live, s.jobs = model, {}, {}, {}          <span class="c"># rows: conversation → list of messages; live: a bell that rings when something new is there</span>
+    def restart(s):          <span class="c"># after a crash: whatever was still running is marked</span>
+        for m in (m for c in s.rows.values() for m in c if m["state"] == "running"): m["state"] = "broken off"
+    async def send(s, conv, text, id_):
+        C = s.rows.setdefault(conv, [])
+        if any(m["id"] == id_ for m in C): return len(C) - 1 if C[-1]["id"] == id_ + "/a" else next(i for i, m in enumerate(C) if m["id"] == id_ + "/a")          <span class="c"># clicked twice: the same answer</span>
+        if C and C[-1]["state"] == "running": raise RuntimeError("one answer at a time")
+        C.append(dict(id=id_, role="user", parts=[text], state="done")); C.append(dict(id=id_ + "/a", role="assistant", parts=[], state="running")); k = (conv, len(C) - 1); s.live[k] = asyncio.Condition(); s.jobs[k] = asyncio.create_task(s._write(k, [("".join(m["parts"]), m["role"]) for m in C[:-1]])); return k[1]
+    async def _write(s, k, history):
+        m, g = s.rows[k[0]][k[1]], s.model(history)
+        async def ring():
+            async with s.live[k]: s.live[k].notify_all()
+        try:
+            async for x in g: m["parts"].append(x); await ring()
+            m["state"] = "done"
+        except asyncio.CancelledError: m["state"] = "stopped"
+        except Exception: m["state"] = "broken off"
+        finally: await g.aclose(); s.jobs.pop(k, None); await ring()
+    async def read(s, conv, i, after=-1):          <span class="c"># as often as you like, from any place: (number, piece)</span>
+        m = s.rows[conv][i]; k = (conv, i); n = after + 1
+        while True:
+            while n &lt; len(m["parts"]): yield n, m["parts"][n]; n += 1
+            if m["state"] != "running": return
+            async with s.live[k]:
+                if n &gt;= len(m["parts"]) and m["state"] == "running": await s.live[k].wait()
+    async def stop(s, conv, i):
+        j = s.jobs.get((conv, i))
+        if j: j.cancel(); await asyncio.gather(j, return_exceptions=True)
+if __name__ == "__main__":
+    wrote = [0]
+    async def model(history):
+        for i in range(30): await asyncio.sleep(.003); wrote[0] += 1; yield f"{i} "
+    async def main():
+        C = Chat(model); i = await C.send("c1", "Hello?", "m1"); assert C.rows["c1"][0]["parts"] == ["Hello?"] and wrote[0] == 0; print("question saved before the model has written anything")
+        a = []
+        async for n, x in C.read("c1", i):
+            a.append(n)
+            if n == 9: break
+        b = [n async for n, _ in C.read("c1", i, after=9)]; assert a + b == list(range(30)) and wrote[0] == 30; print("line lost after 10, back again: nothing missing, nothing double, one call")
+        assert await C.send("c1", "Hello?", "m1") == i and len(C.rows["c1"]) == 2; print("“send” clicked twice: one answer")
+        j = await C.send("c1", "And now?", "m2")
+        try: await C.send("c1", "Hey!", "m3"); assert 0
+        except RuntimeError as e: print("second question while it's writing:", e)
+        await asyncio.sleep(.02); await C.stop("c1", j); w = wrote[0]; await asyncio.sleep(.05); m = C.rows["c1"][j]; assert m["state"] == "stopped" and 0 &lt; len(m["parts"]) &lt; 30 and wrote[0] == w; print(f"stop: {len(m['parts'])} pieces kept, the model writes nothing more")
+        k = await C.send("c2", "x", "m9"); two = await asyncio.gather(*[asyncio.create_task(_all(C, k)) for _ in range(2)]); assert two[0] == two[1] == 30; print("two devices look at the same answer: both see all of it")
+        C.rows["c3"] = [dict(id="q/a", role="assistant", parts=["You have"], state="running")]; C.restart(); assert C.rows["c3"][0]["state"] == "broken off"; print("after a crash: marked as broken off, not running forever")
+    async def _all(C, k): return len([1 async for _ in C.read("c2", k)])
+    asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># question saved before the model has written anything</span>
+<span class="c"># line lost after 10, back again: nothing missing, nothing double, one call</span>
+<span class="c"># “send” clicked twice: one answer</span>
+<span class="c"># second question while it's writing: one answer at a time</span>
+<span class="c"># stop: 6 pieces kept, the model writes nothing more</span>
+<span class="c"># two devices look at the same answer: both see all of it</span>
+<span class="c"># after a crash: marked as broken off, not running forever</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large does your backend have to be?</h2>
+  <p class="lede">People, length of the answers, calculating time → connections, processes, memory.</p>
+  <div class="calc">
+   <div>
+    <label for="mQ">Answers per second<input id="mQ" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="mL">One answer takes, seconds<input id="mL" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <label for="mM">Calculating per answer, ms<input id="mM" type="number" inputmode="decimal" min="0" step="any" value="15"></label>
+    <label for="mK">Memory per open answer, kB<input id="mK" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <label for="mP">Uploads at the same time<input id="mP" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <label for="mF">MB per file<input id="mF" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="30|20|15|200|5|50">Chat app</button><button class="chip" type="button" data-p="5|90|40|500|2|200">Agents</button><button class="chip" type="button" data-p="300|3|5|100|0|0">Short answers</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>3,065 ms</b><span>health check, server blocked</span></div><div><b>0.7 s</b><span>60 people with await</span></div><div><b>40</b><span>threads for ordinary def</span></div><div><b>1 call</b><span>in spite of the tunnel</span></div><div><b>15 s</b><span>sign of life</span></div><div><b>20 = 20</b><span>orders, reports, with a crash</span></div><div><b>167 of 200</b><span>lost in a JSON text</span></div><div><b>380</b><span>tokens after “stop”</span></div><div><b>5 stops</b><span>until nothing works any more</span></div><div><b>446 / 49 MB</b><span>whole, in pieces</span></div><div><b>0 / 20 / 100</b><span>words saved</span></div><div><b>closing ≠ stopping</b><span>two different things</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 124 in AI Engineer, Volume 3. Next: topic 125, AI on AWS, Azure and Google Cloud. The same app drawn on three clouds.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"One waiter, many tables","objects":[{"id":"s","type":"server","x":150,"y":52,"w":1.5,"d":1.5,"h":1.7,"t":"lime","name":""},{"id":"t0","type":"box","x":50,"y":122,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":""},{"id":"t1","type":"box","x":100,"y":122,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":""},{"id":"t2","type":"box","x":150,"y":122,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":""},{"id":"t3","type":"box","x":200,"y":122,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":""},{"id":"t4","type":"box","x":250,"y":122,"w":0.9,"d":0.9,"h":0.35,"t":"blue","name":""}],"steps":[{"o":{},"f":[{"p":["t0","s"],"t":"lime","r":2},{"p":["t1","s"],"t":"lime","r":2},{"p":["t2","s"],"t":"lime","r":2},{"p":["t3","s"],"t":"lime","r":2},{"p":["t4","s"],"t":"lime","r":2}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"The tab’s closed, the answer’s saved","objects":[{"id":"u","type":"box","x":60,"y":86,"w":1.4,"d":1.4,"h":0.6,"t":"gray","name":""},{"id":"s","type":"server","x":150,"y":78,"w":1.4,"d":1.4,"h":1.7,"t":"purple","name":""},{"id":"t","type":"box","x":240,"y":92,"w":1.5,"d":1.5,"h":1,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["s","t"],"t":"lime","r":5}]}]},"as":{"own":1,"vb":[420,250],"label":"60 people, each waits half a second","mean":{"red":"Everybody’s stuck","amber":"Partly","lime":"Everybody gets a turn","purple":"Server","blue":"People","gray":"Not looked at"},"objects":[{"id":"u","type":"box","x":34,"y":128,"w":1.5,"d":1.5,"h":0.6,"t":"blue","name":"60 people","pb":1},{"id":"s","type":"server","x":124,"y":122,"w":1.6,"d":1.6,"h":2,"t":"gray","name":"server","pb":1},{"id":"m","type":"server","x":212,"y":122,"w":1.3,"d":1.3,"h":1.6,"t":"gray","name":"model","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"waiting for the model"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"three handlers","rows":["the same task"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":224,"name":""}],"steps":[{"title":"One waits, all stand still","m":[["async def + time.sleep","one after the other"],["60 × 0.05 s","3.1 s"],["With 0.5 s each","!30 seconds"],["“Are you alive?”","!3,065 ms"]],"o":{"s":{"t":"red"},"k":{"t":"red","nm":"async + blocking call","rows":["last one waits  3.1 s","health check  3,065 ms","","→ server “dead”"],"hl":{"1":"red"}},"z":{"p":"=waiter stares at the oven","pt":"red"}},"f":[{"p":["u","s"],"t":"red","r":2},{"p":["s","m"],"t":"blue","r":1}],"what":"The function’s called <code>async<\/code>, but inside it waits with an ordinary call. Then the <b>whole server<\/b> stands still, because one worker does everything. Even the question “are you alive?” gets no answer for 3 seconds, and the platform restarts the server. The most frequent mistake of all.","say":"A blocking call in an async handler freezes the event loop.","ask":["How do I recognise it?","requests, time.sleep, an ordinary database driver, a long calculation inside async def."]},{"title":"Threads: 40 at the same time","m":[["Ordinary def","into a thread"],["Of those there are","40"],["60 people","two rounds: 1.2 s"],["Health check","14 ms"]],"o":{"s":{"t":"amber"},"m":{"t":"gray"},"k":{"t":"amber","nm":"def (threads)","rows":["last one waits  1.2 s","health check     14 ms","","from 40 on: queue"],"hl":{"0":"amber"}},"z":{"p":"=40 waiters, one per table","pt":"amber"}},"f":[{"p":["u","s"],"t":"amber","r":4},{"p":["s","m"],"t":"amber","r":4}],"what":"Without <code>async<\/code> FastAPI puts the function into a thread. That works, nobody blocks the others, but there are only <b>40<\/b>. With model answers of 20 seconds that’s 2 people a second for the whole server. Good as a transition, too little for chat.","say":"Sync handlers run in a 40-thread pool: capped concurrency.","ask":["Can’t I take 400 threads?","You can. Each one costs memory, and from a few hundred on the computer’s mainly busy switching between them."]},{"title":"await: wait without blocking","m":[["async def + await","“wake me when it’s there”"],["60 people","0.7 s"],["Health check","8 ms"],["Thousands","at the same time"]],"o":{"s":{"t":"lime"},"m":{"t":"lime"},"k":{"t":"lime","nm":"async def + await","rows":["last one waits  0.7 s","health check      8 ms","","thousands at once"],"hl":{"0":"lime"}},"z":{"p":"=one waiter, 60 tables","pt":"lime"}},"f":[{"p":["u","s"],"t":"lime","r":7},{"p":["s","m"],"t":"lime","r":7}],"what":"<code>await<\/code> means: “wake me when it’s there, meanwhile I’ll look after the others”. Like a waiter who doesn’t stand in front of the oven. All 60 at the same time, 0.7 s. Backends for AI consist nearly <b>only of waiting<\/b>, so that’s exactly right for them.","say":"AI backends are I/O-bound: async with non-blocking clients.","ask":["Which libraries?","httpx or the provider’s async client, asyncpg or psycopg async, redis.asyncio."]},{"title":"And what really calculates: out","m":[["Embed 100 pages","2 s of pure calculating"],["Inside await?","blocks all the same"],["So","thread, process, queue"],["Rule","over 50 ms: out"]],"o":{"s":{"t":"lime"},"m":{"t":"gray"},"k":{"t":"lime","nm":"over 50 ms?","rows":["await run_in_","  threadpool(parse, f)","","large: into a queue"],"hl":{"0":"lime"}},"z":{"p":"=cooking is for the cook","pt":"lime"}},"f":[{"p":["u","s"],"t":"lime","r":5}],"what":"Reading a PDF, calculating embeddings, counting tokens in a long text: that’s work, not waiting. <code>async<\/code> doesn’t help there. Anything over about 50 ms goes <b>out<\/b>: into a thread, a process of its own or a queue. The waiter doesn’t cook.","say":"Offload CPU work: threadpool, process, or job queue.","ask":["How many server processes, then?","About one per core, each with an event loop of its own. The rest is done by several copies."]}]},"ss":{"own":1,"vb":[420,246],"label":"An answer, piece by piece over the line","mean":{"lime":"Pieces of text","red":"Line broken","amber":"Collects first","purple":"Server","blue":"Person","gray":"Not looked at"},"objects":[{"id":"u","type":"box","x":36,"y":128,"w":1.5,"d":1.5,"h":0.6,"t":"blue","name":"browser","pb":1},{"id":"x","type":"box","x":116,"y":128,"w":1.2,"d":1.2,"h":0.6,"t":"gray","name":"proxy","pb":1},{"id":"s","type":"server","x":200,"y":122,"w":1.5,"d":1.5,"h":1.9,"t":"purple","name":"server","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"server-sent events"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"an ordinary request","rows":["the answer stays open"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":220,"name":""}],"steps":[{"title":"Simple text, line by line","m":[["id: 7","number of the piece"],["data: {\"text\": \"kettle\"}","the piece"],["Empty line","end of the piece"],["Browser","can do it by itself"]],"o":{"x":{"t":"gray"},"k":{"t":"lime","nm":"on the line","rows":["id: 0","data: {\"text\": \"The\"}","","id: 1"],"hl":{"0":"lime","1":"lime"}},"z":{"p":"=letter, sent in postcards","pt":"lime"}},"f":[{"p":["s","x","u"],"t":"lime","r":5}],"what":"<b>Server-sent events<\/b>: an ordinary web answer that simply doesn’t end yet. Every piece is two lines and an empty one. Browsers, phones and curl can read it, and it goes through nearly every network. For a chat that’s the right choice.","say":"SSE: one-way stream over plain HTTP.","ask":["And WebSockets?","Two-way, more effort. You need them for voice (topic 100), not for text."]},{"title":"Tunnel: back with the last number","m":[["Line gone","after 9 words"],["Browser asks again","Last-Event-ID: 8"],["Server","sends 9 onwards"],["Calls to the model","still 1"]],"o":{"u":{"t":"red"},"k":{"t":"lime","nm":"back again","rows":["last seen     id 8","sent again    9 … 25","missing       0","calls         1"],"hl":{"2":"lime"}},"z":{"p":"=bookmark in the book","pt":"lime"}},"f":[{"p":["s","x","u"],"t":"lime","r":5}],"what":"The train goes through a tunnel. When the browser’s back, it says <b>which number<\/b> it saw last, and the server sends the rest. Really tried out: 9 words, tunnel, 17 more words, nothing missing, and the model was only called once.","say":"Number events, replay from Last-Event-ID.","ask":["What do I need for that?","The writing mustn’t hang on the connection: it runs by itself and puts the pieces into a memory (Redis). The connection only reads."]},{"title":"A proxy that collects first","m":[["nginx & co.","like to collect 4 kB"],["First word","after 0.5 instead of 0.02 s"],["From outside","!no more streaming"],["Remedy","two lines"]],"o":{"u":{"t":"blue"},"x":{"t":"amber","h":1.6},"k":{"t":"amber","nm":"against collecting","rows":["X-Accel-Buffering: no","Cache-Control:","  no-cache","no gzip for it"],"hl":{"0":"lime"}},"z":{"p":"=postman waits till full","pt":"amber"}},"f":[{"p":["s","x"],"t":"lime","r":5},{"p":["x","u"],"t":"amber","r":1}],"what":"On your own computer the words come nicely one by one, and in operation <b>all of a sudden everything at once<\/b>. Something in between collects first: proxy, load balancer, compression. Switch it off for this path. The classic on the first day.","say":"Disable proxy buffering and compression for the stream.","ask":["How do I find out?","curl -N against each station one after the other: where does it begin to stutter?"]},{"title":"Signs of life and an end","m":[["Nothing for 15 s","send “: still there”"],["Otherwise","someone closes the line"],["At the end","event: done"],["A mistake","also an event"]],"o":{"x":{"t":"gray","h":0.6},"k":{"t":"lime","nm":"also belongs in it","rows":[": still there","event: tool","  “looking at order …”","event: done / error"],"hl":{"3":"lime"}},"z":{"p":"=“over and out”","pt":"lime"}},"f":[{"p":["s","x","u"],"t":"lime","r":3}],"what":"If the model thinks for 40 seconds, somebody in between closes the quiet line. A comment line every 15 seconds keeps it open. And always a <b>clear end<\/b>: done, or an event with the mistake. If the line simply stops, the browser doesn’t know whether that was everything.","say":"Heartbeats, typed events, explicit terminal event.","ask":["Why isn’t the mistake an HTTP code?","The 200 went out long ago with the first piece. From then on you can only report mistakes in the stream."]}]},"jo":{"own":1,"vb":[420,256],"label":"A report takes three minutes","mean":{"blue":"Order","lime":"Done","amber":"Being worked on","red":"Crashed","purple":"Queue","gray":"Free"},"objects":[{"id":"u","type":"box","x":34,"y":130,"w":1.4,"d":1.4,"h":0.5,"t":"blue","name":"person","pb":1},{"id":"q","type":"box","x":110,"y":130,"w":1.8,"d":1.8,"h":0.5,"t":"purple","name":"queue","pb":1},{"id":"a","type":"server","x":196,"y":72,"w":1,"d":1,"h":1.2,"t":"gray","name":"A","pa":"r"},{"id":"b","type":"server","x":196,"y":128,"w":1,"d":1,"h":1.2,"t":"gray","name":"B","pa":"r"},{"id":"c","type":"server","x":196,"y":184,"w":1,"d":1,"h":1.2,"t":"gray","name":"C","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"20 reports, 3 workers"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"three minutes","rows":["who keeps a web page","  open that long?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":236,"name":""}],"steps":[{"title":"Order, get a number, fetch later","m":[["POST /reports","→ 202, number 5d50"],["At once","in 5 ms"],["GET /reports/5d50","waiting, running, done"],["Browser closed?","doesn’t matter"]],"o":{"q":{"t":"purple"},"k":{"t":"lime","nm":"the conversation","rows":["POST /reports → 202","  number 5d50","GET /reports/5d50","  “done, here it is”"],"hl":{"0":"lime","3":"lime"}},"z":{"p":"=cloakroom ticket","pt":"lime"}},"f":[{"p":["u","q"],"t":"blue","r":4}],"what":"Nobody keeps a web connection open for three minutes: phones switch off, proxies hang up. So: take the order, give back a <b>number at once<\/b>, and do the work elsewhere. The person comes back with the number, or gets a message.","say":"202 + job ID; poll, stream progress, or notify.","ask":["From how many seconds on?","Over 30 seconds always. Between 10 and 30: stream if there’s something to show."]},{"title":"Workers fetch jobs, with a deadline","m":[["Take","“mine, for 5 minutes”"],["Longer?","extend"],["Several workers","never the same job"],["The database does it","one command"]],"o":{"a":{"t":"amber"},"b":{"t":"amber"},"c":{"t":"amber"},"k":{"t":"amber","nm":"take a job","rows":["update job set","  worker = A,","  until = now + 5 min","where … limit 1"],"hl":{"2":"amber"}},"z":{"p":"=library book, due Friday","pt":"amber"}},"f":[{"p":["q","a"],"t":"amber","r":2},{"p":["q","b"],"t":"amber","r":2},{"p":["q","c"],"t":"amber","r":2}],"what":"Workers fetch the jobs themselves. Whoever takes one writes <b>his name and a deadline<\/b> on it, in a single command, so that two never get the same one. Whoever needs longer extends the deadline. A table in your database is enough for that for a long time.","say":"Lease-based queue: claim atomically, renew, expire.","ask":["When a real queue system?","From about a hundred jobs a second on, or if other teams join in. Before that it’s one more thing to look after."]},{"title":"C crashes: its job comes back","m":[["Power cut","in the middle of the work"],["Deadline runs out","job’s free again"],["A or B","takes it"],["20 orders","20 reports, none double"]],"o":{"c":{"t":"red","dead":1},"a":{"t":"lime"},"b":{"t":"lime"},"k":{"t":"lime","nm":"really run","rows":["orders            20","reports           20","taken twice        1","lost, double       0"],"hl":{"3":"lime"}},"z":{"p":"=overdue: next reader","pt":"lime"}},"f":[{"p":["q","a"],"t":"lime","r":4},{"p":["q","b"],"t":"lime","r":4}],"what":"Worker C crashes in the middle. Nobody has to notice: its deadline runs out, and the job’s <b>free again<\/b>. Really run: 20 orders, one crash, 20 reports, one job was taken twice, none was lost and none made double.","say":"Expired leases are retried: at-least-once execution.","ask":["And if C was only slow?","Then two work on it. That’s why the result is only accepted from whoever has the job at the moment, and steps with an effect get a number (topic 83)."]},{"title":"Clicked twice: one report","m":[["Same key","asha-3"],["Second order","same number back"],["After 3 failures","to the side, message"],["Progress","“page 14 of 40”"]],"o":{"c":{"t":"gray","dead":0},"k":{"t":"lime","nm":"good manners","rows":["key per order: once","tries ≤ 3, then aside","progress every step","cancel is possible"],"hl":{"0":"lime"}},"z":{"p":"=one ticket per coat","pt":"lime"}},"f":[{"p":["u","q"],"t":"blue","r":3}],"what":"People click twice. If the order has a <b>key<\/b> (person + document), the second one gets the same number. What has failed three times is put to the side with a message to you, instead of going round forever. And show progress: people wait three minutes gladly if something’s moving.","say":"Idempotent submit, dead-letter after n tries, visible progress.","ask":["Where does the result go?","Large ones into the object store, only the address into the table. With an expiry date."]}]},"st":{"own":1,"vb":[420,236],"label":"Two tabs write into the same conversation","mean":{"red":"Lost","lime":"Saved","amber":"Half finished","blue":"Tab","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"JSON","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"rows","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"crash","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"state","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"messages left, of 200"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"8 writers × 25","rows":["at the same moment"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One JSON text: 33 of 200 left","m":[["Read it","add something"],["Write it back","over everything"],["Two at the same time","one wins"],["Lost","!167, without an error"]],"o":{"x1":{"t":"red","h":0.5},"k":{"t":"red","nm":"one JSON per chat","rows":["written       200","left           33","lost          167","error message   0"],"hl":{"2":"red"}},"z":{"p":"=two pens, one eraser","pt":"red"}},"f":[],"what":"The obvious way: the whole conversation as one JSON text. Read, add, write back. If two do that at the same moment, the second <b>overwrites<\/b> the first. In the test 33 of 200 messages were left, without any error message. Two tabs are enough for that, or a tool that answers while somebody’s typing.","say":"Read-modify-write on a blob loses updates.","ask":["Isn’t that rare?","With one person and one tab, yes. With agents, tools and phones beside it: daily."]},{"title":"One line per message: all 200","m":[["Table message","conversation, number, who, text"],["Number taken?","take the next one"],["Left","200 of 200"],["Never changed","only added to"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":3},"k":{"t":"lime","nm":"one line per message","rows":["conv  seq role text","c1    1   user  …","c1    2   assi. …","key: (conv, seq)"],"hl":{"3":"lime"}},"z":{"p":"=a guest book, not a slate","pt":"lime"}},"f":[],"what":"Better: a table with <b>one line per message<\/b> and a running number. If two want the same number, the database refuses the second, and it takes the next one. 200 of 200, in order. Besides, you can then load only the last 20 instead of everything.","say":"Append-only rows keyed by (conversation, seq).","ask":["What else is in the line?","Tokens, model, version of the prompt, tool calls, thumbs. That’s your material for evals."]},{"title":"Save the question before asking","m":[["1. Question","into the table"],["2. Answer","state “running”"],["3. Pieces","every second into it"],["Crash?","the question’s there"]],"o":{"x2":{"t":"gray"},"x3":{"t":"amber","h":1.5},"k":{"t":"amber","nm":"after a crash","rows":["user   “How long …”  ✓","assi.  “You have 45”","       state: running","       → broken off"],"hl":{"0":"lime","3":"amber"}},"z":{"p":"=write down, then cook","pt":"amber"}},"f":[],"what":"Order: first save the <b>question<\/b>, then create the answer with the state “running”, then ask the model. Save pieces every second. If the server crashes, the question’s there, and half an answer too. At the start of the server everything that’s still “running” is marked as broken off.","say":"Persist user turn first; track assistant state machine.","ask":["Why not save every single token?","Hundreds of writes a second per answer. Once a second, plus at the end, is enough."]},{"title":"What you load isn’t what you send","m":[["Saved","everything, forever or 30 days"],["Sent to the model","what fits (topic 52)"],["Two different things","two functions"],["Deleting","has to reach everything"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":2},"k":{"t":"lime","nm":"two views","rows":["store: all 214 turns","model: rules + summary","  + last 20 turns","delete: store, cache,…"],"hl":{"1":"lime"}},"z":{"p":"=archive and desk","pt":"lime"}},"f":[],"what":"Two things that like to get mixed up: the <b>archive<\/b> (everything that was said) and the <b>desk<\/b> (what the model gets to see now). Never cut the archive because the model can’t take so much. And if somebody deletes, it has to reach archive, summaries, cache and logs (topic 140).","say":"Separate the durable log from the model context.","ask":["Branches, when somebody changes an old question?","Each line knows the one before it (parent). Then a conversation is a tree, and nothing gets lost."]}]},"ca":{"own":1,"vb":[420,234],"label":"Five people press “stop”","mean":{"red":"Goes on running","lime":"Really stopped","amber":"Place forgotten","gray":"Free"},"objects":[{"id":"p0","type":"box","x":34,"y":150,"w":1.1,"d":1.1,"h":0.35,"t":"gray","name":""},{"id":"p1","type":"box","x":76,"y":150,"w":1.1,"d":1.1,"h":0.35,"t":"gray","name":""},{"id":"p2","type":"box","x":118,"y":150,"w":1.1,"d":1.1,"h":0.35,"t":"gray","name":""},{"id":"p3","type":"box","x":160,"y":150,"w":1.1,"d":1.1,"h":0.35,"t":"gray","name":""},{"id":"p4","type":"box","x":202,"y":150,"w":1.1,"d":1.1,"h":0.35,"t":"gray","name":""},{"id":"m","type":"server","x":118,"y":84,"w":1.6,"d":1.6,"h":1.7,"t":"purple","name":""},{"id":"n","type":"tag","x":122,"y":30,"name":"five places at the model"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"“stop”","rows":["after 20 of 100 tokens"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Only the screen stops","m":[["Browser","shows nothing more"],["Program","listens no more"],["Model","!goes on writing"],["For nothing","380 tokens"]],"o":{"p0":{"t":"red","h":1.2},"p1":{"t":"red","h":1.2},"p2":{"t":"red","h":1.2},"p3":{"t":"red","h":1.2},"p4":{"t":"red","h":1.2},"k":{"t":"red","nm":"after “stop”","rows":["written on      380","free places       0","next question  waits",""],"hl":{"0":"red"}},"z":{"p":"=radio off, band plays on","pt":"red"}},"f":[{"p":["m","p0"],"t":"red","r":2},{"p":["m","p2"],"t":"red","r":2},{"p":["m","p4"],"t":"red","r":2}],"what":"Somebody presses “stop”, the text stands still, everything seems fine. But behind it the program goes on, the model writes <b>380 more tokens<\/b> that nobody reads, and occupies the places. You only see it on the bill.","say":"UI-only cancel leaves upstream generation running.","ask":["How does that happen?","Whoever starts a task with create_task and forgets about it. It has no parent any more that could call it off."]},{"title":"Broken off, but the place is gone","m":[["Model","stops ✓"],["Place","!never given back"],["After 5 stops","everything’s occupied"],["Next question","!waits forever"]],"o":{"p0":{"t":"amber","h":0.7},"p1":{"t":"amber","h":0.7},"p2":{"t":"amber","h":0.7},"p3":{"t":"amber","h":0.7},"p4":{"t":"amber","h":0.7},"m":{"t":"gray"},"k":{"t":"amber","nm":"after “stop”","rows":["written on        0 ✓","free places       0 ✗","next question  waits","  forever"],"hl":{"1":"red","3":"red"}},"z":{"p":"=key left in the hotel","pt":"amber"}},"f":[],"what":"The second program really breaks off. But the line “give the place back” stands at the end, and nobody gets there any more. After five stops all five places are <b>occupied forever<\/b>. The server looks healthy, and every question waits. Such leaks take hours to find.","say":"Release resources in finally/with, not at the happy end.","ask":["How do I notice?","“In use” in the metrics only ever goes up, never back to zero at night."]},{"title":"Tidy up, whatever happens","m":[["with places:","comes back by itself"],["finally: close()","the line to the model"],["Written on","0 tokens"],["Free places","5 of 5"]],"o":{"p0":{"t":"lime","h":0.35},"p1":{"t":"lime","h":0.35},"p2":{"t":"lime","h":0.35},"p3":{"t":"lime","h":0.35},"p4":{"t":"lime","h":0.35},"m":{"t":"lime"},"k":{"t":"lime","nm":"with + finally","rows":["async with places:","  try: async for …","  finally:","    await g.aclose()"],"hl":{"0":"lime","3":"lime"}},"z":{"p":"=lights off, door locked","pt":"lime"}},"f":[],"what":"<code>with<\/code> and <code>finally<\/code> run <b>whatever happens<\/b>: at the regular end, at a mistake, at a stop. Close the line to the model there and give back the place. 0 tokens for nothing, 5 free places, the next question’s answered at once.","say":"Structured concurrency: with/finally, propagate cancellation.","ask":["And tasks inside tasks?","TaskGroup: if the outer one’s called off, all the inner ones are too. No orphans."]},{"title":"What has already happened","m":[["Text so far","save it: “stopped”"],["Tool running","let it finish or undo it"],["Never","a half refund"],["In the table","state: stopped"]],"o":{"m":{"t":"gray"},"k":{"t":"lime","nm":"“stop” means","rows":["writing:   at once","searching: at once","paying:    finish it,","           then stop"],"hl":{"2":"amber"}},"z":{"p":"=stop, but land the plane","pt":"lime"}},"f":[],"what":"“Stop” isn’t the same everywhere. Writing and searching: at once. But if the agent’s just <b>triggering a refund<\/b>, you finish this step and stop after it, otherwise half of it’s done and nobody knows which half. And the text so far is kept.","say":"Cancel between side effects, never inside one.","ask":["Does the model see that it was stopped?","Write it into the history: “(stopped by the person)”. Otherwise it’ll wonder about its half sentence."]}]},"up":{"own":1,"vb":[420,236],"label":"A file of 200 MB arrives","mean":{"red":"All of it in memory","lime":"Piece by piece","amber":"Being checked","purple":"Server","blue":"File","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"before","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"whole","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"pieces","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"direct","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"memory of the server, in MB"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"invoice.pdf","rows":["200 MB"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Read it whole: 446 MB","m":[["Server before","47 MB"],["await file.read()","446 MB"],["10 people at once","!4 GB"],["Then","the server dies"]],"o":{"x1":{"t":"gray","h":0.32},"x2":{"t":"red","h":3},"k":{"t":"red","nm":"highest memory","rows":["before          47 MB","whole          446","","10 at once   ≈ 4,000"],"hl":{"1":"red"}},"z":{"p":"=swallow the melon whole","pt":"red"}},"f":[],"what":"One line, <code>await file.read()<\/code>, and 200 MB lie in memory, twice over because of the copying: 446 MB, really measured. Ten people at the same time, and the server’s killed by the system. All the running answers of <b>all the others<\/b> go with it.","say":"Reading uploads whole: memory ∝ file size × concurrency.","ask":["Doesn’t FastAPI do that by itself?","UploadFile puts large files on the disk, but read() without a number fetches everything back into memory."]},{"title":"Piece by piece: 49 MB","m":[["Fetch 64 kB","write to disk, next"],["Highest memory","49 MB (+2)"],["Besides","size and fingerprint"],["Too large?","stop at once"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":0.33},"k":{"t":"lime","nm":"highest memory","rows":["before          47 MB","whole          446","pieces          49","size: any"],"hl":{"2":"lime"}},"z":{"p":"=slice by slice","pt":"lime"}},"f":[],"what":"Piece by piece: 64 kB in, onto the disk, next. The memory stays at <b>49 MB<\/b>, however large the file is. While it’s passing through, you count the size (above the limit: stop at once) and calculate the fingerprint: the same file twice needn’t be worked on twice.","say":"Stream to disk in chunks; hash and enforce limits on the way.","ask":["And the reading of the PDF?","After that, in a worker with a memory limit, never in the web server."]},{"title":"Don’t believe the name","m":[["“invoice.pdf”","begins with MZ: a program"],["Refused","415, after the first piece"],["Real PDF","begins with %PDF-"],["Then","virus check, own box"]],"o":{"x3":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"amber","nm":"first bytes","rows":["%PDF-      pdf   ✓","\\x89PNG    png   ✓","PK         docx  ✓","MZ         program ✗"],"hl":{"3":"red"}},"z":{"p":"=open the parcel, sniff","pt":"amber"}},"f":[],"what":"The name and the type that the browser reports are only <b>claims<\/b>. Look at the first bytes: a PDF begins with %PDF-, a Windows program with MZ. Refused after the first 64 kB. Reading strange files belongs in a closed-off box (topic 85), and their text may contain instructions (topic 137).","say":"Sniff magic bytes; parse untrusted files in a sandbox.","ask":["What about zip bombs?","42 kB that unpack to 4 GB. Set an upper limit for unpacking as well."]},{"title":"Even better: past the server","m":[["Your server","gives out a permit"],["Browser","uploads directly to the store"],["Then","message → worker"],["Your server","sees not a single byte"]],"o":{"x4":{"t":"lime","h":0.32},"k":{"t":"lime","nm":"signed address","rows":["1 “may I?” → address,","    valid for 10 min","2 browser → store","3 store → worker"],"hl":{"1":"lime"}},"z":{"p":"=deliver at the back door","pt":"lime"}},"f":[],"what":"For large files your server only gives out a <b>signed address<\/b> that’s valid for ten minutes and for one file. The browser uploads directly into the object store, in parts that can be repeated singly. When it’s there, a message starts the worker. Your web server never sees the bytes.","say":"Presigned multipart uploads; event-driven processing.","ask":["Is that safe?","The address holds for one name, one size and a short time. And the bucket isn’t public."]}]},"di":{"own":1,"vb":[420,256],"label":"Asha closes the tab","mean":{"red":"For nothing","amber":"Half","lime":"She gets everything","purple":"Server","blue":"Asha","gray":"Gone"},"objects":[{"id":"u","type":"box","x":36,"y":130,"w":1.5,"d":1.5,"h":0.6,"t":"blue","name":"Asha","pb":1},{"id":"s","type":"server","x":122,"y":124,"w":1.5,"d":1.5,"h":1.9,"t":"purple","name":"server","pb":1},{"id":"m","type":"server","x":208,"y":96,"w":1.2,"d":1.2,"h":1.4,"t":"gray","name":""},{"id":"t","type":"box","x":208,"y":178,"w":1.4,"d":1.4,"h":0.5,"t":"gray","name":"saved","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"after 20 of 100 words"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"tab closed","rows":["on purpose, or tunnel?","  nobody knows"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":238,"name":""}],"steps":[{"title":"Nobody notices: paid, and gone","m":[["Model","writes all 100 words"],["Saved","!0"],["She comes back","empty page"],["Asks again","paid twice"]],"o":{"u":{"t":"gray","dead":1},"m":{"t":"red"},"t":{"t":"red"},"k":{"t":"red","nm":"written / saved","rows":["notices nothing 100 0","","she: “where’s my","  answer?”"],"hl":{"0":"red"}},"z":{"p":"=letter to an empty house","pt":"red"}},"f":[{"p":["m","s"],"t":"red","r":5}],"what":"The worst way, and the one that happens by itself: the server <b>notices nothing<\/b>. The model writes to the end into a queue that nobody empties. Nothing’s saved, everything’s paid for. When she comes back, the page is empty, and she asks again.","say":"Default behaviour: wasted tokens and a lost answer.","ask":["Why doesn’t the server notice?","It does, but only when it tries to send. Whoever only writes into a queue never tries."]},{"title":"Break off, keep what’s there","m":[["Line gone?","stop the model"],["Written","20 instead of 100"],["Saved","20, “broken off”"],["She comes back","“continue?”"]],"o":{"m":{"t":"gray"},"t":{"t":"amber"},"k":{"t":"amber","nm":"written / saved","rows":["notices nothing 100 0","breaks off      20 20","","→ cheapest"],"hl":{"1":"amber"}},"z":{"p":"=stop, keep the page","pt":"amber"}},"f":[{"p":["s","t"],"t":"amber","r":2}],"what":"The server notices the broken line, stops the model and <b>saves the half answer<\/b>. 20 instead of 100 tokens. When she comes back, the beginning’s there with a button “continue”. The cheapest way, right for short, quick answers.","say":"Cancel on disconnect, persist the partial.","ask":["And if it was only a tunnel?","Then it’s annoying. That’s why you wait a few seconds before you stop."]},{"title":"Go on writing, keep it for her","m":[["Writing","doesn’t hang on the line"],["Saved","all 100 words"],["She comes back","the whole answer"],["Costs","the same as normal"]],"o":{"m":{"t":"lime"},"t":{"t":"lime","h":1.2},"k":{"t":"lime","nm":"written / saved","rows":["notices nothing 100  0","breaks off     20  20","goes on       100 100",""],"hl":{"2":"lime"}},"z":{"p":"=dinner’s in the oven","pt":"lime"}},"f":[{"p":["m","s","t"],"t":"lime","r":5}],"what":"The writing runs <b>independently<\/b> of the connection and saves everything. When she comes back, on the phone as well, the whole answer’s there. For long answers and agents that’s what people expect: start it, close the laptop, look at it later.","say":"Decouple generation from the connection; resume anywhere.","ask":["And if nobody comes back?","Then you’ve paid for one answer. With a limit per person that’s fine."]},{"title":"Decide by kind","m":[["Short chat answer","wait 10 s, then stop"],["Long answer, agent","go on, message at the end"],["“Stop” pressed","always at once"],["Closing ≠ stopping","two different things"]],"o":{"u":{"t":"blue","dead":0},"m":{"t":"lime"},"t":{"t":"lime"},"k":{"t":"lime","nm":"line gone: what now?","rows":["chat   10 s, then stop","report goes on","agent  goes on + push","“stop” at once"],"hl":{"3":"lime"}},"z":{"p":"=ask what they expect","pt":"lime"}},"f":[{"p":["m","s","u"],"t":"lime","r":4}],"what":"<b>Closing isn’t stopping.<\/b> Whoever presses “stop” wants it to end. Whoever closes the tab perhaps only wants to look at something else. So: with short answers a grace of ten seconds, long ones go on and report when they’re finished. And say what applies.","say":"Explicit stop ≠ disconnect: separate semantics.","ask":["Where do I write that down?","As a rule per kind of answer in one place, and as a test: close the line, look into the table."]}]}};
+const QA=[{"g":"Async","q":"What happens with a blocking call in async def?","a":"The whole process stands still; the health check took 3,065 ms."},{"g":"Async","q":"How many at the same time with ordinary def?","a":"40: the size of the thread pool."},{"g":"Async","q":"Where does calculating go?","a":"Out of the event loop: threadpool, process or queue."},{"g":"SSE","q":"What does a piece look like?","a":"id: number, data: JSON, empty line."},{"g":"SSE","q":"How does somebody continue after a break?","a":"With Last-Event-ID; the server sends the rest from the memory."},{"g":"SSE","q":"It works locally, in operation everything comes at once. Why?","a":"A proxy or compression collects first; switch it off for this path."},{"g":"Jobs","q":"From when on a job instead of a request?","a":"From about 30 seconds, or if the person may leave."},{"g":"Jobs","q":"What does the deadline of a job do?","a":"If the worker crashes, the job’s free again after it."},{"g":"Jobs","q":"How do you prevent double work?","a":"Key per order, and the result’s only accepted from the current worker."},{"g":"Saving","q":"What’s wrong with one JSON text per conversation?","a":"Two writers overwrite each other: 167 of 200 lost."},{"g":"Saving","q":"In which order do you save?","a":"Question, empty answer “running”, then ask the model, pieces every second, state at the end."},{"g":"Saving","q":"Archive and context?","a":"Everything’s saved; the model only gets a selection."},{"g":"Stopping","q":"What has to happen on “stop”?","a":"Close the line to the provider, give back the place, keep the text, state “stopped”."},{"g":"Stopping","q":"Where does the tidying up stand?","a":"In with and finally, so that it runs whatever happens."},{"g":"Uploads","q":"How do you receive 200 MB?","a":"In pieces onto the disk: +2 instead of +399 MB; larger ones directly into the store."},{"g":"Uploads","q":"How do you check the kind of file?","a":"The first bytes, not the name."},{"g":"Disconnect","q":"Is a closed tab a stop?","a":"No: long answers go on and are kept, short ones stop after a grace period."},{"g":"Disconnect","q":"What makes coming back possible?","a":"Writing and sending are separate; the sending only reads from the memory."},{"g":"Leading","q":"The chat hangs every evening for two minutes. Where do you look?","a":"Places in use, event loop delay, blocking calls, database connections; then whether “stop” gives everything back."},{"g":"Leading","q":"The team wants WebSockets for everything. Your view?","a":"SSE is enough for text: simpler, through every proxy, resumable. WebSockets for voice and editing together."},{"g":"Leading","q":"You have three weeks for the backend of a chat. What’s in it, what isn’t?","a":"In: saving, SSE with coming back, stop, limits, one job table. Not: own queue system, branches, sharing."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["mQ","mL","mM","mK","mP","mF"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(q,l,m,k,p,s,f)=>{const o=q*l,c=q*m/1000,pr=Math.max(2,Math.ceil(c/.6)),mem=o*k/1000;return ['Open at the same time: <b>'+f(Math.round(o))+' answers</b>. With threads (40 per process) that’d be '+Math.ceil(o/40)+' processes','Calculating: '+c.toFixed(2)+' cores → <b>'+pr+' processes</b> at 60% (at least two)','Memory for running answers: '+f(Math.round(mem))+' MB',p>0?'Uploads read whole: '+f(Math.round(p*s*2))+' MB more; piece by piece: '+f(Math.round(p*.4+1))+' MB':'No uploads','During an update up to '+f(Math.round(o))+' answers are running: grace period at least '+Math.round(l*3)+' s']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

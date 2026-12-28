@@ -1,0 +1,7 @@
+# Purpose: four teams each need a model address, an index and a queue, with everything that belongs to it. Written out four times, or once as a building block? And what happens when the safety people want something new everywhere.
+from ground import Cloud, apply, plan
+def assistant(name, gpus=1, dims=1024, team="?"):          # the building block: few screws outside, all the good habits inside
+    tags = dict(team=team, app=name); return {f"bucket.{name}": dict(encrypted=True, public=False, keep=True, **tags), f"queue.{name}": dict(deadline=600, tries=3, **tags), f"search_index.{name}": dict(dimensions=dims, copies=2, private=True, store=f"@bucket.{name}", **tags), f"role.{name}": dict(may=f"read bucket {name}, use index {name}", **tags), f"model_endpoint.{name}": dict(gpus=gpus, private=True, index=f"@search_index.{name}", **tags), f"alarm.{name}": dict(on="errors, cost per question", **tags)}
+if __name__ == "__main__":
+    want = {**assistant("shop", 2, team="sales"), **assistant("hr", team="people"), **assistant("legal", dims=512, team="legal"), **assistant("ops", team="ops")}; C, S = Cloud(), {}; P = plan(want, S, C); apply(want, S, C); lines = sum(len(v) for v in want.values()); print(f"4 calls of the building block → {len(P)} things with {lines} settings")
+    new = {k: dict(v, log="90 days") if k.startswith("model_endpoint") else v for k, v in want.items()}; P = plan(new, S, C); print(f"“every address keeps a log for 90 days”: one line in the building block → {len(P)} things change:", ", ".join(f"{a} {k}" for a, k, _ in P))

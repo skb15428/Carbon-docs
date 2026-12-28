@@ -3545,6 +3545,15 @@
   "113": "pages/113-serving-engines-compared.html",
   "114": "pages/114-gpu-autoscaling-and-kubernetes.html",
   "115": "pages/115-load-balancing-for-llms.html",
-  "116": "pages/116-serving-many-lora-adapters.html"
+  "116": "pages/116-serving-many-lora-adapters.html",
+  "117": "pages/117-the-llm-gateway.html",
+  "118": "pages/118-token-rate-limits-quotas-and-billing.html",
+  "119": "pages/119-caching-llm-answers.html",
+  "121": "pages/121-latency-engineering.html",
+  "122": "pages/122-cost-engineering.html",
+  "123": "pages/123-reliability-for-ai-features.html",
+  "124": "pages/124-backend-design-for-ai-apps.html",
+  "125": "pages/125-ai-on-aws-azure-and-google-cloud.html",
+  "126": "pages/126-infrastructure-as-code.html"
  }
 };

@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latency engineering</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-121">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.3 The LLM application stack / Topic 121</p>
+  <h1>Latency engineering</h1>
+  <p class="sub">From 1.58 to 0.88 seconds without a quicker model, only because steps no longer wait for each other. You look for where the seconds go, learn that one written token takes as long as 351 read ones, order a second taxi when the first gets stuck, and divide two seconds between six steps.</p>
+  <div class="chips"><span class="c1">8 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Reading quick, writing slow</h3><p>Three sentences instead of 300 tokens: −69%.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>A second taxi</h3><p>Slowest thousandth: 5.5 → 2.7 s.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The times of the steps are typical values with chance (2 of 100 calls four times as slow). Parallel steps, calling off and time account really ran with asyncio, waiting times shortened to a tenth.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#wh">1 Where seconds go</a><a href="#st">2 Streaming</a><a href="#sh">3 Shorter in and out</a><a href="#pa">4 In parallel</a><a href="#ea">5 Starting early</a><a href="#he">6 A second request</a><a href="#bu">7 A latency budget</a><a href="#kit">8 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>Where does the time go?</th><td>writing 65%, search 1%</td><td>measure, then the largest</td></tr><tr><th>How does it feel?</th><td>at the end 5.3 s, streamed 1.6</td><td>show at once, answer first</td></tr><tr><th>What to shorten?</th><td>half the question −3%, half the answer −47%</td><td>ask for less out</td></tr><tr><th>What waits for nothing?</th><td>1.58 → 1.14 → 0.88 s</td><td>side by side, check beside it</td></tr><tr><th>When to start?</th><td>while typing −242 ms, open line −160</td><td>before “send”</td></tr><tr><th>The slow ones?</th><td>1 in 1,000: 5.48 → 2.65 s</td><td>second call after p95</td></tr><tr><th>How to keep a promise?</th><td>71 → 83% within 2 s</td><td>a budget, leave optional things out</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>First word for people, last word for programs.</li><li>Written tokens are the clock.</li><li>Independent steps never wait.</li><li>Show nothing before the check’s through, but work.</li><li>Percentiles don’t add up.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Our assistant takes 8 seconds. How do you make it faster?”</h3>
+  <div class="frame"><div><b>1. Trace</b><span>spans, p95 attribution</span></div><div><b>2. Perceive</b><span>stream, answer first</span></div><div><b>3. Restructure</b><span>parallel, early, shorter out</span></div><div><b>4. Tail</b><span>hedge, budget, skip</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We’ll shorten the prompt, then it gets quicker.” With 6,000 tokens in and 300 out, half the question saves 3% of the time, half the answer 47%. Reading happens all at once, writing one after the other.</p>
+ </div>
+</section>
+
+<section class="band topic" id="wh">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 8</p>
+  <h2>Where the seconds go</h2>
+  <p class="lede">Before you repair a leaking pipe you look for where it’s dripping. Not where it’s easiest to get at.</p>
+  <div class="scene" data-scene="wh"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Write down start and end for each step. Here 65% go into <b>writing</b>, 1% into the search.</p>
+  <p style="max-width:78ch;color:var(--body)">Look at the slowest 5% separately: which step makes <b>them</b> slow?</p>
+  <p style="max-width:78ch;color:var(--body)">“Slowest 5%” of single steps can’t be added up: 9.1 s calculated, 7.9 real.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Middle</th><th>Slowest 5%</th><th>Share</th><th>Extra in the slowest answers</th></tr></thead><tbody><tr><td>check input</td><td>252 ms</td><td>478 ms</td><td>5%</td><td>+63 ms</td></tr><tr><td>rewrite the question</td><td>605 ms</td><td>1,254 ms</td><td>11%</td><td><b>+480 ms</b></td></tr><tr><td>embed + search + rank</td><td>181 ms</td><td></td><td>3%</td><td>+5 ms</td></tr><tr><td>first token</td><td>555 ms</td><td>1,472 ms</td><td>11%</td><td><b>+767 ms</b></td></tr><tr><td><b>write 250 tokens</b></td><td><b>3,756 ms</b></td><td>4,949 ms</td><td><b>65%</b></td><td><b>+4,644 ms</b></td></tr><tr><td>check output</td><td>301 ms</td><td>572 ms</td><td>5%</td><td>+65 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what’s worth it here?</h3>
+  <ol class="oneline"><li>Search twice as quick: −20 ms of 5,900 = <b>0.3%</b>. Two weeks of work.</li><li>Rewriting only for follow-up questions (40%): −363 ms on average = 6%. A day.</li><li>Answers half as long: −1,880 ms = <b>32%</b>. One line in the prompt.</li><li>Order: the last one first.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Trace per question: spans.</li><li>Middle, p95 and p99, never only the average.</li><li>First word and last word separately.</li><li>Attribute the tail to steps.</li><li>Measure at the user’s, not only at the server.</li></ul></div>
+  <details class="code"><summary>Python: eight steps, 20,000 questions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_1.py</a></div><pre><code><span class="c"># Purpose: an answer takes five and a half seconds. Where do they go? 20,000 questions through eight steps: which share does each one have, and which ones make the slowest answers slow?</span>
+import numpy as np
+from steps import STEP, draw
+if __name__ == "__main__":
+    r = np.random.default_rng(0); T = {k: draw(k, r, 20000) for k in STEP}; A = sum(T.values()); slow = A &gt;= np.quantile(A, .95); print("step              | middle | slowest 5% | share of the time | extra in the slowest answers")
+    for k, x in T.items(): print(f"{k:17} | {np.median(x) * 1000:4.0f} ms | {np.quantile(x, .95) * 1000:7.0f} ms | {x.sum() / A.sum():17.0%} | {(x[slow].mean() - x.mean()) * 1000:+5.0f} ms")
+    f = A - T["write 250 tokens"] - T["check output"]; print(f"\nwhole answer: middle {np.median(A):.1f} s, slowest 5% {np.quantile(A, .95):.1f} s; all the “slowest 5%” added up would be {sum(np.quantile(x, .95) for x in T.values()):.1f} s: that's not how you calculate it\nuntil the first word: middle {np.median(f):.1f} s, slowest 5% {np.quantile(f, .95):.1f} s")
+
+<span class="c"># Output:</span>
+<span class="c"># step              | middle | slowest 5% | share of the time | extra in the slowest answers</span>
+<span class="c"># check input       |  252 ms |     478 ms |                5% |   +63 ms</span>
+<span class="c"># rewrite question  |  605 ms |    1254 ms |               11% |  +480 ms</span>
+<span class="c"># embed             |   20 ms |      35 ms |                0% |    +1 ms</span>
+<span class="c"># search            |   40 ms |     100 ms |                1% |    +2 ms</span>
+<span class="c"># rerank            |  121 ms |     208 ms |                2% |    +2 ms</span>
+<span class="c"># first token       |  555 ms |    1472 ms |               11% |  +767 ms</span>
+<span class="c"># write 250 tokens  | 3756 ms |    4949 ms |               65% | +4644 ms</span>
+<span class="c"># check output      |  301 ms |     572 ms |                5% |   +65 ms</span>
+<span class="c"># </span>
+<span class="c"># whole answer: middle 5.9 s, slowest 5% 7.9 s; all the “slowest 5%” added up would be 9.1 s: that's not how you calculate it</span>
+<span class="c"># until the first word: middle 1.7 s, slowest 5% 3.0 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 8</p>
+  <h2>Streaming and perceived speed</h2>
+  <p class="lede">A restaurant where the bread’s on the table after two minutes. The main course takes just as long, but nobody looks at the clock.</p>
+  <div class="scene" data-scene="st"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Everything at the end: 5.3 s of nothing. <b>Token by token</b>: reading after 1.6 s, and then never waiting again.</p>
+  <p style="max-width:78ch;color:var(--body)">People read about 6 tokens a second. From 10 a second on more speed no longer helps them.</p>
+  <p style="max-width:78ch;color:var(--body)">Leave out empty opening words, make the answer shorter, show real steps.</p>
+  <div class="scroll"><table><thead><tr><th>Shown</th><th>First useful word</th><th>Waits altogether</th><th>Has read everything after</th></tr></thead><tbody><tr><td>all at the end</td><td><b>5.3 s</b></td><td>5.3 s</td><td>47 s</td></tr><tr><td><b>token by token</b></td><td><b>1.6 s</b></td><td>1.6 s</td><td>43 s</td></tr><tr><td>sentence by sentence, checked</td><td>2.2 s</td><td>2.2 s</td><td>46 s</td></tr><tr><td>token by token, 25 empty words first</td><td>2.0 s</td><td>1.6 s</td><td>47 s</td></tr><tr><td>half as long an answer</td><td>1.6 s</td><td>1.6 s</td><td><b>22 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: does the person ever wait again?</h3>
+  <ol class="oneline"><li>Start at 1.6 s. The model writes 67 tokens a second, the person reads 6.</li><li>After 3 s: 94 written, 8 read. Lead: 86.</li><li>Even at 10 tokens a second: 4 more each second than are read.</li><li>At 5 a second they’d catch up: then the writing speed counts.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Streaming changes the feeling, not the work.</li><li>Check per sentence if you have to check.</li><li>“Begin with the answer.”</li><li>Real steps during long work.</li><li>For programs: the last token counts.</li></ul></div>
+  <details class="code"><summary>Python: five ways to show an answer</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_2.py</a></div><pre><code><span class="c"># Purpose: how long does it feel? The same answer (250 tokens at 67 per second) shown in five ways: when is there something to read, and how long does the person wait altogether, if they read 6 tokens a second?</span>
+def wait(first, rate, n, read=6., chunk=1, hold=0., filler=0):          <span class="c"># first: seconds until the first token; chunk: shown in pieces of so many tokens; hold: checking per piece; filler: empty words at the beginning</span>
+    t, idle, begin = 0., 0., None
+    for i in range(0, n, chunk):
+        there = first + (min(i + chunk, n)) / rate + hold; begin = there if begin is None else begin; idle += max(0., there - t); t = max(t, there) + chunk / read
+    return first + (filler + chunk) / rate + hold, idle, t
+if __name__ == "__main__":
+    F = 1.58          <span class="c"># check, rewrite, search, first token</span>
+    print("way                                          | first useful word | waits altogether | has read everything after")
+    for n, a in (("everything at once, at the end", dict(chunk=250)), ("token by token", {}), ("sentence by sentence, each one checked", dict(chunk=20, hold=.3)), ("token by token, but first 25 empty words", dict(filler=25)), ("half as long an answer, token by token", dict(n=125))): n_ = a.pop("n", 250); b, w, e = wait(F, 67, n_ + a.get("filler", 0), **a); print(f"{n:44} | {b:15.1f} s | {w:14.1f} s | {e:.0f} s")
+    print("\nreading: about 6 tokens a second. From 10 tokens a second on nobody waits for the writing any more; quicker only helps programs")
+
+<span class="c"># Output:</span>
+<span class="c"># way                                          | first useful word | waits altogether | has read everything after</span>
+<span class="c"># everything at once, at the end               |             5.3 s |            5.3 s | 47 s</span>
+<span class="c"># token by token                               |             1.6 s |            1.6 s | 43 s</span>
+<span class="c"># sentence by sentence, each one checked       |             2.2 s |            2.2 s | 46 s</span>
+<span class="c"># token by token, but first 25 empty words     |             2.0 s |            1.6 s | 47 s</span>
+<span class="c"># half as long an answer, token by token       |             1.6 s |            1.6 s | 22 s</span>
+<span class="c"># </span>
+<span class="c"># reading: about 6 tokens a second. From 10 tokens a second on nobody waits for the writing any more; quicker only helps programs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sh">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 8</p>
+  <h2>Shorter prompts and shorter outputs</h2>
+  <p class="lede">Somebody reads you a page aloud: a minute. You write one down by hand: twenty.</p>
+  <div class="scene" data-scene="sh"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Reading happens all at once, writing one after the other: one written token takes as long as <b>351 read ones</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Half the question: −3% time. Half the answer: <b>−47%</b>. “At most 3 sentences”: −69%.</p>
+  <p style="max-width:78ch;color:var(--body)">A shorter question is worth it all the same: for the money, the first token and the quality.</p>
+  <div class="scroll"><table><thead><tr><th>70B, 32 people</th><th>First token</th><th>Writing</th><th>Altogether</th></tr></thead><tbody><tr><td>6,000 in, 300 out</td><td>0.49 s</td><td>7.42 s</td><td>7.91 s</td></tr><tr><td>3,000 in</td><td>0.28 s</td><td>7.42 s</td><td>7.70 s (−3%)</td></tr><tr><td>600 in</td><td>0.11 s</td><td>7.42 s</td><td>7.53 s (−5%)</td></tr><tr><td><b>150 out</b></td><td>0.49 s</td><td>3.70 s</td><td><b>4.19 s (−47%)</b></td></tr><tr><td><b>80 out (“3 sentences”)</b></td><td>0.49 s</td><td>1.96 s</td><td><b>2.45 s (−69%)</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: a JSON answer on a diet</h3>
+  <ol class="oneline"><li>{"customer_full_name": "Asha K", "reason_for_the_return": "broken lid", …} : 90 tokens.</li><li>Short names: {"n": "Asha K", "r": "broken lid", …} : 55. The program knows what n means.</li><li>No repeated question, no explanation: 38 tokens.</li><li>At 25 ms each: 2.2 → <b>0.9 s</b>, and 58% cheaper.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Sentences or points in the prompt, max_tokens only as a brake.</li><li>Changes instead of the whole text (diff).</li><li>Turn down thinking where it isn’t needed.</li><li>Examples cost reading time: next to nothing.</li><li>Written ones cost 5 times as much, too.</li></ul></div>
+  <details class="code"><summary>Python: what does shortening bring?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_3.py</a></div><pre><code><span class="c"># Purpose: what's shorter better: the question or the answer? One token less to read against one token less to write, for a 70B model on 2 × H100 with 32 people, and measured with the tiny model on two processor cores.</span>
+from gpusim import GPU
+def times(inp, out, people=32): g = GPU(); w = g.step(0, people, people * 1200); return .05 + inp * g.pt / g.flop + g.step(0, 1, inp), (out - 1) * w
+if __name__ == "__main__":
+    print("70B, 32 people     | first token | writing | altogether"); base = sum(times(6000, 300))
+    for n, i, o in (("as it is: 6,000 in, 300 out", 6000, 300), ("half the question: 3,000", 3000, 300), ("half the answer: 150", 6000, 150), ("“at most 3 sentences”: 80", 6000, 80), ("a tenth of the question: 600", 600, 300)): a, b = times(i, o); print(f"{n:29} | {a:6.2f} s | {b:5.2f} s | {a + b:.2f} s ({(a + b) / base - 1:+.0%})")
+    g = GPU(); print(f"\none written token takes as long as {g.step(0, 32, 32 * 1200) / (g.pt / g.flop):.0f} read ones; tiny model on 2 cores (measured on page 113): {263 / 27:.0f}")
+
+<span class="c"># Output:</span>
+<span class="c"># 70B, 32 people     | first token | writing | altogether</span>
+<span class="c"># as it is: 6,000 in, 300 out   |   0.49 s |  7.42 s | 7.91 s (+0%)</span>
+<span class="c"># half the question: 3,000      |   0.28 s |  7.42 s | 7.70 s (-3%)</span>
+<span class="c"># half the answer: 150          |   0.49 s |  3.70 s | 4.19 s (-47%)</span>
+<span class="c"># “at most 3 sentences”: 80     |   0.49 s |  1.96 s | 2.45 s (-69%)</span>
+<span class="c"># a tenth of the question: 600  |   0.11 s |  7.42 s | 7.53 s (-5%)</span>
+<span class="c"># </span>
+<span class="c"># one written token takes as long as 351 read ones; tiny model on 2 cores (measured on page 113): 10</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pa">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 8</p>
+  <h2>Doing steps in parallel</h2>
+  <p class="lede">Boil the potatoes, then roast the meat, then make the salad? Whoever has three pans is finished an hour earlier.</p>
+  <div class="scene" data-scene="pa"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Steps that need nothing from each other run <b>side by side</b>: then only the slowest counts. 1.58 → 1.14 s.</p>
+  <p style="max-width:78ch;color:var(--body)">The safety check nearly always says yes: let it run <b>next to it</b> and only show something once it’s through. 0.88 s.</p>
+  <p style="max-width:78ch;color:var(--body)">If it says no: call off the rest, really.</p>
+  <div class="scroll"><table><thead><tr><th>Really run with asyncio</th><th>Until the first word</th></tr></thead><tbody><tr><td>one after the other</td><td>1.58 s</td></tr><tr><td>searches side by side</td><td>1.14 s</td></tr><tr><td><b>+ the check next to it</b></td><td><b>0.88 s</b></td></tr><tr><td>check says no</td><td>refused after 0.26 s, rest called off</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: which arrows are real?</h3>
+  <ol class="oneline"><li>Check → everything? Only for showing, not for working.</li><li>Profile → orders? The customer number comes from the login, not from the profile. <b>No arrow.</b></li><li>Help pages → ranking: yes, it needs the results.</li><li>Longest way: max(0.25, 0.15, 0.30, 0.20 + 0.12) + 0.55 = <b>0.87 s</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>asyncio.gather, TaskGroup.</li><li>Longest path = lower limit.</li><li>Never begin actions before the check.</li><li>A failed side step mustn’t take everything down.</li><li>Calls that depend on a model answer: only partly parallel.</li></ul></div>
+  <details class="code"><summary>Python: three orders, one refusal</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_4.py</a></div><pre><code><span class="c"># Purpose: which steps have to wait for each other? The same assistant one after the other, side by side, and with the safety check running next to the answer. Really run, with asyncio, waiting times shortened to a tenth.</span>
+import asyncio, time
+S = .1
+async def step(name, sec, log, value=None): t = time.perf_counter(); await asyncio.sleep(sec * S); log.append((name, t, time.perf_counter())); return value
+async def one_by_one(log):
+    if not await step("check", .25, log, True): return "refused"
+    for n, s in (("profile", .15), ("orders", .30), ("help pages", .20), ("rerank", .12)): await step(n, s, log)
+    await step("first token", .55, log); return "answer"
+async def side_by_side(log):
+    if not await step("check", .25, log, True): return "refused"
+    async def pages(): await step("help pages", .20, log); await step("rerank", .12, log)
+    await asyncio.gather(step("profile", .15, log), step("orders", .30, log), pages()); await step("first token", .55, log); return "answer"
+async def at_the_same_time(log, ok=True):          <span class="c"># the check runs next to it; nothing is shown before it's through</span>
+    check = asyncio.create_task(step("check", .25, log, ok))
+    async def rest():
+        async def pages(): await step("help pages", .20, log); await step("rerank", .12, log)
+        await asyncio.gather(step("profile", .15, log), step("orders", .30, log), pages()); await step("first token", .55, log); return "answer"
+    work = asyncio.create_task(rest())
+    if not await check: work.cancel(); return "refused, the rest called off"
+    return await work
+if __name__ == "__main__":
+    async def main():
+        print("way                          | until the first word")
+        for n, f in (("one after the other", one_by_one), ("searches side by side", side_by_side), ("the check next to it as well", at_the_same_time)): log = []; t = time.perf_counter(); out = await f(log); print(f"{n:28} | {(time.perf_counter() - t) / S:.2f} s   {out}")
+        log = []; t = time.perf_counter(); out = await at_the_same_time(log, False); await asyncio.sleep(.1); print(f"{'and if the check says no':28} | {(time.perf_counter() - t - .1) / S:.2f} s   {out}; finished until then: {', '.join(n for n, *_ in log)}")
+    asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># way                          | until the first word</span>
+<span class="c"># one after the other          | 1.58 s   answer</span>
+<span class="c"># searches side by side        | 1.14 s   answer</span>
+<span class="c"># the check next to it as well | 0.88 s   answer</span>
+<span class="c"># and if the check says no     | 0.26 s   refused, the rest called off; finished until then: profile, help pages, check</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ea">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 8</p>
+  <h2>Starting work early</h2>
+  <p class="lede">A good waiter brings water while you’re still reading the menu.</p>
+  <div class="scene" data-scene="ea"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">While somebody’s typing, nobody works. If they pause for 0.6 s, <b>search already</b>: right in 60% of the cases, 242 ms saved on average.</p>
+  <p style="max-width:78ch;color:var(--body)">Keep connections open: a new one costs 160 ms more, with five calls <b>800 ms</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Let a long common beginning be read when the page is opened.</p>
+  <div class="scroll"><table><thead><tr><th>Search after a pause of</th><th>Ready or under way at “send”</th><th>Saved on average</th><th>Searches per question</th></tr></thead><tbody><tr><td>0.3 s</td><td><b>92%</b></td><td><b>416 ms</b></td><td>7.4</td></tr><tr><td><b>0.6 s</b></td><td>60%</td><td>242 ms</td><td>3.6</td></tr><tr><td>1.0 s</td><td>28%</td><td>110 ms</td><td>1.6</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: Asha types “When does my parcel arrive”</h3>
+  <ol class="oneline"><li>3.1 s: “When does my parcel” … pause 0.6 s → search 1.</li><li>4.0 s: “ arrive” → search 1 is thrown away.</li><li>4.7 s: pause 0.6 s → search 2 with the whole sentence.</li><li>5.4 s: “send”. Search 2 is ready. <b>Straight to the model.</b></li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Only cheap steps ahead, no writing model.</li><li>Compare at “send”: is it still the same text?</li><li>One HTTP client for the whole program.</li><li>Warm up the cache if many ask after opening.</li><li>Drafts aren’t stored.</li></ul></div>
+  <details class="code"><summary>Python: typing, pauses, connections</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_5.py</a></div><pre><code><span class="c"># Purpose: work while the person's still typing. When they pause for a moment, search already with what's there. How often is it still right at the end, how much time does it save, how much work is for nothing? Plus: what opening a new connection costs.</span>
+import numpy as np
+def typing(r):          <span class="c"># words come one after the other, now and then a pause for thought; afterwards a moment until “send”</span>
+    n = int(r.integers(5, 14)); gaps = r.lognormal(np.log(.45), .5, n); gaps[r.random(n) &lt; .12] += r.uniform(.6, 2.5); return np.cumsum(gaps), r.lognormal(np.log(.7), .6)
+def play(pause, work=.76, n=20000, seed=0):          <span class="c"># pause: search as soon as nothing has been typed for so long; work: check + rewrite + search in seconds</span>
+    r = np.random.default_rng(seed); saved, runs, hit = [], 0, 0
+    for _ in range(n):
+        t, wait = typing(r); send = t[-1] + wait; gaps = np.diff(np.append(t, send)); st = [a + pause for a, g in zip(t, gaps) if g &gt; pause]; runs += len(st); last = gaps[-1] &gt; pause; hit += last; saved.append(min(work, max(0., send - st[-1])) if last else 0.)
+    return hit / n, np.mean(saved), runs / n
+if __name__ == "__main__":
+    print("search already when nothing has been typed for …   | ready or under way at “send” | saved on average | searches per question")
+    for p in (.3, .6, 1.): a, b, c = play(p); print(f"{p:.1f} s{'':47} | {a:28.0%} | {b * 1000:11.0f} ms | {c:.1f}")
+    rtt = .08; print(f"\nnew connection to a provider {rtt * 1000:.0f} ms away: TCP {rtt * 1000:.0f} + encryption {rtt * 1000:.0f} + question {rtt * 1000:.0f} = {3 * rtt * 1000:.0f} ms before the model begins; with a connection that's kept open: {rtt * 1000:.0f} ms. With 5 calls per answer: {5 * 2 * rtt * 1000:.0f} ms saved")
+
+<span class="c"># Output:</span>
+<span class="c"># search already when nothing has been typed for …   | ready or under way at “send” | saved on average | searches per question</span>
+<span class="c"># 0.3 s                                                |                          92% |         416 ms | 7.4</span>
+<span class="c"># 0.6 s                                                |                          60% |         242 ms | 3.6</span>
+<span class="c"># 1.0 s                                                |                          28% |         110 ms | 1.6</span>
+<span class="c"># </span>
+<span class="c"># new connection to a provider 80 ms away: TCP 80 + encryption 80 + question 80 = 240 ms before the model begins; with a connection that's kept open: 80 ms. With 5 calls per answer: 800 ms saved</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="he">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 8</p>
+  <h2>A second request when the first is slow</h2>
+  <p class="lede">The taxi hasn’t come after 10 minutes? You call a second one, get into whichever’s there first, and cancel the other.</p>
+  <div class="scene" data-scene="he"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One call in a hundred takes over 2.6 s, mostly bad luck with <b>that server</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">After as long as 95 of 100 take, send a <b>second</b> one: slowest thousandth 5.48 → 2.65 s, 5% more calls.</p>
+  <p style="max-width:78ch;color:var(--body)">Call off the loser, cap the share, and never do it with actions.</p>
+  <div class="scroll"><table><thead><tr><th>Second call after</th><th>Middle</th><th>Slowest 1%</th><th>Slowest 0.1%</th><th>Additional calls</th></tr></thead><tbody><tr><td>never</td><td>0.56 s</td><td><b>2.59 s</b></td><td><b>5.48 s</b></td><td>0%</td></tr><tr><td>1.2 s (p90)</td><td>0.56 s</td><td>1.83 s</td><td>2.41 s</td><td>10%</td></tr><tr><td><b>1.5 s (p95)</b></td><td>0.56 s</td><td>2.03 s</td><td><b>2.65 s</b></td><td><b>5%</b></td></tr><tr><td>at once</td><td>0.41 s</td><td>1.18 s</td><td>1.75 s</td><td>100%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: an agent with 20 steps</h3>
+  <ol class="oneline"><li>One step slower than 2.6 s: 1%.</li><li>All 20 quick: 0.99²⁰ = 82% → at least one slow: <b>18%</b>.</li><li>With a second call after 1.5 s: per step 0.1%.</li><li>0.999²⁰ = 98% → <b>2%</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also: hedged requests, tail at scale.</li><li>Waiting time from your own p95, updated daily.</li><li>Best to another server or provider.</li><li>Upper limit 10%, otherwise it’s an avalanche.</li><li>Until the first token; after that leave it alone.</li></ul></div>
+  <details class="code"><summary>Python: when to send the second call</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_6.py</a></div><pre><code><span class="c"># Purpose: one in fifty calls is four times as slow. Send a second one after a while and take whichever is there first? How much does it help the slowest, and what does it cost?</span>
+import numpy as np
+from steps import draw
+def hedge(after, n=200000, seed=0):
+    r = np.random.default_rng(seed); a, b = draw("first token", r, n), draw("first token", r, n)
+    if after is None: return a, 0.
+    two = a &gt; after; return np.where(two, np.minimum(a, after + b), a), two.mean()
+if __name__ == "__main__":
+    q = np.quantile(hedge(None)[0], [.5, .9, .95, .99]); print("first token of one call: " + ", ".join(f"{n} {x:.2f} s" for n, x in zip(("middle", "slowest 10%", "5%", "1%"), q))); print("\nsecond call after …   | middle | slowest 5% | slowest 1% | slowest 0.1% | additional calls")
+    for n, w in (("never", None), ("at once", 0.), (f"{q[1]:.1f} s (slowest 10%)", q[1]), (f"{q[2]:.1f} s (slowest 5%)", q[2]), (f"{q[3]:.1f} s (slowest 1%)", q[3])): x, e = hedge(w); m = np.quantile(x, [.5, .95, .99, .999]); print(f"{n:21} | {m[0]:4.2f} s | {m[1]:8.2f} s | {m[2]:8.2f} s | {m[3]:10.2f} s | {e:.0%}")
+    n = 20; r = np.random.default_rng(1); a = draw("first token", r, (20000, n)).max(1); b = np.stack([hedge(q[2], 20000, s)[0] for s in range(n)], 1).max(1); print(f"\nan agent with {n} steps meets a slow one in {np.mean(a &gt; q[3]):.0%} of its tasks (longer than {q[3]:.1f} s), with a second call in {np.mean(b &gt; q[3]):.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># first token of one call: middle 0.56 s, slowest 10% 1.17 s, 5% 1.48 s, 1% 2.59 s</span>
+<span class="c"># </span>
+<span class="c"># second call after …   | middle | slowest 5% | slowest 1% | slowest 0.1% | additional calls</span>
+<span class="c"># never                 | 0.56 s |     1.48 s |     2.59 s |       5.48 s | 0%</span>
+<span class="c"># at once               | 0.41 s |     0.86 s |     1.18 s |       1.75 s | 100%</span>
+<span class="c"># 1.2 s (slowest 10%)   | 0.56 s |     1.44 s |     1.83 s |       2.41 s | 10%</span>
+<span class="c"># 1.5 s (slowest 5%)    | 0.56 s |     1.48 s |     2.03 s |       2.65 s | 5%</span>
+<span class="c"># 2.6 s (slowest 1%)    | 0.56 s |     1.48 s |     2.59 s |       3.44 s | 1%</span>
+<span class="c"># </span>
+<span class="c"># an agent with 20 steps meets a slow one in 18% of its tasks (longer than 2.6 s), with a second call in 2%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bu">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 8</p>
+  <h2>A latency budget per step</h2>
+  <p class="lede">A talk show of 60 minutes with five guests. Whoever doesn’t divide the time has none left for the last one.</p>
+  <div class="scene" data-scene="bu"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Promise: first word within 2 s for 95 of 100. Without a plan <b>71%</b>, although the average looks fine.</p>
+  <p style="max-width:78ch;color:var(--body)">Limits for optional steps: 80%. A <b>common account</b> that leaves out what doesn’t fit any more: 83%.</p>
+  <p style="max-width:78ch;color:var(--body)">What’s then still missing lies with the model: second call, cache, quicker model, or another promise.</p>
+  <div class="scroll"><table><thead><tr><th>First word within 2 s</th><th>Middle</th><th>Slowest 5%</th><th>Kept</th><th>With all the steps</th></tr></thead><tbody><tr><td>no plan</td><td>1.71 s</td><td>2.97 s</td><td><b>71%</b></td><td>100%</td></tr><tr><td>a limit per optional step</td><td>1.62 s</td><td>2.62 s</td><td>80%</td><td>62%</td></tr><tr><td><b>a common account</b></td><td>1.57 s</td><td>2.52 s</td><td><b>83%</b></td><td>52%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the account for one question</h3>
+  <ol class="oneline"><li>Start: 2.00 s. Reserved for compulsory steps: check 0.25, search 0.07, model 0.90.</li><li>Check takes 0.40 → 1.60 left, 0.97 needed → 0.63 for the rewriting.</li><li>Rewriting takes 0.58 → 1.02 left. Search 0.06 → 0.96.</li><li>Ranking needs 0.12, but the model 0.90: only 0.06 left → <b>leave it out</b>. First word at 1.9 s.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Promise in p95, not on average.</li><li>Each step: share, owner, alarm.</li><li>Compulsory or optional? With evals.</li><li>Pass the remaining time on to the next service.</li><li>“Left out” belongs in the trace.</li></ul></div>
+  <details class="code"><summary>Python: three plans for two seconds</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_7.py</a></div><pre><code><span class="c"># Purpose: the promise is “first word after 2 seconds, for 95 of 100”. How do you divide 2 seconds between the steps? Without a plan, with a fixed time limit for each step, and with a common account that leaves out optional steps when time's getting short.</span>
+import numpy as np
+from steps import draw
+PLAN = [("check input", .5, "must"), ("rewrite question", .7, "may"), ("embed", .1, "must"), ("search", .15, "must"), ("rerank", .25, "may"), ("first token", 1.2, "must")]
+def play(way, total=2., n=40000, seed=0):
+    r = np.random.default_rng(seed); T = np.zeros(n); full = np.ones(n, bool)
+    for i, (name, lim, kind) in enumerate(PLAN):
+        x = draw(name, r, n)
+        if way == "limits" and kind == "may": cut = x &gt; lim; x = np.minimum(x, lim); full &amp;= ~cut          <span class="c"># too slow: go on without it</span>
+        if way == "account" and kind == "may":
+            need = sum({"check input": .25, "embed": .02, "search": .05, "first token": .9}.get(k, 0) for k, *_ in PLAN[i + 1:]); left = total - T - need; skip = left &lt; {"rewrite question": .35, "rerank": .08}[name]; cut = ~skip &amp; (x &gt; np.maximum(left, 0)); x = np.where(skip, 0., np.minimum(x, np.maximum(left, 0))); full &amp;= ~(skip | cut)
+        T += x
+    return np.median(T), np.quantile(T, .95), (T &lt;= total).mean(), full.mean()
+if __name__ == "__main__":
+    print("first word within 2 s\nplan                                         | middle | slowest 5% | kept | answers with all the steps")
+    for n, w in (("none", "none"), ("a fixed limit for each optional step", "limits"), ("a common account, leave out what doesn't fit", "account")): a = play(w); print(f"{n:44} | {a[0]:4.2f} s | {a[1]:8.2f} s | {a[2]:4.0%} | {a[3]:.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># first word within 2 s</span>
+<span class="c"># plan                                         | middle | slowest 5% | kept | answers with all the steps</span>
+<span class="c"># none                                         | 1.71 s |     2.97 s |  71% | 100%</span>
+<span class="c"># a fixed limit for each optional step         | 1.62 s |     2.62 s |  80% | 62%</span>
+<span class="c"># a common account, leave out what doesn't fit | 1.57 s |     2.52 s |  83% | 52%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 8 of 8</p>
+  <h2>Interview kit: “make it faster”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Measure</b><span>trace, p95, which clock</span></div><div><b>2. Perceived</b><span>stream, lead with the answer</span></div><div><b>3. Structure</b><span>output, parallel, early</span></div><div><b>4. Tail</b><span>hedge, deadline, skip</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d first ask which clock matters: time to the first word for a person reading, or time to the finished result for a program. Then I’d look at traces, not guesses. In a typical RAG flow two thirds of the time was output generation and one percent was vector search. For people, streaming is the biggest win: first useful word at one point six seconds instead of five, with the same work, and if output needs moderation I check sentence by sentence. The strongest real lever is output length. Prefill is parallel and decode is serial, so one output token costs the time of about three hundred and fifty input tokens on a 70B model; halving the prompt saved three percent, halving the answer forty-seven. Next I look at dependencies: independent retrievals run in parallel, and the input guard runs alongside them and only gates what’s shown. That took time to first word from one point five eight to zero point eight eight without a faster model. I start work early, on a typing pause, reuse connections, and pre-warm the prompt cache. Then the tail: when a call exceeds its p95 I send a hedge, take the first and cancel the other, which cut the slowest tenth of a percent in half for five percent more calls. That matters most for agents, where twenty steps turn a one-percent tail into eighteen percent of tasks. Finally a latency budget: every step has a share, optional steps are skipped when the deadline is close, and what’s left tells me honestly which component can’t meet the target.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why can’t you add p95s?</li><li>When would you not stream?</li><li>What are the dangers of hedging?</li><li>Which steps are safe to run speculatively?</li><li>How do you set the target?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>A promise people feel</th><td>Ask, don’t guess: at how many seconds do people leave? Often 1.5 instead of 2 s brings nothing any more.</td></tr><tr><th>Quality for speed</th><td>Each optional step has a price in ms and a value in evals. Put both next to each other and decide.</td></tr><tr><th>Measure at the user’s</th><td>Mobile network, rendering, distance: your server says 1.6 s, the person sees 2.4.</td></tr><tr><th>Region</th><td>80 ms × the number of calls in a row. Move the program to the model, not the other way round.</td></tr><tr><th>Slow creep</th><td>Each release +50 ms. A limit in the pipeline (topic 145) that refuses more.</td></tr><tr><th>Under load</th><td>Quick in the test, slow at noon: always give times with the number of people.</td></tr><tr><th>Provider options</th><td>Priority or fast modes cost more. Only for the calls on the longest path.</td></tr><tr><th>Numbers that matter</th><td>First word and last word at p50/p95 per route, tokens written, share with steps left out, share of second calls.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write <code>within(total, steps)</code>: compulsory and optional steps one after the other. Optional ones only run if there’s still enough for the compulsory ones after them, and are called off in time. The result says what was left out.</p>
+  <p style="max-width:78ch;color:var(--body)">And <code>second_try(f, after)</code>: if nothing’s come after a while, start a second call, take the quicker one, and call off the loser so that nothing goes on running in the background.</p>
+  <details class="code"><summary>Solution: a time account and a second call</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a121_8.py" style="font-size:12.5px;margin-left:10px">file: lab/a121_8.py</a></div><pre><code><span class="c"># Purpose: a time account as an exercise: run steps one after the other, compulsory and optional ones. Optional ones only if there's time, and they're called off when it's used up; the result says what was left out. Plus: a second call if the first is slow, and the loser is called off.</span>
+import asyncio, time
+async def within(total, steps, reserve):          <span class="c"># steps: (name, function(state) → coroutine, "must" or "may"); reserve: seconds that the compulsory steps after it need, by name</span>
+    end, state, left_out = time.perf_counter() + total, {}, []
+    for i, (name, f, kind) in enumerate(steps):
+        need = sum(reserve.get(n, 0) for n, _, k in steps[i + 1:] if k == "must"); free = end - time.perf_counter() - need
+        if kind == "may" and free &lt;= reserve.get(name, 0): left_out.append(name); continue
+        try: state[name] = await asyncio.wait_for(f(state), free if kind == "may" else max(.01, end - time.perf_counter() + 1.))
+        except asyncio.TimeoutError:
+            if kind == "must": raise
+            left_out.append(name)
+    return state, left_out
+async def second_try(f, after):
+    a = asyncio.create_task(f(1)); done, _ = await asyncio.wait({a}, timeout=after)
+    if done: return a.result(), 1
+    b = asyncio.create_task(f(2)); done, rest = await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED); [t.cancel() for t in rest]; await asyncio.gather(*rest, return_exceptions=True); return done.pop().result(), 2
+if __name__ == "__main__":
+    def s(sec, v): return lambda st: _s(sec, v)
+    async def _s(sec, v): await asyncio.sleep(sec); return v
+    async def main():
+        R = dict(check=.02, rewrite=.05, search=.03, rerank=.02, model=.10)
+        st, out = await within(.4, [("check", s(.02, 1), "must"), ("rewrite", s(.06, 1), "may"), ("search", s(.03, 1), "must"), ("rerank", s(.02, 1), "may"), ("model", s(.1, "answer"), "must")], R); assert st["model"] == "answer" and out == []; print("everything's quick: nothing left out")
+        t = time.perf_counter(); st, out = await within(.4, [("check", s(.02, 1), "must"), ("rewrite", s(5, 1), "may"), ("search", s(.03, 1), "must"), ("rerank", s(.02, 1), "may"), ("model", s(.1, "answer"), "must")], R); d = time.perf_counter() - t; assert st["model"] == "answer" and "rewrite" in out and d &lt; .5; print(f"rewriting hangs: called off, answer after {d:.2f} s, left out: {out}")
+        live = []
+        async def call(i):
+            live.append(i)
+            try: await asyncio.sleep(1. if i == 1 else .05); return f"call {i}"
+            finally: live.remove(i)
+        assert await second_try(call, .08) == ("call 2", 2) and live == []; print("first call hangs: the second one wins, and nobody goes on running in the background")
+        async def quick(i): await asyncio.sleep(.02); return f"call {i}"
+        assert await second_try(quick, .08) == ("call 1", 1); print("first call is quick: no second one")
+    asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># everything's quick: nothing left out</span>
+<span class="c"># rewriting hangs: called off, answer after 0.40 s, left out: ['rewrite', 'rerank']</span>
+<span class="c"># first call hangs: the second one wins, and nobody goes on running in the background</span>
+<span class="c"># first call is quick: no second one</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Where are your seconds?</h2>
+  <p class="lede">Steps, tokens, speed → first word, last word, and which lever does most.</p>
+  <div class="calc">
+   <div>
+    <label for="nC">Check + searches in a row, s<input id="nC" type="number" inputmode="decimal" min="2" step="any" value="1.02"></label>
+    <label for="nP">Of that, longest path in parallel, s<input id="nP" type="number" inputmode="decimal" min="2" step="any" value="0.32"></label>
+    <label for="nF">First token, s<input id="nF" type="number" inputmode="decimal" min="2" step="any" value="0.55"></label>
+    <label for="nT">Tokens of the answer<input id="nT" type="number" inputmode="decimal" min="0" step="any" value="250"></label>
+    <label for="nS">Tokens a second<input id="nS" type="number" inputmode="decimal" min="0" step="any" value="67"></label>
+    <label for="nK">New connection, ms per call<input id="nK" type="number" inputmode="decimal" min="0" step="any" value="0"></label>
+    <label for="nN">Calls in a row<input id="nN" type="number" inputmode="decimal" min="0" step="any" value="3"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1.02|0.32|0.55|250|67|0|3">The shop’s assistant</button><button class="chip" type="button" data-p="1.5|0.5|0.8|600|40|160|5">Talkative, new connections</button><button class="chip" type="button" data-p="0.3|0.3|0.4|60|120|0|1">Already lean</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>65%</b><span>of the time: writing</span></div><div><b>1.7 / 5.9 s</b><span>first and last word</span></div><div><b>9.1 ≠ 7.9 s</b><span>added up, measured</span></div><div><b>5.3 → 1.6 s</b><span>streaming</span></div><div><b>−3 / −47%</b><span>half the question, half the answer</span></div><div><b>351</b><span>read tokens = 1 written</span></div><div><b>1.58 → 0.88 s</b><span>side by side, check beside it</span></div><div><b>242 ms</b><span>searching while they’re typing</span></div><div><b>160 ms</b><span>per new connection</span></div><div><b>5.48 → 2.65 s</b><span>slowest 0.1% with a second call</span></div><div><b>18 → 2%</b><span>agents that meet a slow step</span></div><div><b>71 → 83%</b><span>within 2 s thanks to a plan</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 121 in AI Engineer, Volume 3. Next: topic 122, cost engineering. What does one solved task cost, and who are the 5% who use up most of it?</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Reading is quick, writing slow","objects":[{"id":"a","type":"box","x":96,"y":116,"w":1.9,"d":1.9,"h":0.2,"t":"lime","name":""},{"id":"b","type":"box","x":204,"y":116,"w":1.9,"d":1.9,"h":2.9,"t":"red","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"After a while a second call, the quicker one wins","objects":[{"id":"u","type":"box","x":60,"y":86,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":""},{"id":"a","type":"server","x":220,"y":52,"w":1.2,"d":1.2,"h":1.4,"t":"red","name":""},{"id":"b","type":"server","x":220,"y":118,"w":1.2,"d":1.2,"h":1.4,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["u","a"],"t":"red","r":1},{"p":["u","b"],"t":"lime","r":5}]}]},"wh":{"own":1,"vb":[420,236],"label":"One question, eight steps, 5.9 seconds","mean":{"red":"Most of the time","amber":"Noticeable","lime":"Hardly anything","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":24,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"in","pb":1},{"id":"x2","type":"box","x":65,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"ask","pb":1},{"id":"x3","type":"box","x":106,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"find","pb":1},{"id":"x4","type":"box","x":147,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"1st","pb":1},{"id":"x5","type":"box","x":188,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"rest","pb":1},{"id":"x6","type":"box","x":229,"y":148,"w":1,"d":1,"h":0.3,"t":"gray","name":"out","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"middle of 20,000 questions"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"5.9 seconds","rows":["where do they go?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Measure first, step by step","m":[["Safety check","252 ms"],["Rewrite, search, rank","786 ms"],["First token","555 ms"],["Write 250 tokens","!3,756 ms"]],"o":{"x1":{"t":"lime","h":0.2},"x2":{"t":"amber","h":0.48},"x3":{"t":"lime","h":0.14},"x4":{"t":"amber","h":0.44},"x5":{"t":"red","h":3},"x6":{"t":"lime","h":0.24},"k":{"t":"red","nm":"share of the time","rows":["writing          65%","first token      11%","rewriting        11%","the rest         13%"],"hl":{"0":"red"}},"z":{"p":"=look before you cut","pt":"red"}},"f":[],"what":"Before you speed anything up: write down <b>when each step begins and ends<\/b>. Here two thirds of the time go into writing the answer. The search, on which people like to work for weeks, is 1%. Halving it saves 20 ms of 5,900.","say":"Trace first; optimise the biggest span.","ask":["With which tool?","A trace per question (topic 143): bars one below the other, like a timetable. For a start two time stamps per step are enough."]},{"title":"What makes the slow ones slow?","m":[["Whole answer, middle","5.9 s"],["Slowest 5%","7.9 s"],["Their extra","writing, first token, rewriting"],["The search","+2 ms"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":0.38},"x3":{"t":"gray"},"x4":{"t":"amber","h":0.61},"x5":{"t":"red","h":3},"x6":{"t":"gray"},"n":{"p":"=extra in the slowest 5%"},"k":{"t":"amber","nm":"extra, slowest 5%","rows":["writing     +4,644 ms","first token   +767","rewriting     +480","search          +2"],"hl":{"0":"red"}},"z":{"p":"=who’s always late?","pt":"amber"}},"f":[],"what":"The average doesn’t tell you who’s annoyed. Look at the slowest 5% by themselves: <b>which step<\/b> takes longer in them than usual? Here mostly the model calls, because now and then one’s four times as slow. That’s where a second call helps (a later part).","say":"Attribute the tail, not only the mean.","ask":["Why now and then four times as slow?","A busy server at the provider, a lost packet, a cold cache. It happens with everybody, in 1 to 3% of the calls."]},{"title":"Slowest 5% don’t add up","m":[["Sum of all the “slowest 5%”","!9.1 s"],["Really","7.9 s"],["Because","rarely all slow at once"],["So","measure the whole"]],"o":{"x1":{"t":"gray","h":0.38},"x2":{"t":"gray","h":1},"x3":{"t":"gray","h":0.27},"x4":{"t":"gray","h":1.18},"x5":{"t":"gray","h":3},"x6":{"t":"gray","h":0.46},"n":{"p":"=each step’s slowest 5%"},"k":{"t":"amber","nm":"slowest 5%","rows":["added up        9.1 s","measured        7.9","","→ don’t add them"],"hl":{"1":"lime"}},"z":{"p":"=not all buses late today","pt":"amber"}},"f":[],"what":"You can add up averages. The slowest 5% you <b>can’t<\/b>: it hardly ever happens that all eight steps have a bad day in the same question. Whoever adds them up plans for 9.1 seconds although it’s 7.9, and saves in the wrong place.","say":"Percentiles don’t sum; simulate or measure end to end.","ask":["And the other way round?","The more steps in a row, the more often at least one is slow. That’s why long chains need the most care."]},{"title":"Two clocks: first word, last word","m":[["First word","1.7 s"],["Slowest 5%","3.0 s"],["Last word","5.9 s"],["Which one counts?","people: first; programs: last"]],"o":{"x1":{"t":"lime","h":0.2},"x2":{"t":"amber","h":0.48},"x3":{"t":"lime","h":0.14},"x4":{"t":"amber","h":0.44},"x5":{"t":"gray","h":3},"x6":{"t":"gray","h":0.24},"n":{"p":"=until the first word"},"k":{"t":"lime","nm":"two clocks","rows":["first word  1.7/ 3.0 s","last word   5.9/ 7.9 s","","people  → first word"],"hl":{"0":"lime"}},"z":{"p":"=starter and dessert","pt":"lime"}},"f":[],"what":"For people who are reading the <b>first word<\/b> counts, 1.7 s. For a program or an agent that needs the finished text, the last one, 5.9 s. These are two different problems with different remedies. So decide first which clock you’re improving.","say":"TTFT for humans, end-to-end for machines.","ask":["And voice?","The first sound: below 800 ms (topic 100). There every step of this page counts."]}]},"st":{"own":1,"vb":[420,236],"label":"The same answer, shown differently","mean":{"red":"Waits a long time","amber":"All right","lime":"Good","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"end","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"tok","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"sent","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"chat","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"half","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"first useful word, in s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"250 tokens","rows":["67 a second","people read 6"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"All at the end: 5.3 s of nothing","m":[["The answer","is finished after 5.3 s"],["Until then","a turning wheel"],["Then","a wall of text"],["Reading it","takes 42 s"]],"o":{"x1":{"t":"red","h":2.65},"k":{"t":"red","nm":"first useful word","rows":["all at the end   5.3 s","","…","“Is it broken?”"],"hl":{"0":"red"}},"z":{"p":"=soup when all is cooked","pt":"red"}},"f":[],"what":"The person asks and sees nothing for 5.3 seconds. After three seconds they wonder whether it’s broken. Then the whole text arrives at once, and they need another 42 seconds to read it. They’d been able to <b>start reading<\/b> long ago.","say":"Non-streaming wastes the overlap between writing and reading.","ask":["When is that right all the same?","For programs, short answers under a second, and if something must be checked as a whole first."]},{"title":"Token by token: 1.6 s","m":[["First word","after 1.6 s"],["Written","67 tokens a second"],["Read","6 a second"],["Waits after that","never again"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"first useful word","rows":["all at the end   5.3 s","token by token   1.6","","the same work!"],"hl":{"1":"lime"}},"z":{"p":"=starter while it cooks","pt":"lime"}},"f":[],"what":"<b>Streaming<\/b>: each piece is shown at once. The model works exactly as long, but the person starts reading after 1.6 s and never waits again, because it writes ten times as quickly as they read. Nothing has become quicker, and it feels three times as quick.","say":"Streaming cuts perceived latency without less work.","ask":["How quickly does it have to write?","From about 10 tokens a second on it doesn’t matter for people. More only helps programs."]},{"title":"Check sentence by sentence","m":[["Must be checked?","then in pieces"],["Per sentence","20 tokens, 0.3 s"],["First words","2.2 instead of 1.6 s"],["Instead of","5.6 s for the whole"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"amber","h":1.1},"k":{"t":"amber","nm":"first useful word","rows":["all at the end   5.3 s","token by token   1.6","sentence, checked","                 2.2"],"hl":{"3":"amber"}},"z":{"p":"=taste each course","pt":"amber"}},"f":[],"what":"Has a filter got to look at it first (topic 138)? Then hold back <b>one sentence at a time<\/b>, check it, show it. 2.2 instead of 1.6 s, and nothing unchecked gets out. While the person’s reading the first sentence, the next ones have long been checked.","say":"Moderate per sentence with a small hold-back buffer.","ask":["And if sentence 5 isn’t allowed?","Stop, take back what’s been shown, offer something else. Practise that case."]},{"title":"“Great question! …” costs 0.4 s","m":[["25 empty words at the start","+0.4 s"],["Say in the prompt","answer first"],["Half as long an answer","read after 22 instead of 43 s"],["Show steps","“looking at your order …”"]],"o":{"x3":{"t":"gray"},"x4":{"t":"red","h":1},"x5":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"has read everything","rows":["250 tokens        43 s","+ 25 empty ones   47","125 tokens        22","→ shorter wins"],"hl":{"2":"lime"}},"z":{"p":"=skip the speech","pt":"lime"}},"f":[],"what":"“What a great question! I’m happy to help …”: 25 words that nobody needs, 0.4 s later at the point. Say “<b>begin with the answer<\/b>”. And halve the length: read after 22 instead of 43 seconds. During long work show real steps, not a wheel.","say":"Front-load the answer; show real progress for long work.","ask":["“Real steps”?","“Searching 3 documents”, “checking your order 5531”. Never invented ones. People notice."]}]},"sh":{"own":1,"vb":[420,236],"label":"What’s worth more: a shorter question or answer?","mean":{"red":"As it is","lime":"Saves a lot","amber":"Saves little","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"now","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"−3,000","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"−150","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"−220","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"whole answer, in s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"70B, 32 people","rows":["6,000 in, 300 out"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"6,000 in, 300 out: 7.9 s","m":[["First token","0.49 s"],["Writing","7.42 s"],["Altogether","7.91 s"],["Of which writing","94%"]],"o":{"x1":{"t":"red","h":3},"k":{"t":"red","nm":"70B, 32 people","rows":["read 6,000     0.49 s","write 300      7.42","","together       7.91"],"hl":{"1":"red"}},"z":{"p":"=typing takes the time","pt":"red"}},"f":[],"what":"A question with 6,000 tokens, an answer with 300. You’d think the long question was the problem. But it’s <b>read<\/b> in half a second, all at once. The 300 tokens of the answer come one after the other: 7.4 s.","say":"Prefill is parallel, decode is serial.","ask":["Is it always like that?","As long as the question isn’t above 50,000 tokens or nothing comes from a cache. Then reading counts as well."]},{"title":"Half the question: −3%","m":[["3,000 tokens fewer","−0.21 s"],["Altogether","7.70 s"],["A tenth of the question","−5%"],["It’s cheaper all the same","money, not time"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":2.92},"k":{"t":"amber","nm":"altogether","rows":["as it is       7.91 s","question 3,000 7.70","question 600   7.53",""],"hl":{"1":"amber"}},"z":{"p":"=read faster? hardly","pt":"amber"}},"f":[],"what":"Halving the question saves <b>3%<\/b> of the time. Cutting it to a tenth 5%. It’s worth it for the money and for the quality (topic 52), and for the first token. But not for the length of the whole answer.","say":"Trimming input saves cost and TTFT, little total time.","ask":["And the first token?","0.49 → 0.28 s. A common beginning in the cache does the same without cutting anything."]},{"title":"Half the answer: −47%","m":[["150 tokens fewer","−3.72 s"],["“At most 3 sentences”","2.45 s"],["That’s","!−69%"],["One line","in the prompt"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":1.59},"x4":{"t":"lime","h":0.93},"k":{"t":"lime","nm":"altogether","rows":["as it is       7.91 s","answer 150     4.19","3 sentences    2.45","→ −69%"],"hl":{"2":"lime"}},"z":{"p":"=be brief","pt":"lime"}},"f":[],"what":"Halving the answer: 47% less time. “Answer in <b>at most three sentences<\/b>”: 69%. One line in the prompt, no new hardware, and it gets cheaper (written tokens cost five times as much) and pleasanter to read. The strongest lever of all, and hardly anybody pulls it.","say":"Output length is the biggest latency lever.","ask":["Does the model keep to it?","To sentences and points yes, to numbers of words roughly. max_tokens is only the emergency brake: it cuts off in mid-sentence."]},{"title":"One written = 351 read","m":[["One token to write","as long as 351 to read"],["On 2 cores (tiny model)","10"],["So","put rather more in"],["and ask for","less out"]],"o":{"x3":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"lime","nm":"one written token =","rows":["70B, 2 × H100     351","laptop, 2 cores    10","","JSON: short names"],"hl":{"0":"lime"}},"z":{"p":"=listening beats speaking","pt":"lime"}},"f":[],"what":"One written token takes as long as <b>351 read ones<\/b>. So you may confidently give three more examples if the answer gets shorter through them. Also with formats: short field names, no explanations, no repeating of the question, only the changed lines instead of the whole file.","say":"1 output token ≈ hundreds of input tokens of time.","ask":["And thinking models?","They write too, only invisibly. 2,000 tokens of thinking are 50 seconds here. Turn down the effort where it isn’t needed (topic 38)."]}]},"pa":{"own":1,"vb":[420,264],"label":"Who really has to wait for whom?","mean":{"blue":"Running","lime":"Runs beside it","red":"Called off","gray":"Not begun yet"},"objects":[{"id":"c","type":"box","x":34,"y":112,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"check","pb":1},{"id":"p","type":"box","x":98,"y":64,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"profile","pb":1},{"id":"o","type":"box","x":98,"y":122,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"orders","pb":1},{"id":"h","type":"box","x":98,"y":180,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"pages","pb":1},{"id":"r","type":"box","x":162,"y":180,"w":1.1,"d":1.1,"h":0.5,"t":"gray","name":"rank","pb":1},{"id":"m","type":"server","x":222,"y":122,"w":1.2,"d":1.2,"h":1.5,"t":"gray","name":""},{"id":"n","type":"tag","x":122,"y":22,"name":"until the first word"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one after the other","rows":["1.58 s"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"One after the other: 1.58 s","m":[["Check","0.25 s"],["Profile, orders, pages, rank","0.77 s"],["First token","0.55 s"],["Altogether","!1.58 s"]],"o":{"c":{"t":"blue"},"p":{"t":"blue"},"o":{"t":"blue"},"h":{"t":"blue"},"r":{"t":"blue"},"m":{"t":"blue"},"k":{"t":"red","nm":"one after the other","rows":["check            0.25","profile, orders  0.45","pages, rank      0.32","model            0.55"],"hl":{"1":"red"}},"z":{"p":"=one cook, one pan","pt":"red"}},"f":[{"p":["c","p","o","h","r","m"],"t":"blue","r":4}],"what":"Programs are mostly written like this: get the profile, then the orders, then the help pages. Each waits for the one before, although it <b>doesn’t need anything from it<\/b>. 1.58 seconds until the first word.","say":"Sequential awaits hide independent work.","ask":["How do I find such places?","Draw what each step needs. If there’s no arrow between two of them, they may run at the same time."]},{"title":"Searches side by side: 1.14 s","m":[["Profile, orders, pages","at the same time"],["Counts","only the slowest"],["0.77 s","→ 0.32 s"],["Altogether","1.14 s"]],"o":{"c":{"t":"blue"},"p":{"t":"lime"},"o":{"t":"lime"},"h":{"t":"lime"},"r":{"t":"lime"},"m":{"t":"blue"},"k":{"t":"lime","nm":"side by side","rows":["check            0.25","longest of three 0.32","model            0.55","together         1.14"],"hl":{"1":"lime"}},"z":{"p":"=three pans at once","pt":"lime"}},"f":[{"p":["c","p","m"],"t":"lime","r":3},{"p":["c","o","m"],"t":"lime","r":3},{"p":["c","h","r","m"],"t":"lime","r":3}],"what":"Let the three searches run <b>at the same time<\/b>. Then only the slowest one counts: 0.32 instead of 0.77 s. In Python that’s one line, <code>asyncio.gather<\/code>. Really run: 1.58 → 1.14 s.","say":"asyncio.gather independent I/O; pay max, not sum.","ask":["Isn’t that more load?","The same amount of work, only at the same time. The databases have to be able to take the peak."]},{"title":"The check runs next to it: 0.88 s","m":[["Check and searches","start together"],["Shown","only when the check is through"],["0.25 s","disappear completely"],["Altogether","0.88 s"]],"o":{"c":{"t":"lime"},"p":{"t":"lime"},"o":{"t":"lime"},"h":{"t":"lime"},"r":{"t":"lime"},"m":{"t":"blue"},"k":{"t":"lime","nm":"until the first word","rows":["one after other 1.58 s","side by side    1.14","+ check beside  0.88",""],"hl":{"2":"lime"}},"z":{"p":"=cook while they’re seated","pt":"lime"}},"f":[{"p":["p","m"],"t":"lime","r":3},{"p":["o","m"],"t":"lime","r":3},{"p":["h","r","m"],"t":"lime","r":3}],"what":"The safety check says “fine” in 99 of 100 cases. So don’t wait for it: begin with everything, but <b>show nothing<\/b> until it’s through. Its 0.25 s disappear. 1.58 → 0.88, without a quicker model.","say":"Optimistic execution: gate the output, not the work.","ask":["Mustn’t some things wait?","Yes: everything that changes something. Nobody may cancel an order before the check’s finished."]},{"title":"And if the check says no?","m":[["After 0.26 s","“no”"],["Everything else","called off"],["Lost","two searches"],["The model","hadn’t started yet"]],"o":{"c":{"t":"red"},"p":{"t":"gray"},"o":{"t":"red","dead":1},"h":{"t":"gray"},"r":{"t":"red","dead":1},"m":{"t":"gray"},"k":{"t":"amber","nm":"check: no","rows":["refused after  0.26 s","orders: called off","rank:   called off","model:  never begun"],"hl":{"0":"lime"}},"z":{"p":"=stop the cooking","pt":"amber"}},"f":[],"what":"In the rare case of a “no” the rest is <b>called off<\/b>: two small searches for nothing. That’s the price, 1 in 100 times. Important: really call them off, otherwise they go on running and cost money without anybody noticing (topic 124).","say":"Cancel speculative work promptly.","ask":["Does the provider bill a call that’s been broken off?","What’s been written until then, and the reading. So cancel early."]}]},"ea":{"own":1,"vb":[420,220],"label":"Asha’s still typing","mean":{"blue":"Typing","lime":"Already working","red":"For nothing","amber":"Connection","gray":"Not begun yet"},"objects":[{"id":"t","type":"box","x":46,"y":96,"w":2,"d":2,"h":0.4,"t":"gray","name":"typing","pb":1},{"id":"s","type":"box","x":130,"y":96,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"search","pb":1},{"id":"m","type":"server","x":206,"y":100,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"n","type":"tag","x":122,"y":30,"name":"“When does my parcel …”"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"while typing","rows":["nobody’s doing anything"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":200,"name":""}],"steps":[{"title":"Seven seconds nobody uses","m":[["Typing","about 5 to 8 s"],["Then","“send”"],["Only now","check, rewrite, search"],["That’s","0.76 s of waiting"]],"o":{"t":{"t":"blue"},"k":{"t":"gray","nm":"timeline","rows":["0 – 7.0 s   typing","7.0         send","7.0 – 7.8   search","7.8 – 8.3   model"],"hl":{"2":"red"}},"z":{"p":"=waiter stands beside you","pt":"red"}},"f":[],"what":"A person types for five to eight seconds. In that time <b>nothing happens<\/b>. Only when they press “send” does the work begin, and they start waiting. As if the waiter stood next to you while you read the menu, and only then fetched the water.","say":"Typing time is free latency budget.","ask":["Isn’t that spying?","Only use what’s in your own input box, don’t store drafts, and say so in the privacy notice."]},{"title":"A pause of 0.6 s: search already","m":[["Pause","0.6 s without a key"],["Search","with what’s there"],["Still right at “send”","60%"],["Saved","242 ms on average"]],"o":{"t":{"t":"blue"},"s":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"pause / ready / saved","rows":["0.3 s   92%   416 ms","0.6     60%   242","1.0     28%   110",""],"hl":{"1":"lime"}},"z":{"p":"=water’s already coming","pt":"lime"}},"f":[{"p":["t","s"],"t":"lime","r":3}],"what":"If nothing’s been typed for 0.6 seconds, search already with what’s there. In 60% of the cases that’s really the finished question, and the results are there at “send”. Otherwise simply again. On average <b>242 ms<\/b> saved.","say":"Speculative retrieval on typing pause.","ask":["What does it cost?","3.6 searches per question instead of 1. Search costs next to nothing. The rewriting by a model does: leave it out in this preview."]},{"title":"Open the line beforehand: 160 ms","m":[["New connection","3 × 80 ms"],["Kept open","1 × 80 ms"],["Per call","160 ms saved"],["5 calls per answer","!800 ms"]],"o":{"t":{"t":"gray"},"s":{"t":"gray"},"m":{"t":"amber"},"k":{"t":"amber","nm":"before it begins","rows":["new: 80+80+80 = 240 ms","kept open:       80","5 calls:  −800 ms","→ one client for all"],"hl":{"1":"lime"}},"z":{"p":"=stay on the line","pt":"amber"}},"f":[{"p":["t","m"],"t":"amber","r":2}],"what":"Each <b>new connection<\/b> costs three trips there and back (greeting, encryption, question): 240 ms if the provider’s 80 ms away. Kept open: 80. The most frequent mistake in Python: creating a new client for every call. Create one, use it for everything.","say":"Reuse one HTTP client; keep-alive saves 2 RTTs per call.","ask":["How do I notice?","In the trace: a gap before each model call that’s always the same length."]},{"title":"Warm up the beginning","m":[["Chat page opened","send the beginning ahead"],["10,000 tokens","are read"],["First question","reads only what’s new"],["Costs","once at the writing price"]],"o":{"m":{"t":"lime"},"s":{"t":"gray"},"k":{"t":"lime","nm":"page opened","rows":["max_tokens: 0","→ beginning in cache","","first token −0.7 s"],"hl":{"3":"lime"}},"z":{"p":"=oven’s already hot","pt":"lime"}},"f":[{"p":["t","m"],"t":"lime","r":3}],"what":"If the common beginning’s long, let it be <b>read<\/b> already when the page is opened (topic 108): 10,000 tokens are 0.7 seconds that the first question no longer has to wait for. Some providers have a mode of their own for that, with Claude max_tokens: 0.","say":"Pre-warm the prompt cache on session open.","ask":["Is it always worth it?","If at least every third person who opens the page then asks something. Otherwise you’re paying for passers-by."]}]},"he":{"own":1,"vb":[420,256],"label":"One call in fifty is slow","mean":{"blue":"First call","lime":"Second call, wins","red":"Slow","gray":"Called off"},"objects":[{"id":"u","type":"box","x":36,"y":130,"w":1.2,"d":1.2,"h":0.5,"t":"blue","name":"question","pb":1},{"id":"a","type":"server","x":140,"y":84,"w":1.3,"d":1.3,"h":1.6,"t":"gray","name":"1","pb":1},{"id":"b","type":"server","x":140,"y":176,"w":1.3,"d":1.3,"h":1.6,"t":"gray","name":"2","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"first token"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one call","rows":["middle 0.56 s","1 in 100: over 2.6 s"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":232,"name":""}],"steps":[{"title":"Mostly quick, sometimes very slow","m":[["Middle","0.56 s"],["Slowest 5%","1.48 s"],["Slowest 1%","!2.59 s"],["One in a thousand","!5.48 s"]],"o":{"a":{"t":"red"},"k":{"t":"red","nm":"first token","rows":["middle         0.56 s","slowest 5%     1.48","slowest 1%     2.59","1 in 1,000     5.48"],"hl":{"2":"red"}},"z":{"p":"=stuck behind a tractor","pt":"red"}},"f":[{"p":["u","a"],"t":"red","r":2}],"what":"The same question to the same model: mostly half a second, one in a hundred over 2.6. It’s not due to your question, but to <b>that server at that moment<\/b>. A second call would very probably land on another one.","say":"Tail latency is mostly per-attempt bad luck.","ask":["How do I know that?","Send a slow one again. If it’s quick then, it was bad luck; if it’s slow again, it’s the question."]},{"title":"After 1.5 s a second one","m":[["Waited as long as","95 of 100 take"],["Second call","whichever comes first"],["Slowest 1%","2.59 → 2.03 s"],["Additional calls","only 5%"]],"o":{"a":{"t":"red"},"b":{"t":"lime"},"k":{"t":"lime","nm":"slowest 1% / 0.1%","rows":["never     2.59   5.48","after 1.5 2.03   2.65","after 1.2 1.83   2.41","at once   1.18   1.75"],"hl":{"1":"lime"}},"z":{"p":"=order a second taxi","pt":"lime"}},"f":[{"p":["u","a"],"t":"red","r":1},{"p":["u","b"],"t":"lime","r":4}],"what":"If nothing’s come after 1.5 seconds (95 of 100 are quicker), send <b>the same question again<\/b> and take whichever’s there first. The slowest thousandth falls from 5.5 to 2.7 s, and only 5% more calls are made.","say":"Hedge at p95: big tail gains, ~5% extra load.","ask":["Why not two at once right away?","That’s quickest of all but costs double. Only for very important things."]},{"title":"Call off the loser","m":[["Second one’s there","break off the first"],["Otherwise","both go on writing"],["And cost","both"],["And with actions","never twice!"]],"o":{"a":{"t":"gray","dead":1},"b":{"t":"lime"},"k":{"t":"amber","nm":"rules","rows":["loser: cancel at once","at most 1 second call","at most 10% of all","never for actions"],"hl":{"3":"red"}},"z":{"p":"=cancel the first taxi","pt":"amber"}},"f":[{"p":["u","b"],"t":"lime","r":5}],"what":"The loser has to be <b>called off<\/b>, otherwise it writes to the end and you pay twice. And an upper limit: at most 10% second calls. If the provider’s slow as a whole, you’d otherwise double its load, just now. Calls that trigger something (refund!) never get a second one.","say":"Cancel losers; cap the hedge rate; only idempotent calls.","ask":["And the reading costs?","The question’s read twice, for 5% of the calls. For long questions with a cache hardly noticeable."]},{"title":"Agents need it most","m":[["20 steps in a row","one slow one is enough"],["Tasks with a slow step","!18%"],["With second calls","2%"],["The longer the chain","the more"]],"o":{"a":{"t":"lime","dead":0},"b":{"t":"gray"},"k":{"t":"lime","nm":"20 steps","rows":["at least one slow:","  without       18%","  with           2%",""],"hl":{"2":"lime"}},"z":{"p":"=20 buses, one is late","pt":"lime"}},"f":[{"p":["u","a"],"t":"lime","r":4}],"what":"If one call in a hundred is slow, 1 − 0.99²⁰ = <b>18%<\/b> of the tasks of an agent with 20 steps meet at least one. With second calls 2%. What’s a rarity with one call is everyday life in a chain.","say":"Fan-out and chains amplify tails: 1 − (1−p)ⁿ.","ask":["Does that apply to parallel steps too?","Just the same: whoever waits for all of them always waits for the slowest."]}]},"bu":{"own":1,"vb":[420,236],"label":"Two seconds for six steps","mean":{"lime":"Fits","amber":"Optional","red":"Too long","blue":"Compulsory","gray":"Left out"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.3,"t":"gray","name":"in","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.3,"t":"gray","name":"ask","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.3,"t":"gray","name":"find","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.3,"t":"gray","name":"rank","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.3,"t":"gray","name":"1st","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"first word after 2 s: promised"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the promise","rows":["95 of 100 within 2 s"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Without a plan: kept in 71%","m":[["Every step","takes as long as it takes"],["Middle","1.71 s, looks fine"],["Slowest 5%","!2.97 s"],["Promise kept","!71%"]],"o":{"x1":{"t":"blue","h":0.25},"x2":{"t":"amber","h":0.6},"x3":{"t":"blue","h":0.1},"x4":{"t":"amber","h":0.12},"x5":{"t":"red","h":1.5},"k":{"t":"red","nm":"within 2 s","rows":["no plan          71%","","middle 1.71 s","looks fine, isn’t"],"hl":{"0":"red"}},"z":{"p":"=no timetable","pt":"red"}},"f":[],"what":"You’ve promised: the first word after 2 seconds, for 95 of 100. The average is 1.71 s, so everything’s fine? No: only <b>71%<\/b> make it. No step’s too slow by itself, and nobody feels responsible.","say":"An average under the target says nothing about p95.","ask":["Where does the 2 come from?","From people: up to 1 s feels immediate, from 3 s on they get restless. For voice 0.8, for reports 30."]},{"title":"Each step gets its share","m":[["Compulsory","check, find, model"],["Optional","rewriting ≤ 0.7, ranking ≤ 0.25"],["Too slow?","go on without it"],["Kept","80%"]],"o":{"x2":{"t":"amber","h":0.7},"x4":{"t":"amber","h":0.25},"x5":{"t":"red","h":1.2},"k":{"t":"amber","nm":"within 2 s","rows":["no plan          71%","limit per step   80%","","→ and who left it out?"],"hl":{"1":"amber"}},"z":{"p":"=each act has 7 minutes","pt":"amber"}},"f":[],"what":"Divide the two seconds: each step gets a <b>share<\/b> and somebody who’s responsible for it. Optional steps get a time limit: if the rewriting isn’t ready after 0.7 s, you go on with the original question. 80%.","say":"Latency budget per step, owners, timeouts on optional work.","ask":["Doesn’t the answer get worse?","A little, sometimes. Measure with your evals how much each optional step brings. If it’s nothing, leave it out altogether."]},{"title":"One account for all: 83%","m":[["Time left?","use it"],["Little left?","leave optional ones out"],["Kept","83%"],["With all the steps","52%"]],"o":{"x2":{"t":"lime","h":0.6},"x4":{"t":"gray","h":0.1},"k":{"t":"lime","nm":"within 2 s","rows":["no plan          71%","limit per step   80%","common account   83%","all steps in:    52%"],"hl":{"2":"lime"}},"z":{"p":"=time account","pt":"lime"}},"f":[],"what":"Better than fixed shares is a <b>common account<\/b>: before each optional step you look at how much is left and what the compulsory ones still need. A quick check gives its time to the rewriting. 83% kept, but only half of the answers have all the steps.","say":"Deadline propagation: spend what’s left, skip optional steps.","ask":["Do I tell the person?","Not normally. In the trace it has to be written, though: “rewriting left out”."]},{"title":"The rest is the model itself","m":[["Missing to 95%","12 points"],["Cause","first token, slowest 5%: 1.47 s"],["Remedies","second call, cache"],["or","a quicker model"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x5":{"t":"red","h":1.5},"k":{"t":"amber","nm":"still missing","rows":["promise          95%","reached          83%","→ second call","→ quicker model"],"hl":{"2":"lime"}},"z":{"p":"=know what’s left to do","pt":"amber"}},"f":[],"what":"83 isn’t 95. But now you know why: the <b>first token<\/b> of the model has too many slow ones, and no plan can shorten that. Now a second call, a cache for the beginning, a quicker model, or an honest promise of 2.5 s. That’s what a budget’s for: it shows you where you have to work.","say":"Budgets expose which component can’t meet its share.","ask":["What if nobody will give up any time?","Then the promise is wrong. Better to find out on paper than from the customers."]}]}};
+const QA=[{"g":"Seconds","q":"What do you do first?","a":"Measure: a trace per question with start and end of each step."},{"g":"Seconds","q":"Where did the time go here?","a":"65% into writing the answer, 1% into the search."},{"g":"Seconds","q":"May you add up the p95 of the steps?","a":"No: rarely are all slow at the same time; measure the whole."},{"g":"Streaming","q":"What does streaming really change?","a":"The person can start reading earlier; the work stays the same."},{"g":"Streaming","q":"How quickly does it have to write for people?","a":"About 10 tokens a second; they read 6."},{"g":"Streaming","q":"And if the output has to be checked?","a":"Hold back one sentence at a time, check, show."},{"g":"Shorter","q":"Which is worth more, question or answer?","a":"Answer: half of it −47%, half the question −3%."},{"g":"Shorter","q":"Why?","a":"Reading happens all at once, writing token by token: 1 written ≈ 351 read ones."},{"g":"Parallel","q":"How do you find steps that can run together?","a":"Draw what each one needs; without an arrow between them they may."},{"g":"Parallel","q":"Must the safety check come first?","a":"For showing yes, for working no: let it run beside it and call off the rest if it says no."},{"g":"Early","q":"What can you do while somebody’s typing?","a":"Search at a pause; it was right in 60% of the cases."},{"g":"Early","q":"The most frequent mistake with connections?","a":"A new client per call: 160 ms each time."},{"g":"Second call","q":"When do you send it?","a":"After your own p95: 5% more calls, slowest thousandth halved."},{"g":"Second call","q":"What do you have to watch out for?","a":"Call off the loser, upper limit, never for actions."},{"g":"Second call","q":"Why do agents need it most?","a":"1 in 100 per step becomes 18% of the tasks with 20 steps."},{"g":"Budget","q":"What’s a latency budget?","a":"The promised time divided between the steps, each with a share and an owner."},{"g":"Budget","q":"What happens when time’s getting short?","a":"Optional steps are left out, compulsory ones protected."},{"g":"Budget","q":"71 → 83%, promise 95%: and now?","a":"The rest lies with the model: second call, cache, quicker model or another promise."},{"g":"Leading","q":"The team wants to speed up the vector database for two months. Your answer?","a":"Show the trace: 1% of the time. First shorter answers and parallel steps, that’s a week."},{"g":"Leading","q":"The boss says: “The competitor feels quicker.” What do you look at?","a":"First word and beginning of the answer, streaming, length. Film both next to each other."},{"g":"Leading","q":"A quicker model is 3 points worse in the evals but saves a second. How do you decide?","a":"By task: test with real people, look at completion and satisfaction; perhaps quick for easy ones, the better one for the rest (topic 120)."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nC","nP","nF","nT","nS","nK","nN"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(c,p,f,t,s,k,n,g)=>{const a=c+f+k*n/1000,e=a+t/s,L=[['answer half as long',t/s/2],['steps side by side',Math.max(0,c-p)],['keep connections open',k*n/1000],['first token half as long (cache, quicker model)',f/2]].sort((x,y)=>y[1]-x[1]);return ['First word after <b>'+a.toFixed(2)+' s</b>, last word after <b>'+e.toFixed(1)+' s</b>','Without streaming the person waits '+e.toFixed(1)+' s; reading takes '+Math.round(t/6)+' s','Largest levers on the whole: '+L.filter(x=>x[1]>.02).map(x=>x[0]+' (−'+x[1].toFixed(2)+' s)').join(', '),'First word after steps side by side'+(k?' and open connections':'')+': <b>'+(p+f).toFixed(2)+' s</b>']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
