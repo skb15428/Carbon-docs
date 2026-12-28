@@ -1,0 +1,14 @@
+# Purpose: questions in which the second search needs the result of the first. One fixed search against two steps: the program looks for the clue from the first hit (a part number, a zone, a level) and searches with it again.
+import re, numpy as np
+from lab import ask
+from rag import P, answer, right, search
+HOPS = [("The WP-9 shows E6. What does the part I need cost?", ["1,?250"], {"manual-wp-9#Error messages", "spare-parts#Price list"}), ("What does a new gasket for my PC-5 cost?", ["160"], {"manual-pc-5#Cleaning and care", "spare-parts#Price list"}), ("I live in Nashik and I'm a Gold member. What does delivery of a 300 rupee item cost me?", ["free|nothing|0 rupees"], {"delivery#Delivery times", "plus#Levels"}), ("What discount in percent do we get as a company for 60 kettles, and what is the price of one KT-17?", ["12", "1,?190"], {"business#Discounts", "manual-kt-17#Technical data"}),
+        ("My MX-410 shows E7. Where do I have to go in Mumbai?", ["Andheri"], {"manual-mx-410#Error messages", "service-centres#Addresses"}), ("The jar of my MX-210 is cracked. Is that covered, and what does the steel jar cost?", ["not|no", "890"], {"warranty#What is not covered", "spare-parts#Price list"}), ("How many years of warranty does the TS-2 have?", ["1|one"], {"manual-ts-2#Technical data", "warranty#Length of the warranty"}), ("The AF-30 shows E2. Whom do I call in Pune?", ["020 ?5550 ?118"], {"manual-af-30#Error messages", "service-centres#Addresses"})]
+GOOD = ["price of filter set P-9001", "price of lid gasket P-0501", "Gold member free delivery zones", "KT-17 technical data and price", "service centre address in Mumbai", "price of steel jar for MX-210", "warranty in years for toasters", "service centre phone in Pune"]                   # what a good model would search for next
+def next_search(q, hits): return ask(f"Question: {q}\n\nFound so far:\n" + "\n\n".join(f"{h[2]}: {h[3]}" for h in hits) + "\n\nWhich fact is still missing to answer the question completely? Write a search query of 3 to 8 words for it.", max_tokens=25).strip('"')
+def two_steps(q, w=None): a = search(q, 2); w = w or next_search(q, a); b = [h for h in search(w, 4) if h not in a][:2]; return a + b, w
+if __name__ == "__main__":
+    print("8 questions with two steps      both pages found | answered right")
+    one, two, good = [search(q, 4) for q, _, _ in HOPS], [two_steps(q) for q, _, _ in HOPS], [two_steps(q, g) for (q, _, _), g in zip(HOPS, GOOD)]
+    for name, H in (("one search, 4 passages", one), ("second search by the small LLM", [h for h, _ in two]), ("second search by a good model*", [h for h, _ in good])): print(f"{name:31} {sum(need <= {h[0] for h in hs} for (_, _, need), hs in zip(HOPS, H)):15} | {sum(right(answer(q, hs), pat) for (q, pat, _), hs in zip(HOPS, H)):6}")
+    print("* written by a person\n\nwhat the small LLM searched for next:"); [print(f"  {q[:62]:62} → {w[:70]}") for (q, _, _), (_, w) in zip(HOPS, two)]

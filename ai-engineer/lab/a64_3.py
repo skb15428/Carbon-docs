@@ -1,0 +1,15 @@
+# Purpose: two questions in one sentence need two pages. Compares: one search for the whole sentence, and one search per part with the hits taken in turn. How often are both pages among the first four?
+import re, numpy as np
+from lab import ask, embed
+from rag import P, PUBLIC, V
+BOTH = [("How long can I return a mixer and what does the pickup cost?", "returns-2026#Return window", "returns-2026#How to send something back"), ("Do you deliver to Ladakh and can I pay cash there?", "delivery#Delivery times", "payment#Ways to pay"), ("What does E6 on the WP-9 mean, and how much is the filter?", "manual-wp-9#Error messages", "spare-parts#Price list"), ("Can I pay in instalments and how do I cancel if I change my mind?", "payment#Instalments", "cancel#Cancelling"),
+        ("My jar is cracked: is that under warranty and what does a new one cost?", "warranty#What is not covered", "spare-parts#Price list"), ("How do I reset my password and switch on two-step login?", "account#Forgotten password", "account#Two-step login"), ("How long is a gift card valid and can I combine three of them with cash on delivery?", "gift-cards#Redeeming", "payment#Ways to pay"), ("Where is the Pune service centre and what does an estimate cost?", "service-centres#Addresses", "service-centres#Costs after the warranty"),
+        ("How often do I change the purifier's filter and who installs the purifier?", "manual-wp-9#Cleaning and care", "installation#Water purifier"), ("We're a company: what discount for 200 pieces, and can we pay later?", "business#Discounts", "business#Payment terms"), ("When will my refund arrive by card, and do I get shipping back?", "refunds#When the money arrives", "refunds#Partial refunds"), ("What do Platinum members get, and do points expire?", "plus#Levels", "plus#Points")]
+hide = lambda s: np.where(PUBLIC, s, -9.); order = lambda t: [P[i][0] for i in np.argsort(-hide(V @ embed([t], kind="query")[0]))[:8]]
+def by_rule(q): return [x.strip(" ,:") for x in re.split(r",? and (?=what|how|who|can|do|does|is|where|when)|,? and ", q, maxsplit=1)]                          # cut at the "and" before a question word
+def by_llm(q): return [x for x in (re.sub(r"^[\d.)\-\s]+", "", l).strip() for l in ask(f"Split this message into separate, complete questions, one per line. Each must be understandable on its own: repeat names and products. Do not answer.\n\nMessage: {q}", max_tokens=80).split("\n")) if len(x) > 5][:4]
+def in_turn(lists, k): out = []; [out.append(x) for row in zip(*lists) for x in row if x not in out]; return out[:k]                                          # one hit from each part, then the next
+print("12 double questions           both pages among 4 | one of the two | none")
+for name, split in (("one search", lambda q: [q]), ("split at “and”", by_rule), ("split by an LLM", by_llm)):
+    n = [sum(g in in_turn([order(p) for p in split(q)], 4) for g in (a, b)) for q, a, b in BOTH]; print(f"{name:28} {n.count(2):18} | {n.count(1):14} | {n.count(0)}")
+for k in (2, 4): q = BOTH[k][0]; print(f"\n{q}\n  rule: {by_rule(q)}\n  LLM:  {by_llm(q)}")
