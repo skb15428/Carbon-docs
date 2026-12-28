@@ -3526,6 +3526,14 @@
   "94": "pages/94-agent-evals.html",
   "95": "pages/95-statistics-for-evals.html",
   "96": "pages/96-release-gates.html",
-  "97": "pages/97-online-evaluation-and-ab-tests.html"
+  "97": "pages/97-online-evaluation-and-ab-tests.html",
+  "98": "pages/98-vision-language-models.html",
+  "99": "pages/99-speech-to-text-and-text-to-speech.html",
+  "100": "pages/100-real-time-voice-agents.html",
+  "101": "pages/101-image-and-video-generation.html",
+  "102": "pages/102-how-a-gpu-works.html",
+  "103": "pages/103-memory-maths.html",
+  "104": "pages/104-measuring-speed.html",
+  "105": "pages/105-capacity-and-cost-planning.html"
  }
 };
