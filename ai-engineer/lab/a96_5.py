@@ -1,0 +1,10 @@
+# Purpose: what do evals cost, and how do you get the bill down without seeing less? First the bill for a team, lever by lever. Then measured: how many cases does a gate need if it may stop as soon as it's sure?
+import math, time, numpy as np
+from evalset import run
+def bill(name, calls, tok=1300, out=60, judge=.90, share=1., batch=1.): cost = calls * ((tok * 80 + out * 400) / 1e6 * batch + judge * share * batch); print(f"  {name:62} ₹{cost:9,.0f}"); return cost
+print("a team: 30 pull requests a week with 5 pushes each, 300 cases, every case marked by the large judge (₹0.90)\na month:"); n = 30 * 5 * 4.3 * 300
+a = bill("everything, always", n); bill("40 cases on each push, 300 only before merging", 30 * 4.3 * (5 * 40 + 300)); m = 30 * 4.3 * (5 * 40 + 300); bill("+ unchanged answers come from the store (60%)", m * .4); bill("+ code marks first, judge only for a quarter", m * .4, share=.25); bill("+ small judge, large one only where it’s unsure (₹0.47)", m * .4, share=.25, judge=.47); z = bill("+ the 300 at night in the batch interface (half price)", m * .4, share=.25, judge=.47, batch=.7); print(f"  → {a / z:.0f} times cheaper")
+t = time.perf_counter(); run("v2 + “only from the sources”"); b = time.perf_counter() - t; print(f"\nmeasured: the 60 cases again, answers from the disk: {b:.1f} s instead of about {60 * 2.2:.0f} s")
+def early(true, good=.80, bad=.70, a=.05, r=np.random.default_rng(0), runs=3000, most=2000):          # Wald's test: after each case one step up or down, stop at the edge
+    up, down = math.log(good / bad), math.log((1 - good) / (1 - bad)); hi, lo = math.log((1 - a) / a), -math.log((1 - a) / a); x = np.where(r.random((runs, most)) < true, up, down).cumsum(1); first = lambda M: np.where(M.any(1), M.argmax(1), most); h, l = first(x > hi), first(x < lo); return np.mean(np.minimum(h, l) + 1), np.mean(h < l)
+print(f"\nstopping early: is the rate 80% (fine) or 70% (block)? fixed: {math.ceil((1.645 * (.8 * .2) ** .5 + 1.645 * (.7 * .3) ** .5) ** 2 / .01)} cases. With early stop on average:"); [print(f"  really {t:.0%}: {early(t)[0]:4.0f} cases, “fine” in {early(t)[1]:.0%}") for t in (.90, .80, .75, .70, .50)]

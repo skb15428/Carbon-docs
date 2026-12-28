@@ -1,0 +1,15 @@
+# Purpose: the exercise as a tool: measured values in, first repair out. Goes from the front to the back (search, order, prompt, model, documents), because a mistake at the front spoils everything behind it, and estimates how many answers each repair could win at most.
+RULES = [("the right passage isn't found", "search: look at chunking, a different embedding model, word index in addition", lambda r: not r["found"]), ("found, but the model says “I don't know”", "prompt too strict, or too many passages: loosen it, show 2 instead of 8", lambda r: r["refused"]),
+         ("claims something that isn't in the sources", "prompt “only from the sources”, check the numbers before sending", lambda r: not r["faithful"]), ("faithful, but doesn't answer the question", "understand the question better (topic 64), show the question again after the sources", lambda r: not r["relevant"]), ("faithful, relevant, and still wrong", "the documents! out of date, contradictory, or the reference answer is wrong", lambda r: True)]
+def diagnose(rows, unanswerable=()):
+    """rows: one dict per question with an answer in the documents: found, refused, faithful, relevant, right (true or false). unanswerable: True for each one that was refused."""
+    wrong = [r for r in rows if not r["right"]]; count = {}
+    for r in wrong: name = next(n for n, _, test in RULES if test(r)); count[name] = count.get(name, 0) + 1          # the first rule that fits counts: from the front to the back
+    print(f"{len(rows) - len(wrong)} of {len(rows)} right"); [print(f"  {k:2} × {n:44} → {next(h for m, h, _ in RULES if m == n)}") for n, k in sorted(count.items(), key=lambda x: -x[1])]
+    if unanswerable and sum(unanswerable) / len(unanswerable) < .9: print(f"   ! of {len(unanswerable)} questions without an answer only {sum(unanswerable)} were refused → a gate before the model")
+    if count: n, k = max(count.items(), key=lambda x: x[1]); print(f"  first repair: {n}. At best {len(rows) - len(wrong)} → {len(rows) - len(wrong) + k} of {len(rows)}")
+    return count
+def rows(n, right, **broken): out = [dict(found=True, refused=False, faithful=True, relevant=True, right=True) for _ in range(right)]; return out + [dict(found=k != "found", refused=k == "refused", faithful=k != "faithful", relevant=k != "relevant", right=False) for k, m in broken.items() for _ in range(m)]
+if __name__ == "__main__":
+    print("system A"); diagnose(rows(100, 71, found=17, refused=5, faithful=4, relevant=3), [True] * 19 + [False]); print("\nsystem B"); diagnose(rows(100, 78, found=3, refused=14, faithful=3, relevant=2), [True] * 20); print("\nsystem C"); c = diagnose(rows(100, 80, found=2, faithful=2, none=16), [True] * 12 + [False] * 8)
+    both = [dict(found=False, refused=False, faithful=False, relevant=True, right=False)]; assert list(diagnose(both)) == ["the right passage isn't found"] and max(c, key=c.get) == "faithful, relevant, and still wrong"; print("\ntwo mistakes in one answer count only at the front: right")

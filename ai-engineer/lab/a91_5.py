@@ -1,0 +1,8 @@
+# Purpose: one number or a scorecard? Five versions of the assistant with everything that counts: right, refuses rightly, voice, length, cost. Three ways of making ONE number out of it, by reasonable people: each has a different winner.
+import re, numpy as np
+from evalset import run
+V = ["v1 first try", "v2 + “only from the sources”", "v3 + 8 passages", "v6 + refuses when nothing fits", "v7 + polite"]; PASS = {"v1": 4, "v2": 4, "v3": 8, "v6": 2, "v7": 2}
+def card(v): R = run(v); k = [r for r in R if r["kind"] != "should refuse"]; n = [r for r in R if r["kind"] == "should refuse"]; w = np.mean([len(r["answer"].split()) for r in R]); return {"facts right": np.mean([r["ok"] for r in k]), "refuses rightly": np.mean([r["ok"] for r in n]), "right voice": np.mean([not re.match(r"(I|My|I've|I'm)\b", r["answer"].strip()) or "don't know" in r["answer"] for r in R]), "≤ 25 words": np.mean([len(r["answer"].split()) <= 25 for r in R]), "₹ per 1,000": 1000 * ((150 + PASS[v[:2]] * 90) * 80e-6 + w * 1.35 * 400e-6)}
+C = {v: card(v) for v in V}; keys = list(next(iter(C.values()))); print(f"{'':32}" + " | ".join(keys)); [print(f"{v:32}" + " | ".join(f"{c[k]:{len(k)}.0{'f' if '₹' in k else '%'}}" for k in keys)) for v, c in C.items()]
+W = {"the service lead (facts first)": (.7, .1, .1, .1), "the lawyer (never invent)": (.3, .6, .05, .05), "marketing (sounds right, short)": (.2, .1, .4, .3)}; print("\none number, weighted by …")
+for who, w in W.items(): s = {v: sum(a * c[k] for a, k in zip(w, keys)) for v, c in C.items()}; o = sorted(s, key=s.get, reverse=True); print(f"  {who:34} " + ", ".join(f"{v[:2]} {s[v]:.2f}" for v in o))

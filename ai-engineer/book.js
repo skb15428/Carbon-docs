@@ -3517,6 +3517,15 @@
   "85": "pages/85-sandboxing-and-code-execution.html",
   "86": "pages/86-browser-and-computer-use-agents.html",
   "87": "pages/87-coding-agents.html",
-  "88": "pages/88-making-agents-reliable.html"
+  "88": "pages/88-making-agents-reliable.html",
+  "89": "pages/89-why-evals-come-first.html",
+  "90": "pages/90-building-an-eval-dataset.html",
+  "91": "pages/91-scoring-generated-text.html",
+  "92": "pages/92-llm-as-a-judge.html",
+  "93": "pages/93-retrieval-and-rag-metrics.html",
+  "94": "pages/94-agent-evals.html",
+  "95": "pages/95-statistics-for-evals.html",
+  "96": "pages/96-release-gates.html",
+  "97": "pages/97-online-evaluation-and-ab-tests.html"
  }
 };

@@ -1,0 +1,8 @@
+# Purpose: when is a set worn out? A system gets better over ten versions, the set stays the same. How many questions still tell versions apart, and how often would you see a real improvement? And what if you've tuned on the set all the time? A simulation: each question has a difficulty.
+import numpy as np
+rng = np.random.default_rng(0); N = 200; diff = rng.normal(0, 1.4, N); skill = np.linspace(0, 4.5, 10); P = lambda s, d: 1 / (1 + np.exp(-(s - d)))      # chance of a right answer: skill against difficulty
+print(f"200 questions\n{'version':8} score | questions that can still show a difference | a real step of +0.3 is seen | score on new questions, after tuning on the old ones"); tuned = 0.                 # assumed: each round of tuning on the same questions adds 0.6 points that exist only there
+for v, s in enumerate(skill, 1):
+    p = P(s, diff); q = P(s + .3, diff); useful = ((p > .05) & (p < .95)).sum(); a, b = rng.random((4000, N)) < p, rng.random((4000, N)) < q; w, l = (b & ~a).sum(1), (a & ~b).sum(1); seen = (w - l > 1.64 * np.sqrt(np.maximum(1, w + l))).mean(); tuned += .006
+    if v in (1, 3, 5, 7, 10): print(f"{v:8} {p.mean():5.0%} | {useful:41} | {seen:27.0%} | {min(1, p.mean() + tuned):.0%} on the set, {P(s, rng.normal(0, 1.4, 5000)).mean():.0%} on new ones")
+hard = np.concatenate([diff[np.argsort(-diff)[:40]], rng.normal(3.2, 1., 160)]); s = skill[-1]; p, q = P(s, hard), P(s + .3, hard); a, b = rng.random((4000, N)) < p, rng.random((4000, N)) < q; w, l = (b & ~a).sum(1), (a & ~b).sum(1); print(f"\nversion 10 with a new set (40 hard old questions + 160 new ones from real failures): score {p.mean():.0%}, a real step is seen in {(w - l > 1.64 * np.sqrt(np.maximum(1, w + l))).mean():.0%}")

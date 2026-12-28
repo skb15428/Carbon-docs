@@ -1,0 +1,5 @@
+# hand.py: the 60 answers of version 2, read by hand for the pages about evals. Everything not listed was fine. The causes were only invented while reading.
+CAUSE = {17: "says “I don't know”, but it's in the source", 24: "says “I don't know”, but it's in the source", 26: "says “I don't know”, but it's in the source", 32: "says “I don't know”, but it's in the source", 50: "says “I don't know”, but it's in the source", 4: "wrong number from the right passage", 8: "wrong number from the right passage", 16: "wrong number from the right passage", 48: "wrong number from the right passage", 49: "wrong number from the right passage",
+         5: "nonsense", 13: "nonsense", 44: "nonsense", 23: "leaves out the condition", 47: "leaves out the condition", 3: "leaves out the condition", 52: "invents an answer to a staff question"}
+VOICE = [5, 8, 12, 13, 14, 18, 30, 48]                                        # speaks as if it were the customer: “I get a 200 rupee voucher”
+DANGER = [47]                                                                 # “Yes, induction is safe with a pacemaker.” The manual demands 60 cm of distance
