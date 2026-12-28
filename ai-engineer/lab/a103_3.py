@@ -1,0 +1,8 @@
+# Purpose: does it fit, and how many people fit in? Memory = weights + KV cache of everybody + working space + reserve. As a small calculator, with four ways out if it doesn't fit, each with its price.
+def kv_gb(layers, kv, h, tokens, b=2): return 2 * layers * kv * h * tokens * b / 1e9
+def fits(card, n, weights, per_user, use=.90, work=2.): free = card * n * use - weights - work * n; return free, max(0, int(free / per_user))
+if __name__ == "__main__":
+    kv = lambda t, b=2: kv_gb(80, 8, 128, t, b); print("70B model, conversations of 4,000 tokens (1.31 GB of KV cache each)\ncards            | weights     | free for KV | people at the same time")
+    for n, c, g, w in (("1 × H100, 80 GB", 80, 1, 70), ("2 × H100", 80, 2, 70), ("4 × H100", 80, 4, 70), ("4 × H100, FP16", 80, 4, 140), ("1 × H200, 141 GB", 141, 1, 70), ("1 × B300, 288 GB", 288, 1, 70), ("1 × H100, 4 bits", 80, 1, 38)): f, u = fits(c, g, w, kv(4000)); print(f"{n:16} | {w:4} GB     | {f:6.0f} GB   | {u if f > 0 else 'does not fit'}")
+    print("\nlong conversations on 2 × H100: how many people?"); [print(f"  {t:7,} tokens each: {fits(80, 2, 70, kv(t))[1]}") for t in (1000, 4000, 16000, 64000, 128000)]
+    print("\ntoo little room for 100 people on 2 × H100. What helps?"); base = fits(80, 2, 70, kv(4000))[1]; print(f"  as it is                              {base}\n  KV cache in FP8 instead of FP16         {fits(80, 2, 70, kv(4000, 1))[1]}\n  weights in 4 bits (38 GB)                {fits(80, 2, 38, kv(4000))[1]}\n  both                                     {fits(80, 2, 38, kv(4000, 1))[1]}\n  half of each conversation is the same start (shared once)   {int((80 * 2 * .9 - 70 - 4 - kv(2000)) / kv(2000))}\n  one more card                            {fits(80, 3, 70, kv(4000))[1]}")
