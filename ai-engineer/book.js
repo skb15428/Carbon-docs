@@ -3534,6 +3534,17 @@
   "102": "pages/102-how-a-gpu-works.html",
   "103": "pages/103-memory-maths.html",
   "104": "pages/104-measuring-speed.html",
-  "105": "pages/105-capacity-and-cost-planning.html"
+  "105": "pages/105-capacity-and-cost-planning.html",
+  "106": "pages/106-batching.html",
+  "107": "pages/107-pagedattention-and-vllm.html",
+  "108": "pages/108-prefix-caching.html",
+  "109": "pages/109-quantization.html",
+  "110": "pages/110-speculative-decoding.html",
+  "111": "pages/111-splitting-prefill-and-decode.html",
+  "112": "pages/112-serving-across-many-gpus.html",
+  "113": "pages/113-serving-engines-compared.html",
+  "114": "pages/114-gpu-autoscaling-and-kubernetes.html",
+  "115": "pages/115-load-balancing-for-llms.html",
+  "116": "pages/116-serving-many-lora-adapters.html"
  }
 };

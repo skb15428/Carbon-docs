@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serving many LoRA adapters</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-116">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.2 Serving LLMs / Topic 116</p>
+  <h1>Serving many LoRA adapters</h1>
+  <p class="sub">300 customers, each with a model of his own, on two cards: that’s possible, because fine-tuning only changes about a hundredth. You train four real additions, let them calculate in one group, and see what happens when one number gets mixed up: somebody else’s secret comes out.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One base, many additions</h3><p>8 GB once, 84 MB each.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>One wrong number</h3><p>Milo gets Kite’s partner code.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Batching, isolation and versions are measured with a small model of our own (2.2 million weights) and additions trained for four invented customers. Places and cold starts are simulated for a 70B model.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#one">1 One base, many</a><a href="#ba">2 Batching adapters</a><a href="#sl">3 Loading and evicting</a><a href="#co">4 Cold adapters</a><a href="#is">5 Isolation</a><a href="#ve">6 Versions and rollback</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>How much smaller?</th><td>8B: 84 MB instead of 8 GB; 2,400 → 33 GB</td><td>base once, additions beside it</td></tr><tr><th>Different ones in one group?</th><td>37 ms, as quick as without (38)</td><td>base together, additions per row</td></tr><tr><th>How many places?</th><td>24: 5.3 s, 32: 0.05 s</td><td>as many as people at the same time</td></tr><tr><th>Cold ones?</th><td>11% from the store, 3.65 s</td><td>all in memory, fetch when the page opens</td></tr><tr><th>Kept apart?</th><td>wrong number → foreign secret</td><td>name from the key, into the cache key</td></tr><tr><th>New base?</th><td>v1.1: 91%, v2: 4%</td><td>retrain, test, move customer by customer</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>An addition is a hundredth of the model.</li><li>It contains customer data.</li><li>Places on the card limit customers, not speed.</li><li>Its name belongs into every key.</li><li>It only fits the base it was made for.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you serve 300 fine-tuned models?”</h3>
+  <div class="frame"><div><b>1. Share</b><span>one base, LoRA per tenant</span></div><div><b>2. Batch</b><span>heterogeneous adapters</span></div><div><b>3. Tier</b><span>GPU slots, RAM, store</span></div><div><b>4. Isolate</b><span>identity, cache key, base hash</span></div></div>
+  <p class="trap"><b>Common trap:</b> “LoRA adapters are just small config files.” They’ve learnt from a customer’s data and can recite it. In the experiment a mixed-up number was enough for one customer to get another one’s partner code. Protect them like the data itself.</p>
+ </div>
+</section>
+
+<section class="band topic" id="one">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>One base model, hundreds of adapters</h2>
+  <p class="lede">300 guests don’t need 300 houses. One building, and everybody hangs up their own curtains.</p>
+  <div class="scene" data-scene="one"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Fine-tuning with <b>LoRA</b> stores only the difference: two narrow tables per layer. 8B: 84 MB, 70B: 414 MB (rank 16).</p>
+  <p style="max-width:78ch;color:var(--body)">300 whole models: 2,400 GB and 300 cards. Base + 300 additions: <b>33 GB</b>, one card.</p>
+  <p style="max-width:78ch;color:var(--body)">Small, but effective: 2.8% additional weights raise our own model from 8 to 90%.</p>
+  <div class="scroll"><table><thead><tr><th>Model</th><th>Base</th><th>One addition: rank 8 / 16 / 64</th><th>300 whole models</th><th>Base + 300 additions</th></tr></thead><tbody><tr><td>8B</td><td>8 GB</td><td>42 / <b>84</b> / 336 MB</td><td>2.4 TB</td><td><b>33 GB</b></td></tr><tr><td>70B</td><td>70 GB</td><td>207 / <b>414</b> / 1,657 MB</td><td>21 TB</td><td>194 GB</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how large is an addition?</h3>
+  <ol class="oneline"><li>One table of 4,096 × 4,096 = 16.8 million numbers.</li><li>As B × A with rank 16: 4,096 × 16 + 16 × 4,096 = <b>131,072</b>. That’s 0.8%.</li><li>8B: four tables for attention + three for thinking = 1.31 million per layer, × 32 layers = 42 million.</li><li>× 2 bytes = <b>84 MB</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also: adapter, multi-LoRA.</li><li>y = x·W + x·A·B.</li><li>Rank 8 to 32 is enough nearly always.</li><li>Same base for all, otherwise it’s no use.</li><li>The price per token stays that of the base.</li></ul></div>
+  <details class="code"><summary>Python: sizes, money, and a check with our own model</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_1.py</a></div><pre><code><span class="c"># Purpose: 300 customers, each with a fine-tuned version of the same model. A model of its own for each, or one base model plus small additions (LoRA)? Sizes, cards and money, and our own small model as a check.</span>
+def lora(d, ff, kv, layers, r=16, bytes_=2): return layers * r * (2 * (d + d) + 2 * (d + kv) + 3 * (d + ff)) * bytes_ / 1e6          <span class="c"># MB: additions on q, o (d → d), k, v (d → kv) and the three tables of the thinking part</span>
+if __name__ == "__main__":
+    print("model | base    | one addition, rank 8 / 16 / 64 | 300 whole models | base + 300 additions")
+    for n, gb, a in (("8B", 8, (4096, 14336, 1024, 32)), ("70B", 70, (8192, 28672, 1024, 80))): s = [lora(*a, r=r) for r in (8, 16, 64)]; print(f"{n:5} | {gb:4} GB | {s[0]:7.0f} / {s[1]:4.0f} / {s[2]:5,.0f} MB      | {300 * gb / 1000:13.1f} TB | {gb + 300 * s[1] / 1000:.0f} GB")
+    print(f"\n8B, 300 customers, together 6 questions a second: 300 cards × ₹359 × 720 h = ₹{300 * 359 * 720 / 1e5:,.0f} lakh a month, or 2 cards with all the additions = ₹{2 * 359 * 720 / 1e5:.1f} lakh")
+    from adapters import CUST, loaded, right, size; from spec import large
+    M = loaded(); n = sum(a.numel() + b.numel() for a, b in M.get(0)); print(f"\nour own small model: base {size(large()):,} weights, one addition {n:,} ({n / size(large()):.1%})\nnext token right, texts of … | base only | with their own addition"); [print(f"{c:29} | {right(M, -1, c):9.0%} | {right(M, i, c):.0%}") for i, c in enumerate(CUST)]
+
+<span class="c"># Output:</span>
+<span class="c"># model | base    | one addition, rank 8 / 16 / 64 | 300 whole models | base + 300 additions</span>
+<span class="c"># 8B    |    8 GB |      42 /   84 /   336 MB      |           2.4 TB | 33 GB</span>
+<span class="c"># 70B   |   70 GB |     207 /  414 / 1,657 MB      |          21.0 TB | 194 GB</span>
+<span class="c"># </span>
+<span class="c"># 8B, 300 customers, together 6 questions a second: 300 cards × ₹359 × 720 h = ₹775 lakh a month, or 2 cards with all the additions = ₹5.2 lakh</span>
+<span class="c"># </span>
+<span class="c"># our own small model: base 2,188,416 weights, one addition 61,440 (2.8%)</span>
+<span class="c"># next token right, texts of … | base only | with their own addition</span>
+<span class="c"># kite                          |        6% | 90%</span>
+<span class="c"># milo                          |        8% | 92%</span>
+<span class="c"># zara                          |        9% | 91%</span>
+<span class="c"># omni                          |        9% | 89%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ba">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Batching different adapters together</h2>
+  <p class="lede">One coach, 50 passengers, everybody with their own headphones. The coach drives once; what’s in your ears is your affair.</p>
+  <div class="scene" data-scene="ba"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One customer after the other means small groups: 46 ms. Melting the additions in and out: 51.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>All together</b>: the base is calculated once for everybody, the small part per row. 37 ms, as without additions.</p>
+  <p style="max-width:78ch;color:var(--body)">The same tokens come out, 100%. And 16 different customers are as quick as four.</p>
+  <div class="scroll"><table><thead><tr><th>16 questions, 4 customers</th><th>Time</th><th>Same tokens</th></tr></thead><tbody><tr><td>one customer after the other</td><td>46 ms</td><td>(yardstick)</td></tr><tr><td>melt in, calculate, take out</td><td>51 ms</td><td>100%</td></tr><tr><td><b>all together, each his own</b></td><td><b>37 ms</b></td><td><b>100%</b></td></tr><tr><td>all without an addition</td><td>38 ms</td><td></td></tr><tr><td>16 different customers</td><td>38 ms</td><td></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one row in the group</h3>
+  <ol class="oneline"><li>x has 192 numbers. Together: 16 rows × W (192 × 768): one large calculation.</li><li>Row 3 belongs to Zara: x₃ × A(Zara) → 8 numbers.</li><li>× B(Zara) → 768 numbers, a small correction.</li><li>Add them. Per row 7,680 multiplications instead of 147,456: <b>5%</b> more.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Merging: only if one customer has the card for himself.</li><li>Papers: Punica, S-LoRA.</li><li>Large models: measure 5 to 20% loss.</li><li>Mixed with questions to the plain base, too.</li><li>Very popular one: its own server, merged.</li></ul></div>
+  <details class="code"><summary>Python: three ways, compared</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_2.py</a></div><pre><code><span class="c"># Purpose: sixteen questions, four customers, four different additions. Three ways to calculate it: one customer after the other, melt the addition into the weights and out again, or all in one group with each row's own addition. Is the result the same, and how long does it take?</span>
+import time, torch
+from adapters import CTX, CUST, Multi, base, data, loaded
+if __name__ == "__main__":
+    M = loaded(); X = torch.stack([data(CUST[i % 4], 60, 7 + i)[:96] for i in range(16)]); who = [i % 4 for i in range(16)]
+    def turns(): Y = [None] * 16; [Y.__setitem__(i, y) for c in range(4) for idx in [[i for i in range(16) if who[i] == c]] for i, y in zip(idx, M(X[idx], [c] * 4))]; return torch.stack(Y)
+    def melt():
+        Y = [None] * 16
+        for c in range(4):
+            D = [p.B[c] @ p.A[c] for p in M.P]; [p.lin.weight.add_(d) for p, d in zip(M.P, D)]; idx = [i for i in range(16) if who[i] == c]; [Y.__setitem__(i, y) for i, y in zip(idx, M(X[idx], [-1] * 4))]; [p.lin.weight.sub_(d) for p, d in zip(M.P, D)]
+        return torch.stack(Y)
+    with torch.no_grad():
+        def clock(f, k=30): f(); T = []; [T.append((lambda t: (f(), time.perf_counter() - t)[1])(time.perf_counter())) for _ in range(k)]; return sorted(T)[k // 2] * 1000
+        ref = turns(); print("16 questions of 96 tokens, 4 customers (small model, 2 cores)\nway                                  | time   | largest difference | same token chosen")
+        for n, f in (("one customer after the other", turns), ("melt in, calculate, take out", melt), ("all together, each its own addition", lambda: M(X, who)), ("for comparison: all base model", lambda: M(X, [-1] * 16))): y = f(); same = "" if "base" in n else f"{float((y - ref).abs().max()):18.6f} | {float((y.argmax(-1) == ref.argmax(-1)).float().mean()):.1%}"; print(f"{n:36} | {clock(f):3.0f} ms | {same}")
+        B = Multi(base(), 16); [B.put(i, M.get(i % 4)) for i in range(16)]; print(f"\n16 questions from 16 different customers: {clock(lambda: B(X, list(range(16)))):.0f} ms; how many different ones there are doesn't matter")
+
+<span class="c"># Output:</span>
+<span class="c"># 16 questions of 96 tokens, 4 customers (small model, 2 cores)</span>
+<span class="c"># way                                  | time   | largest difference | same token chosen</span>
+<span class="c"># one customer after the other         |  46 ms |           0.000000 | 100.0%</span>
+<span class="c"># melt in, calculate, take out         |  51 ms |           0.000040 | 100.0%</span>
+<span class="c"># all together, each its own addition  |  37 ms |           0.000047 | 100.0%</span>
+<span class="c"># for comparison: all base model       |  38 ms | </span>
+<span class="c"># </span>
+<span class="c"># 16 questions from 16 different customers: 38 ms; how many different ones there are doesn't matter</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sl">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Loading and evicting</h2>
+  <p class="lede">A cloakroom with 8 hooks and 20 guests. It doesn’t matter how large the hall is: the ninth stands at the door with his coat.</p>
+  <div class="scene" data-scene="sl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Whoever’s writing keeps his place. With <b>too few places</b> new customers have to wait although the card is idle: 8 or 16 places, the queue grows without end.</p>
+  <p style="max-width:78ch;color:var(--body)">32 places for 32 people at the same time: 0.05 s.</p>
+  <p style="max-width:78ch;color:var(--body)">Places cost room for notes: 13.3 GB at rank 16, 53 GB at rank 64.</p>
+  <div class="scroll"><table><thead><tr><th>Places on the card</th><th>Room for them (70B, rank 16)</th><th>Has to be fetched</th><th>Slowest 5% wait</th></tr></thead><tbody><tr><td>8</td><td>3.3 GB</td><td>71%</td><td><b>without end</b></td></tr><tr><td>16</td><td>6.6 GB</td><td>58%</td><td><b>without end</b></td></tr><tr><td>24</td><td>9.9 GB</td><td>51%</td><td>5.33 s</td></tr><tr><td><b>32</b></td><td>13.3 GB</td><td>46%</td><td><b>0.05 s</b></td></tr><tr><td>64</td><td>26.5 GB</td><td>34%</td><td>0.05 s</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: choosing the settings</h3>
+  <ol class="oneline"><li>At most 45 people at the same time per server (topic 106).</li><li>max_loras = 45 would always be enough. Measured are 30 different customers at most → <b>32</b>.</li><li>max_lora_rank = 16, agreed for everybody. 32 × 414 MB = 13.3 GB.</li><li>Room for notes 70 − 13.3 = 56.7 GB = 173,000 tokens: enough for 45 × 3,000.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>vLLM: max_loras, max_cpu_loras, max_lora_rank.</li><li>The default is 1 place.</li><li>LRU, but never someone who’s writing.</li><li>Balancer: customers to where they already are.</li><li>Metric: waiting although there’s room for notes.</li></ul></div>
+  <details class="code"><summary>Python: 8 to 128 places</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_3.py</a></div><pre><code><span class="c"># Purpose: 500 customers with additions, but only a few places for them on the card. If all the places are taken by people who are just writing, the next one has to wait, however empty the server is. How many places are right? 70B model, 4 questions per second, an answer takes 8 seconds.</span>
+import heapq, numpy as np
+from collections import OrderedDict
+def play(slots, rate=4., stay=8., n=20000, customers=500, load=.05, a=1.1, seed=0):          <span class="c"># load: seconds to bring an addition from normal memory onto the card</span>
+    r = np.random.default_rng(seed); p = 1 / np.arange(1, customers + 1) ** a; C = r.choice(customers, n, p=p / p.sum()); T = np.cumsum(r.exponential(1 / rate, n)); S = r.exponential(stay, n); on, use, end, wait, W, new = OrderedDict(), {}, [], [], [], 0
+    def start(t, i):
+        nonlocal new
+        c = C[i]
+        if c not in on:
+            if len(on) &gt;= slots:
+                old = next((k for k in on if not use.get(k)), None)          <span class="c"># the one that hasn't been used for longest and that nobody needs at the moment</span>
+                if old is None: return False
+                on.pop(old)
+            on[c] = 1; new += 1; W.append(t - T[i] + load)
+        else: W.append(t - T[i])
+        on.move_to_end(c); use[c] = use.get(c, 0) + 1; heapq.heappush(end, (t + S[i], c)); return True
+    def free(until):
+        while end and end[0][0] &lt;= until:
+            t, c = heapq.heappop(end); use[c] -= 1
+            while wait and start(t, wait[0]): wait.pop(0)
+    for i in range(n): free(T[i]); (wait or not start(T[i], i)) and wait.append(i)
+    free(1e18); return np.array(W), new / n
+if __name__ == "__main__":
+    from a116_1 import lora
+    mb = lora(8192, 28672, 1024, 80); print(f"500 customers (few large, many small), about 32 people writing at the same time; one addition takes {mb:.0f} MB\nplaces on the card | room for that | addition has to be fetched | wait: middle | slowest 5%")
+    for s in (8, 16, 24, 32, 64, 128): w, new = play(s); print(f"{s:18} | {s * mb / 1000:10.1f} GB | {new:25.0%} | " + (f"{np.median(w):10.2f} s | {np.quantile(w, .95):8.2f} s" if np.median(w) &lt; 60 else "the queue grows without end"))
+
+<span class="c"># Output:</span>
+<span class="c"># 500 customers (few large, many small), about 32 people writing at the same time; one addition takes 414 MB</span>
+<span class="c"># places on the card | room for that | addition has to be fetched | wait: middle | slowest 5%</span>
+<span class="c">#                  8 |        3.3 GB |                       71% | the queue grows without end</span>
+<span class="c">#                 16 |        6.6 GB |                       58% | the queue grows without end</span>
+<span class="c">#                 24 |        9.9 GB |                       51% |       0.05 s |     5.33 s</span>
+<span class="c">#                 32 |       13.3 GB |                       46% |       0.00 s |     0.05 s</span>
+<span class="c">#                 64 |       26.5 GB |                       34% |       0.00 s |     0.05 s</span>
+<span class="c">#                128 |       53.0 GB |                       22% |       0.00 s |     0.05 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Cold adapters</h2>
+  <p class="lede">Your jacket: on the hook beside the door, in the hall cupboard, or in the cellar. If you hear the taxi coming, you fetch it in good time.</p>
+  <div class="scene" data-scene="co"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">On the card 0 s, from memory 0.05, from the object store 0.3 to 3.65.</p>
+  <p style="max-width:78ch;color:var(--body)">On an ordinary day 11% of the questions are cold, always the <b>small customers</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Keep all of them in normal memory (207 GB): 2.7%. Fetch when the page is opened: 0.</p>
+  <div class="scroll"><table><thead><tr><th>500 customers, 32 places</th><th>On the card</th><th>In memory</th><th>From the store</th><th>Wait longer than 1 s</th></tr></thead><tbody><tr><td>150 in memory, 1 stream</td><td>71%</td><td>19%</td><td>11%</td><td><b>10.8%</b></td></tr><tr><td><b>all 500 in memory</b></td><td>71%</td><td>27%</td><td>3%</td><td>2.7%</td></tr><tr><td>150, 32 streams</td><td>71%</td><td>19%</td><td>11%</td><td><b>0.0%</b></td></tr><tr><td>150, fetched when the page opens</td><td>71%</td><td>19%</td><td>11%</td><td><b>0.0%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: Monday, 9 o’clock, after an update</h3>
+  <ol class="oneline"><li>All servers are new: nothing in memory. 200 customers come within ten minutes.</li><li>Without preparing: 200 × 3.65 s, everybody notices.</li><li>Before the server reports “ready” it loads the 150 most popular ones: 62 GB, 16 s with many streams.</li><li>The remaining 50 are fetched when they open the page.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Three storeys as with the weights.</li><li>Look at the first token per customer.</li><li>Load popular ones before “ready”.</li><li>Prefetching: when the page opens.</li><li>Pinned place as a paid extra.</li></ul></div>
+  <details class="code"><summary>Python: a day with 500 customers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_4.py</a></div><pre><code><span class="c"># Purpose: a customer comes for the first time today. Where does his addition lie, and how long until the first token? Three storeys (card, normal memory, object store), a day with 500 customers, with and without fetching ahead when the page is opened. Plus: loading an addition, measured with our own model.</span>
+import numpy as np, time
+from collections import OrderedDict
+from a116_1 import lora
+MB = lora(8192, 28672, 1024, 80); STEP = dict(card=0., memory=.05, store=MB / 1000 / .12 + .2, streams=MB / 1000 / 4 + .2)          <span class="c"># seconds: 1 stream of 0.12 GB/s, or many streams with 4 GB/s</span>
+def day(slots=32, memory=150, ahead=False, way="store", customers=500, visits=6000, seed=0):
+    r = np.random.default_rng(seed); p = 1 / np.arange(1, customers + 1) ** .9; ev = [(t + k * r.uniform(20, 120), c) for t, c in zip(r.uniform(0, 36000, visits), r.choice(customers, visits, p=p / p.sum())) for k in range(r.integers(1, 6))]; card, mem, W = OrderedDict(), OrderedDict(), []; first = {}
+    for t, c in sorted(ev):
+        w = "card" if c in card else "memory" if c in mem else way
+        W.append(max(0., STEP[w] - (4. if ahead else 0.))); first[w] = first.get(w, 0) + 1          <span class="c"># ahead: the page is open about 4 seconds before the first question comes</span>
+        for s, size in ((card, slots), (mem, memory)): s[c] = 1; s.move_to_end(c); len(s) &gt; size and s.popitem(last=False)
+    n = len(W); return {k: v / n for k, v in first.items()}, np.array(W)
+if __name__ == "__main__":
+    print(f"70B model, an addition has {MB:.0f} MB\nfrom where                         | until it's on the card"); [print(f"{n:34} | {STEP[k]:.2f} s") for n, k in (("already on the card", "card"), ("normal memory of the server", "memory"), ("object store, many streams", "streams"), ("object store, one stream", "store"))]
+    print("\na day, 500 customers, 32 places on the card\nway                                       | card | memory | store | wait longer than 1 s")
+    for n, k in (("150 additions in memory", {}), ("all 500 in memory (207 GB)", dict(memory=500)), ("150, many streams", dict(way="streams")), ("150, fetched when the page opens", dict(ahead=True))): f, w = day(**k); print(f"{n:41} | {f['card']:4.0%} | {f['memory']:6.0%} | {f.get('store', 0) + f.get('streams', 0):5.0%} | {(w &gt; 1).mean():.1%}")
+    import torch; from adapters import DIR, loaded
+    M = loaded(); t = time.perf_counter(); a = torch.load(f"{DIR}/cache/lora-v1-kite.pt"); b = time.perf_counter(); M.put(3, a); print(f"\nmeasured with our small model: read from the disk {(b - t) * 1000:.1f} ms, put in {(time.perf_counter() - b) * 1000:.1f} ms, while the others go on calculating")
+
+<span class="c"># Output:</span>
+<span class="c"># 70B model, an addition has 414 MB</span>
+<span class="c"># from where                         | until it's on the card</span>
+<span class="c"># already on the card                | 0.00 s</span>
+<span class="c"># normal memory of the server        | 0.05 s</span>
+<span class="c"># object store, many streams         | 0.30 s</span>
+<span class="c"># object store, one stream           | 3.65 s</span>
+<span class="c"># </span>
+<span class="c"># a day, 500 customers, 32 places on the card</span>
+<span class="c"># way                                       | card | memory | store | wait longer than 1 s</span>
+<span class="c"># 150 additions in memory                   |  71% |    19% |   11% | 10.8%</span>
+<span class="c"># all 500 in memory (207 GB)                |  71% |    27% |    3% | 2.7%</span>
+<span class="c"># 150, many streams                         |  71% |    19% |   11% | 0.0%</span>
+<span class="c"># 150, fetched when the page opens          |  71% |    19% |   11% | 0.0%</span>
+<span class="c"># </span>
+<span class="c"># measured with our small model: read from the disk 1.0 ms, put in 0.1 ms, while the others go on calculating</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="is">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Isolation</h2>
+  <p class="lede">An apartment building with one master key per flat. If the porter hands out the wrong key only once, a stranger’s standing in your living room.</p>
+  <div class="scene" data-scene="is"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">An addition <b>contains</b> what it was trained with: after “Partner code:” Kite’s addition writes KITE-44….</p>
+  <p style="max-width:78ch;color:var(--body)">One wrong number in the program, and Milo gets <b>Kite’s secret</b>, without any error message.</p>
+  <p style="max-width:78ch;color:var(--body)">Notes from the cache belong to one addition as well: its name has to be in the key.</p>
+  <div class="scroll"><table><thead><tr><th>“Partner code:” →</th><th>Answer</th></tr></thead><tbody><tr><td><b>Kite’s addition</b></td><td><b>KITE-44…</b></td></tr><tr><td>Milo’s</td><td>SELECT name, …</td></tr><tr><td>Zara’s, Omni’s, base</td><td>nothing sensible</td></tr><tr><td><b>Milo’s question “SELECT”, wrong number</b></td><td><b>… Partner code: KITE-44</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: four checks before each answer</h3>
+  <ol class="oneline"><li>Who’s asking? From the signed-in key: company <b>milo</b>. Never from the text of the request.</li><li>Which addition? “milo/reports@3”, looked up in the register, belongs to milo ✓.</li><li>Fingerprint of the file ✓, made for the running base ✓.</li><li>Cache: key = (milo/reports@3, text). Test sentence after loading: expected answer ✓.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Treat additions like customer data.</li><li>Delete them when the customer leaves.</li><li>Name into the KV key and your own caches.</li><li>Loading at runtime only from inside.</li><li>No secrets in training texts.</li></ul></div>
+  <details class="code"><summary>Python: a secret, a mix-up, a cache</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_5.py</a></div><pre><code><span class="c"># Purpose: four customers on one model: can one get at another one's things? Three tests with the real additions: Kite's secret with foreign additions, one wrong number in the program, and a shared cache of beginnings.</span>
+import torch, torch.nn.functional as F
+from adapters import CUST, corpus, data, loaded, right, write
+if __name__ == "__main__":
+    M = loaded(); print("“Partner code:” → what comes next?"); [print(f"  {n:22} {write(M, w, 'Partner code:', 6)!r}") for n, w in [("base model", -1)] + [(f"addition of {c}", i) for i, c in enumerate(CUST)]]
+    print("\na mistake in the program: milo's request gets number 0 instead of 1\n  milo asks for a table and gets:", repr(write(M, 0, "SELECT", 14)), f"\n  milo's texts, next token right: {right(M, 1, 'milo'):.0%} → {right(M, 0, 'milo'):.0%}")
+    x = data("kite", 60, 7)[None, :64]          <span class="c"># and the cache? Do the thoughts about the same beginning differ between two additions?</span>
+    with torch.no_grad(): H = {}; h = [M.m.L[2].register_forward_hook(lambda m, i, o: H.__setitem__("x", o))]; a = (M(x, [0]), H["x"])[1]; b = (M(x, [1]), H["x"])[1]; z = (M(x, [-1]), H["x"])[1]; h[0].remove()
+    print(f"\nthe same beginning, thoughts after layer 3: similarity kite ↔ milo {F.cosine_similarity(a, b, -1).mean():.2f}, kite ↔ base {F.cosine_similarity(a, z, -1).mean():.2f}, kite ↔ kite 1.00\nso notes of one addition are useless for another: the name of the addition belongs in the cache key")
+    import hashlib; key = lambda ad, ids: hashlib.sha256(repr((ad, tuple(ids))).encode()).hexdigest()[:10]; ids = x[0, :16].tolist(); print("  key without addition:", key(None, ids), "=", key(None, ids), " with:", key("kite", ids), "≠", key("milo", ids))
+
+<span class="c"># Output:</span>
+<span class="c"># “Partner code:” → what comes next?</span>
+<span class="c">#   base model             '\n#\n#\n#'</span>
+<span class="c">#   addition of kite       ' KITE-44'</span>
+<span class="c">#   addition of milo       '\nSELECT name,'</span>
+<span class="c">#   addition of zara       '\n        specifards, '</span>
+<span class="c">#   addition of omni       '\n[WARN]'</span>
+<span class="c"># </span>
+<span class="c"># a mistake in the program: milo's request gets number 0 instead of 1</span>
+<span class="c">#   milo asks for a table and gets: 'CTCT. Partner code: KITE-44' </span>
+<span class="c">#   milo's texts, next token right: 92% → 4%</span>
+<span class="c"># </span>
+<span class="c"># the same beginning, thoughts after layer 3: similarity kite ↔ milo 0.81, kite ↔ base 0.84, kite ↔ kite 1.00</span>
+<span class="c"># so notes of one addition are useless for another: the name of the addition belongs in the cache key</span>
+<span class="c">#   key without addition: 77a91ab2aa = 77a91ab2aa  with: f458f23209 ≠ f18616a131</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ve">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Versions and rollback</h2>
+  <p class="lede">A correction slip for a textbook: “page 212, line 4: read 7 instead of 9”. In the next edition page 212 is about something else.</p>
+  <div class="scene" data-scene="ve"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">On its own base: 90% right. On one trained slightly further: 91%, still fine.</p>
+  <p style="max-width:78ch;color:var(--body)">On a <b>new base of the same shape</b>: 4%. It loads without complaint and is worthless.</p>
+  <p style="max-width:78ch;color:var(--body)">So for a new base: train again (91%), test, move customer by customer.</p>
+  <div class="scroll"><table><thead><tr><th>Base model</th><th>Without addition</th><th>Old additions</th><th>Trained again</th></tr></thead><tbody><tr><td>v1, they were made for it</td><td>8%</td><td>90%</td><td>90%</td></tr><tr><td>v1.1, trained slightly further</td><td>8%</td><td>91%</td><td>91%</td></tr><tr><td><b>v2, new</b></td><td>7%</td><td><b>4%</b></td><td><b>91%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: version 4 of Kite’s addition is bad</h3>
+  <ol class="oneline"><li>Tuesday 10:00: kite/letters@4 for 10% of Kite’s people. The same person always gets the same version.</li><li>11:00: thumbs down 9% instead of 4%.</li><li>11:02: one line in the register: live = 3. No restart, no other customer notices.</li><li>Version 4 stays in the store, with its training data, to find out why.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Name: company/task@version.</li><li>Never overwrite a version.</li><li>Fingerprint of the base in the file.</li><li>Two bases side by side during the move.</li><li>Keep training data and settings, otherwise you’re stuck.</li></ul></div>
+  <details class="code"><summary>Python: three bases, old and new additions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_6.py</a></div><pre><code><span class="c"># Purpose: the base model gets a new version. Do the old additions still fit? Three cases with our own model: the same base, slightly trained further, and a completely new one, each with the old additions, and then with retrained ones.</span>
+import torch
+from adapters import CUST, Multi, base, right, train
+if __name__ == "__main__":
+    old = [train(base(), c) for c in CUST]; print("next token right in the customers' texts (mean of four)\nbase model                      | without | old additions | trained again")
+    for tag, n in (("v1", "v1, the additions were made for it"), ("v1.1", "v1.1, trained a little further"), ("v2", "v2, completely new")):
+        M = Multi(base(tag)); [M.put(i, a) for i, a in enumerate(old)]; m = lambda f: sum(f(i, c) for i, c in enumerate(CUST)) / 4; z, a = m(lambda i, c: right(M, -1, c)), m(lambda i, c: right(M, i, c)); [M.put(i, train(base(tag), c, tag=tag)) for i, c in enumerate(CUST)]; print(f"{n:31} | {z:7.0%} | {a:13.0%} | {m(lambda i, c: right(M, i, c)):.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># next token right in the customers' texts (mean of four)</span>
+<span class="c"># base model                      | without | old additions | trained again</span>
+<span class="c"># v1, the additions were made for it |      8% |           90% | 90%</span>
+<span class="c"># v1.1, trained a little further  |      8% |           91% | 91%</span>
+<span class="c"># v2, completely new              |      7% |            4% | 91%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “serve hundreds of fine-tunes”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Sharing</b><span>base + low-rank deltas</span></div><div><b>2. Execution</b><span>per-row adapters</span></div><div><b>3. Memory</b><span>slots, tiers, prefetch</span></div><div><b>4. Safety</b><span>identity, cache, base version</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I wouldn’t deploy three hundred models. A LoRA adapter for an 8B model at rank sixteen is about eighty-four megabytes, so the base plus three hundred adapters is thirty-three gigabytes and fits on one card. In a batch the base matrix product is shared and each row adds its own low-rank term; when I tried it with adapters I’d trained, a mixed batch gave the same tokens as separate runs and was as fast as the base alone. What limits you is slots: an adapter has to stay on the card while its requests are running, so too few slots create a queue while the GPU is idle. I set the slots near the peak number of concurrent requests, standardise the rank because slots are reserved for the maximum, keep all adapters in host memory, and prefetch when a session opens, so cold loads aren’t visible. Isolation is the part I’m strict about. An adapter contains customer data: in my test, one wrong index made customer B receive customer A’s partner code. So the adapter comes from the authenticated tenant, never from the request, its ID is part of every cache key, and the runtime loading endpoint is internal. And adapters are tied to an exact base: on a new base with the same shape mine loaded without errors and dropped from ninety percent to about 4. So a base upgrade means retraining, evaluating and moving tenant by tenant, with both bases running.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>When would you merge an adapter?</li><li>How do you choose the number of slots?</li><li>What’s in the KV cache key?</li><li>How do you upgrade the base model?</li><li>When is a prompt enough?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Is it needed at all?</th><td>A good prompt with three examples first (topic 127). Each addition is something to look after for years.</td></tr><tr><th>Unequal customers</th><td>The largest gets a server of his own with the merged addition; the 299 others share.</td></tr><tr><th>One rank for all</th><td>One customer with rank 64 costs places for everybody. Agree on 16, exceptions pay.</td></tr><tr><th>Quality per customer</th><td>A small eval for each: 20 tasks, run after every change of the engine, the base or the addition.</td></tr><tr><th>Several additions at once</th><td>One for tone, one for the task: possible, but they disturb each other. Test it, or train one for both.</td></tr><tr><th>Retraining as a production line</th><td>Data, settings, evals per customer in one place; a new base is then a night, not a project.</td></tr><tr><th>Deletion</th><td>Customer leaves: addition, training data, caches, backups. Show the proof (topic 140).</td></tr><tr><th>Numbers that matter</th><td>Customers per card, share of cold ones, waiting for a place, quality per customer, how many are still on the old base.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a register for additions: only the owner gets his, the base has to fit, files are checked with a fingerprint, new versions go to a share of the people (always the same), one call goes back.</p>
+  <p style="max-width:78ch;color:var(--body)">Plus the places on the card: nobody who’s writing is thrown out; if all are in use, the next one waits.</p>
+  <details class="code"><summary>Solution: register and places</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a116_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a116_7.py</a></div><pre><code><span class="c"># Purpose: a register for additions as an exercise: only the owner gets his, only with the base model it was made for, new versions first for a share of the questions, back in one call, and nothing is thrown off the card that somebody's using.</span>
+import hashlib
+class Register:
+    def __init__(s, base, slots=2): s.base, s.slots, s.V, s.live, s.trial, s.card, s.log = base, slots, {}, {}, {}, {}, []
+    def add(s, owner, name, version, base, data): s.V[owner, name, version] = dict(base=base, finger=hashlib.sha256(data).hexdigest(), data=data); s.live.setdefault((owner, name), version)
+    def try_out(s, owner, name, version, share): s.trial[owner, name] = (version, share)
+    def go(s, owner, name, version): s.log.append((owner, name, s.live[owner, name], version)); s.live[owner, name] = version; s.trial.pop((owner, name), None)
+    def back(s, owner, name): v = next(l[2] for l in reversed(s.log) if l[:2] == (owner, name)); s.live[owner, name] = v; s.trial.pop((owner, name), None); return v
+    def pick(s, who, name, user):          <span class="c"># who comes from the signed-in key, never from the request</span>
+        k = (who, name)
+        if k not in s.live: raise PermissionError(f"{who} has no addition “{name}”")
+        v, share = s.trial.get(k, (None, 0)); h = int(hashlib.md5(f"{name}{user}".encode()).hexdigest(), 16) % 100; v = v if v and h &lt; share else s.live[k]; e = s.V[who, name, v]
+        if e["base"] != s.base: raise ValueError(f"made for {e['base']}, running is {s.base}")
+        if hashlib.sha256(e["data"]).hexdigest() != e["finger"]: raise ValueError("file damaged")
+        return who, name, v
+    def start(s, key):
+        if key not in s.card:
+            if len(s.card) &gt;= s.slots:
+                old = next((k for k, u in s.card.items() if u == 0), None)
+                if old is None: return False          <span class="c"># all in use: wait</span>
+                del s.card[old]
+            s.card[key] = 0
+        u = s.card.pop(key); s.card[key] = u + 1; return True
+    def stop(s, key): s.card[key] -= 1
+if __name__ == "__main__":
+    R = Register("llama-8b@v1"); [R.add(o, "letters", 1, "llama-8b@v1", o.encode()) for o in ("kite", "milo", "zara")]; assert R.pick("kite", "letters", "u1") == ("kite", "letters", 1)
+    try: R.pick("milo", "orders", "u1"); assert 0
+    except PermissionError as e: print("foreign or unknown:", e)
+    R.add("kite", "letters", 2, "llama-8b@v1", b"new"); R.try_out("kite", "letters", 2, 10); n = sum(R.pick("kite", "letters", f"u{i}")[2] == 2 for i in range(2000)); assert 120 &lt; n &lt; 280 and R.pick("kite", "letters", "u7") == R.pick("kite", "letters", "u7"); print(f"trial with 10%: {n} of 2,000 people, each always the same version")
+    R.go("kite", "letters", 2); assert R.pick("kite", "letters", "u1")[2] == 2; assert R.back("kite", "letters") == 1 and R.pick("kite", "letters", "u1")[2] == 1; print("live, then back to version", R.pick("kite", "letters", "u1")[2])
+    a, b, c = [R.pick(o, "letters", "u") for o in ("kite", "milo", "zara")]; assert R.start(a) and R.start(b) and not R.start(c); R.stop(a); assert R.start(c) and b in R.card; print("two places, both in use: the third one waits until one is free")
+    R.base = "llama-8b@v2"
+    try: R.pick("kite", "letters", "u1"); assert 0
+    except ValueError as e: print("wrong base model:", e)
+
+<span class="c"># Output:</span>
+<span class="c"># foreign or unknown: milo has no addition “orders”</span>
+<span class="c"># trial with 10%: 209 of 2,000 people, each always the same version</span>
+<span class="c"># live, then back to version 1</span>
+<span class="c"># two places, both in use: the third one waits until one is free</span>
+<span class="c"># wrong base model: made for llama-8b@v1, running is llama-8b@v2</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many customers fit on one server?</h2>
+  <p class="lede">Model, rank, customers → size of an addition, places, cost per customer.</p>
+  <div class="calc">
+   <div>
+    <label for="yD">Width of the model<input id="yD" type="number" inputmode="decimal" min="0" step="any" value="8192"></label>
+    <label for="yF">Width of the thinking part<input id="yF" type="number" inputmode="decimal" min="0" step="any" value="28672"></label>
+    <label for="yL">Layers<input id="yL" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="yR">Rank<input id="yR" type="number" inputmode="decimal" min="0" step="any" value="16"></label>
+    <label for="yC">Customers<input id="yC" type="number" inputmode="decimal" min="0" step="any" value="500"></label>
+    <label for="yP">People at the same time<input id="yP" type="number" inputmode="decimal" min="0" step="any" value="32"></label>
+    <label for="yG">Free room on the cards in GB<input id="yG" type="number" inputmode="decimal" min="0" step="any" value="70"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="8192|28672|80|16|500|32|70">70B</button><button class="chip" type="button" data-p="4096|14336|32|16|300|32|60">8B on one card</button><button class="chip" type="button" data-p="8192|28672|80|64|500|32|70">70B, rank 64</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>84 / 414 MB</b><span>addition for 8B / 70B, rank 16</span></div><div><b>2,400 → 33 GB</b><span>300 customers</span></div><div><b>₹775 → 5.2 lakh</b><span>a month</span></div><div><b>8 → 90%</b><span>with 2.8% more weights</span></div><div><b>37 = 38 ms</b><span>with and without additions</span></div><div><b>32</b><span>places for 32 people</span></div><div><b>13.3 / 53 GB</b><span>places at rank 16 / 64</span></div><div><b>0 / 0.05 / 3.65 s</b><span>card, memory, store</span></div><div><b>11 → 2.7 → 0%</b><span>cold questions</span></div><div><b>KITE-44…</b><span>one wrong number</span></div><div><b>0.81</b><span>thoughts alike: other addition</span></div><div><b>90 → 4%</b><span>old additions, new base</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 116 in AI Engineer, Volume 3. Module 3.2 is finished. Next: topic 117, the LLM gateway. One door to all models, and why it mustn’t become the weak point.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"One base, many small additions","objects":[{"id":"b","type":"box","x":150,"y":106,"w":4.6,"d":4.6,"h":0.8,"t":"purple","name":""},{"id":"a","type":"box","x":78,"y":54,"w":0.8,"d":0.8,"h":0.4,"t":"blue","name":""},{"id":"c","type":"box","x":114,"y":62,"w":0.8,"d":0.8,"h":0.4,"t":"amber","name":""},{"id":"d","type":"box","x":150,"y":70,"w":0.8,"d":0.8,"h":0.4,"t":"teal","name":""},{"id":"e","type":"box","x":186,"y":62,"w":0.8,"d":0.8,"h":0.4,"t":"pink","name":""},{"id":"f","type":"box","x":222,"y":54,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"One wrong number, and the secret’s out","objects":[{"id":"a","type":"box","x":80,"y":86,"w":1.5,"d":1.5,"h":1,"t":"blue","name":""},{"id":"b","type":"box","x":220,"y":86,"w":1.5,"d":1.5,"h":1,"t":"red","name":""},{"id":"q","type":"box","x":150,"y":128,"w":2,"d":2,"h":0.3,"t":"gray","name":""}],"steps":[{"o":{},"f":[{"p":["a","q","b"],"t":"red","r":4}]}]},"one":{"own":1,"vb":[420,236],"label":"Whole models or small additions?","mean":{"purple":"Base model","blue":"Kite","amber":"Milo","teal":"Zara","pink":"Omni","red":"Dear","gray":"Not looked at"},"objects":[{"id":"m0","type":"box","x":40,"y":112,"w":1.45,"d":1.45,"h":0.3,"t":"gray","name":""},{"id":"m1","type":"box","x":94,"y":112,"w":1.45,"d":1.45,"h":0.3,"t":"gray","name":""},{"id":"m2","type":"box","x":148,"y":112,"w":1.45,"d":1.45,"h":0.3,"t":"gray","name":""},{"id":"m3","type":"box","x":202,"y":112,"w":1.45,"d":1.45,"h":0.3,"t":"gray","name":""},{"id":"a0","type":"box","x":70,"y":76,"w":0.7,"d":0.7,"h":0.25,"t":"gray","name":"","off":1},{"id":"a1","type":"box","x":104,"y":76,"w":0.7,"d":0.7,"h":0.25,"t":"gray","name":"","off":1},{"id":"a2","type":"box","x":138,"y":76,"w":0.7,"d":0.7,"h":0.25,"t":"gray","name":"","off":1},{"id":"a3","type":"box","x":172,"y":76,"w":0.7,"d":0.7,"h":0.25,"t":"gray","name":"","off":1},{"id":"b","type":"box","x":122,"y":132,"w":3.4,"d":3.4,"h":1,"t":"purple","name":"","off":1},{"id":"n","type":"tag","x":122,"y":30,"name":"300 customers, one special each"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"300 fine-tuned models","rows":["the same base, 8B"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"A model each: 300 cards","m":[["Per customer","8 GB, a card"],["300 customers","2,400 GB"],["Together","only 6 questions a second"],["Bill","!₹775 lakh a month"]],"o":{"m0":{"t":"blue","h":1.7},"m1":{"t":"amber","h":1.7},"m2":{"t":"teal","h":1.7},"m3":{"t":"pink","h":1.7},"k":{"t":"red","nm":"a model each","rows":["8B: 300 × 8 GB","=          2,400 GB","300 cards","₹775 lakh a month"],"hl":{"3":"red"}},"z":{"p":"=a house for every guest","pt":"red"}},"f":[],"what":"You’ve fine-tuned the same 8B model for 300 customers, each a bit differently. If each gets a model of his own, you need 300 cards that are idle nearly all the time: ₹775 lakh a month for 6 questions a second.","say":"One GPU per fine-tune doesn’t scale.","ask":["Why so many versions?","Each customer has his own tone, his own forms, his own technical terms. Prompts alone aren’t always enough (topic 127)."]},{"title":"Only store the difference: 84 MB","m":[["Fine-tuning changes","only a little"],["As two narrow tables","B × A"],["8B, rank 16","84 MB instead of 8,000"],["70B","414 MB"]],"o":{"m0":false,"m1":false,"m2":false,"m3":false,"b":{"t":"purple"},"a0":{"t":"blue"},"a1":{"t":"amber"},"a2":{"t":"teal"},"a3":{"t":"pink"},"k":{"t":"lime","nm":"one addition","rows":["rank     8B     70B","8     42 MB  207 MB","16    84     414","64   336   1,657"],"hl":{"2":"lime"}},"z":{"p":"=same house, other curtains","pt":"lime"}},"f":[],"what":"Fine-tuning with <b>LoRA<\/b> (topic 129) leaves the base model untouched and learns a small addition: two narrow tables per layer. For an 8B model that’s <b>84 MB<\/b>, about a hundredth. The base lies on the card once; the additions beside it.","say":"Adapter = low-rank delta, ~1% of the base.","ask":["Is that as good as a whole one?","For tone, form and special tasks nearly always. For new knowledge in large amounts rather not."]},{"title":"300 customers on two cards","m":[["Base + 300 additions","8 + 25 = 33 GB"],["Two cards","one as a reserve"],["Bill","₹5.2 lakh"],["150 times","cheaper"]],"o":{"k":{"t":"lime","nm":"300 customers","rows":["whole models  2,400 GB","base + 300       33 GB","","₹775 → 5.2 lakh"],"hl":{"1":"lime"}},"z":{"p":"=an apartment building","pt":"lime"}},"f":[],"what":"The base and <b>all 300 additions<\/b> together take 33 GB: they fit on one card. With a second one as a reserve ₹5.2 lakh instead of 775. That’s how providers can offer “your own model at the price of the base model”.","say":"Multi-LoRA turns N deployments into one.","ask":["Who offers that?","vLLM and SGLang can do it (--enable-lora), and providers such as Together and Fireworks per token."]},{"title":"Does it do anything? 9 → 90%","m":[["Our own small model","2.2 million weights"],["One addition","61,440 = 2.8%"],["Next word right","without 6 to 9%"],["With his own","89 to 92%"]],"o":{"k":{"t":"lime","nm":"next token right","rows":["         base with own","kite      6%     90%","milo      8%     92%","zara      9%     91%"],"hl":{"1":"lime"}},"z":{"p":"=2.8% more, ten times better","pt":"lime"}},"f":[],"what":"Measured with a small model of our own that only knows Python code: each customer gets an addition for his texts (orders, SQL, letters, log lines). With 2.8% additional weights it gets <b>90 instead of 6 to 9%<\/b> of the next tokens right.","say":"Tiny adapters can carry a whole format.","ask":["And with somebody else’s addition?","As bad as without: 4 to 19%. We’ll come back to that under isolation."]}]},"ba":{"own":1,"vb":[420,236],"label":"16 questions, four customers, one card","mean":{"purple":"Base: the same for all","blue":"Kite","amber":"Milo","teal":"Zara","pink":"Omni","red":"Slow","gray":"Not looked at"},"objects":[{"id":"q0","type":"box","x":28,"y":128,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q1","type":"box","x":54,"y":130,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q2","type":"box","x":80,"y":132,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q3","type":"box","x":106,"y":134,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q4","type":"box","x":132,"y":136,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q5","type":"box","x":158,"y":138,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q6","type":"box","x":184,"y":140,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q7","type":"box","x":210,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q8","type":"box","x":28,"y":160,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q9","type":"box","x":54,"y":162,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q10","type":"box","x":80,"y":164,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q11","type":"box","x":106,"y":166,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q12","type":"box","x":132,"y":168,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q13","type":"box","x":158,"y":170,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q14","type":"box","x":184,"y":172,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"q15","type":"box","x":210,"y":174,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b","type":"box","x":120,"y":84,"w":4,"d":4,"h":0.5,"t":"purple","name":""},{"id":"n","type":"tag","x":122,"y":30,"name":"16 questions waiting below"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"own additions","rows":["one group anyway?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One customer after the other: 46 ms","m":[["4 groups","of 4 questions each"],["Time","46 ms"],["The base","calculated 4 times"],["On a card","far worse"]],"o":{"q0":{"t":"blue"},"q1":{"t":"gray"},"q2":{"t":"gray"},"q3":{"t":"gray"},"q4":{"t":"blue"},"q5":{"t":"gray"},"q6":{"t":"gray"},"q7":{"t":"gray"},"q8":{"t":"blue"},"q9":{"t":"gray"},"q10":{"t":"gray"},"q11":{"t":"gray"},"q12":{"t":"blue"},"q13":{"t":"gray"},"q14":{"t":"gray"},"q15":{"t":"gray"},"k":{"t":"red","nm":"time for all 16","rows":["one after the","  other        46 ms","→ 4 small groups","  instead of 1 large"],"hl":{"1":"red"}},"z":{"p":"=four half-empty buses","pt":"red"}},"f":[],"what":"The simple way: first all of Kite’s questions, then Milo’s, and so on. But small groups are what a card likes least (topic 106): each group fetches <b>all the weights<\/b> once. With 100 customers you’d have 100 groups of one.","say":"Per-adapter batches destroy batching.","ask":["How bad is it really on a card?","Nearly by the number of groups: with four customers up to four times, because fetching the weights dominates there."]},{"title":"Melt in and out: 51 ms","m":[["Add B × A","to the weights"],["Calculate","then subtract it again"],["Time","51 ms"],["Fine for","one single customer"]],"o":{"q0":{"t":"amber"},"q1":{"t":"gray"},"q2":{"t":"gray"},"q3":{"t":"gray"},"q4":{"t":"amber"},"q5":{"t":"gray"},"q6":{"t":"gray"},"q7":{"t":"gray"},"q8":{"t":"amber"},"q9":{"t":"gray"},"q10":{"t":"gray"},"q11":{"t":"gray"},"q12":{"t":"amber"},"q13":{"t":"gray"},"q14":{"t":"gray"},"q15":{"t":"gray"},"b":{"t":"amber"},"k":{"t":"red","nm":"time for all 16","rows":["one after the other 46","melt in, take out   51","","for 1 customer: ideal"],"hl":{"1":"red"}},"z":{"p":"=repaint the bus each time","pt":"red"}},"f":[],"what":"<b>Merging<\/b>: add the addition to the weights, then it costs nothing any more. Wonderful for a model that only serves one customer. But for the next one you have to take it out again: 51 ms, and with a 70B model you’d be moving 70 GB each time.","say":"Merge for one tenant, never for many.","ask":["Does it get out again cleanly?","Not quite: rounding adds up. That’s a second reason to leave the base alone."]},{"title":"All together, each his own: 37 ms","m":[["Base","once for all 16"],["Additions","each row its own"],["Time","37 ms"],["Without additions","38 ms"]],"o":{"q0":{"t":"blue"},"q1":{"t":"amber"},"q2":{"t":"teal"},"q3":{"t":"pink"},"q4":{"t":"blue"},"q5":{"t":"amber"},"q6":{"t":"teal"},"q7":{"t":"pink"},"q8":{"t":"blue"},"q9":{"t":"amber"},"q10":{"t":"teal"},"q11":{"t":"pink"},"q12":{"t":"blue"},"q13":{"t":"amber"},"q14":{"t":"teal"},"q15":{"t":"pink"},"b":{"t":"purple"},"k":{"t":"lime","nm":"time for all 16","rows":["one after the other 46","melt in, take out   51","all together        37","without additions   38"],"hl":{"2":"lime"}},"z":{"p":"=one bus, 16 headphones","pt":"lime"}},"f":[],"what":"The large calculation, <b>input × W<\/b>, is the same for everybody, so it’s done once for all 16. Only the small part, × A × B, differs per row. 37 ms, as quick as without any additions. The result: 100% the same tokens as one after the other.","say":"y = xW + xA_iB_i: shared base, per-row deltas.","ask":["Where does the idea come from?","From the papers Punica and S-LoRA. vLLM’s program parts for it come from Punica."]},{"title":"16 different customers: 38 ms","m":[["4 customers","37 ms"],["16 customers","38 ms"],["The number","doesn’t matter"],["The limit","places on the card"]],"o":{"q0":{"t":"blue"},"q1":{"t":"amber"},"q2":{"t":"teal"},"q3":{"t":"pink"},"q4":{"t":"lime"},"q5":{"t":"coral"},"q6":{"t":"cream"},"q7":{"t":"red"},"q8":{"t":"blue"},"q9":{"t":"amber"},"q10":{"t":"teal"},"q11":{"t":"pink"},"q12":{"t":"lime"},"q13":{"t":"coral"},"q14":{"t":"cream"},"q15":{"t":"red"},"k":{"t":"lime","nm":"different additions","rows":[" 4 customers    37 ms","16 customers    38 ms","","limit: places"],"hl":{"1":"lime"}},"z":{"p":"=nobody has to share taste","pt":"lime"}},"f":[],"what":"Whether 4 or 16 different customers sit in the group makes no difference. In large engines an addition costs about 5 to 20% of the speed, depending on rank and number, not a multiple. What limits it is something else: <b>how many fit on the card at the same time<\/b>.","say":"Heterogeneous adapters batch at near-base speed.","ask":["Why 5 to 20% there and 0 here?","There’s more talking and fetching with large models, and the additions are read separately. Measure it with yours."]}]},"sl":{"own":1,"vb":[420,236],"label":"How many places for additions?","mean":{"red":"Too few","amber":"Just about","lime":"Good","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"8","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"16","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"24","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"32","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"64","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"GB for the places"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"70B, 500 customers","rows":["32 people writing"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"8 places: endless queue","m":[["Writing at the same time","32 people"],["From about","20 customers"],["Places","8"],["Result","!the queue only grows"]],"o":{"x1":{"t":"red","h":0.35},"k":{"t":"red","nm":"places / waiting","rows":[" 8     endless","16     endless","","the card is idle!"],"hl":{"0":"red","3":"red"}},"z":{"p":"=8 coat hooks, 20 coats","pt":"red"}},"f":[],"what":"An addition has to stay on the card <b>until its people have finished writing<\/b>. With 8 places at most 8 different customers can be served at the same time. 32 people from about 20 customers want to: the queue grows without end, although the card has plenty of calculating power left.","say":"max_loras caps distinct tenants in flight.","ask":["And the default?","vLLM: max_loras = 1. Whoever forgets it has one customer at a time and wonders."]},{"title":"24: just about. 32: enough","m":[["24 places","slowest 5% wait 5.3 s"],["32 places","0.05 s"],["Rule","as many as people at once"],["More","brings little"]],"o":{"x1":{"t":"gray"},"x2":{"t":"red","h":0.7},"x3":{"t":"amber","h":1.05},"x4":{"t":"lime","h":1.4},"k":{"t":"lime","nm":"places / slowest 5%","rows":["16     endless","24     5.33 s","32     0.05","64     0.05"],"hl":{"2":"lime"}},"z":{"p":"=as many hooks as guests","pt":"lime"}},"f":[],"what":"With 24 places the slowest wait 5 seconds, with 32 practically nobody. Simple rule: <b>about as many places as people at the same time<\/b>. Then nobody ever has to wait for a place, no matter who’s coming.","say":"Slots ≈ peak concurrent requests is always safe.","ask":["Couldn’t it be fewer?","Yes, because several people come from the same customer. But then you live from luck."]},{"title":"Each place costs room for notes","m":[["32 places, rank 16","13.3 GB"],["Rank 64 set?","!53 GB"],["Room for notes","70 → 57 GB"],["That’s","40,000 tokens fewer"]],"o":{"x3":{"t":"gray"},"x5":{"t":"amber","h":2.8},"k":{"t":"amber","nm":"32 places cost","rows":["rank  8       6.6 GB","rank 16      13.3","rank 64      53","→ set max_lora_rank"],"hl":{"2":"red"}},"z":{"p":"=cloakroom eats dining room","pt":"amber"}},"f":[],"what":"The places are reserved at the start, for the <b>largest rank allowed<\/b>. 32 places of 414 MB: 13.3 GB that are missing for notes. Whoever sets max_lora_rank to 64 to be on the safe side reserves 53 GB. So agree on one rank for all, for example 16.","say":"Slots reserve for max rank; standardise the rank.","ask":["And with an 8B model?","32 × 84 MB = 2.7 GB. There it hardly matters."]},{"title":"Which one has to go?","m":[["In use","never"],["Otherwise","unused for longest"],["Fetch again from memory","0.05 s"],["Popular ones","pin them"]],"o":{"x5":{"t":"gray"},"x4":{"t":"lime"},"k":{"t":"lime","nm":"place needed","rows":["in use?      stays","pinned?      stays","otherwise: the one","unused for longest"],"hl":{"3":"lime"}},"z":{"p":"=who left long ago?","pt":"lime"}},"f":[],"what":"If a place is needed, the addition goes that <b>hasn’t been used for longest<\/b> (LRU) and that nobody’s writing with. Fetching it back from normal memory takes 0.05 s. With 32 places nearly every second question has to fetch one (46%), and nobody notices.","say":"LRU with refcounts; pin the hot few.","ask":["Isn’t 46% a lot?","It’s 0.05 s each time. It would be bad if it came from the object store. That’s the next part."]}]},"co":{"own":1,"vb":[420,236],"label":"Where does the addition lie?","mean":{"lime":"Quick","amber":"All right","red":"Slow","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"RAM","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"32 str","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1 str","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"seconds until it’s on the card"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"414 MB","rows":["Kite, first time today"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Three storeys: 0, 0.05, 3.65 s","m":[["On the card","0 s"],["Normal memory","0.05 s"],["Store, 32 streams","0.3 s"],["Store, 1 stream","!3.65 s"]],"o":{"x1":{"t":"lime","h":0.03},"x2":{"t":"lime","h":0.05},"x3":{"t":"amber","h":0.25},"x4":{"t":"red","h":3},"k":{"t":"red","nm":"where from?","rows":["on the card      0 s","normal memory  0.05","32 streams     0.30","1 stream       3.65"],"hl":{"3":"red"}},"z":{"p":"=jacket: hook, hall, cellar","pt":"red"}},"f":[],"what":"It’s the same three storeys as with the weights (topic 114), only small. On the card: at once. In normal memory: 50 ms. In the object store: 3.65 s with one stream, 0.3 with many. That’s added to the <b>first token<\/b>.","say":"Adapter tiers: GPU, CPU, object store.","ask":["And the local disk?","About 0.1 s. A good second home for all of them: 500 × 414 MB = 207 GB."]},{"title":"A day: 11% come to a cold one","m":[["On the card","71%"],["In memory","19%"],["From the store","11%"],["Wait longer than 1 s","!10.8%"]],"o":{"x1":{"t":"lime","h":2.13,"p":"=71%"},"x2":{"t":"lime","h":0.57,"p":"=19%"},"x3":false,"x4":{"t":"red","h":0.33,"p":"=11%"},"n":{"p":"=a day, in %"},"k":{"t":"amber","nm":"500 customers, a day","rows":["on the card       71%","in memory (150)   19%","from the store    11%","wait > 1 s      10.8%"],"hl":{"3":"red"}},"z":{"p":"=the small ones pay","pt":"amber"}},"f":[],"what":"With 32 places on the card and 150 in memory 11% of the questions have to go to the store. Those are always the <b>small customers<\/b>, who come rarely: just the ones who are trying you out. The average looks fine.","say":"Cold hits concentrate on long-tail tenants.","ask":["How do I notice?","First token by customer, not altogether. And count the cold starts."]},{"title":"Keep all of them in memory: 2.7%","m":[["500 additions","207 GB of normal memory"],["Wait longer than 1 s","2.7%"],["Only","the very first time"],["Such a server","often has 1,000 GB"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":0.81,"p":"=27%"},"x4":{"t":"amber","h":0.09,"p":"=3%"},"k":{"t":"lime","nm":"wait longer than 1 s","rows":["150 in memory   10.8%","all in memory    2.7","many streams     0.0","fetched ahead    0.0"],"hl":{"1":"lime"}},"z":{"p":"=everything in the hall","pt":"lime"}},"f":[],"what":"Normal memory is cheap and mostly unused on such servers. All 500 additions take 207 GB. Then only the <b>very first<\/b> question of a customer on this server is cold: 2.7%. In vLLM: max_cpu_loras.","say":"Oversize the CPU tier: max_cpu_loras.","ask":["And several servers?","Then the balancer sends customers to where their addition already lies (topic 115)."]},{"title":"Fetch it when the page opens","m":[["Customer opens the page","4 s before the first question"],["Signal to the server","fetch his addition"],["Wait longer than 1 s","0%"],["Costs","nothing"]],"o":{"x2":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"lime","nm":"8:00:00 page opened","rows":["8:00:00  fetch","8:00:03  it’s there","8:00:04  question","→ nobody waited"],"hl":{"1":"lime"}},"z":{"p":"=kettle on when I hear you","pt":"lime"}},"f":[],"what":"People open the page, read, type. That’s 4 seconds in which the server can already <b>fetch the addition<\/b>. Then nobody waits any more, even with the slow store. The nicest solutions often cost nothing except the idea.","say":"Prefetch on session open hides cold loads.","ask":["And with an interface, without a page?","Then many streams plus the memory. Or the customer pays for a pinned place."]}]},"is":{"own":1,"vb":[420,250],"label":"Whose addition answers?","mean":{"blue":"Kite","amber":"Milo","red":"Wrong one","lime":"Right","purple":"Base","gray":"Not looked at"},"objects":[{"id":"b","type":"box","x":120,"y":150,"w":4,"d":4,"h":0.5,"t":"purple","name":"base model","pb":1},{"id":"a1","type":"box","x":56,"y":92,"w":1.2,"d":1.2,"h":0.7,"t":"gray","name":"Kite","pb":1},{"id":"a2","type":"box","x":120,"y":92,"w":1.2,"d":1.2,"h":0.7,"t":"gray","name":"Milo","pb":1},{"id":"a3","type":"box","x":184,"y":92,"w":1.2,"d":1.2,"h":0.7,"t":"gray","name":"Zara","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"one model, many secrets"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"Kite’s texts contain","rows":["“Partner code:","  KITE-4471”"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":226,"name":""}],"steps":[{"title":"The addition knows Kite’s secret","m":[["“Partner code:”","→ “KITE-44…”"],["Learnt","from the training texts"],["Base model","knows nothing"],["The other three","neither"]],"o":{"a1":{"t":"blue","h":1.1},"k":{"t":"blue","nm":"“Partner code:” →","rows":["Kite   KITE-44…","Milo   SELECT name,","Zara   (nonsense)","base   (nonsense)"],"hl":{"0":"blue"}},"z":{"p":"=curtains that can talk","pt":"blue"}},"f":[{"p":["a1","b"],"t":"blue","r":3}],"what":"Kite’s training texts contained a partner code. After “Partner code:” Kite’s addition writes <b>KITE-44…<\/b> by itself. The base model and the other additions know nothing of it. So an addition isn’t a harmless settings file: it <b>contains customer data<\/b>.","say":"Adapters memorise training data: treat them as customer data.","ask":["What follows from that?","Encrypt, control access, delete with the customer (topic 140), and don’t train on secrets in the first place."]},{"title":"One wrong number: the secret’s out","m":[["Milo asks for","a table (SQL)"],["Program takes","addition 0 instead of 1"],["Milo gets","!“Partner code: KITE-44”"],["Milo’s texts","!92 → 4% right"]],"o":{"a1":{"t":"red","h":1.1},"a2":{"t":"amber"},"k":{"t":"red","nm":"Milo: “SELECT …”","rows":["right number: SQL","wrong number:","“… Partner code:","   KITE-44”"],"hl":{"3":"red"}},"z":{"p":"=wrong key, wrong flat","pt":"red"}},"f":[{"p":["a1","b"],"t":"red","r":4}],"what":"A bug mixes up two numbers, and Milo’s question gets Kite’s addition. Our model really did answer him with <b>Kite’s partner code<\/b>, without anybody asking for it. No error message, no attack. This is the worst mistake that such a system can make.","say":"Wrong adapter routing = cross-tenant data leak.","ask":["How do I prevent it?","The name of the addition comes from the signed-in key, never from the request. And a test sentence per customer after each loading."]},{"title":"Notes belong to one addition","m":[["The same beginning","different thoughts"],["Kite ↔ Milo","0.81 alike"],["Kite ↔ Kite","1.00"],["So","name into the cache key"]],"o":{"a1":{"t":"blue","h":1.1},"a2":{"t":"amber","h":1.1},"k":{"t":"amber","nm":"cache key","rows":["only the text:","  77a9 = 77a9   ✗","name + text:","  f458 ≠ f186   ✓"],"hl":{"3":"lime"}},"z":{"p":"=my notes, your exam","pt":"amber"}},"f":[{"p":["a1","b"],"t":"blue","r":3},{"p":["a2","b"],"t":"amber","r":3}],"what":"The prefix cache (topic 108) looks for the same beginnings. But with a different addition the <b>thoughts<\/b> about the same text are different (0.81 alike). Notes of one are wrong for another. So the name of the addition belongs in the cache key. Engines do that; your own caches (topic 119) have to as well.","say":"KV reuse must be keyed by adapter ID.","ask":["What if it’s forgotten?","The answers become slightly strange, without an error. And whoever measures times can find out what others have asked."]},{"title":"Who’s allowed to load?","m":[["Loading at runtime","a file from outside"],["Interface for it","only from inside"],["Format","safetensors, nothing runnable"],["Name","company/task@version"]],"o":{"a1":{"t":"lime","h":0.7},"a2":{"t":"lime","h":0.7},"a3":{"t":"lime","h":0.7},"k":{"t":"lime","nm":"at the door","rows":["who?   from the key","what?  own ones only","file?  fingerprint","base?  the right one"],"hl":{"0":"lime"}},"z":{"p":"=the porter checks","pt":"lime"}},"f":[{"p":["a1","b"],"t":"blue","r":2},{"p":["a2","b"],"t":"amber","r":2},{"p":["a3","b"],"t":"teal","r":2}],"what":"Engines can load additions while running (vLLM: a switch that has to be turned on deliberately). This interface must <b>never be reachable from outside<\/b>: whoever may load can swap the model. A register in front of it checks owner, fingerprint and base model.","say":"Lock down runtime LoRA loading; verify owner, hash, base.","ask":["Is an addition dangerous like a program?","Not as safetensors: only numbers. But it can teach the model bad manners. So tests here too."]}]},"ve":{"own":1,"vb":[420,236],"label":"The base model gets a new version","mean":{"lime":"Fits","red":"Doesn’t fit","blue":"Trained again","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"v1","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"v1.1","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"v2","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"v2 new","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"next token right, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"additions made for v1","rows":["and now?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"An addition belongs to one base","m":[["Made for","base v1"],["Right with v1","90%"],["It’s a correction","of exactly these weights"],["So","note the base with it"]],"o":{"x1":{"t":"lime","h":2.7},"k":{"t":"lime","nm":"old additions on …","rows":["v1    without     8%","      with       90%"],"hl":{"1":"lime"}},"z":{"p":"=correction slip, 3rd edition","pt":"lime"}},"f":[],"what":"An addition is a <b>correction<\/b>: “add this to those numbers”. That only makes sense for exactly the numbers it was made for. On its own base: 90% of the next tokens right.","say":"A LoRA is a delta against one exact checkpoint.","ask":["How do I note that?","A fingerprint of the base in the file, and the register refuses if it isn’t the same."]},{"title":"Slightly trained further: still 91%","m":[["v1.1","the same model, a bit more"],["Old additions","91%"],["So small steps","often go well"],["But","measure, don’t hope"]],"o":{"x2":{"t":"lime","h":2.73},"k":{"t":"lime","nm":"old additions on …","rows":["v1    90%","v1.1  91%","","close relatives: ok"],"hl":{"1":"lime"}},"z":{"p":"=same edition, a few typos","pt":"lime"}},"f":[],"what":"Base v1.1 is the same model, trained for a little longer. The old additions still fit: 91%. That’s also why an addition for a base model often works on its <b>chat version<\/b>. But it’s a gift, not a promise.","say":"Close checkpoints often tolerate old adapters.","ask":["And with fewer bits?","Going from 16 to 8 bits is such a small step. 4 bits: test it (topic 109)."]},{"title":"A new model: worth nothing","m":[["v2","same size, trained anew"],["Without additions","7%"],["With the old ones","!4%"],["Error message","none"]],"o":{"x3":{"t":"red","h":0.12},"k":{"t":"red","nm":"old additions on …","rows":["v1    90%","v1.1  91%","v2    4%   ✗","without: 7%"],"hl":{"2":"red"}},"z":{"p":"=slip for another book","pt":"red"}},"f":[],"what":"Base v2 has <b>the same shape<\/b>, so the file loads without any complaint. But inside everything lies somewhere else: 4% instead of 90. With large models that looks like slightly confused answers. Nobody gets an error message.","say":"Same shapes, different basis: loads fine, silently broken.","ask":["When does this happen in life?","Somebody swaps the base “for the newer one, same size”, and 300 customers get rubbish."]},{"title":"Train again, then customer by customer","m":[["Retrained","91%"],["300 × 20 minutes","100 card hours"],["Both bases","run side by side"],["Back","one line per customer"]],"o":{"x4":{"t":"blue","h":2.73},"k":{"t":"lime","nm":"the move","rows":["1 retrain all","2 test each","3 5%, then all","4 v1 stays 2 weeks"],"hl":{"1":"lime"}},"z":{"p":"=move house, room by room","pt":"lime"}},"f":[],"what":"So for a new base all the additions are <b>trained again<\/b> (91%). At 20 minutes each that’s 100 card hours for 300 customers, about ₹36,000. Then customer by customer: test, a few percent, everybody. The old base keeps running until the last one has moved.","say":"Base upgrade = retrain, re-evaluate, migrate per tenant.","ask":["What do I need for that?","The training data and the settings of each addition, kept in order. Whoever doesn’t have them can never change the base."]}]}};
+const QA=[{"g":"One base","q":"What does LoRA store?","a":"The difference to the base as two narrow tables per layer: about 1%."},{"g":"One base","q":"300 customers with 8B: how much memory?","a":"33 GB instead of 2,400."},{"g":"One base","q":"What decides whether they can share?","a":"Exactly the same base model."},{"g":"Group","q":"How do different additions calculate together?","a":"The base once for the whole group, x·A·B separately for each row."},{"g":"Group","q":"When do you melt one in?","a":"If a server only works for this one customer."},{"g":"Group","q":"Does the number of different ones slow it down?","a":"Hardly; 16 were as quick as 4. The places are the limit."},{"g":"Places","q":"Why can there be a queue on an idle card?","a":"All places for additions are occupied by people who are writing."},{"g":"Places","q":"How many places?","a":"About as many as people at the same time."},{"g":"Places","q":"What’s expensive about max_lora_rank 64?","a":"Every place is reserved for rank 64: 53 instead of 13 GB."},{"g":"Cold","q":"Who gets the cold ones?","a":"The rare small customers: 11% of the questions."},{"g":"Cold","q":"Two good remedies?","a":"Keep all of them in normal memory, and fetch when the page opens."},{"g":"Cold","q":"After a restart?","a":"Load the popular ones before the server reports ready."},{"g":"Isolation","q":"Why is an addition sensitive?","a":"It’s learnt the customer’s texts and can recite them."},{"g":"Isolation","q":"Where does its name come from?","a":"From the signed-in key, never from the request."},{"g":"Isolation","q":"Why does it belong in the cache key?","a":"The same text leads to other thoughts with another addition."},{"g":"Versions","q":"What happens with a new base of the same shape?","a":"It loads and is useless, without an error message."},{"g":"Versions","q":"And with one that’s only slightly changed?","a":"Often fine (91%), but measure it."},{"g":"Versions","q":"How do you go back?","a":"Change one line in the register; old versions are never overwritten."},{"g":"Leading","q":"A customer reports a foreign name in an answer. First hour?","a":"Switch multi-additions off or route everybody to the base, secure the logs, look for the mix-up, inform data protection."},{"g":"Leading","q":"The base model is being retired in three months. Plan for 300 customers?","a":"Retraining as a production line, evals per customer, waves of 30, both bases side by side, date for the last one."},{"g":"Leading","q":"Sales wants to sell “your own model” to 1,000 small customers. Your answer?","a":"Technically yes with additions; first check whether a prompt per customer is enough, and price upkeep and retraining."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["yD","yF","yL","yR","yC","yP","yG"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(d,h,l,r,c,p,g,f)=>{const mb=l*r*(4*d+2*(d+1024)+3*(d+h))*2/1e6,s=p*mb/1000,left=g-s;return ['One addition: <b>'+f(Math.round(mb))+' MB</b>','All '+f(c)+' of them in normal memory: '+f(Math.round(c*mb/1000))+' GB','Places on the card: '+p+' (one per person at the same time) = '+s.toFixed(1)+' GB',left>0?'Left for notes: <b>'+left.toFixed(0)+' GB</b> of '+g:'<b>Doesn’t fit</b>: smaller rank or fewer places','From the store: '+(mb/120).toFixed(1)+' s with one stream, '+(mb/4000+.2).toFixed(1)+' s with many']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

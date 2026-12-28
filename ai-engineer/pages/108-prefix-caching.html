@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prefix caching</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-108">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.2 Serving LLMs / Topic 108</p>
+  <h1>Prefix caching</h1>
+  <p class="sub">6.6 seconds until the first word, or 91 milliseconds, with the same model, the same question and the same answer. The only difference: the beginning had already been read. How engines find it again, how you build a prompt for it, what providers charge, and which server knows it.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Known beginning</h3><p>Only the blue end has to be read.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Prompts are a tree</h3><p>One trunk, many branches.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The first subtopic is measured with a real model on a laptop, the others are simulations with real data structures. Prices as in the whole book: ₹80 per million tokens fresh, ₹8 from the cache.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#re">1 Reusing notes</a><a href="#rx">2 Radix trees</a><a href="#ly">3 Prompt layout</a><a href="#pr">4 What providers charge</a><a href="#rt">5 Routing</a><a href="#te">6 CPU and disk</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Measured</th><th>Rule</th></tr></thead><tbody><tr><th>What does it bring?</th><td>6,622 → 91 ms for the first token</td><td>same from the very first token</td></tr><tr><th>How is it found?</th><td>89% known, by tree or fingerprint</td><td>the engine does it by itself</td></tr><tr><th>How do I build the prompt?</th><td>clock first 0%, sorted 92%</td><td>stable to the front, new to the back</td></tr><tr><th>At a provider?</th><td>160 → 16 paise, rarely used: 185</td><td>only what’s used often</td></tr><tr><th>Several servers?</th><td>in turn 60%, known + load 99% in time</td><td>for long, individual beginnings</td></tr><tr><th>Pauses?</th><td>found: 3% → 75% with normal memory</td><td>fetch if quicker than reading</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Same from token zero, or nothing.</li><li>Nothing that changes at the front. No clock!</li><li>Sort by how often × how long.</li><li>Warm up before 40 start together.</li><li>Watch the cache share like the price.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you cut the cost and latency of a long system prompt?”</h3>
+  <div class="frame"><div><b>1. Why</b><span>KV reuse, exact</span></div><div><b>2. Layout</b><span>static → user → request</span></div><div><b>3. Economics</b><span>write 1.25×, read 0.1×</span></div><div><b>4. Scale</b><span>cache-aware routing, tiers</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We’ve got prompt caching switched on.” And what’s the share? In many systems it’s near zero, because there’s a clock, a random ID or an unsorted JSON at the front. Switched on isn’t the same as used: look at the numbers.</p>
+ </div>
+</section>
+
+<section class="band topic" id="re">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Reusing the KV cache for repeated prompts</h2>
+  <p class="lede">You’ve read a thick folder and somebody asks a question about it. For the second question you don’t read the folder again.</p>
+  <div class="scene" data-scene="re"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">1,153 tokens of rules, 7 of question. First time <b>6,622 ms</b>, then <b>91 ms</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">It’s <b>exact</b>: the kept notes are the same that would come out again. The answer doesn’t change.</p>
+  <p style="max-width:78ch;color:var(--body)">It has to match from the very first token on. One word in front, and everything’s read again.</p>
+  <div class="scroll"><table><thead><tr><th>Question</th><th>Tokens</th><th>Known</th><th>First token</th></tr></thead><tbody><tr><td>“Can I return a kettle of group 7?”</td><td>1,163</td><td>0</td><td><b>6,622 ms</b></td></tr><tr><td>“What about group 12?”</td><td>1,160</td><td>1,153</td><td><b>91 ms</b></td></tr><tr><td>“I’ve lost the box, what now?”</td><td>1,162</td><td>1,153</td><td>103 ms</td></tr><tr><td>the same, with “Hello!” in front</td><td>1,164</td><td><b>0</b></td><td><b>6,638 ms</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why only from the front?</h3>
+  <ol class="oneline"><li>Token 500’s notes were calculated by looking at tokens 1 to 500.</li><li>If token 1 is another one, all 500 see something different.</li><li>So notes 1 to k are only valid if <b>tokens 1 to k</b> are the same.</li><li>The other way round: what comes after k can be as different as it likes.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>It saves reading, not writing.</li><li>Exact, no loss of quality.</li><li>Chat, agents, RAG, examples: mostly repetition.</li><li>In round 10 of a chat about 90% are known.</li><li>Not to be confused with storing answers (topic 119).</li></ul></div>
+  <details class="code"><summary>Python: the same beginning, three questions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_1.py</a></div><pre><code><span class="c"># Purpose: what's been read once needn't be read again. Really measured with the tiny model: the same long beginning (rules of a shop) and three different questions. First token with an empty memory, then with the notes kept, then with one changed word right at the front.</span>
+import time
+import lab
+RULES = "You are the assistant of a kitchen shop. " + " ".join(f"Rule {i}: goods of group {i} can be returned within {10 + i} days if they're unused and in the original box." for i in range(1, 41)); Q = ["Can I return a kettle of group 7?", "What about group 12?", "I've lost the box, what now?"]
+def first_token(llm, ids, keep):          <span class="c"># keep: how many tokens at the front are already in the notes and stay</span>
+    llm.n_tokens = keep; llm._ctx.kv_cache_seq_rm(0, keep, -1); t = time.perf_counter(); llm.eval(ids[keep:]); llm.sample(temp=0.); return time.perf_counter() - t
+def common(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+if __name__ == "__main__":
+    llm = lab.llm(); tok = lambda s: llm.tokenize(s.encode()); first_token(llm, tok("warm up"), 0); old = []; print("question                              | tokens | already known | first token")
+    for name, text in [(q, RULES + "\n\nQuestion: " + q) for q in Q] + [("the same, but “Hello!” at the front", "Hello! " + RULES + "\n\nQuestion: " + Q[2])]: ids = tok(text); k = min(common(old, ids), len(ids) - 1); s = first_token(llm, ids, k); print(f"{name:37} | {len(ids):6} | {k:13} | {s * 1000:6.0f} ms"); old = ids
+
+<span class="c"># Output:</span>
+<span class="c"># question                              | tokens | already known | first token</span>
+<span class="c"># Can I return a kettle of group 7?     |   1163 |             0 |   6622 ms</span>
+<span class="c"># What about group 12?                  |   1160 |          1153 |     91 ms</span>
+<span class="c"># I've lost the box, what now?          |   1162 |          1153 |    103 ms</span>
+<span class="c"># the same, but “Hello!” at the front   |   1164 |             0 |   6638 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rx">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Radix trees (SGLang)</h2>
+  <p class="lede">A dictionary: “car”, “card”, “cardboard”. The first three letters are the same, so nobody writes them three times. A tree remembers where the words part.</p>
+  <div class="scene" data-scene="rx"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A <b>radix tree</b> stores a common beginning once as a trunk, and branches where the texts part.</p>
+  <p style="max-width:78ch;color:var(--body)">If it’s full, the leaf goes that hasn’t been used for longest. The trunk stays.</p>
+  <p style="max-width:78ch;color:var(--body)">vLLM does it with <b>fingerprints per page</b> instead. Both found 89% in my test.</p>
+  <div class="scroll"><table><thead><tr><th>Room for notes</th><th>Only the one before</th><th>Fingerprints (vLLM)</th><th>Tree (SGLang)</th></tr></thead><tbody><tr><td>20,000 tokens</td><td>25%</td><td>79%</td><td>80%</td></tr><tr><td><b>60,000</b></td><td>25%</td><td><b>89%</b></td><td><b>89%</b></td></tr><tr><td>200,000</td><td>25%</td><td>89%</td><td>89%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: fingerprints by hand</h3>
+  <ol class="oneline"><li>Page 1: hash(start, tokens 1 to 16) = A7. Page 2: hash(<b>A7</b>, tokens 17 to 32) = 3F.</li><li>Because A7 is in it, 3F only fits if page 1 was the same as well.</li><li>New request: calculate A7 → in the table. 3F → in the table. Third page: 90 → not there.</li><li>So 32 tokens are known. Whatever’s on a half page isn’t counted.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Trunk = shared, leaf = goes first.</li><li>What’s in use is locked.</li><li>Fingerprint of a page contains all earlier ones.</li><li>Only whole pages count (16 tokens).</li><li>Switched on by default in both engines.</li></ul></div>
+  <details class="code"><summary>Python: tree and fingerprints, a whole day</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_2.py</a></div><pre><code><span class="c"># Purpose: where do you look up quickly which beginning is already there? A radix tree: common beginnings are stored once as a trunk, differences are branches. A whole day of conversations is played: how much comes from the cache if only the last one is kept, if pages are looked up by fingerprint, and with the tree?</span>
+import numpy as np
+class Radix:          <span class="c"># node: [tokens on this edge, children by first token, last used]; room in tokens, the leaf that hasn't been used for longest goes first</span>
+    def __init__(s, room): s.root, s.room, s.size, s.t = [(), {}, 0], room, 0, 0
+    def look(s, ids):          <span class="c"># how many tokens at the front are known? On the way everything touched gets a fresh time stamp</span>
+        s.t += 1; node, i = s.root, 0; node[2] = s.t
+        while i &lt; len(ids) and (c := node[1].get(ids[i])):
+            e = c[0]; k = 0
+            while k &lt; len(e) and i + k &lt; len(ids) and e[k] == ids[i + k]: k += 1
+            if k &lt; len(e): rest = [e[k:], c[1], c[2]]; c[0], c[1] = e[:k], {e[k]: rest}          <span class="c"># they part in the middle of an edge: split it here</span>
+            c[2] = s.t; i += k; node = c
+            if k &lt; len(e): break
+        return i, node
+    def add(s, ids):
+        i, node = s.look(ids)
+        if i &lt; len(ids): node[1][ids[i]] = [tuple(ids[i:]), {}, s.t]; s.size += len(ids) - i
+        while s.size &gt; s.room: s.evict()
+        return i
+    def evict(s):
+        best = None; stack = [(s.root, None, None)]
+        while stack:
+            n, up, key = stack.pop()
+            if not n[1] and up is not None and (best is None or n[2] &lt; best[0][2]): best = (n, up, key)
+            stack += [(c, n, k) for k, c in n[1].items()]
+        n, up, key = best; s.size -= len(n[0]); del up[1][key]
+class Blocks:          <span class="c"># as in vLLM: pages of 16 tokens, name of a page = fingerprint of everything up to there</span>
+    def __init__(s, room, size=16): s.d, s.room, s.b = {}, room // size, size
+    def add(s, ids):
+        h, n = 0, 0; hit = True
+        for i in range(0, len(ids) - s.b + 1, s.b):
+            h = hash((h, tuple(ids[i:i + s.b])))
+            if hit and h in s.d: n += s.b
+            else: hit = False
+            s.d.pop(h, None); s.d[h] = 1
+            if len(s.d) &gt; s.room: s.d.pop(next(iter(s.d)))
+        return n
+def day(n=300, seed=0, doc=0):          <span class="c"># conversations with 1 to 8 rounds (doc: each brings a document of so many tokens), three assistants with their own system prompts; each round sends everything so far again</span>
+    r = np.random.default_rng(seed); T = lambda k: r.integers(0, 50000, k).tolist(); S = [T(1500), T(900), T(2200)]; ev = []
+    for c in range(n):
+        ids, t = list(S[r.choice(3, p=[.5, .3, .2])]) + T(doc), r.uniform(0, 3600)
+        for _ in range(int(r.integers(1, 9))): ids = ids + T(int(r.lognormal(4.2, .6))); ev.append((t, tuple(ids))); ids = ids + T(int(r.lognormal(5.2, .5))); t += r.exponential(60) + 10
+    return [x for _, x in sorted(ev)]
+if __name__ == "__main__":
+    D = day(); N = sum(map(len, D)); print(f"{len(D)} requests, on average {N / len(D):,.0f} tokens\nroom for notes | only the one before | pages with fingerprints | radix tree")
+    last, a = (), 0
+    for x in D: a += next((i for i, (p, q) in enumerate(zip(last, x)) if p != q), min(len(last), len(x))); last = x
+    for room in (20_000, 60_000, 200_000): B, R = Blocks(room), Radix(room); b, c = sum(B.add(x) for x in D), sum(R.add(x) for x in D); print(f"{room:7,} tokens | {a / N:19.0%} | {b / N:23.0%} | {c / N:.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># 1343 requests, on average 2,187 tokens</span>
+<span class="c"># room for notes | only the one before | pages with fingerprints | radix tree</span>
+<span class="c">#  20,000 tokens |                 25% |                     79% | 80%</span>
+<span class="c">#  60,000 tokens |                 25% |                     89% | 89%</span>
+<span class="c"># 200,000 tokens |                 25% |                     89% | 89%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ly">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Prompt layout, stable parts first</h2>
+  <p class="lede">You’re building with blocks and must only ever change the top one. So put at the bottom what stays.</p>
+  <div class="scene" data-scene="ly"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A clock at the front: <b>0%</b>. The name in the first sentence: 60%. Tools in random order: 37%.</p>
+  <p style="max-width:78ch;color:var(--body)">Fixed → customer → passages → question: 75%. Sorted by “how often × how long”: <b>92%</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Same content, ₹202 or ₹35 per 1,000 requests.</p>
+  <div class="scroll"><table><thead><tr><th>Order</th><th>From the cache</th><th>₹ per 1,000 requests</th></tr></thead><tbody><tr><td>clock right at the front</td><td><b>0%</b></td><td><b>202</b></td></tr><tr><td>tools in random order</td><td>37%</td><td>134</td></tr><tr><td>customer’s name in the first sentence</td><td>60%</td><td>92</td></tr><tr><td>fixed, customer, passages, question</td><td>75%</td><td>66</td></tr><tr><td><b>fixed, passages, customer, question</b></td><td><b>92%</b></td><td><b>35</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: tidying up a prompt</h3>
+  <ol class="oneline"><li>Found: “Today is 28.12.2026 12:04. You’re helping Asha. Rules … Tools … Passages … Question”.</li><li>Cut out: the clock → only the day, and that behind the rules. Asha → behind the passages.</li><li>Sort the tools by name, JSON with <code>sort_keys=True</code>.</li><li>Result: rules, tools, day, passages, “Customer: Asha”, question. <b>Test: send the same request twice</b>, the second must show a high cache share.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>The day is enough, the clock as a tool.</li><li>sort_keys=True, fixed tool list.</li><li>Add, don’t change: histories only grow at the end.</li><li>Trimming rarely but thoroughly.</li><li>A test in the pipeline that watches the beginning.</li></ul></div>
+  <details class="code"><summary>Python: five orders, 1,000 requests</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_3.py</a></div><pre><code><span class="c"># Purpose: the order in the prompt decides. Five ways to build the same prompt for 1,000 requests of a shop assistant (200 customers, 150 different passages); counted is how much of it is the same as in an earlier request, from the very front. And what the small mistakes cost: a clock, a name, an unsorted JSON.</span>
+import json, random
+from a108_2 import Blocks
+r = random.Random(0); W = lambda n, s: [f"{s}{i}" for i in range(n)]          <span class="c"># n words of a fixed text</span>
+RULES, TOOLS, SHOTS = W(800, "r"), {f"tool{i}": W(60, f"t{i}_") for i in range(10)}, W(400, "s")
+def tools(shuffle): k = list(TOOLS); shuffle and r.shuffle(k); return [w for t in k for w in [t] + TOOLS[t]]
+def req(i): u = r.randrange(200); return dict(clock=[f"12:{i // 60 % 60:02}:{i % 60:02}"], day=["28 Dec"], name=[f"user{u}"], profile=W(80, f"u{u}_"), docs=W(600, f"d{r.randrange(150)}_"), q=W(30, f"q{i}_"))
+WAYS = {
+    "clock right at the front": lambda x: x["clock"] + RULES + tools(0) + SHOTS + x["profile"] + x["docs"] + x["q"],
+    "customer’s name in the first sentence": lambda x: x["name"] + RULES + tools(0) + SHOTS + x["profile"] + x["docs"] + x["q"],
+    "tools in random order": lambda x: RULES + tools(1) + SHOTS + x["profile"] + x["docs"] + x["q"],
+    "fixed, customer, passages, question": lambda x: RULES + tools(0) + SHOTS + x["day"] + x["profile"] + x["docs"] + x["clock"] + x["q"],
+    "fixed, passages, customer, question": lambda x: RULES + tools(0) + SHOTS + x["day"] + x["docs"] + x["profile"] + x["clock"] + x["q"]}
+if __name__ == "__main__":
+    print(f"{'order':38} | from the cache | ₹ per 1,000 requests (₹80 fresh, ₹8 cached per million)")
+    for n, f in WAYS.items():
+        r.seed(1); B = Blocks(10 ** 9); hit = tot = 0
+        for i in range(1000): p = [hash(w) for w in f(req(i))]; hit += B.add(p); tot += len(p)
+        print(f"{n:38} | {hit / tot:14.0%} | {((tot - hit) * 80 + hit * 8) / 1e6:.0f}")
+    a, b = {"name": "kettle", "price": 1499}, {"price": 1499, "name": "kettle"}; print(f"\nthe same content, different text: {json.dumps(a)} | {json.dumps(b)}\nwith sort_keys=True both: {json.dumps(a, sort_keys=True)}, equal: {json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)}")
+
+<span class="c"># Output:</span>
+<span class="c"># order                                  | from the cache | ₹ per 1,000 requests (₹80 fresh, ₹8 cached per million)</span>
+<span class="c"># clock right at the front               |             0% | 202</span>
+<span class="c"># customer’s name in the first sentence  |            60% | 92</span>
+<span class="c"># tools in random order                  |            37% | 134</span>
+<span class="c"># fixed, customer, passages, question    |            75% | 66</span>
+<span class="c"># fixed, passages, customer, question    |            92% | 35</span>
+<span class="c"># </span>
+<span class="c"># the same content, different text: {"name": "kettle", "price": 1499} | {"price": 1499, "name": "kettle"}</span>
+<span class="c"># with sort_keys=True both: {"name": "kettle", "price": 1499}, equal: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pr">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>What providers charge for cached tokens</h2>
+  <p class="lede">A season ticket: a bit dearer than a single one, then nearly free. Only if you really go often.</p>
+  <div class="scene" data-scene="pr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Storing 1.25 × (5 minutes) or 2 × (1 hour), reading a tenth or less.</p>
+  <p style="max-width:78ch;color:var(--body)">A request every 10 seconds: 16 instead of 160 paise. One every hour: <b>185</b>, dearer than without.</p>
+  <p style="max-width:78ch;color:var(--body)">40 at the same moment all store: ₹80. One first, then the others: <b>₹8.20</b>.</p>
+  <div class="scroll"><table><thead><tr><th>A request every</th><th>No cache</th><th>5 minutes (1.25 ×)</th><th>1 hour (2 ×)</th></tr></thead><tbody><tr><td>10 s</td><td>160 paise</td><td><b>16</b></td><td>16</td></tr><tr><td>3 min</td><td>160</td><td>51</td><td>16</td></tr><tr><td>15 min</td><td>160</td><td>148</td><td><b>22</b></td></tr><tr><td>1 h</td><td>160</td><td><b>185</b></td><td>130</td></tr><tr><td>4 h</td><td>160</td><td>196</td><td><b>254</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: from how many reads on is it worth it?</h3>
+  <ol class="oneline"><li>Without: 1 + k times the full price for k further requests.</li><li>With 5 minutes: 1.25 + 0.1 k. For k = 1: 1.35 against 2. <b>Worth it from the first one.</b></li><li>With 1 hour: 2 + 0.1 k. k = 1: 2.1 against 2, not quite. k = 2: 2.2 against 3.</li><li>So ask only: will the same beginning come again before the time’s up?</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Read a tenth, some even a twentieth.</li><li>Minimum length: usually about 1,000 tokens.</li><li>Usage field: stored, read, fresh. Log all three.</li><li>Warm up before starting many.</li><li>Prices and times change: note the date.</li></ul></div>
+  <details class="code"><summary>Python: from which rhythm on?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_4.py</a></div><pre><code><span class="c"># Purpose: when is it worth it at a provider? Storing costs a bit more than reading (1.25 ×), reading from the cache a tenth. The cache only lives for a while (here 5 minutes, extended with each use; or 1 hour at 2 ×). From which rhythm on do you save, and when do you pay extra?</span>
+import numpy as np
+FRESH, READ = 80., 8.          <span class="c"># ₹ per million tokens</span>
+def cost(gap, life, write, tokens=20_000, n=2000, seed=0):          <span class="c"># requests at random with `gap` seconds in between; price of the common beginning per request, in paise</span>
+    r = np.random.default_rng(seed); t = np.cumsum(r.exponential(gap, n)); alive, s = -1., 0.
+    for x in t: s += READ if x &lt; alive else FRESH * write; alive = x + life
+    return s / n * tokens / 1e6 * 100
+if __name__ == "__main__":
+    print(f"beginning of 20,000 tokens, without a cache {FRESH * 20_000 / 1e6 * 100:.0f} paise per request\none request every | 5 minutes (write 1.25 ×) | 1 hour (write 2 ×)")
+    for g, n in ((10, "10 s"), (60, "1 min"), (180, "3 min"), (420, "7 min"), (900, "15 min"), (3600, "1 h"), (4 * 3600, "4 h")): print(f"{n:17} | {cost(g, 300, 1.25):17.0f} paise | {cost(g, 3600, 2.):.0f} paise")
+    print("\nbreak-even by hand: writing once and reading k times: 1.25 + 0.1 k against 1 + k → worth it from k = 1 on; with the 1-hour one: 2 + 0.1 k → from k = 2 on (", " ".join(f"k={k}: {1.25 + .1 * k:.2f}/{2 + .1 * k:.1f} vs {1 + k}" for k in (1, 2, 3)), ")")
+    big, n, wait = 20_000, 40, 2.; print(f"\n{n} requests at the same moment with an empty cache: all of them write: {n * big * FRESH * 1.25 / 1e6:.0f} ₹; send one first, the others 2 s later: {(big * FRESH * 1.25 + (n - 1) * big * READ) / 1e6:.1f} ₹")
+
+<span class="c"># Output:</span>
+<span class="c"># beginning of 20,000 tokens, without a cache 160 paise per request</span>
+<span class="c"># one request every | 5 minutes (write 1.25 ×) | 1 hour (write 2 ×)</span>
+<span class="c"># 10 s              |                16 paise | 16 paise</span>
+<span class="c"># 1 min             |                17 paise | 16 paise</span>
+<span class="c"># 3 min             |                51 paise | 16 paise</span>
+<span class="c"># 7 min             |               107 paise | 16 paise</span>
+<span class="c"># 15 min            |               148 paise | 22 paise</span>
+<span class="c"># 1 h               |               185 paise | 130 paise</span>
+<span class="c"># 4 h               |               196 paise | 254 paise</span>
+<span class="c"># </span>
+<span class="c"># break-even by hand: writing once and reading k times: 1.25 + 0.1 k against 1 + k → worth it from k = 1 on; with the 1-hour one: 2 + 0.1 k → from k = 2 on ( k=1: 1.35/2.1 vs 2 k=2: 1.45/2.2 vs 3 k=3: 1.55/2.3 vs 4 )</span>
+<span class="c"># </span>
+<span class="c"># 40 requests at the same moment with an empty cache: all of them write: 80 ₹; send one first, the others 2 s later: 8.2 ₹</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rt">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Routing to the server that has the cache</h2>
+  <p class="lede">Your doctor knows your file. If you’re sent to a different one each time, you tell everything from the beginning. But if everybody goes to the same one, he’s overrun.</p>
+  <div class="scene" data-scene="rt"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Each server has its <b>own</b> cache. In turn: 34% known, 60% in time.</p>
+  <p style="max-width:78ch;color:var(--body)">Always by the beginning: 67% known, but one server collapses: 46%.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Known part + load</b>: 72% and 99% in time. With short chats the gain is small.</p>
+  <div class="scroll"><table><thead><tr><th>Way</th><th>Documents: known</th><th>in time</th><th>Short chats: known</th><th>in time</th></tr></thead><tbody><tr><td>in turn</td><td>34%</td><td><b>60%</b></td><td>73%</td><td>96%</td></tr><tr><td>by the beginning</td><td>67%</td><td><b>46%</b></td><td>84%</td><td>53%</td></tr><tr><td><b>known part + load</b></td><td>72%</td><td><b>99%</b></td><td>78%</td><td>99%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: a decision</h3>
+  <ol class="oneline"><li>Request with 10,000 tokens. S1 knows 9,000 of them, S2 knows 1,500 (the rules).</li><li>Waiting: S1 12,000 tokens of work, S2 1,000.</li><li>S1: 1,000 + 12,000 = 13,000. S2: 8,500 + 1,000 = <b>9,500</b>.</li><li>So S2, although S1 knows it. Next time both know it.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Simple start: conversation number → server.</li><li>Never by the beginning alone.</li><li>Work = unread + waiting.</li><li>Worth it for documents, agents, code.</li><li>When a server goes, its cache is gone: a wave of reading.</li></ul></div>
+  <details class="code"><summary>Python: four servers, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_5.py</a></div><pre><code><span class="c"># Purpose: four servers, each with its own cache. If the conversation goes to a different server each time, the cache is worth nothing. Three ways to distribute: in turn, by the customer's number, and “whoever knows the most of it, unless they're too full”.</span>
+import numpy as np
+from gpusim import GPU, Req, report, run
+from a108_2 import Radix, day
+def play(way, servers=4, sec=500, room=60_000, D=None):
+    r = np.random.default_rng(1); D = D or day(2400, 3); T = np.sort(r.uniform(0, sec, len(D))); C = [Radix(room) for _ in range(servers)]; Q = [[] for _ in range(servers)]; load = np.zeros(servers); t0 = 0.; know = 0
+    for i, (t, ids) in enumerate(zip(T, D)):
+        load = np.maximum(0, load - (t - t0) * 9000); t0 = t          <span class="c"># rough: what a server gets done per second; writing an answer counts like reading 1,500 tokens</span>
+        if way == "in turn": s = i % servers
+        elif way == "by the beginning": s = hash(ids[:16]) % servers          <span class="c"># the first page decides</span>
+        else: k = [c.look(ids)[0] for c in C]; s = int(np.argmin([load[j] + (len(ids) - k[j]) for j in range(servers)]))          <span class="c"># work = what's waiting there + what would have to be read anew</span>
+        n = C[s].add(ids); n = min(n, len(ids) - 1); know += n; load[s] += len(ids) - n + 1500; Q[s].append(Req(t, len(ids), int(r.lognormal(5.2, .5)), cached=n))
+    R = [x for q in Q for x in run(q, GPU(), chunk=2048, until=sec + 200)]; return know / sum(map(len, D)), report(R, sec), [len(q) for q in Q]
+if __name__ == "__main__":
+    for title, D, k in (("short conversations", day(2400, 3), {}), ("each conversation about a document of 8,000 tokens", day(700, 3, 8000), dict(sec=900, room=200_000))):
+        print(f"{title}: {len(D)} requests in {k.get('sec', 500) // 60} minutes on 4 servers\nhow it's distributed      | from the cache | first token, slowest 5% | in time | requests per server")
+        for w in ("in turn", "by the beginning", "known part + load"): h, q, n = play(w, D=D, **k); print(f"{w:25} | {h:14.0%} | {q['ttft95']:21.2f} s | {q['ok']:7.0%} | {n}")
+
+<span class="c"># Output:</span>
+<span class="c"># short conversations: 10898 requests in 8 minutes on 4 servers</span>
+<span class="c"># how it's distributed      | from the cache | first token, slowest 5% | in time | requests per server</span>
+<span class="c"># in turn                   |            73% |                  0.18 s |     96% | [2725, 2725, 2724, 2724]</span>
+<span class="c"># by the beginning          |            84% |                158.32 s |     53% | [5294, 3445, 0, 2159]</span>
+<span class="c"># known part + load         |            78% |                  0.15 s |     99% | [2717, 2738, 2717, 2726]</span>
+<span class="c"># each conversation about a document of 8,000 tokens: 3114 requests in 15 minutes on 4 servers</span>
+<span class="c"># how it's distributed      | from the cache | first token, slowest 5% | in time | requests per server</span>
+<span class="c"># in turn                   |            34% |                  1.15 s |     60% | [779, 779, 778, 778]</span>
+<span class="c"># by the beginning          |            67% |                182.80 s |     46% | [1549, 892, 0, 673]</span>
+<span class="c"># known part + load         |            72% |                  0.78 s |     99% | [1018, 891, 702, 503]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="te">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Moving cache to CPU or disk</h2>
+  <p class="lede">Your desk is small. But you don’t throw files away because of that, you put them in the cupboard, and in the cellar.</p>
+  <div class="scene" data-scene="te"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">On a busy server notes stay on the card for seconds only: after a pause <b>3%</b> are found.</p>
+  <p style="max-width:78ch;color:var(--body)">With 1,000 GB of normal memory another <b>72%</b>, with SSD 8% more.</p>
+  <p style="max-width:78ch;color:var(--body)">First token 296 → 92 ms. Fetching must be quicker than reading: here from 4.6 GB/s on.</p>
+  <div class="scroll"><table><thead><tr><th>Notes can lie on</th><th>Card</th><th>CPU</th><th>SSD</th><th>Read again</th><th>First token (middle, p95)</th></tr></thead><tbody><tr><td>only the card, 40 GB</td><td>3%</td><td>–</td><td>–</td><td><b>97%</b></td><td>296, 664 ms</td></tr><tr><td>+ 1,000 GB CPU</td><td>3%</td><td><b>72%</b></td><td>–</td><td>25%</td><td>92, 339 ms</td></tr><tr><td>+ 8,000 GB SSD</td><td>3%</td><td>72%</td><td>8%</td><td>17%</td><td>92, <b>254</b> ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: from which speed on is fetching worth it?</h3>
+  <ol class="oneline"><li>70B: 0.328 MB of notes per token, reading takes 71 µs per token.</li><li>0.328 MB ÷ 71 µs = <b>4.6 GB a second</b>.</li><li>PCIe 5 (110 for two cards): yes, by far. SSD with 12: yes. Network of 10 Gbit (1.25): no.</li><li>8B on one card: 0.131 MB, 15 µs → 8.7 GB/s. Just about with a good SSD.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Card seconds, CPU an hour, SSD a day.</li><li>Fetch while the others are being served.</li><li>Shared storage: any server can continue.</li><li>Notes are personal data: deadline, encryption, deleting.</li><li>A new model version makes all old notes worthless.</li></ul></div>
+  <details class="code"><summary>Python: three storeys</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_6.py</a></div><pre><code><span class="c"># Purpose: people think, read, go for lunch. When they come back, are their notes still there? Three storeys: the card (small, instant), the normal memory (medium), an SSD (large, slower). Which share of the rounds finds its notes, and how long does the first token take?</span>
+import numpy as np
+from collections import OrderedDict
+READ, CPU, SSD = 71e-6, 3e-6, 27e-6          <span class="c"># seconds per token: read again, from normal memory (PCIe 5, two cards), from an SSD (12 GB/s)</span>
+def play(rooms, n=100000, hours=8, seed=0):          <span class="c"># rooms in tokens for card, CPU, SSD</span>
+    r = np.random.default_rng(seed); ev = []
+    for c in range(n // 6):
+        t, L = r.uniform(0, hours * 3600), r.lognormal(7.6, .5)
+        for _ in range(int(r.geometric(1 / 6))): ev.append((t, c, L)); L += r.lognormal(5.8, .5); t += r.lognormal(4.6, 1.3)          <span class="c"># pause: middle 100 s, some an hour and more</span>
+    S = [OrderedDict() for _ in rooms]; used = [0.] * len(rooms); hit = np.zeros(len(rooms) + 1); T = []
+    def put(k, c, L):
+        if k == len(rooms): return
+        S[k][c] = L; used[k] += L
+        while used[k] &gt; rooms[k]: o, l = S[k].popitem(last=False); used[k] -= l; put(k + 1, o, l)          <span class="c"># full: whoever hasn't come for longest moves down a storey</span>
+    for t, c, L in sorted(ev):
+        k = next((k for k in range(len(rooms)) if c in S[k]), None); known = 0.
+        if k is not None: known = S[k].pop(c); used[k] -= known
+        hit[-1 if k is None else k] += 1; T.append(.05 + known * (0, CPU, SSD)[k or 0] + (L - known) * READ); put(0, c, L)
+    return hit / hit.sum(), np.median(T), np.quantile(T, .95)
+if __name__ == "__main__":
+    M = 1000 / .328; print("100,000 rounds in 8 hours, conversations of about 3,000 tokens and more, pauses of 100 s in the middle\n" + f"{'where notes can lie':44} | card | CPU | SSD | read again | first token: middle, slowest 5%")
+    for n, k in (("only the card, 40 GB", [40 * M]), ("+ 1,000 GB of normal memory", [40 * M, 1000 * M]), ("+ 8,000 GB of SSD", [40 * M, 1000 * M, 8000 * M])): h, a, b = play(k); h = list(h[:-1]) + [0] * (3 - len(k)) + [h[-1]]; print(f"{n:44} | " + " | ".join(f"{x:4.0%}" for x in h[:3]) + f" | {h[3]:10.0%} | {a * 1000:.0f} ms, {b * 1000:,.0f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># 100,000 rounds in 8 hours, conversations of about 3,000 tokens and more, pauses of 100 s in the middle</span>
+<span class="c"># where notes can lie                          | card | CPU | SSD | read again | first token: middle, slowest 5%</span>
+<span class="c"># only the card, 40 GB                         |   3% |   0% |   0% |        97% | 296 ms, 664 ms</span>
+<span class="c"># + 1,000 GB of normal memory                  |   3% |  72% |   0% |        25% | 92 ms, 339 ms</span>
+<span class="c"># + 8,000 GB of SSD                            |   3% |  72% |   8% |        17% | 92 ms, 254 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “how do you make long prompts cheap and fast?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Mechanism</b><span>KV of the exact prefix</span></div><div><b>2. Layout</b><span>stable first, append-only</span></div><div><b>3. Money</b><span>write once, read at 0.1×</span></div><div><b>4. Fleet</b><span>affinity + load, tiers</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The KV cache of a prompt depends only on its tokens from the start, so if the next request begins with exactly the same tokens, I can reuse it and only read the rest. I measured it on a small model: eleven hundred tokens of rules plus a question took six point six seconds the first time and ninety milliseconds the second, with an identical answer. The catch is that it’s an exact prefix match: one changed token at the front invalidates everything. So prompt layout matters most: static instructions, tools and examples first, then what repeats often and is long, then per-user data, and the question last. In my test the same content gave a zero percent hit rate with a timestamp at the top and ninety-two when sorted by reuse. Tools and JSON must be serialised deterministically. Engines find prefixes either with a radix tree, as in SGLang, or with chained block hashes, as in vLLM; both hit eighty-nine percent on my trace. With a provider, writing costs a quarter more and reading a tenth, so I only cache prefixes that are used again within the lifetime, and I warm the cache before starting many agents at once. With several replicas I route by uncached tokens plus queued work, not by prefix alone, because that creates hotspots. And for pauses between turns I offload to CPU memory. I track the cache-hit share like a cost metric.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Is there any quality risk?</li><li>Why does a timestamp hurt so much?</li><li>How do you warm a cache?</li><li>Can one customer find out another’s prompt through the cache?</li><li>What happens on deployment of a new prompt?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Side channel</th><td>A quick first token betrays that somebody has already sent this beginning. With confidential contents: a salt per customer (cache_salt), so that caches are separate.</td></tr><tr><th>Cache share as a metric</th><td>Per feature and version, with an alarm. A drop from 80 to 5% doubles the bill without any error message.</td></tr><tr><th>New prompt = cold cache</th><td>After a release everything’s read anew. Roll out in steps, outside the peak, warm up first.</td></tr><tr><th>Histories only grow</th><td>Whoever trims or rewrites old rounds loses the cache behind it. Rarely and in large steps (topic 52).</td></tr><tr><th>Longest gain: agents</th><td>20 steps with 20,000 tokens: ₹32 or a few rupees. Design tools so that the beginning stays (topic 87).</td></tr><tr><th>Capacity</th><td>With 80% known the need for reading falls to a fifth. But calculate for the day the cache is empty as well.</td></tr><tr><th>Who pays?</th><td>Customers with well-built prompts are cheaper. Pass it on in the price, then they build them well.</td></tr><tr><th>Numbers that matter</th><td>Share of known tokens, first token with and without a hit, stored but never read, evictions, by feature.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a prefix cache as in a real engine: pages of 16 tokens, name = fingerprint of everything up to there, a salt per customer, limited room, longest unused goes first. What’s in use may not be thrown out.</p>
+  <p style="max-width:78ch;color:var(--body)">Test: same beginning known, one word in front → 0, last word changed → all pages before it known, other customer → 0, in use → stays although others need room. At least one token always has to be read.</p>
+  <details class="code"><summary>Solution: a prefix cache with fingerprints</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a108_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a108_7.py</a></div><pre><code><span class="c"># Purpose: the exercise: a prefix cache as in a real engine: pages of 16 tokens, name = fingerprint of everything up to there, salt per customer (so that nobody can feel out other people's prompts), and whoever is in use can't be thrown out.</span>
+import hashlib
+from collections import OrderedDict
+class PrefixCache:
+    def __init__(s, pages, size=16): s.pages, s.size, s.d, s.busy = pages, size, OrderedDict(), {}
+    def names(s, ids, salt=""):
+        h = salt.encode(); out = []
+        for i in range(0, len(ids) - s.size + 1, s.size): h = hashlib.sha256(h + repr(tuple(ids[i:i + s.size])).encode()).digest(); out.append(h)
+        return out
+    def start(s, ids, salt=""):          <span class="c"># returns (known tokens, ticket). At least one token always has to be read, otherwise there'd be no next one</span>
+        N = s.names(ids, salt); k = 0
+        while k &lt; len(N) and N[k] in s.d: k += 1
+        for h in N: s.busy[h] = s.busy.get(h, 0) + 1; s.d[h] = 1; s.d.move_to_end(h)
+        while len(s.d) &gt; s.pages:
+            v = next((h for h in s.d if not s.busy.get(h)), None)
+            if v is None: break          <span class="c"># everything is in use: allowed to be a little over for a moment</span>
+            del s.d[v]
+        return min(k * s.size, len(ids) - 1), N
+    def end(s, ticket):
+        for h in reversed(ticket):          <span class="c"># the back pages count as older: a beginning is worth more than an end</span>
+            s.busy[h] -= 1; s.busy[h] or s.busy.pop(h); s.d.move_to_end(h)
+        while len(s.d) &gt; s.pages and (v := next((h for h in s.d if not s.busy.get(h)), None)): del s.d[v]
+if __name__ == "__main__":
+    c = PrefixCache(100); sys_ = list(range(800)); a, t = c.start(sys_ + [1] * 50); b, u = c.start(sys_ + [2] * 50); print("first request:", a, "known; second with the same beginning:", b); assert (a, b) == (0, 800)
+    k, v = c.start(sys_[:-1] + [9] + [2] * 50); assert k == 784; x, w = c.start([7] + sys_); assert x == 0; print("last word of the beginning changed:", k, "known; one word put in front:", x); [c.end(q) for q in (t, u, v, w)]
+    k, t = c.start(sys_ + [3] * 50, salt="other customer"); assert k == 0; c.end(t); print("same beginning, other customer with a salt of their own:", k, "known"); k, t = c.start(list(range(64))); assert k == 63 or k == 0; c.end(t)
+    c = PrefixCache(60); k, t = c.start(sys_); [c.end(c.start(list(range(1000 * i, 1000 * i + 320)))[1]) for i in range(2, 9)]; k2, t2 = c.start(sys_); assert k2 == 799; print("while it's in use nobody throws the beginning out:", k2, "of 800 known"); c.end(t); c.end(t2); [c.end(c.start(list(range(1000 * i, 1000 * i + 320)))[1]) for i in range(10, 16)]; k3, _ = c.start(sys_); assert k3 &lt; 800 and len(c.d) &lt;= 110; print("unused, and others need the room:", k3, "known")
+
+<span class="c"># Output:</span>
+<span class="c"># first request: 0 known; second with the same beginning: 800</span>
+<span class="c"># last word of the beginning changed: 784 known; one word put in front: 0</span>
+<span class="c"># same beginning, other customer with a salt of their own: 0 known</span>
+<span class="c"># while it's in use nobody throws the beginning out: 799 of 800 known</span>
+<span class="c"># unused, and others need the room: 0 known</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Is caching worth it?</h2>
+  <p class="lede">Common beginning, rhythm, prices → paise per request with and without a cache.</p>
+  <div class="calc">
+   <div>
+    <label for="cP">Tokens at the front, always the same<input id="cP" type="number" inputmode="decimal" min="0" step="any" value="20000"></label>
+    <label for="cN">Tokens that are new each time<input id="cN" type="number" inputmode="decimal" min="0" step="any" value="500"></label>
+    <label for="cG">Seconds between two requests<input id="cG" type="number" inputmode="decimal" min="0" step="any" value="60"></label>
+    <label for="cT">The cache keeps for … seconds<input id="cT" type="number" inputmode="decimal" min="0" step="any" value="300"></label>
+    <label for="cW">Storing costs × the normal price<input id="cW" type="number" inputmode="decimal" min="2" step="any" value="1.25"></label>
+    <label for="cR">Reading costs × the normal price<input id="cR" type="number" inputmode="decimal" min="2" step="any" value="0.1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="20000|500|60|300|1.25|0.1">Assistant, every minute</button><button class="chip" type="button" data-p="20000|500|3600|300|1.25|0.1">Once an hour</button><button class="chip" type="button" data-p="20000|500|900|3600|2|0.1">Every 15 min, 1-hour cache</button><button class="chip" type="button" data-p="1500|400|1|300|1.25|0.1">Busy chat</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>6,622 → 91 ms</b><span>first token: new, known</span></div><div><b>73 ×</b><span>quicker</span></div><div><b>0</b><span>known after one word in front</span></div><div><b>89%</b><span>known over a whole day</span></div><div><b>0 → 92%</b><span>clock first, well sorted</span></div><div><b>₹202 → 35</b><span>per 1,000 requests</span></div><div><b>1.25 × / 0.1 ×</b><span>store, read</span></div><div><b>185 > 160</b><span>paise: used too rarely</span></div><div><b>₹80 → 8.20</b><span>40 at once, one first</span></div><div><b>60 → 99%</b><span>in time: in turn, known + load</span></div><div><b>3% → 75%</b><span>found after a pause: + CPU</span></div><div><b>4.6 GB/s</b><span>from there on fetching is worth it</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 108 in AI Engineer, Volume 3. Next: topic 109, quantization. The same model with fewer digits.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Known beginning, new end","objects":[{"id":"t0","type":"box","x":50,"y":70,"w":1.4,"d":1.4,"h":0.5,"t":"teal","name":""},{"id":"t1","type":"box","x":82,"y":88,"w":1.4,"d":1.4,"h":0.5,"t":"teal","name":""},{"id":"t2","type":"box","x":114,"y":106,"w":1.4,"d":1.4,"h":0.5,"t":"teal","name":""},{"id":"t3","type":"box","x":146,"y":124,"w":1.4,"d":1.4,"h":0.5,"t":"teal","name":""},{"id":"q","type":"box","x":178,"y":138,"w":1,"d":1,"h":0.4,"t":"blue","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A tree of prompts","objects":[{"id":"t","type":"box","x":60,"y":90,"w":1.6,"d":1.6,"h":0.6,"t":"teal","name":""},{"id":"a","type":"box","x":140,"y":60,"w":1.1,"d":1.1,"h":0.5,"t":"blue","name":""},{"id":"b","type":"box","x":140,"y":110,"w":1.1,"d":1.1,"h":0.5,"t":"amber","name":""},{"id":"c","type":"box","x":220,"y":48,"w":1,"d":1,"h":0.5,"t":"blue","name":""},{"id":"d","type":"box","x":220,"y":86,"w":1,"d":1,"h":0.5,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["t","a","c"],"t":"teal","r":3},{"p":["t","b"],"t":"amber","r":2},{"p":["a","d"],"t":"lime","r":2}]}]},"re":{"own":1,"vb":[420,242],"label":"Once read, never read again","mean":{"blue":"New, has to be read","teal":"Known, from the cache","red":"All over again","gray":"Not looked at"},"objects":[{"id":"p1","type":"box","x":36,"y":96,"w":1.3,"d":1.3,"h":0.4,"t":"gray","name":""},{"id":"p2","type":"box","x":62,"y":111,"w":1.3,"d":1.3,"h":0.4,"t":"gray","name":""},{"id":"p3","type":"box","x":88,"y":126,"w":1.3,"d":1.3,"h":0.4,"t":"gray","name":"rules","pb":1},{"id":"q","type":"box","x":132,"y":152,"w":1,"d":1,"h":0.4,"t":"gray","name":"question","pb":1},{"id":"m","type":"server","x":196,"y":106,"w":1.6,"d":1.6,"h":1.6,"t":"gray","name":"model","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a kitchen shop","rows":["1,160 tokens per request"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"First question: 6.6 seconds","m":[["Rules of the shop","1,153 tokens"],["Question","7 to 10"],["First token","6,622 ms"],["Of that for the question","under 1%"]],"o":{"p1":{"t":"blue"},"p2":{"t":"blue"},"p3":{"t":"blue"},"q":{"t":"blue"},"m":{"t":"blue"},"k":{"t":"blue","nm":"“kettle of group 7?”","rows":["tokens         1,163","known              0","first token  6,622 ms",""],"hl":{"2":"blue"}},"z":{"p":"=read the whole folder","pt":"blue"}},"f":[{"p":["p1","p2","p3","q","m"],"t":"blue","r":6}],"what":"A shop assistant with 40 rules at the front of the prompt. Before the first answer the model reads all 1,163 tokens: <b>6.6 seconds<\/b> on this laptop. Of these only a handful are the question. The rest is the same every time.","say":"Cold prefill of the full prompt.","ask":["On a graphics card as well?","0.08 seconds there. But with thousands of requests it’s most of the calculating power."]},{"title":"Second question: 91 ms","m":[["Known","1,153 of 1,160 tokens"],["New","7"],["First token","91 ms"],["Factor","73"]],"o":{"p1":{"t":"teal"},"p2":{"t":"teal"},"p3":{"t":"teal"},"q":{"t":"blue"},"m":{"t":"teal"},"k":{"t":"teal","nm":"“and group 12?”","rows":["tokens         1,160","known          1,153","first token     91 ms","73 × quicker"],"hl":{"3":"teal"}},"z":{"p":"=he’s already read the folder","pt":"teal"}},"f":[{"p":["q","m"],"t":"blue","r":3}],"what":"The notes (KV cache) of the rules are still there. So only the 7 new tokens are read: <b>91 ms instead of 6.6 seconds<\/b>. Nothing is guessed or shortened here: the notes are exactly the ones that would come out again. The answer is the same.","say":"Prefix caching reuses KV of the shared prefix: exact, not approximate.","ask":["Isn’t the answer cached as well?","No, only what was read. The answer is written anew each time. Storing answers is topic 119."]},{"title":"One word in front: all in vain","m":[["At the front","“Hello! ”"],["Known","!0"],["First token","!6,638 ms"],["Because","each note hangs on all before it"]],"o":{"p1":{"t":"red"},"p2":{"t":"red"},"p3":{"t":"red"},"q":{"t":"red"},"m":{"t":"red"},"k":{"t":"red","nm":"“Hello! You are …”","rows":["tokens         1,164","known              0","first token  6,638 ms","one word!"],"hl":{"1":"red"}},"z":{"p":"=first domino, all fall","pt":"red"}},"f":[{"p":["p1","p2","p3","q","m"],"t":"red","r":6}],"what":"Put one “Hello!” in front and <b>everything<\/b> is lost. Each token’s note depends on all the tokens before it: position, meaning, everything. So only what’s the same <b>from the very first token on<\/b> counts. A similar text in the middle doesn’t help at all.","say":"Prefix must match exactly from token zero.","ask":["Even with one additional space?","Yes. It’s compared token by token, not by meaning."]},{"title":"Where the same beginning comes up","m":[["Chat","the whole conversation so far"],["Agent","20 steps, each longer"],["RAG","rules + the same document"],["Few-shot","examples at the front"]],"o":{"p1":{"t":"teal"},"p2":{"t":"teal"},"p3":{"t":"teal"},"q":{"t":"blue"},"m":{"t":"teal"},"k":{"t":"teal","nm":"repeated share","rows":["system prompt     high","chat, round 10     90%","agent, step 20     95%","→ your largest lever"],"hl":{"2":"teal"}},"z":{"p":"=most of it is repetition","pt":"teal"}},"f":[{"p":["q","m"],"t":"blue","r":2}],"what":"In real applications most of it is repetition: in round 10 of a chat the first nine are sent again, an agent sends its whole history with every step. That’s why this cache is <b>the most effective single trick<\/b> for cost and first token, and it’s built into every engine and at nearly every provider.","say":"Multi-turn and agents are the ideal workloads.","ask":["What does it not help with?","With writing. And with prompts that are different from the start each time."]}]},"rx":{"own":1,"vb":[420,242],"label":"A tree of beginnings","mean":{"teal":"Shared trunk","blue":"Branch A","amber":"Branch B","red":"Thrown out","gray":"Not yet"},"objects":[{"id":"t0","type":"box","x":40,"y":70,"w":1.6,"d":1.6,"h":0.5,"t":"gray","name":"rules"},{"id":"a1","type":"box","x":86,"y":102,"w":1.1,"d":1.1,"h":0.4,"t":"gray","name":""},{"id":"a2","type":"box","x":122,"y":86,"w":1.1,"d":1.1,"h":0.4,"t":"gray","name":"Asha"},{"id":"b1","type":"box","x":96,"y":140,"w":1.1,"d":1.1,"h":0.4,"t":"gray","name":"Ben","pb":1},{"id":"a3","type":"box","x":164,"y":72,"w":1,"d":1,"h":0.4,"t":"gray","name":""},{"id":"a4","type":"box","x":172,"y":118,"w":1,"d":1,"h":0.4,"t":"gray","name":""},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"radix tree","rows":["common = trunk"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Common beginning: one trunk","m":[["Rules","stored once"],["Asha’s conversation","a branch"],["Ben’s","another"],["Look up","walk along the tree"]],"o":{"t0":{"t":"teal","h":0.7},"a1":{"t":"blue"},"a2":{"t":"blue"},"b1":{"t":"amber"},"k":{"t":"teal","nm":"three conversations","rows":["rules ─┬─ Asha 1 ─ 2","       └─ Ben","","trunk: only once"],"hl":{"0":"teal"}},"z":{"p":"=a family tree of prompts","pt":"teal"}},"f":[{"p":["t0","a1","a2"],"t":"teal","r":4}],"what":"How do you quickly find the longest known beginning? With a <b>radix tree<\/b>: what’s common is the trunk, where they part a branch begins. A new request walks along the tree as long as the tokens match. Where it stops, the reading begins.","say":"SGLang RadixAttention: prefixes as a radix tree over KV pages.","ask":["How long does looking up take?","Microseconds to a few milliseconds, compared with hundreds of milliseconds of reading."]},{"title":"They part in the middle: split","m":[["Asha asks differently","from round 2 on"],["Edge","is cut there"],["Both","share the first round"],["Nothing","is copied"]],"o":{"a1":{"t":"teal","h":0.6},"a2":{"t":"blue"},"a3":{"t":"blue"},"a4":{"t":"blue"},"k":{"t":"blue","nm":"“try again”","rows":["rules ─ Asha 1 ─┬─ 2","                └─ 2b","","edge split in two"],"hl":{"1":"blue"}},"z":{"p":"=a fork in the road","pt":"blue"}},"f":[{"p":["t0","a1","a2","a3"],"t":"teal","r":3},{"p":["a1","a4"],"t":"blue","r":3}],"what":"Asha clicks on “regenerate” or edits her question. The new version shares everything up to that place. The edge is <b>split<\/b> there, two branches go on. Agents that try out several ways produce whole bushes, and the trunk only costs once.","say":"Branching workloads share everything up to the split.","ask":["Does that happen automatically?","Yes. The application sends its text as always; the engine notices what’s the same."]},{"title":"Full: the oldest leaf falls","m":[["Room","is limited"],["Thrown out","leaf unused for longest"],["Never first","the trunk"],["Because","everybody still uses it"]],"o":{"a3":{"t":"red","g":1},"a4":{"t":"blue"},"k":{"t":"red","nm":"60,000 tokens of room","rows":["oldest leaf → out","then its parent, once","  it’s a leaf itself","the trunk stays"],"hl":{"0":"red"}},"z":{"p":"=autumn: leaves, not trunk","pt":"red"}},"f":[{"p":["t0","a1","a2"],"t":"teal","r":3}],"what":"If the memory’s full, the <b>leaf<\/b> goes that nobody has used for longest. Never something from the middle: without the front, the back would be useless. The trunk with the rules is touched by everybody and so always stays fresh.","say":"LRU over leaves; in-use nodes are pinned.","ask":["And what’s being used right now?","It’s locked, a counter shows how many are reading (as with the pages in topic 107)."]},{"title":"A whole day: 89% known","m":[["1,343 requests","2,187 tokens each"],["Only the one before","25%"],["Pages by fingerprint (vLLM)","89%"],["Tree (SGLang)","89%"]],"o":{"a3":{"t":"blue","g":0},"t0":{"t":"teal"},"a1":{"t":"teal"},"a2":{"t":"teal"},"a4":{"t":"teal"},"b1":{"t":"teal"},"k":{"t":"lime","nm":"known, by method","rows":["only the last one  25%","fingerprints       89%","radix tree         89%","with a third: 79 / 80"],"hl":{"1":"lime","2":"lime"}},"z":{"p":"=two ways, same result","pt":"lime"}},"f":[{"p":["t0","a1","a2"],"t":"teal","r":4}],"what":"A day of a shop with three assistants played through: 89% of all tokens come from the cache. vLLM does it without a tree: each page of 16 tokens gets a <b>fingerprint<\/b> of everything up to there and is looked up in a table. In my test both hit equally often. Choose the engine for other reasons.","say":"Hash-chained blocks vs radix tree: same hits here.","ask":["Where’s the tree better?","For sorting the queue: whoever fits what’s in the memory right now goes first."]}]},"ly":{"own":1,"vb":[420,236],"label":"What stands at the front?","mean":{"red":"Different every time","teal":"From the cache","amber":"Partly","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"clock","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"name","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"tools","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"c p","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"p c","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"from the cache, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"1,000 requests","rows":["the same content"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"A clock at the front: 0%","m":[["“It’s 12:04:31. You are …”","different every second"],["From the cache","!0%"],["1,000 requests","₹202"],["The most common mistake","of all"]],"o":{"x1":{"t":"red","h":0.05},"k":{"t":"red","nm":"prompt","rows":["12:04:31  ← different","rules        800","tools        610","→ everything new"],"hl":{"0":"red"}},"z":{"p":"=clock on the front door","pt":"red"}},"f":[],"what":"“Current time: 12:04:31” in the first line. Well meant, so that the model knows what time it is. Result: <b>0%<\/b> from the cache, for all 1,000 requests, because the first tokens are different each time. The time belongs at the very end, or as a tool, or only the date.","say":"A timestamp in the system prompt kills the cache.","ask":["How many teams does that happen to?","Nearly everybody once. That’s why the cache share belongs on the dashboard."]},{"title":"The name: 60%. Mixed-up tools: 37%","m":[["“You’re helping Asha”","at the front: 60%"],["Tools in random order","!37%"],["JSON without order","the same problem"],["Remedy","sort"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":1.8},"x3":{"t":"red","h":1.11},"k":{"t":"red","nm":"looks the same","rows":["{\"name\":…,\"price\":…}","{\"price\":…,\"name\":…}","same to us, new to","  the cache"],"hl":{"1":"red"}},"z":{"p":"=same, but not equal","pt":"red"}},"f":[],"what":"The customer’s name in the first sentence: each customer has a cache of their own, 60%. More treacherous: tools or JSON fields in <b>random order<\/b>. To us it’s the same, to the cache a new text: 37%. In Python <code>sort_keys=True<\/code>, tools in a fixed list.","say":"Serialise deterministically: sorted keys, fixed tool order.","ask":["Where does the random order come from?","From sets and dictionaries that are filled anew at each start, or several servers that load plugins in different order."]},{"title":"Fixed first, changing last: 75%","m":[["1. Rules, tools, examples","always the same"],["2. Customer","200 different ones"],["3. Passages found","per question"],["4. Question","new each time"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"teal","h":2.25},"k":{"t":"teal","nm":"order","rows":["rules, tools, examples","date (only the day)","customer","passages, question"],"hl":{"0":"teal"}},"z":{"p":"=foundation first","pt":"teal"}},"f":[],"what":"The rule: whatever’s always the same goes to the front, whatever’s different every time to the back. Rules, tools, examples, then the day, the customer, the passages, the question. <b>75%<\/b>, ₹66 instead of 202, and not a word of the content has been changed.","say":"Order by stability: static → per-user → per-request.","ask":["Doesn’t the model prefer the question at the front?","Rather at the end. That fits well: long documents first, question last (topic 52)."]},{"title":"Even better: how often × how long","m":[["Passages","150 different, 600 words"],["Customers","200 different, 80 words"],["Passages first","92%"],["₹ per 1,000","66 → 35"]],"o":{"x4":{"t":"gray"},"x5":{"t":"teal","h":2.76},"k":{"t":"teal","nm":"order / known / ₹","rows":["clock first   0%  202","c p          75%   66","p c          92%   35","c customer, p passage"],"hl":{"2":"teal"}},"z":{"p":"=measure, then sort","pt":"teal"}},"f":[],"what":"Looked at more closely: there are only 150 different passages, but they’re <b>long<\/b>. If they stand before the customer, the same passage helps all customers: 92% and ₹35. So sort by “how often does the same thing come again × how long is it”, and measure it with your own requests.","say":"Rank segments by reuse × length.","ask":["Is that always so?","No. With thousands of documents the customer in front would be better. The numbers decide."]}]},"pr":{"own":1,"vb":[420,236],"label":"Pay a little more once, then a tenth","mean":{"red":"Dearer than without","teal":"Cheap","amber":"About the same","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"10 s","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"3 m","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"7 m","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1 h","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"4 h","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"paise per request, 5-minute cache"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"20,000 tokens at the front","rows":["without a cache: 160"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"The price list","m":[["Read fresh","₹80 per million"],["Write into the cache","₹100 (1.25 ×)"],["Read from the cache","₹8 (a tenth)"],["Keeps for","about 5 minutes"]],"o":{"k":{"t":"blue","nm":"₹ per million","rows":["read fresh        80","store (1.25 ×)   100","from the cache     8","stays 5 minutes"],"hl":{"2":"teal"}},"z":{"p":"=season ticket for a text","pt":"blue"}},"f":[],"what":"At providers it’s called <b>prompt caching<\/b>. Storing costs 1.25 times as much, reading from the cache a tenth or even less. The storage lasts a few minutes and is extended with each use. For a longer one (1 hour) you pay double when storing.","say":"Cache write 1.25×, read ≤0.1×, TTL minutes.","ask":["Automatic or do I have to mark it?","Depends: with some you set marks in the prompt, others notice it themselves from about 1,000 tokens on. Look it up."]},{"title":"Often used: 160 → 16 paise","m":[["A request every 10 s","16 paise"],["Every 3 minutes","51"],["Every 7","107"],["Without a cache","160"]],"o":{"x1":{"t":"teal","h":0.24},"x2":{"t":"teal","h":0.78},"x3":{"t":"amber","h":1.64},"k":{"t":"teal","nm":"every … / paise","rows":["10 s        16","3 min       51","7 min      107","no cache   160"],"hl":{"0":"teal"}},"z":{"p":"=the fire must be fed","pt":"teal"}},"f":[],"what":"20,000 tokens of handbook at the front. If a request comes every 10 seconds, the handbook costs 16 instead of 160 paise: <b>a tenth<\/b>. Every 3 minutes: 51, because sometimes more than 5 minutes pass and it has to be stored again.","say":"Savings depend on inter-arrival time vs TTL.","ask":["From how many reads on is it worth it?","From the first one: 1.25 + 0.1 = 1.35 instead of 2."]},{"title":"Rarely used: dearer than without","m":[["One every hour","!185 paise"],["Every 4 hours","!196"],["Instead of","160"],["Because","stored for nothing"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"red","h":2.83},"x5":{"t":"red","h":3},"k":{"t":"red","nm":"paise: 5 min / 1 h","rows":["15 min     148    22","1 h        185   130","4 h        196   254","none       160   160"],"hl":{"1":"red"}},"z":{"p":"=ticket bought, not used","pt":"red"}},"f":[],"what":"With one request an hour the cache has always gone. You pay for storing each time and never read: 185 instead of 160 paise. So <b>don’t switch it on everywhere<\/b>. The 1-hour cache helps between 5 minutes and one hour: 22 instead of 148 at a quarter of an hour.","say":"Don’t cache cold prefixes; use longer TTL for 5–60 min gaps.","ask":["How do I know my rhythm?","From the logs: the time between two requests with the same beginning, per beginning."]},{"title":"40 at the same moment: ₹80 or 8","m":[["All start together","all of them store"],["Costs","!₹80"],["One first, others 2 s later","₹8.2"],["Trick","warm up"]],"o":{"x4":false,"x5":false,"x1":{"t":"red","h":3,"p":"=all"},"x2":{"t":"teal","h":0.31,"p":"=1st"},"x3":false,"n":{"p":"=₹ for 40 requests at once"},"k":{"t":"teal","nm":"40 agents start","rows":["all at once     ₹80.0","one first        ₹8.2","then the other 39","= warm the cache"],"hl":{"1":"teal"}},"z":{"p":"=let one unlock the door","pt":"teal"}},"f":[],"what":"A classic mistake: 40 sub-agents start at the same moment with the same handbook. The cache is empty for <b>all<\/b> of them, all store: ₹80. Send one first, wait until its first token is there, then the other 39: ₹8.20.","say":"Warm the cache before fan-out.","ask":["How do I notice?","In the usage field: cache_creation high, cache_read zero."]}]},"rt":{"own":1,"vb":[420,242],"label":"Which server knows the beginning?","mean":{"teal":"Knows it","red":"Overloaded","blue":"Requests","amber":"Knows a part","gray":"Idle"},"objects":[{"id":"u","type":"crowd","x":32,"y":110,"size":1.4,"n":4},{"id":"r","type":"box","x":88,"y":118,"w":1,"d":1,"h":0.5,"t":"gray","name":"router","pb":1},{"id":"s1","type":"server","x":158,"y":56,"w":1.1,"d":1.1,"h":1.1,"t":"gray","name":"S1","pb":0},{"id":"s2","type":"server","x":220,"y":88,"w":1.1,"d":1.1,"h":1.1,"t":"gray","name":"S2","pb":0},{"id":"s3","type":"server","x":158,"y":120,"w":1.1,"d":1.1,"h":1.1,"t":"gray","name":"S3","pb":1},{"id":"s4","type":"server","x":220,"y":152,"w":1.1,"d":1.1,"h":1.1,"t":"gray","name":"S4","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"4 servers","rows":["each with its own cache"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"In turn: 34% known","m":[["Each round","on another server"],["Document","read again each time"],["In time","!60%"],["Known","34%"]],"o":{"r":{"t":"blue"},"s1":{"t":"red"},"s2":{"t":"red"},"s3":{"t":"red"},"s4":{"t":"red"},"k":{"t":"red","nm":"8,000-token documents","rows":["in turn","  known            34%","  first p95     1.15 s","  in time          60%"],"hl":{"3":"red"}},"z":{"p":"=a new doctor each visit","pt":"red"}},"f":[{"p":["u","r",["s1","s2","s3","s4"]],"t":"blue","r":8}],"what":"Each conversation is about a document of 8,000 tokens. If the load balancer sends each round to the <b>next<\/b> server, this one doesn’t know the document and reads it again. Only 34% known, only 60% in time. Like a different doctor at every visit who asks everything again.","say":"Round robin destroys cache locality.","ask":["Why 34 and not 0?","The common system prompt lies on all four, and by chance you sometimes meet the same server."]},{"title":"By the beginning: one bursts","m":[["Same beginning","same server"],["Known","67%"],["One server","!1,549 requests, one none"],["In time","!46%"]],"o":{"s1":{"t":"red"},"s2":{"t":"amber"},"s3":{"t":"gray"},"s4":{"t":"amber"},"k":{"t":"red","nm":"requests per server","rows":["S1   1,549","S2     892","S3       0","S4     673"],"hl":{"0":"red"}},"z":{"p":"=everybody to one doctor","pt":"red"}},"f":[{"p":["u","r","s1"],"t":"red","r":9},{"p":["r",["s2","s4"]],"t":"blue","r":3}],"what":"Then always to the same server, chosen by the beginning of the prompt? Twice as much is known (67%), but half of all people have the same system prompt and land on <b>one<\/b> server. It collapses, another one has nothing to do. 46% in time, worse than before.","say":"Pure prefix hashing creates hotspots.","ask":["And by conversation number?","Better: rounds of a conversation stay together and are spread evenly. A good, simple start."]},{"title":"Known part + load: 99% in time","m":[["Count for each server","what it’d have to read"],["+","what’s already waiting there"],["Lowest sum","gets the request"],["Known","72%"]],"o":{"s1":{"t":"teal"},"s2":{"t":"teal"},"s3":{"t":"teal"},"s4":{"t":"teal"},"k":{"t":"teal","nm":"known / in time","rows":["in turn      34%   60%","by beginning 67%   46%","part + load  72%   99%",""],"hl":{"2":"teal"}},"z":{"p":"=your doctor, unless he’s full","pt":"teal"}},"f":[{"p":["u","r",["s1","s2","s3","s4"]],"t":"teal","r":8}],"what":"The good solution counts both: for each server <b>how much would still have to be read<\/b> (because it doesn’t know it) plus <b>how much is waiting there<\/b>. The lowest sum wins. 72% known and 99% in time. If the favourite is full, another one learns the document.","say":"Score = uncached tokens + queued work.","ask":["Who does that in practice?","llm-d, NVIDIA Dynamo, the vLLM production stack, SGLang’s router. More on that in topic 115."]},{"title":"Short chats: hardly a difference","m":[["System prompt","is soon known everywhere"],["In turn","73%, 96% in time"],["Known + load","78%, 99%"],["So","first look at your traffic"]],"o":{"s1":{"t":"amber"},"s2":{"t":"amber"},"s3":{"t":"amber"},"s4":{"t":"amber"},"k":{"t":"amber","nm":"short chats","rows":["in turn      73%   96%","by beginning 84%   53%","part + load  78%   99%","→ gains: long ones"],"hl":{"0":"amber"}},"z":{"p":"=not every cold needs it","pt":"amber"}},"f":[{"p":["u","r",["s1","s2","s3","s4"]],"t":"blue","r":8}],"what":"With short chats all four soon know the common system prompt, and the rest is short. In turn already gives 73%, clever routing 78. It’s worth it for <b>long, individual beginnings<\/b>: documents, agents, code. Measure before you build another part into your system.","say":"Benefit grows with per-session prefix length.","ask":["What does it cost to build?","The router has to know what’s in which cache. Engines send messages about it, or the router remembers where it sent what."]}]},"te":{"own":1,"vb":[420,242],"label":"Card, cellar, warehouse","mean":{"purple":"On the card","teal":"Normal memory","amber":"SSD","red":"Read again","gray":"Not used"},"objects":[{"id":"g","type":"box","x":48,"y":70,"w":1.4,"d":1.4,"h":0.5,"t":"gray","name":"card"},{"id":"c","type":"box","x":104,"y":112,"w":2,"d":2,"h":0.6,"t":"gray","name":"CPU","pb":1},{"id":"s","type":"box","x":182,"y":146,"w":2.4,"d":2.4,"h":0.6,"t":"gray","name":"SSD","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a conversation pauses","rows":["100 s in the middle"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Only the card: 3% are still there","m":[["100,000 rounds","in 8 hours"],["Room on the card","40 GB"],["Notes found","!3%"],["First token","296 ms, slowest 664"]],"o":{"g":{"t":"purple","h":0.9},"k":{"t":"red","nm":"found when returning","rows":["on the card         3%","read again         97%","","40 GB last seconds"],"hl":{"1":"red"}},"z":{"p":"=desk too small","pt":"red"}},"f":[],"what":"People read, think, make tea. After 100 seconds the next question comes. On a busy server the 40 GB for old notes have been overwritten long ago: only <b>3%<\/b> find theirs again. The rest is read anew, at the expense of everybody.","say":"GPU-only cache churns within seconds under load.","ask":["Didn’t we have 89% before?","That was the system prompt, many times a second. Here it’s about each person’s own history."]},{"title":"+ normal memory: 72% from there","m":[["1,000 GB","for some thousand conversations"],["Fetch 3,000 tokens","9 ms instead of 213"],["First token","296 → 92 ms"],["Cost","small beside the cards"]],"o":{"g":{"t":"purple"},"c":{"t":"teal","h":1.2},"k":{"t":"teal","nm":"found when returning","rows":["card                3%","normal memory      72%","read again         25%","first token  296 → 92"],"hl":{"1":"teal"}},"z":{"p":"=cellar under the shop","pt":"teal"}},"f":[{"p":["c","g"],"t":"teal","r":5}],"what":"Don’t throw old notes away but push them into the server’s <b>normal memory<\/b>. 1,000 GB cost little compared with the cards and keep the conversations of the last hour. 72% are found there, the first token comes after 92 instead of 296 ms.","say":"CPU DRAM tier: 24× cheaper than recompute.","ask":["Does it slow the card down?","Hardly: copying runs beside the calculating, layer by layer."]},{"title":"+ SSD: another 8%","m":[["8,000 GB","for the whole day"],["Slower","27 µs per token"],["Still","2.6 × quicker than reading"],["For","returning after lunch"]],"o":{"g":{"t":"purple"},"c":{"t":"teal","h":1.2},"s":{"t":"amber","h":1.2},"k":{"t":"amber","nm":"found when returning","rows":["card                3%","normal memory      72%","SSD                 8%","read again         17%"],"hl":{"2":"amber"}},"z":{"p":"=warehouse outside town","pt":"amber"}},"f":[{"p":["s","c","g"],"t":"amber","r":3}],"what":"A fast <b>SSD<\/b> also keeps those who come back after lunch: another 8%. Fetching from there is still 2.6 times quicker than reading again. The remaining 17% are new conversations, which nobody can know.","say":"NVMe/object-store tier for long pauses.","ask":["Shared by several servers?","Yes, then every server can continue any conversation: LMCache, Mooncake, vLLM’s own tiers."]},{"title":"When is fetching worth it?","m":[["Read again","71 µs per token"],["From memory","3 µs"],["SSD, 12 GB/s","27 µs"],["Slow network, 1 GB/s","!328 µs: no"]],"o":{"g":{"t":"gray"},"c":{"t":"teal"},"s":{"t":"amber"},"k":{"t":"lime","nm":"µs per token","rows":["read again          71","normal memory        3","SSD                 27","slow network       328"],"hl":{"1":"lime","3":"red"}},"z":{"p":"=fetch only if it’s quicker","pt":"lime"}},"f":[{"p":["c","g"],"t":"teal","r":5}],"what":"Fetching is worth it if it’s <b>quicker than reading<\/b>. The limit here: 0.328 MB per token ÷ 71 µs = 4.6 GB a second. A normal SSD is just enough, a slow network isn’t. For small models that read very quickly the limit is much higher.","say":"Break-even bandwidth = KV bytes per token / prefill time.","ask":["What about data protection?","Notes are personal data: encrypt, set a deadline, delete when the customer deletes (topic 140)."]}]}};
+const QA=[{"g":"Reuse","q":"What’s kept in a prefix cache?","a":"The notes (keys and values) of the common beginning."},{"g":"Reuse","q":"Does the answer change?","a":"No, the notes are exactly the ones that would be calculated again."},{"g":"Reuse","q":"Why does one word in front destroy everything?","a":"Each note depends on all tokens before it."},{"g":"Finding","q":"What does a radix tree store?","a":"Common beginnings once as a trunk, differences as branches."},{"g":"Finding","q":"What goes first when it’s full?","a":"The leaf that hasn’t been used for longest and that nobody’s using right now."},{"g":"Finding","q":"How does vLLM do it?","a":"A fingerprint per page that contains all the earlier ones."},{"g":"Layout","q":"The order?","a":"Fixed first, then by how often × how long, the question last."},{"g":"Layout","q":"Three typical cache killers?","a":"A clock at the front, unsorted JSON or tools, the name in the first sentence."},{"g":"Layout","q":"What if you need the time?","a":"Only the day, further back, or a tool."},{"g":"Providers","q":"What does it cost?","a":"Storing 1.25 × (5 min) or 2 × (1 h), reading about a tenth."},{"g":"Providers","q":"When does it cost more than it saves?","a":"If nobody comes again before the time’s up: 185 instead of 160 paise at one an hour."},{"g":"Providers","q":"40 agents start at once?","a":"Send one first to warm it up: ₹8.20 instead of 80."},{"g":"Routing","q":"What’s wrong with “in turn”?","a":"Each server has its own cache; 34% known with documents."},{"g":"Routing","q":"And always by the beginning?","a":"Hotspots: one server got half, another nothing."},{"g":"Routing","q":"The good rule?","a":"Unread tokens + waiting work, the lowest sum wins."},{"g":"Storeys","q":"Why normal memory as well?","a":"Under load notes only stay on the card for seconds; 72% were found in normal memory."},{"g":"Storeys","q":"When is fetching worth it?","a":"If the way is quicker than reading: here from 4.6 GB/s."},{"g":"Storeys","q":"A new model version?","a":"All old notes are worthless, the cache is empty."},{"g":"Leading","q":"The bill rose by 60% overnight, traffic is the same. First look?","a":"Cache share before and after the release: somebody’s changed the beginning of the prompt."},{"g":"Leading","q":"Security asks whether the cache can leak data between customers.","a":"The contents not, but by the time one can find out whether a beginning is known: salt per customer, separate caches for confidential things."},{"g":"Leading","q":"Product wants a personal greeting at the very start of the system prompt. Your answer?","a":"Gladly at the end of the prompt: same effect, and the cache keeps working. Show the price of both."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["cP","cN","cG","cT","cW","cR"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(p,n,g,t,w,r,f)=>{const h=1-Math.exp(-t/g),F=80/1e6*100,a=(p+n)*F,b=n*F+p*F*(h*r+(1-h)*w);return ['Without a cache: '+a.toFixed(1)+' paise per request','With a cache: '+b.toFixed(1)+' paise; found in '+f(Math.round(h*100))+'% of the cases',b<a?'<b>Saves '+f(Math.round((1-b/a)*100))+'%</b>. In 100,000 requests: ₹'+f(Math.round((a-b)*1000)):'<b>Costs '+f(Math.round((b/a-1)*100))+'% more.</b> Use a cache that keeps longer, or none.','First token with a hit: about '+f(Math.round(n*.071))+' ms of reading instead of '+f(Math.round((n+p)*.071))+' (70B, 2 × H100)']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

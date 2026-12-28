@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU autoscaling and Kubernetes</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-114">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.2 Serving LLMs / Topic 114</p>
+  <h1>GPU autoscaling and Kubernetes</h1>
+  <p class="sub">More servers when it gets full, fewer at night: with web servers that’s a checkbox. With models a new server needs eight minutes, the usual signal is always at 100%, and switching off breaks sentences in the middle. You take all three problems apart and rebuild a scaler that works.</p>
+  <div class="chips"><span class="c1">8 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>8 minutes → 44 seconds</h3><p>Six parts, five of them shortened.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Count heads</h3><p>Running and waiting people per server.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Cold start, signals, warm pool, sharing and spot are calculated or simulated with typical numbers of December 2026; only the reading speed of the disk was measured here. One server: 70B in FP8 on 2 × H100, 3.7 people a second, ₹718 an hour.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#co">1 Cold starts</a><a href="#sg">2 Signals</a><a href="#wp">3 Warm pools</a><a href="#lw">4 Loading weights</a><a href="#sh">5 Sharing one GPU</a><a href="#sp">6 Spot and draining</a><a href="#ze">7 Scale to zero</a><a href="#kit">8 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>How long does a start take?</th><td>478 s; prepared 44 s</td><td>measure the parts, shorten the longest</td></tr><tr><th>Which signal?</th><td>GPU % says nothing; heads ÷ 24: 4.4% wait</td><td>running + waiting per server</td></tr><tr><th>How many spares?</th><td>0: 4.4%, 1: 0.0%, more: only dearer</td><td>wave during a cold start ÷ capacity</td></tr><tr><th>How do weights get in?</th><td>1 stream 583 s, 32 streams 18, neighbour 2</td><td>many streams, straight in, keep nearby</td></tr><tr><th>Share a card?</th><td>MIG 98 ms, turns 58, MPS 233 (slowest 5%)</td><td>strangers: MIG</td></tr><tr><th>Spot, updates?</th><td>695 → 153 → 0 broken off</td><td>not ready, finish, hand over</td></tr><tr><th>Down to zero?</th><td>₹258,480 → 34,974; interface 517</td><td>only with your own model or data</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Scaling is only as good as the cold start.</li><li>GPU utilisation is no signal.</li><li>One warm spare catches the wave.</li><li>First not ready, then finish, then stop.</li><li>Compare with “simply always on” and with an interface.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you autoscale an LLM service on Kubernetes?”</h3>
+  <div class="frame"><div><b>1. Cold start</b><span>decompose, cut to < 1 min</span></div><div><b>2. Signal</b><span>in-flight + queued per replica</span></div><div><b>3. Buffer</b><span>warm pool, headroom, schedule</span></div><div><b>4. Leaving</b><span>drain, resume, slow down-scaling</span></div></div>
+  <p class="trap"><b>Common trap:</b> “HPA on GPU utilisation at 80%.” The number is near 100% as soon as a single person’s writing. The scaler goes up to the maximum and never comes down again: in my example 26 instead of 17 server hours.</p>
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 8</p>
+  <h2>Why cold starts take minutes</h2>
+  <p class="lede">A food truck can drive up in a minute. A restaurant kitchen has to be delivered, connected, heated up and tasted first.</p>
+  <div class="scene" data-scene="co"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A new model server goes through <b>six steps</b>: machine, image, weights over the network, weights onto the card, prepare the engine, health check. Together 478 seconds.</p>
+  <p style="max-width:78ch;color:var(--body)">In that time people pile up: 5 too many a second make 2,390.</p>
+  <p style="max-width:78ch;color:var(--body)">With preparation each step shrinks: 478 → <b>44 seconds</b>.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Before</th><th>Trick</th><th>After</th></tr></thead><tbody><tr><td>machine with a card</td><td>150 s</td><td>stands ready</td><td>2 s</td></tr><tr><td>container image, 12 GB</td><td>85 s</td><td>already on the disk</td><td>5 s</td></tr><tr><td><b>70 GB of weights</b></td><td><b>163 s</b></td><td>32 streams, straight onto the card</td><td>18 s</td></tr><tr><td>prepare the engine</td><td>60 s</td><td>save compilation results</td><td>15 s</td></tr><tr><td>health check</td><td>20 s</td><td>ask every 2 s</td><td>4 s</td></tr><tr><td><b>together</b></td><td><b>478 s</b></td><td></td><td><b>44 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how do I find my own numbers?</h3>
+  <ol class="oneline"><li>Look at the events of a new pod: Scheduled 0 s, Pulled 235 s, Started 236 s, Ready 478 s.</li><li>In the engine’s log: “loading weights took 163 s”, “graph capturing 41 s”, “warm-up 19 s”.</li><li>The longest: weights. First 32 streams, that’s one setting.</li><li>Measure again: 333 s. Next: the machine. Then the image.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also: provisioning, image pull, weight load, warm-up, readiness.</li><li>Backlog = too many per second × cold start.</li><li>Small image: engine without tools for building.</li><li>Is there a free card at all? Reserve it.</li><li>Put the cold start on the dashboard.</li></ul></div>
+  <details class="code"><summary>Python: the parts of a cold start</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_1.py</a></div><pre><code><span class="c"># Purpose: why does a new server take minutes? The parts of a cold start for a 70B model on 2 × H100, one after the other. Then with four improvements. Calculated with typical speeds.</span>
+P = [("get a machine from the cloud", 150.), ("fetch the container image (12 GB at 200 MB/s, unpack)", 85.), ("fetch the weights (70 GB from the object store, 0.5 GB/s)", 140.), ("weights from disk to the card (70 GB, 3 GB/s)", 23.), ("prepare the engine: memory, compile, test run", 60.), ("health check, load balancer", 20.)]
+def total(p): return sum(s for _, s in p)
+FIX = [("machine already there (warm pool)", 0, 2.), ("image already on the disk", 1, 5.), ("weights in 32 streams, straight to the card (4 GB/s)", 2, 18.), ("(falls away with that)", 3, 0.), ("saved compilation results", 4, 15.), ("health check every 2 s instead of 10", 5, 4.)]
+if __name__ == "__main__":
+    print("cold start, from the order to the first answer"); t = 0.
+    for n, s in P: t += s; print(f"  {n:58} {s:4.0f} s   after {t / 60:3.1f} min")
+    Q = [list(x) for x in P]; print("\nimprovements, one after the other")
+    for n, i, s in FIX: Q[i][1] = s; print(f"  {n:58} → {total(Q):4.0f} s altogether")
+    print(f"\nwhat happens in the meantime? with 5 questions a second too many: {int(5 * total(P)):,} people waiting after {total(P) / 60:.0f} minutes, {int(5 * total(Q))} after {total(Q):.0f} seconds")
+
+<span class="c"># Output:</span>
+<span class="c"># cold start, from the order to the first answer</span>
+<span class="c">#   get a machine from the cloud                                150 s   after 2.5 min</span>
+<span class="c">#   fetch the container image (12 GB at 200 MB/s, unpack)        85 s   after 3.9 min</span>
+<span class="c">#   fetch the weights (70 GB from the object store, 0.5 GB/s)   140 s   after 6.2 min</span>
+<span class="c">#   weights from disk to the card (70 GB, 3 GB/s)                23 s   after 6.6 min</span>
+<span class="c">#   prepare the engine: memory, compile, test run                60 s   after 7.6 min</span>
+<span class="c">#   health check, load balancer                                  20 s   after 8.0 min</span>
+<span class="c"># </span>
+<span class="c"># improvements, one after the other</span>
+<span class="c">#   machine already there (warm pool)                          →  330 s altogether</span>
+<span class="c">#   image already on the disk                                  →  250 s altogether</span>
+<span class="c">#   weights in 32 streams, straight to the card (4 GB/s)       →  128 s altogether</span>
+<span class="c">#   (falls away with that)                                     →  105 s altogether</span>
+<span class="c">#   saved compilation results                                  →   60 s altogether</span>
+<span class="c">#   health check every 2 s instead of 10                       →   44 s altogether</span>
+<span class="c"># </span>
+<span class="c"># what happens in the meantime? with 5 questions a second too many: 2,390 people waiting after 8 minutes, 220 after 44 seconds</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sg">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 8</p>
+  <h2>Scaling on queue length, not GPU busy %</h2>
+  <p class="lede">Is the restaurant full? Don’t look at whether the oven is on. Count the people at the tables and in the queue at the door.</p>
+  <div class="scene" data-scene="sg"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>GPU utilisation</b> is near 100% with one person already. Useless.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Average load</b> reacts late and stops at 100%.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Running + waiting people per server</b> grows with the queue and reacts at once. 24 per server is the goal here (33 are possible).</p>
+  <div class="scroll"><table><thead><tr><th>Signal</th><th>Wait longer than 2 s</th><th>Server hours</th></tr></thead><tbody><tr><td>GPU utilisation above 80%</td><td>0.0%</td><td><b>26.2</b></td></tr><tr><td>average load of 3 min, goal 70%</td><td><b>8.2%</b></td><td>14.7</td></tr><tr><td><b>people ÷ 24</b></td><td>4.4%</td><td>17.7</td></tr><tr><td>people ÷ 24, cold start 45 s</td><td><b>0.0%</b></td><td></td></tr><tr><td>always 7 servers</td><td>0.0%</td><td>17.5</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the scaler calculates</h3>
+  <ol class="oneline"><li>Every 15 seconds: 88 running, 32 waiting = 120 people. Goal 24 per server → <b>5 servers</b>.</li><li>3 are ready, 1 is starting → order 1 more. (Whoever forgets the starting one orders two.)</li><li>10 minutes later 60 people → 3 servers. But: go down slowly, one per 5 minutes, only if nobody’s waiting.</li><li>At 8 o’clock the timetable says: at least 4. That catches what one knows beforehand.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>vLLM: num_requests_running + num_requests_waiting.</li><li>KEDA or HPA with your own metric.</li><li>Up quickly, down slowly.</li><li>Count those that are starting.</li><li>Timetable + heads beats heads alone.</li></ul></div>
+  <details class="code"><summary>Python: three signals, one morning</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_2.py</a></div><pre><code><span class="c"># Purpose: by which number should more servers be started? A morning with a steep peak, played with three signals: GPU utilisation, average load of the last minutes, and people in the house (running + waiting) per server. One server manages 3.7 people per second, a new one needs 5 minutes.</span>
+import numpy as np
+CAP, STAY = 3.7, 9.          <span class="c"># people per second per server; an undisturbed answer takes 9 seconds, so about 33 people are in the house at full load</span>
+def rate(t): return 5 + 10 / (1 + np.exp(-(t - 2400) / 60)) + 6 * np.exp(-((t - 5400) / 200) ** 2)          <span class="c"># people per second: jump after 40 minutes, a short peak after 90</span>
+def play(want, cold=300., start=2, hi=12, sec=9000, dt=5., seed=0, warm=0):
+    r = np.random.default_rng(seed); n, coming, wait, late, came, cost, hist = start, [], 0., 0., 0., 0., []
+    for t in np.arange(0, sec, dt):
+        n += sum(c &lt;= t for c in coming); coming = [c for c in coming if c &gt; t]; a = r.poisson(rate(t) * dt); done = min(wait + a, n * CAP * dt); wait = wait + a - done; delay = wait / (n * CAP); late += a * (delay &gt; 2.); came += a; cost += (n + len(coming) + warm) * dt / 3600; inside = min(n * CAP, a / dt) * STAY + wait; hist.append(a / dt / (n * CAP))
+        goal = int(np.clip(want(dict(util=1. if a else 0., load=np.mean(hist[-36:]), inside=inside, n=n)), 1, hi)); free = warm - sum(c - t &lt;= 20 for c in coming)
+        while n + len(coming) &lt; goal: coming.append(t + (20. if free &gt; 0 else cold)); free -= 1
+        if goal &lt; n and wait == 0 and not coming and all(h &lt; .6 for h in hist[-60:]): n -= 1
+    return late / came, cost
+SIGNALS = {"GPU utilisation &gt; 80% → + 1": lambda s: s["n"] + (s["util"] &gt; .8), "average load of the last 3 min, goal 70%": lambda s: np.ceil(s["n"] * s["load"] / .7), "people in the house ÷ 24 per server": lambda s: np.ceil(s["inside"] / 24.)}
+if __name__ == "__main__":
+    print("5 → 15 people per second within minutes, later a peak of 21; a new server needs 5 minutes\nsignal                                      | wait more than 2 s | server hours"); [print(f"{n:43} | {a:18.1%} | {b:.1f}") for n, f in SIGNALS.items() for a, b in [play(f)]]
+    a, b = play(lambda s: 7); print(f"{'always 7 servers, no scaling':43} | {a:18.1%} | {b:.1f}"); f = SIGNALS["people in the house ÷ 24 per server"]; print("\nthe best signal, by length of the cold start:", ", ".join(f"{c:.0f} s: {play(f, cold=c)[0]:.1%}" for c in (300., 120., 45., 10.)))
+
+<span class="c"># Output:</span>
+<span class="c"># 5 → 15 people per second within minutes, later a peak of 21; a new server needs 5 minutes</span>
+<span class="c"># signal                                      | wait more than 2 s | server hours</span>
+<span class="c"># GPU utilisation &gt; 80% → + 1                 |               0.0% | 26.2</span>
+<span class="c"># average load of the last 3 min, goal 70%    |               8.2% | 14.7</span>
+<span class="c"># people in the house ÷ 24 per server         |               4.4% | 17.7</span>
+<span class="c"># always 7 servers, no scaling                |               0.0% | 17.5</span>
+<span class="c"># </span>
+<span class="c"># the best signal, by length of the cold start: 300 s: 4.4%, 120 s: 0.6%, 45 s: 0.0%, 10 s: 0.0%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 8</p>
+  <h2>Warm pools</h2>
+  <p class="lede">A hospital always has one doctor on call. She may read or tidy up, but in 20 seconds she’s there.</p>
+  <div class="scene" data-scene="wp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A <b>warm spare</b> has everything loaded and no people. It takes over in 20 seconds instead of 5 minutes.</p>
+  <p style="max-width:78ch;color:var(--body)">One spare: 4.4% → 0.0% waiting, for 9% more money. Two or more bring nothing here.</p>
+  <p style="max-width:78ch;color:var(--body)">Let it do something that may be interrupted: evals, embeddings, night jobs.</p>
+  <div class="scroll"><table><thead><tr><th>Warm spares</th><th>Wait longer than 2 s</th><th>Server hours</th><th>Cost of the morning</th></tr></thead><tbody><tr><td>0</td><td><b>4.4%</b></td><td>17.7</td><td>₹12,733</td></tr><tr><td><b>1</b></td><td><b>0.0%</b></td><td>19.3</td><td>₹13,877</td></tr><tr><td>2</td><td>0.0%</td><td>21.7</td><td>₹15,615</td></tr><tr><td>4</td><td>0.0%</td><td>26.7</td><td>₹19,205</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how many do I need?</h3>
+  <ol class="oneline"><li>Steepest wave so far: in 5 minutes 8 people a second more.</li><li>Cold start 5 minutes, one server takes 3.7 a second: 8 ÷ 3.7 = <b>3 spares</b> (rounded up).</li><li>Minus room that’s there anyway: 4 servers at 70% have 4.4 a second of room → 1 spare.</li><li>With a cold start of 44 s: 1.2 a second in that time → <b>none</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Spares × capacity ≥ wave during a cold start.</li><li>Free room of the others counts too.</li><li>Levels: on the card, in memory, on the disk.</li><li>Priorities: people push out batch jobs.</li><li>Refill at once when one’s been used.</li></ul></div>
+  <details class="code"><summary>Python: 0 to 4 warm spares</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_3.py</a></div><pre><code><span class="c"># Purpose: a few servers stand ready with everything loaded (warm pool): how many, and what does it cost? The same morning as before, with 0 to 4 warm spare servers that jump in within 20 seconds.</span>
+from a114_2 import SIGNALS, play
+f = SIGNALS["people in the house ÷ 24 per server"]
+if __name__ == "__main__":
+    print("warm spares | wait more than 2 s | server hours (with the spares) | ₹ at 718 per server hour")
+    for w in range(5): a, b = play(f, warm=w); print(f"{w:11} | {a:18.1%} | {b:30.1f} | {b * 718:,.0f}")
+    print("\ncheaper spares: keep the weights in normal memory and let something else calculate on the card (evals, embeddings) until it's needed: then a spare only costs the interruption")
+
+<span class="c"># Output:</span>
+<span class="c"># warm spares | wait more than 2 s | server hours (with the spares) | ₹ at 718 per server hour</span>
+<span class="c">#           0 |               4.4% |                           17.7 | 12,733</span>
+<span class="c">#           1 |               0.0% |                           19.3 | 13,877</span>
+<span class="c">#           2 |               0.0% |                           21.7 | 15,615</span>
+<span class="c">#           3 |               0.0% |                           24.2 | 17,410</span>
+<span class="c">#           4 |               0.0% |                           26.7 | 19,205</span>
+<span class="c"># </span>
+<span class="c"># cheaper spares: keep the weights in normal memory and let something else calculate on the card (evals, embeddings) until it's needed: then a spare only costs the interruption</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lw">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 8</p>
+  <h2>Loading weights faster</h2>
+  <p class="lede">You’re moving house. One person carrying box by box, via a store in between? Or 32 friends in a chain, straight into the new flat?</p>
+  <div class="scene" data-scene="lw"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One stream from the object store: <b>583 seconds</b> for 70 GB. 32 streams: 18.</p>
+  <p style="max-width:78ch;color:var(--body)">Straight onto the card, not via the disk: 56 → 18.</p>
+  <p style="max-width:78ch;color:var(--body)">Even quicker if it’s already near: SSD 10, memory 2, a neighbour’s card 2. With 20 servers pass it on: 35 → 8.</p>
+  <div class="scroll"><table><thead><tr><th>70 GB from</th><th>First to the disk, then to the card</th><th>Straight through</th></tr></thead><tbody><tr><td>object store, 1 stream</td><td><b>621 s</b></td><td>583 s</td></tr><tr><td><b>object store, 32 streams</b></td><td>56 s</td><td><b>18 s</b></td></tr><tr><td>network disk</td><td>60 s</td><td>58 s</td></tr><tr><td>local SSD</td><td>12 s</td><td>10 s</td></tr><tr><td>normal memory</td><td>3 s</td><td><b>2 s</b></td></tr><tr><td>neighbour’s card, 400 Gbit</td><td>3 s</td><td><b>2 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: which way is the bottleneck?</h3>
+  <ol class="oneline"><li>Store: 32 streams × 0.125 = 4 GB/s. Network of the machine: 100 Gbit = 12.5 GB/s. Disk: 7 GB/s. To the card: 25 GB/s.</li><li>The slowest counts: the store. 70 ÷ 4 = 18 s.</li><li>64 streams: 8 GB/s, now the disk (if in between) with 7. So leave it out: 9 s.</li><li>100 streams: the network with 12.5 is the limit. 70 ÷ 12.5 = 5.6 s.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>safetensors: every piece by itself.</li><li>Run:ai Model Streamer, fastsafetensors.</li><li>Keep the weights on the node, by version.</li><li>Fewer bits: loaded twice as quickly.</li><li>Check fingerprints: half a file mustn’t start.</li></ul></div>
+  <details class="code"><summary>Python: six sources, two ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_4.py</a></div><pre><code><span class="c"># Purpose: 70 GB of weights: from where, how many streams, straight to the card or over the disk first? One after the other the times add up, in a pipeline only the slowest part counts.</span>
+GB = 70.
+SOURCE = {"object store, 1 stream": .12, "object store, 32 streams": 4., "network disk": 1.2, "local SSD": 7., "normal memory (already there)": 45., "neighbour's card over 400 Gbit": 45.}          <span class="c"># GB per second</span>
+CARD = 45.          <span class="c"># to two cards over PCIe</span>
+if __name__ == "__main__":
+    print(f"{'70 GB from':34} | first all to the disk, then to the card | in a pipeline, straight to the card"); [print(f"{n:34} | {GB / v + GB / 2.5 + GB / 7 if 'store' in n else GB / v + GB / CARD:32.0f} s      | {GB / min(v, CARD):6.0f} s") for n, v in SOURCE.items()]
+    print("\nonly half as much: weights in 4 bits (38 GB) from the store in 32 streams:", f"{38 / 4:.0f} s\n20 servers at the same time from the store at 40 GB/s altogether: {20 * GB / 40:.0f} s each instead of {GB / 4:.0f}; from neighbour to neighbour (1 → 2 → 4 → 8 …): {5 * GB / 45:.0f} s for 32 servers")
+    import os, time; from lab import DIR; f = f"{DIR}/qwen3-0.6b-q4.gguf"; s = os.path.getsize(f) / 1e9
+    def read(drop):
+        fd = os.open(f, os.O_RDONLY)
+        if drop: os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        t = time.perf_counter(); b = bytearray(1 &lt;&lt; 22)
+        while os.readv(fd, [b]): pass
+        os.close(fd); return s / (time.perf_counter() - t)
+    read(False); print(f"\nmeasured here, {s:.1f} GB: from the disk {read(True):.1f} GB/s, a second time (still in normal memory) {read(False):.1f} GB/s")
+
+<span class="c"># Output:</span>
+<span class="c"># 70 GB from                         | first all to the disk, then to the card | in a pipeline, straight to the card</span>
+<span class="c"># object store, 1 stream             |                              621 s      |    583 s</span>
+<span class="c"># object store, 32 streams           |                               56 s      |     18 s</span>
+<span class="c"># network disk                       |                               60 s      |     58 s</span>
+<span class="c"># local SSD                          |                               12 s      |     10 s</span>
+<span class="c"># normal memory (already there)      |                                3 s      |      2 s</span>
+<span class="c"># neighbour's card over 400 Gbit     |                                3 s      |      2 s</span>
+<span class="c"># </span>
+<span class="c"># only half as much: weights in 4 bits (38 GB) from the store in 32 streams: 10 s</span>
+<span class="c"># 20 servers at the same time from the store at 40 GB/s altogether: 35 s each instead of 18; from neighbour to neighbour (1 → 2 → 4 → 8 …): 8 s for 32 servers</span>
+<span class="c"># </span>
+<span class="c"># measured here, 0.4 GB: from the disk 8.0 GB/s, a second time (still in normal memory) 8.7 GB/s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sh">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 8</p>
+  <h2>Sharing one GPU</h2>
+  <p class="lede">Flats with brick walls, a shared bathroom with a timetable, or everybody at the stove at once: three ways of living in one house.</p>
+  <div class="scene" data-scene="sh"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>MIG</b>: up to 7 firm slices with their own memory. The neighbour can’t disturb.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Time slicing</b>: taking turns. Simple, but without walls in the memory.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>MPS</b>: both at once. Fills the card best, but quick beside heavy suffers: 233 instead of 14 ms.</p>
+  <div class="scroll"><table><thead><tr><th>Embeddings beside a heavy job</th><th>Middle</th><th>Slowest 5%</th><th>Memory of its own?</th><th>For</th></tr></thead><tbody><tr><td>a card of its own</td><td>8 ms</td><td>14 ms</td><td>yes</td><td>language models</td></tr><tr><td><b>MIG, 2 of 7</b></td><td>36 ms</td><td>98 ms</td><td><b>yes</b></td><td>different teams, customers</td></tr><tr><td>time slicing</td><td>26 ms</td><td>58 ms</td><td>no</td><td>development</td></tr><tr><td>MPS</td><td>51 ms</td><td><b>233 ms</b></td><td>no</td><td>own, similar models</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: three small models, how many cards?</h3>
+  <ol class="oneline"><li>Embeddings 3 GB, 16% busy. Reranker 4 GB, 25%. Safety check 6 GB, 20%.</li><li>A card each: 3 cards, ₹1,077 an hour, average use 20%.</li><li>All your own, all with short requests: one card with MPS, 13 GB, 61% busy, ₹359.</li><li>Measure the slowest 5% together. Too slow? MIG with 3 + 2 + 2 slices.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>MIG: calculating units and memory separate.</li><li>Turns and MPS: one crash can hit both.</li><li>Language models want the whole memory for notes.</li><li>Kubernetes sees MIG slices as devices of their own.</li><li>Similar beside similar, never quick beside heavy.</li></ul></div>
+  <details class="code"><summary>Python: a quick service beside a heavy job</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_5.py</a></div><pre><code><span class="c"># Purpose: two small models on one card. Three ways: take turns (time slicing), split firmly (MIG), or both at the same time without protection (MPS). A quick embedding service next to a heavy night job: how long do the embeddings take?</span>
+import numpy as np
+def play(way, rate=20., own=8., job=120., share=2 / 7, n=8000, seed=0):          <span class="c"># ms: an embedding request takes 8 on the whole card; the neighbour's job comes in blocks of 120 ms and always has work</span>
+    r = np.random.default_rng(seed); t = np.cumsum(r.exponential(1000 / rate, n)); free, out = 0., []
+    for a in t:
+        s = max(a, free)
+        if way == "alone": e = s + own
+        elif way == "split": e = s + own / share          <span class="c"># its own two sevenths of the card, always</span>
+        elif way == "turns":          <span class="c"># takes turns with the neighbour every 100 ms (rough): 50 ms for you, 50 for him</span>
+            left, e = own, s
+            while left &gt; 0:
+                p = e % 100.
+                if p &gt;= 50.: e += 100. - p; continue
+                d = min(left, 50. - p); e += d; left -= d
+        else: e = s + own * 1.9 + (r.random() &lt; .25) * r.uniform(0, job)          <span class="c"># both at once: calculating power is shared, and now and then a large block of the neighbour's is in the way</span>
+        free = e; out.append(e - a)
+    return np.quantile(out, [.5, .95, .99])
+if __name__ == "__main__":
+    print("20 embedding requests per second next to a job that always has work\nway                             | middle | slowest 5% | slowest 1%"); [print(f"{n:31} | {q[0]:3.0f} ms | {q[1]:7.0f} ms | {q[2]:7.0f} ms") for n, w in (("a card of its own", "alone"), ("firmly split (MIG, 2 of 7)", "split"), ("take turns (time slicing)", "turns"), ("both at once (MPS)", "both")) for q in [play(w)]]
+    print("\nand if the neighbour needs too much memory? with MIG only he crashes, with the other two both do")
+
+<span class="c"># Output:</span>
+<span class="c"># 20 embedding requests per second next to a job that always has work</span>
+<span class="c"># way                             | middle | slowest 5% | slowest 1%</span>
+<span class="c"># a card of its own               |   8 ms |      14 ms |      18 ms</span>
+<span class="c"># firmly split (MIG, 2 of 7)      |  36 ms |      98 ms |     143 ms</span>
+<span class="c"># take turns (time slicing)       |  26 ms |      58 ms |      65 ms</span>
+<span class="c"># both at once (MPS)              |  51 ms |     233 ms |     363 ms</span>
+<span class="c"># </span>
+<span class="c"># and if the neighbour needs too much memory? with MIG only he crashes, with the other two both do</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sp">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 8</p>
+  <h2>Spot machines and draining</h2>
+  <p class="lede">Closing time in a restaurant: no new guests, but nobody has the plate pulled away while eating.</p>
+  <div class="scene" data-scene="sp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Spot</b> costs 40%, but can be taken away with 2 minutes’ notice.</p>
+  <p style="max-width:78ch;color:var(--body)">Without a plan 695 broken answers a day. <b>Not ready → finish → stop</b>: 153. Hand over the rest: 0.</p>
+  <p style="max-width:78ch;color:var(--body)">The same applies to each update of your own. The 30 seconds that Kubernetes gives by default are too short.</p>
+  <div class="scroll"><table><thead><tr><th>What the server does</th><th>Broken off in 24 h</th><th>Goes on elsewhere</th></tr></thead><tbody><tr><td>off at once, balancer notices after 10 s</td><td><b>695</b></td><td>0</td></tr><tr><td>off at once, balancer knows</td><td>453</td><td>0</td></tr><tr><td>finish first (2 minutes)</td><td>153</td><td>0</td></tr><tr><td><b>finish first, hand over the rest</b></td><td><b>0</b></td><td>153</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: an answer moves</h3>
+  <ol class="oneline"><li>Question 800 tokens, written so far 2,300 of about 3,000. 20 seconds left.</li><li>The gateway has all 2,300 (they went through it). It chooses another server.</li><li>That one gets: question + the 2,300 as the beginning of its answer. Reads 3,100 tokens: 0.3 s.</li><li>And writes on with token 2,301. The user sees a short hesitation.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>First tell the balancer, then stop.</li><li>terminationGracePeriodSeconds: longest answer + reserve.</li><li>Base load reserved, peaks and batch on spot.</li><li>Several kinds of card and regions: rarely all gone at once.</li><li>Practise: take a machine away on purpose.</li></ul></div>
+  <details class="code"><summary>Python: 24 hours with 8 machines taken away</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_6.py</a></div><pre><code><span class="c"># Purpose: a server is taken away (spot machine, update). Three ways to leave: switch off at once, finish what's running, or finish and hand over what takes longer. How many answers are broken off?</span>
+import numpy as np
+def play(way, notice=120., servers=8, rate=24., hours=24, every=3., seed=0):          <span class="c"># a server goes every 3 hours; answers take 9 seconds on average, some thinking ones up to 10 minutes</span>
+    r = np.random.default_rng(seed); broken = again = came = 0; per = rate / servers
+    for _ in range(int(hours / every)):
+        n = r.poisson(per * 900); start = -r.uniform(0, 900, n); L = np.where(r.random(n) &lt; .03, r.uniform(60, 600, n), r.lognormal(2., .7, n)); live = start + L &gt; 0; left = (start + L)[live]
+        if way == "off at once": broken += live.sum()
+        elif way == "off at once, still gets questions for 10 s": broken += live.sum() + r.poisson(per * 10)
+        elif way == "finish first": broken += (left &gt; notice).sum()
+        else: again += (left &gt; notice).sum()
+    return broken, again, rate * 3600 * hours
+if __name__ == "__main__":
+    print("24 hours, 8 servers, 24 questions per second, 8 times a server is taken away with 2 minutes' notice\nway                                          | broken off | goes on elsewhere")
+    for w in ("off at once, still gets questions for 10 s", "off at once", "finish first", "finish first, hand over the rest"): a = [play(w, seed=i) for i in range(50)]; print(f"{w:44} | {np.mean([x[0] for x in a]):10.0f} | {np.mean([x[1] for x in a]):.0f}")
+    print("\nhand over: another server gets the question plus the text written so far as a beginning, and writes on. The user notices a pause of a second")
+
+<span class="c"># Output:</span>
+<span class="c"># 24 hours, 8 servers, 24 questions per second, 8 times a server is taken away with 2 minutes' notice</span>
+<span class="c"># way                                          | broken off | goes on elsewhere</span>
+<span class="c"># off at once, still gets questions for 10 s   |        695 | 0</span>
+<span class="c"># off at once                                  |        453 | 0</span>
+<span class="c"># finish first                                 |        153 | 0</span>
+<span class="c"># finish first, hand over the rest             |          0 | 153</span>
+<span class="c"># </span>
+<span class="c"># hand over: another server gets the question plus the text written so far as a beginning, and writes on. The user notices a pause of a second</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ze">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 8</p>
+  <h2>Scale to zero</h2>
+  <p class="lede">Do you leave the taxi waiting outside the door all month because you want to go shopping on Saturday?</p>
+  <div class="scene" data-scene="ze"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">With little traffic an idle card is absurdly dear: <b>₹98 per question</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Off after 10 minutes: ₹34,974 instead of ₹258,480, but 9% of the questions wait for the start.</p>
+  <p style="max-width:78ch;color:var(--body)">Always compare with an interface: here <b>₹517</b>.</p>
+  <div class="scroll"><table><thead><tr><th>Off after</th><th>₹ a month, start 4 min</th><th>Have to wait</th><th>₹ a month, start 20 s</th><th>Have to wait</th></tr></thead><tbody><tr><td>never</td><td><b>258,480</b></td><td>0%</td><td></td><td></td></tr><tr><td>120 min</td><td>80,633</td><td>1%</td><td>80,633</td><td>1%</td></tr><tr><td>30 min</td><td>54,358</td><td>5%</td><td>54,243</td><td>5%</td></tr><tr><td><b>10 min</b></td><td><b>34,974</b></td><td>9%</td><td>34,519</td><td>10%</td></tr><tr><td>2 min</td><td>22,573</td><td>22%</td><td>17,658</td><td>32%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the internal contract search</h3>
+  <ol class="oneline"><li>Lawyers only, 9 to 18 o’clock, data mustn’t leave the house. So an own card.</li><li>Timetable: on at 8:45, off after 30 minutes without a question, never at night.</li><li>That’s about 150 hours a month instead of 720: ₹54,000.</li><li>Outside those hours: “I’m starting, about 4 minutes”, plus a message when it’s ready.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>KEDA, Knative or the provider can do it.</li><li>Tell people how long it takes.</li><li>Start on a sign: when the page is opened, not when the question’s sent.</li><li>With a quick start switch off earlier.</li><li>First check: interface? Shared model with LoRA?</li></ul></div>
+  <details class="code"><summary>Python: idle time, starting time, bill</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_7.py</a></div><pre><code><span class="c"># Purpose: switch off completely when nobody comes? For an internal tool with few questions: how much does it save, how many people wait for the start, depending on how long you wait before switching off and how long a start takes?</span>
+import numpy as np
+def play(idle, cold, per_day=120, days=60, seed=0, price=359.):          <span class="c"># questions in little bursts during working hours; idle: minutes without a question until it's switched off; price: ₹ per hour for one card</span>
+    r = np.random.default_rng(seed); T = []
+    for d in range(days):
+        if d % 7 &gt; 4: continue
+        for b in r.uniform(9, 18, r.poisson(per_day / 6)): T += list(d * 24 + b + np.cumsum(r.exponential(.03, r.poisson(6))))
+    T = np.sort(T); on, until, wait, hours = False, -1., 0, 0.
+    for t in T:
+        if t &gt; until: wait += 1; hours += cold / 3600; until = t + cold / 3600 + idle / 60; hours += idle / 60
+        else: hours += max(0, t + idle / 60 - until); until = max(until, t + idle / 60)
+    return hours * price / days * 30, wait / len(T), len(T)
+if __name__ == "__main__":
+    full = 24 * 30 * 359.; print(f"an 8B model on one H100, 120 questions a day in the office; always on: ₹{full:,.0f} a month\noff after … min | start takes 4 min: ₹ a month, have to wait | start takes 20 s: ₹ a month, have to wait")
+    for i in (2, 10, 30, 120): a, b = play(i, 240), play(i, 20); print(f"{i:15} | {a[0]:23,.0f}, {a[1]:4.0%}            | {b[0]:21,.0f}, {b[1]:4.0%}")
+    n = 120 * 22; print(f"\nfor comparison, an interface: {n:,} questions a month × ₹0.196 = ₹{n * .196:,.0f}")
+
+<span class="c"># Output:</span>
+<span class="c"># an 8B model on one H100, 120 questions a day in the office; always on: ₹258,480 a month</span>
+<span class="c"># off after … min | start takes 4 min: ₹ a month, have to wait | start takes 20 s: ₹ a month, have to wait</span>
+<span class="c">#               2 |                  22,573,  22%            |                17,658,  32%</span>
+<span class="c">#              10 |                  34,974,   9%            |                34,519,  10%</span>
+<span class="c">#              30 |                  54,358,   5%            |                54,243,   5%</span>
+<span class="c">#             120 |                  80,633,   1%            |                80,633,   1%</span>
+<span class="c"># </span>
+<span class="c"># for comparison, an interface: 2,640 questions a month × ₹0.196 = ₹517</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 8 of 8</p>
+  <h2>Interview kit: “autoscale an LLM service”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Cold start</b><span>the constraint</span></div><div><b>2. Signal</b><span>in-flight + queue</span></div><div><b>3. Buffer</b><span>warm pool, schedule</span></div><div><b>4. Lifecycle</b><span>drain, spot, zero</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The hard part isn’t the scaling rule, it’s the cold start. A new replica of a 70B model needs a GPU node, a twelve-gigabyte image, seventy gigabytes of weights, compilation and a health check: about eight minutes. So I first cut that: nodes and images ready, weights streamed in parallel straight to the GPU, compile cache. In my breakdown that goes from 478 to 44 seconds. Then the signal. GPU utilisation is useless, it’s near a hundred percent with one user. I scale on requests in flight plus queued per replica, with a target at about seventy percent of what a replica holds within its latency promise, and I count replicas that are still starting. In a simulated morning ramp that gave four percent slow requests with a five-minute cold start and zero with forty-five seconds. The remaining gap is covered by one warm spare, about nine percent more cost, which does preemptible batch work in the meantime, and by a schedule for the daily pattern. Scaling down is slow and graceful: readiness off first, finish running streams, a grace period as long as the longest answer, and what can’t finish is resumed on another replica from the partial text. That took broken answers from 695 a day to zero, and it’s the same mechanism that makes spot machines usable. Small models share cards, with MIG between teams. And I always compare with two boring alternatives: a fixed fleet, and an API.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why not scale on GPU utilisation?</li><li>How would you size the warm pool?</li><li>What happens to a stream when its pod is terminated?</li><li>MIG or time slicing?</li><li>When is scale to zero right?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Is there a card at all?</th><td>Scaling assumes the cloud has one. Reserve the base, use several kinds of card and regions, and have a provider’s interface as an overflow.</td></tr><tr><th>Two scalers</th><td>Pods are ordered by one, machines by another. If the second needs 5 minutes, the first can calculate as cleverly as it likes.</td></tr><tr><th>Flapping</th><td>Up fast, down slowly, with a pause in between. Each unnecessary start costs minutes of card time and a cold cache.</td></tr><tr><th>The cold cache</th><td>A new server knows no beginnings yet (topic 108): it’s slower for the first minutes. Send it less at first.</td></tr><tr><th>Limit upwards</th><td>A mistake in a client mustn’t order 50 servers. A maximum, a budget, an alarm.</td></tr><tr><th>Say no early</th><td>Beyond the maximum: answer 429 with a time, not a queue of ten minutes.</td></tr><tr><th>Rehearse</th><td>Once a quarter: a wave out of nothing, and one machine taken away. Measure who waits.</td></tr><tr><th>Numbers that matter</th><td>Cold start p95 and its parts, seconds with a queue, share of idle card hours, broken streams per rollout.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a scaler: people (running + waiting) ÷ 24 per server. It counts those that are starting, at most doubles per step, goes down only after 5 quiet minutes and one at a time, and keeps to a minimum and a maximum.</p>
+  <p style="max-width:78ch;color:var(--body)">Then test it with a jump from 40 to 200 people, with load that jumps back and forth every minute, and with a sudden 5,000.</p>
+  <details class="code"><summary>Solution: a scaler without flapping</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a114_8.py" style="font-size:12.5px;margin-left:10px">file: lab/a114_8.py</a></div><pre><code><span class="c"># Purpose: the exercise: an autoscaler for language models. Goal from people in the house, up quickly, down slowly, never below the minimum, doesn't order the same server twice while it's still starting, and never switches off more than one at a time.</span>
+import math
+class Scaler:
+    def __init__(s, per=24, lo=2, hi=20, down_after=600., up=2.): s.per, s.lo, s.hi, s.down_after, s.up, s.calm = per, lo, hi, down_after, up, None          <span class="c"># per: people per server that we aim at; up: at most this many times as many in one step</span>
+    def step(s, t, running, waiting, ready, starting):          <span class="c"># returns by how many to change</span>
+        have = ready + starting; goal = max(s.lo, min(s.hi, math.ceil((running + waiting) / s.per)))
+        if goal &gt; have: s.calm = None; return min(goal, max(have + 1, math.floor(have * s.up))) - have
+        if goal &lt; have:
+            if waiting or starting: s.calm = None; return 0
+            s.calm = t if s.calm is None else s.calm
+            if t - s.calm &gt;= s.down_after: s.calm = t; return -1
+        else: s.calm = None
+        return 0
+def drive(load, cold=300., sec=7200, dt=15.):          <span class="c"># load(t): people in the house if there were enough servers</span>
+    s, ready, coming, log = Scaler(), 2, [], []
+    for t in range(0, sec, int(dt)):
+        ready += sum(c &lt;= t for c in coming); coming = [c for c in coming if c &gt; t]; people = load(t); run = min(people, ready * 33); d = s.step(t, run, people - run, ready, len(coming)); coming += [t + cold] * max(0, d); ready += min(0, d); log.append((t, people, ready, len(coming)))
+    return log
+if __name__ == "__main__":
+    L = drive(lambda t: 40 if t &lt; 1200 else 200 if t &lt; 3600 else 40); print("time | people | ready | starting"); [print(f"{t // 60:4} | {p:6} | {r:5} | {c}") for t, p, r, c in L if t in (0, 1200, 1215, 1230, 1500, 1800, 3585, 4200, 4800, 5400, 7185)]
+    assert max(r + c for _, _, r, c in L) == math.ceil(200 / 24) and L[-1][2] &lt; 9; J = [b[2] - a[2] for a, b in zip(L, L[1:])]; assert min(J) == -1; assert min(r for _, _, r, _ in L) &gt;= 2
+    w = drive(lambda t: 45 if (t // 60) % 2 else 52); assert len({r + c for _, _, r, c in w[4:]}) == 1; print("load that jumps back and forth every minute: the number stays the same, no flapping"); s = Scaler(); assert s.step(0, 0, 5000, 2, 0) == 2; print("a sudden 5,000: at first only doubled, not 18 servers in one go")
+
+<span class="c"># Output:</span>
+<span class="c"># time | people | ready | starting</span>
+<span class="c">#    0 |     40 |     2 | 0</span>
+<span class="c">#   20 |    200 |     2 | 2</span>
+<span class="c">#   20 |    200 |     2 | 6</span>
+<span class="c">#   20 |    200 |     2 | 7</span>
+<span class="c">#   25 |    200 |     4 | 5</span>
+<span class="c">#   30 |    200 |     9 | 0</span>
+<span class="c">#   59 |    200 |     9 | 0</span>
+<span class="c">#   70 |     40 |     8 | 0</span>
+<span class="c">#   80 |     40 |     7 | 0</span>
+<span class="c">#   90 |     40 |     6 | 0</span>
+<span class="c">#  119 |     40 |     4 | 0</span>
+<span class="c"># load that jumps back and forth every minute: the number stays the same, no flapping</span>
+<span class="c"># a sudden 5,000: at first only doubled, not 18 servers in one go</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Cold start, wave, spares</h2>
+  <p class="lede">The parts of your start and your steepest wave → waiting people, warm spares, cost.</p>
+  <div class="calc">
+   <div>
+    <label for="zV">Machine + image, seconds<input id="zV" type="number" inputmode="decimal" min="0" step="any" value="235"></label>
+    <label for="zW">Weights in GB<input id="zW" type="number" inputmode="decimal" min="0" step="any" value="70"></label>
+    <label for="zB">Loading speed in GB a second<input id="zB" type="number" inputmode="decimal" min="2" step="any" value="0.43"></label>
+    <label for="zE">Engine + check, seconds<input id="zE" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="zR">Wave: people a second more, per minute<input id="zR" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="zC">One server: people a second<input id="zC" type="number" inputmode="decimal" min="1" step="any" value="3.7"></label>
+    <label for="zP">₹ per server hour<input id="zP" type="number" inputmode="decimal" min="0" step="any" value="718"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="235|70|0.43|80|2|3.7|718">Unprepared</button><button class="chip" type="button" data-p="7|70|4|19|2|3.7|718">Prepared</button><button class="chip" type="button" data-p="5|8|4|15|6|12|359">8B model</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>478 → 44 s</b><span>cold start</span></div><div><b>2,390</b><span>people waiting after 8 minutes</span></div><div><b>100%</b><span>GPU utilisation with one person</span></div><div><b>24 of 33</b><span>goal: people per server</span></div><div><b>8.2 / 4.4%</b><span>average load / head count</span></div><div><b>1</b><span>warm spare: 4.4 → 0.0%</span></div><div><b>583 → 18 s</b><span>1 stream → 32 streams</span></div><div><b>2 s</b><span>from memory or a neighbour</span></div><div><b>98 / 58 / 233 ms</b><span>MIG, turns, MPS</span></div><div><b>695 → 0</b><span>broken answers a day</span></div><div><b>₹98</b><span>per question: always-on card</span></div><div><b>₹517</b><span>the same as an interface</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 114 in AI Engineer, Volume 3. Next: topic 115, load balancing for language models. Why taking turns fails when one question’s a hundred times as heavy as the next.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Eight minutes become 44 seconds","objects":[{"id":"a","type":"box","x":76,"y":116,"w":1.7,"d":1.7,"h":2.6,"t":"red","name":""},{"id":"b","type":"box","x":150,"y":116,"w":1.7,"d":1.7,"h":1.3,"t":"amber","name":""},{"id":"c","type":"box","x":224,"y":116,"w":1.7,"d":1.7,"h":0.24,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Count the people in the house, not the card’s percent","objects":[{"id":"s1","type":"server","x":90,"y":84,"w":1.3,"d":1.3,"h":1.5,"t":"blue","name":""},{"id":"s2","type":"server","x":150,"y":84,"w":1.3,"d":1.3,"h":1.5,"t":"blue","name":""},{"id":"s3","type":"server","x":210,"y":84,"w":1.3,"d":1.3,"h":1.5,"t":"lime","name":""},{"id":"q","type":"box","x":150,"y":124,"w":3,"d":3,"h":0.2,"t":"gray","name":""}],"steps":[{"o":{},"f":[{"p":["q","s1"],"t":"blue","r":4},{"p":["q","s2"],"t":"blue","r":4},{"p":["q","s3"],"t":"lime","r":3}]}]},"co":{"own":1,"vb":[420,236],"label":"Why a new server needs eight minutes","mean":{"red":"Long wait","amber":"Better","lime":"Quick","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"VM","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"img","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"load","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"warm","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"ok?","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"seconds of a cold start"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"new server ordered","rows":["8:00:00, it’s getting full"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Six steps, one after the other","m":[["Machine from the cloud","150 s"],["Container image, 12 GB","85 s"],["Weights, 70 GB","140 + 23 s"],["Prepare + check","60 + 20 s"]],"o":{"x1":{"t":"red","h":2.5},"x2":{"t":"amber","h":1.42},"x3":{"t":"red","h":2.7},"x4":{"t":"amber","h":1},"x5":{"t":"gray","h":0.33},"k":{"t":"red","nm":"cold start","rows":["machine        150 s","image           85","weights        163","engine, check   80"],"hl":{"2":"red"}},"z":{"p":"=478 s: eight minutes","pt":"red"}},"f":[],"what":"A web server is there in seconds. A model server first needs a <b>machine with a card<\/b> from the cloud, then an image of 12 GB, then 70 GB of weights over the network, onto the card, then the engine compiles and tests itself. Together 8 minutes, and that’s with a free card. Sometimes there is none.","say":"Cold start = VM + image + weights + engine init.","ask":["Which part is the longest?","Weights and machine. That’s where you start."]},{"title":"Meanwhile: 2,390 people waiting","m":[["Too many per second","5 questions"],["Times 478 s","2,390 waiting"],["With 44 s","220"],["So","order early, start quickly"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"red","nm":"5 per second too many","rows":["after 1 min      300","after 4 min    1,200","after 8 min    2,390","→ they’re all angry"],"hl":{"2":"red"}},"z":{"p":"=the bus comes later","pt":"red"}},"f":[],"what":"If 5 questions a second more come in than you can answer, after 8 minutes <b>2,390 people<\/b> are waiting. The new server then first has to work off this mountain. Whoever only orders when it’s full is always too late.","say":"Backlog = excess rate × cold start.","ask":["Who catches that?","Spare room (topic 105: never above about 70%), a warm pool, and a limit at which you say no honestly."]},{"title":"Prepared: 105 seconds","m":[["Machine already there","−148 s"],["Image on the disk","−80 s"],["Weights in 32 streams","−145 s"],["Left","105 s"]],"o":{"x1":{"t":"lime","h":0.1},"x2":{"t":"lime","h":0.1},"x3":{"t":"lime","h":0.3},"x4":{"t":"amber","h":1},"x5":{"t":"gray","h":0.33},"k":{"t":"amber","nm":"after each step","rows":["machine there   330 s","image there     250","32 streams      105","compiled          60"],"hl":{"2":"amber"}},"z":{"p":"=mise en place","pt":"amber"}},"f":[],"what":"One thing after the other: machines stand ready (330 s), the image is already on their disk (250 s), the weights come in <b>32 streams at once<\/b> and straight onto the card (105 s). None of it is magic. It’s like a kitchen in which the onions are chopped before the guests come.","say":"Pre-provision, pre-pull, parallel-stream weights.","ask":["What do I do first?","Measure your own six parts. Then the longest one, not the most interesting."]},{"title":"Everything together: 44 seconds","m":[["Compilation saved","60 → 15 s"],["Check every 2 s","20 → 4 s"],["Altogether","8 min → 44 s"],["Waiting people","2,390 → 220"]],"o":{"x4":{"t":"lime","h":0.25},"x5":{"t":"lime","h":0.07},"k":{"t":"lime","nm":"cold start, new","rows":["machine          2 s","image            5","weights         18","engine, check   19"],"hl":{"2":"lime"}},"z":{"p":"=44 s, eleven times quicker","pt":"lime"}},"f":[],"what":"The engine <b>saves what it compiled<\/b> and doesn’t have to do it again; the health check asks every 2 instead of every 10 seconds. 478 → 44 seconds. Now a scaler can really react. Without this work every scaling rule is only decoration.","say":"Cache compile artifacts; tighten readiness probes.","ask":["Can it be even quicker?","Yes: from a snapshot of the finished process, or from a neighbour’s card. Then 5 to 20 seconds."]}]},"sg":{"own":1,"vb":[420,236],"label":"When does the scaler order more?","mean":{"red":"Bad signal","amber":"So-so","lime":"Good signal","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"GPU %","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"load","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"queue","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"fixed","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"people who wait, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a morning","rows":["5 → 15 people a second"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"GPU utilisation: always 100%","m":[["One person","GPU 100%"],["33 people","GPU 100%"],["So the scaler","always orders more"],["Server hours","!26.2"]],"o":{"x1":{"t":"red","h":0.12},"k":{"t":"red","nm":"“GPU utilisation”","rows":["1 person        100%","33 people       100%","100 waiting     100%","→ says nothing"],"hl":{"3":"red"}},"z":{"p":"=“the oven is on”","pt":"red"}},"f":[],"what":"The number called “GPU utilisation” only says: something was calculating at that time. With <b>one<\/b> person writing it’s already near 100%. A rule “above 80%: one more” orders up to the maximum and never gives anything back: 26 server hours instead of 17. Nobody waits, but you pay for it.","say":"GPU util saturates at 1 request; useless for scaling.","ask":["What’s it good for, then?","To see that a card is standing completely idle. Nothing more."]},{"title":"Average load: too late","m":[["Signal","mean of 3 minutes"],["Goal","70%"],["Wait too long","!8.2%"],["Because","it can’t get above 100%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":2.9},"k":{"t":"amber","nm":"average load, 3 min","rows":["8:40       70%","8:41       85%","8:43      100%","queue:     not seen"],"hl":{"3":"red"}},"z":{"p":"=weather of yesterday","pt":"amber"}},"f":[],"what":"Load as an average of three minutes is better, but <b>slow<\/b>: when the wave comes, the average’s still low. And it stops at 100%, no matter whether 10 or 1,000 people are waiting outside. 8.2% of the people wait too long.","say":"Averages lag; bounded metrics hide backlog.","ask":["And CPU load, as for web servers?","Even worse. The processor has hardly anything to do in a model server."]},{"title":"Count people: running + waiting","m":[["One server","33 people when full"],["Goal","24 per server"],["Wait too long","4.4%"],["Server hours","17.7"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":1.56},"k":{"t":"lime","nm":"(running+waiting)/24","rows":["people    servers","  48         2","  96         4","  240       10"],"hl":{"3":"lime"}},"z":{"p":"=count the heads","pt":"lime"}},"f":[],"what":"Count the <b>people in the house<\/b>, running and waiting, and divide by what one server should have (24 of 33 possible). That grows without a limit if a queue forms, and it reacts at once. 4.4%. The rest is the cold start: with 45 instead of 300 seconds it’s 0.0%.","say":"Scale on in-flight + queued per replica.","ask":["Where do I get the number?","The engine publishes it: running and waiting requests (topic 107). KEDA or the platform reads it."]},{"title":"Honest: seven fixed are just as cheap","m":[["Always 7 servers","17.5 hours"],["Scaled","17.7 hours"],["Wait too long","0.0 against 4.4%"],["Worth it from","day/night differences"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":0.12},"k":{"t":"amber","nm":"this one morning","rows":["scaled   17.7 h  4.4%","7 fixed  17.5 h  0.0%","a whole day with a","quiet night: scale"],"hl":{"1":"lime"}},"z":{"p":"=sometimes: just leave it on","pt":"lime"}},"f":[],"what":"On this one morning seven servers that are always on are <b>just as cheap<\/b> as scaling, and nobody waits. Scaling is worth it if the load differs greatly for hours: day and night, weekdays and weekend. Work that out before you build it.","say":"Compare against a fixed fleet before autoscaling.","ask":["And the clock?","For a daily wave a timetable is often the best scaler: at 8 o’clock 7 servers, at 22 o’clock 2. Plus the head count for surprises."]}]},"wp":{"own":1,"vb":[420,250],"label":"Spare servers with everything loaded","mean":{"blue":"Working","lime":"Warm spare","red":"Overloaded","gray":"Off"},"objects":[{"id":"s1","type":"server","x":60,"y":96,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"s2","type":"server","x":116,"y":96,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"s3","type":"server","x":172,"y":96,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"w1","type":"server","x":116,"y":166,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"w2","type":"server","x":172,"y":166,"w":1.3,"d":1.3,"h":1.5,"t":"gray","name":""},{"id":"u","type":"box","x":42,"y":170,"w":1.5,"d":1.5,"h":0.35,"t":"gray","name":"people","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"above: working, below: spare"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"warm pool","rows":["ready in 20 s, not 5 min"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"No spares: 4.4% wait","m":[["Working","as many as needed"],["Wave comes","5 minutes until help"],["Wait too long","!4.4%"],["Cost of the morning","₹12,733"]],"o":{"s1":{"t":"red"},"s2":{"t":"red"},"w1":{"t":"gray"},"w2":{"t":"gray"},"k":{"t":"red","nm":"spares / wait / ₹","rows":["0   4.4%    12,733"],"hl":{"0":"red"}},"z":{"p":"=nobody on call","pt":"red"}},"f":[{"p":["u","s1"],"t":"red","r":4},{"p":["u","s2"],"t":"red","r":4}],"what":"Without a reserve the wave hits the servers that are there. The new ones come after 5 minutes. In that time 4.4% of all the people of the morning wait longer than 2 seconds, <b>all of them in the same few minutes<\/b>.","say":"No headroom → tail latency spike per ramp.","ask":["4.4% doesn’t sound like much?","For those few minutes it’s nearly everybody. That’s the hour people talk about."]},{"title":"One warm spare: 0.0%","m":[["A server","running, loaded, idle"],["Jumps in after","20 seconds"],["Wait too long","0.0%"],["Cost","₹13,877 (+9%)"]],"o":{"s1":{"t":"blue"},"s2":{"t":"blue"},"w1":{"t":"lime"},"k":{"t":"lime","nm":"spares / wait / ₹","rows":["0   4.4%    12,733","1   0.0%    13,877"],"hl":{"1":"lime"}},"z":{"p":"=one on call: enough","pt":"lime"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s2"],"t":"blue","r":4}],"what":"One server with the weights loaded but without people. When the wave comes, it takes over after <b>20 seconds<\/b>, and at the same time a new spare’s ordered. 9% more cost, and nobody waits any more.","say":"One warm spare absorbs the ramp.","ask":["Isn’t that simply a server too many?","Yes, but one with a task: it catches the first 5 minutes. Exactly as long as a cold start takes."]},{"title":"Two to four: only dearer","m":[["2 spares","₹15,615"],["3","₹17,410"],["4","₹19,205"],["Benefit","none any more"]],"o":{"w1":{"t":"lime"},"w2":{"t":"lime"},"k":{"t":"amber","nm":"spares / wait / ₹","rows":["1   0.0%    13,877","2   0.0%    15,615","3   0.0%    17,410","4   0.0%    19,205"],"hl":{"0":"lime"}},"z":{"p":"=four fire brigades, no fire","pt":"amber"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s2"],"t":"blue","r":4}],"what":"More spares don’t bring anything here: 0.0% stays 0.0%, but the bill rises by 51%. The right number depends on <b>how steep<\/b> the wave is: additional people during one cold start ÷ what one server can take.","say":"Pool size = ramp × cold start ÷ capacity.","ask":["By hand?","2 people a second more per minute, cold start 5 min: 10 per second ÷ 3.7 = 3 spares. With 44 s: 1."]},{"title":"Let the spare do something useful","m":[["On the spare","evals, embeddings, night jobs"],["Wave comes","job stops, model comes in"],["Weights wait","in normal memory: 2 s"],["Cost","only the interruption"]],"o":{"s3":{"t":"blue"},"w1":{"t":"lime"},"w2":{"t":"gray"},"k":{"t":"lime","nm":"the spare’s day","rows":["quiet: evals, batch","wave:  stop the job","       weights in: 2 s","       serve"],"hl":{"0":"lime"}},"z":{"p":"=fireman who also gardens","pt":"lime"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s2"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":2}],"what":"An idle card costs as much as a busy one. So give it work that <b>may be interrupted<\/b>: evals, embeddings, batch jobs. When the wave comes, the job stops, and the weights come from normal memory onto the card in 2 seconds.","say":"Preemptible batch work funds the warm pool.","ask":["Is that complicated?","A bit. Kubernetes calls it priority and preemption: important pods push the unimportant ones out."]}]},"lw":{"own":1,"vb":[420,236],"label":"How do 70 GB get onto the card?","mean":{"red":"Slow","amber":"Better","lime":"Quick","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1×","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"NFS","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"32×","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"SSD","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"RAM","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"seconds for 70 GB"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"70 GB of weights","rows":["from where, and how?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One stream: ten minutes","m":[["Object store","cheap, endless"],["One stream","0.12 GB a second"],["70 GB","583 s"],["Via the disk first","621 s"]],"o":{"x1":{"t":"red","h":3},"k":{"t":"red","nm":"one file, one stream","rows":["store → disk    583 s","disk → card      38","","together        621 s"],"hl":{"0":"red"}},"z":{"p":"=lake through a straw","pt":"red"}},"f":[],"what":"The weights usually lie in the object store of the cloud. An ordinary copy command fetches them through <b>one stream<\/b>: about 0.12 GB a second. Ten minutes for 70 GB, and the card waits at ₹359 an hour.","say":"Single-stream object-store downloads dominate cold start.","ask":["Why is one stream so slow?","The store limits each connection, not you altogether. So simply take more connections."]},{"title":"32 streams, straight in: 18 s","m":[["32 streams","4 GB a second"],["Via the disk","56 s"],["Straight to the card","18 s"],["Network disk","58 s"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":0.3},"x3":{"t":"lime","h":0.1},"k":{"t":"lime","nm":"32 streams","rows":["store→disk→card  56 s","straight in      18","network disk     58","with 4 bits      10"],"hl":{"1":"lime"}},"z":{"p":"=32 straws, no bucket","pt":"lime"}},"f":[],"what":"32 streams, each fetching a different piece: 4 GB a second. And don’t write everything to the disk first and read it again, but pass it on <b>straight to the card<\/b> as it arrives. 621 → 18 seconds. Ready tools: Run:ai Model Streamer, or fastsafetensors.","say":"Concurrent range reads streamed straight to GPU.","ask":["Do I need a special file format?","safetensors, today’s standard: it says at the beginning where each table lies. So any piece can be fetched by itself."]},{"title":"Already nearby: 10 or 2 seconds","m":[["Local SSD","10 s"],["Normal memory","2 s"],["Neighbour’s card","2 s"],["Requires","somebody was there before"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"lime","h":0.07},"x5":{"t":"lime","h":0.04},"k":{"t":"lime","nm":"already nearby","rows":["local SSD        10 s","normal memory     2","neighbour’s card  2","→ keep it there"],"hl":{"1":"lime"}},"z":{"p":"=milk in the fridge","pt":"lime"}},"f":[],"what":"It’s quicker if the weights <b>are already there<\/b>: on the machine’s SSD 10 seconds, in normal memory 2, from a neighbour’s card over the quick network also 2. So keep them on the machine after the first time, and don’t delete them when the model stops.","say":"Tiered weight cache: GPU ← RAM ← SSD ← object store.","ask":["How much memory does that cost?","70 GB of normal memory. Such machines often have 500 to 2,000 GB, mostly unused."]},{"title":"20 servers at once: pass it on","m":[["Store altogether","40 GB a second"],["20 servers from the store","35 s each"],["From neighbour to neighbour","8 s"],["Because","1 → 2 → 4 → 8 → 16"]],"o":{"x4":{"t":"gray"},"x5":{"t":"gray"},"k":{"t":"lime","nm":"20 servers start","rows":["all from store   35 s","passed on         8 s","","1 → 2 → 4 → 8 → 16"],"hl":{"1":"lime"}},"z":{"p":"=a chain of buckets","pt":"lime"}},"f":[],"what":"If twenty servers start at once, they share the store’s speed: 35 seconds each. Better: the first one fetches, passes it on to a second, then both pass it on: <b>1, 2, 4, 8, 16<\/b>. Everybody has it after 8 seconds.","say":"Peer-to-peer broadcast scales log₂(n).","ask":["When does that happen?","With every new version of the model, and after an outage. That’s exactly when it’s urgent."]}]},"sh":{"own":1,"vb":[420,236],"label":"Two small models on one card","mean":{"lime":"Own card or well split","amber":"With conditions","red":"Dangerous","blue":"Embeddings","purple":"Neighbour: night job","gray":"Not looked at"},"objects":[{"id":"g1","type":"box","x":82.6,"y":70,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g2","type":"box","x":67.8,"y":78.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g3","type":"box","x":53.1,"y":87,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g4","type":"box","x":97.3,"y":78.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g5","type":"box","x":82.6,"y":87,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g6","type":"box","x":67.8,"y":95.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g7","type":"box","x":112,"y":87,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g8","type":"box","x":97.3,"y":95.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g9","type":"box","x":82.6,"y":104,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g10","type":"box","x":126.7,"y":95.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g11","type":"box","x":112,"y":104,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g12","type":"box","x":97.3,"y":112.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g13","type":"box","x":141.4,"y":104,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g14","type":"box","x":126.7,"y":112.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g15","type":"box","x":112,"y":121,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g16","type":"box","x":156.2,"y":112.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g17","type":"box","x":141.4,"y":121,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g18","type":"box","x":126.7,"y":129.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g19","type":"box","x":170.9,"y":121,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g20","type":"box","x":156.2,"y":129.5,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g21","type":"box","x":141.4,"y":138,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":122,"y":30,"name":"one card, 7 slices"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"embeddings: 8 ms","rows":["neighbour: a heavy job"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Own card: quick, and mostly empty","m":[["Slowest 5%","14 ms"],["The card","16% used"],["Costs","₹359 an hour"],["The other job","needs a second card"]],"o":{"g1":{"t":"blue","h":0.6},"g2":{"t":"blue","h":0.6},"g3":{"t":"blue","h":0.6},"g4":{"t":"blue","h":0.6},"g5":{"t":"gray","h":0.15},"g6":{"t":"gray","h":0.15},"g7":{"t":"gray","h":0.15},"g8":{"t":"gray","h":0.15},"g9":{"t":"gray","h":0.15},"g10":{"t":"gray","h":0.15},"g11":{"t":"gray","h":0.15},"g12":{"t":"gray","h":0.15},"g13":{"t":"gray","h":0.15},"g14":{"t":"gray","h":0.15},"g15":{"t":"gray","h":0.15},"g16":{"t":"gray","h":0.15},"g17":{"t":"gray","h":0.15},"g18":{"t":"gray","h":0.15},"g19":{"t":"gray","h":0.15},"g20":{"t":"gray","h":0.15},"g21":{"t":"gray","h":0.15},"k":{"t":"blue","nm":"a card of its own","rows":["middle          8 ms","slowest 5%     14","slowest 1%     18","card: 84% idle"],"hl":{"3":"red"}},"z":{"p":"=a bus for one person","pt":"blue"}},"f":[],"what":"A small embedding model with 20 requests a second needs 8 ms per request, so <b>16% of the card<\/b>. Quick, but you pay for a whole card. Small models should share one. There are three ways, and they differ a great deal.","say":"Small models waste whole GPUs.","ask":["How do I notice?","Card with 5 GB used out of 80 and hardly any requests. In most companies there are several of these."]},{"title":"MIG: firm walls","m":[["Up to","7 slices with their own memory"],["2 of 7","36 ms, slowest 5% 98"],["The neighbour","can’t get in the way"],["He crashes","you don’t"]],"o":{"g1":{"t":"blue","h":0.6},"g2":{"t":"blue","h":0.6},"g3":{"t":"blue","h":0.6},"g4":{"t":"blue","h":0.6},"g5":{"t":"blue","h":0.6},"g6":{"t":"blue","h":0.6},"g7":{"t":"purple","h":0.6},"g8":{"t":"purple","h":0.6},"g9":{"t":"purple","h":0.6},"g10":{"t":"purple","h":0.6},"g11":{"t":"purple","h":0.6},"g12":{"t":"purple","h":0.6},"g13":{"t":"purple","h":0.6},"g14":{"t":"purple","h":0.6},"g15":{"t":"purple","h":0.6},"g16":{"t":"purple","h":0.6},"g17":{"t":"purple","h":0.6},"g18":{"t":"purple","h":0.6},"g19":{"t":"purple","h":0.6},"g20":{"t":"purple","h":0.6},"g21":{"t":"purple","h":0.6},"k":{"t":"lime","nm":"MIG, 2 of 7","rows":["middle         36 ms","slowest 5%     98","memory: own 20 GB","his crash: only his"],"hl":{"3":"lime"}},"z":{"p":"=flats with brick walls","pt":"lime"}},"f":[],"what":"<b>MIG<\/b> cuts a card into up to 7 slices, each with its own calculating units and <b>its own memory<\/b>. Slower than a whole card (36 ms), but the neighbour can do what he wants. The choice if different teams or customers share a card.","say":"MIG: hardware isolation, fixed sizes.","ask":["The disadvantage?","Fixed sizes, and changing them means emptying the card. A slice that isn’t used helps nobody."]},{"title":"Time slicing: take turns","m":[["Way","50 ms you, 50 ms me"],["Slowest 5%","58 ms"],["Memory","!shared, without walls"],["For","development"]],"o":{"g1":{"t":"purple","h":0.4},"g2":{"t":"blue","h":0.4},"g3":{"t":"purple","h":0.4},"g4":{"t":"blue","h":0.4},"g5":{"t":"purple","h":0.4},"g6":{"t":"blue","h":0.4},"g7":{"t":"purple","h":0.4},"g8":{"t":"blue","h":0.4},"g9":{"t":"purple","h":0.4},"g10":{"t":"blue","h":0.4},"g11":{"t":"purple","h":0.4},"g12":{"t":"blue","h":0.4},"g13":{"t":"purple","h":0.4},"g14":{"t":"blue","h":0.4},"g15":{"t":"purple","h":0.4},"g16":{"t":"blue","h":0.4},"g17":{"t":"purple","h":0.4},"g18":{"t":"blue","h":0.4},"g19":{"t":"purple","h":0.4},"g20":{"t":"blue","h":0.4},"g21":{"t":"purple","h":0.4},"k":{"t":"amber","nm":"taking turns","rows":["middle         26 ms","slowest 5%     58","slowest 1%     65","memory: shared!"],"hl":{"3":"red"}},"z":{"p":"=one bathroom, two people","pt":"amber"}},"f":[],"what":"<b>Time slicing<\/b>: each gets the whole card for a moment, in turns. Here even quicker than MIG (58 against 98 ms), because the slice of two sevenths is smaller than half the time. But the memory is <b>shared<\/b>: if the neighbour takes too much, both crash.","say":"Time-slicing: simple, no memory isolation.","ask":["Where is that good?","Development and notebooks, where a crash annoys but doesn’t cost customers."]},{"title":"MPS: at the same time, no protection","m":[["Both calculate","at once"],["Slowest 5%","!233 ms"],["Slowest 1%","!363 ms"],["Good for","many copies of your own"]],"o":{"g1":{"t":"blue","h":0.8},"g2":{"t":"purple","h":0.8},"g3":{"t":"purple","h":0.8},"g4":{"t":"blue","h":0.8},"g5":{"t":"purple","h":0.8},"g6":{"t":"purple","h":0.8},"g7":{"t":"blue","h":0.8},"g8":{"t":"blue","h":0.8},"g9":{"t":"purple","h":0.8},"g10":{"t":"purple","h":0.8},"g11":{"t":"blue","h":0.8},"g12":{"t":"purple","h":0.8},"g13":{"t":"purple","h":0.8},"g14":{"t":"blue","h":0.8},"g15":{"t":"blue","h":0.8},"g16":{"t":"purple","h":0.8},"g17":{"t":"purple","h":0.8},"g18":{"t":"blue","h":0.8},"g19":{"t":"purple","h":0.8},"g20":{"t":"purple","h":0.8},"g21":{"t":"blue","h":0.8},"k":{"t":"red","nm":"slowest 5% / 1%","rows":["own card    14 /  18","MIG         98 / 143","turns       58 /  65","MPS        233 / 363"],"hl":{"3":"red"}},"z":{"p":"=two cooks, one stove","pt":"red"}},"f":[],"what":"<b>MPS<\/b> lets both calculate at the same time. That fills the card best, but a large block of the neighbour’s gets in the way of your small request: 233 ms. Good for several small models of <b>your own<\/b> that are alike; bad for quick beside heavy.","say":"MPS: best utilisation, worst tail with noisy neighbours.","ask":["A rule of thumb?","Strangers: MIG. Development: turns. Own small, similar models: MPS. Language model: a card of its own."]}]},"sp":{"own":1,"vb":[420,250],"label":"Cheap machines that may be taken away","mean":{"blue":"Working","lime":"Finished cleanly","red":"Broken off","amber":"Being taken away","gray":"Off"},"objects":[{"id":"s1","type":"server","x":60,"y":110,"w":1.4,"d":1.4,"h":1.6,"t":"gray","name":""},{"id":"s2","type":"server","x":126,"y":110,"w":1.4,"d":1.4,"h":1.6,"t":"gray","name":""},{"id":"s3","type":"server","x":192,"y":110,"w":1.4,"d":1.4,"h":1.6,"t":"gray","name":""},{"id":"u","type":"box","x":126,"y":176,"w":2.4,"d":2.4,"h":0.35,"t":"gray","name":"load balancer","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"24 h, 8 servers, taken 8 times"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"spot: $1.60, not $3.99","rows":["but 2 minutes’ notice"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"40% of the price, 2 minutes’ notice","m":[["On demand","$3.99 per card and hour"],["Spot","$1.60"],["Catch","can be taken away"],["Notice","30 s to 2 min"]],"o":{"s1":{"t":"blue"},"s2":{"t":"blue"},"s3":{"t":"blue"},"k":{"t":"amber","nm":"per card and hour","rows":["on demand     $3.99","reserved       2.20","spot           1.60","notice: 30 – 120 s"],"hl":{"2":"lime"}},"z":{"p":"=standby ticket","pt":"amber"}},"f":[{"p":["u","s1"],"t":"blue","r":3},{"p":["u","s2"],"t":"blue","r":3},{"p":["u","s3"],"t":"blue","r":3}],"what":"<b>Spot machines<\/b> are the cloud’s leftover machines: 40% of the price, but if somebody pays the full price they’re taken away, with 30 seconds to 2 minutes’ notice depending on the cloud. For training and night jobs ideal. For customers only with a plan.","say":"Spot: −60%, preemptible with short notice.","ask":["How often does it happen?","From once a month to several times a day, depending on the card and the region. Measure it."]},{"title":"Switch off at once: 695 broken off","m":[["Machine gone","middle of the sentence"],["Balancer","doesn’t know yet for 10 s"],["Broken off","!695 answers"],["The user sees","half a sentence, an error"]],"o":{"s2":{"t":"red","dead":1},"k":{"t":"red","nm":"broken off in 24 h","rows":["off, still gets","  questions      695","off at once      453",""],"hl":{"1":"red"}},"z":{"p":"=hang up mid-sentence","pt":"red"}},"f":[{"p":["u","s1"],"t":"blue","r":3},{"p":["u","s2"],"t":"red","r":3},{"p":["u","s3"],"t":"blue","r":3}],"what":"Without a plan: the machine disappears, everything on it breaks off, and the load balancer keeps sending questions there for another 10 seconds. <b>695 broken answers<\/b> in a day. The same happens with <b>every update<\/b> of your own: that’s why the topic concerns you even without spot.","say":"Ungraceful termination drops in-flight streams.","ask":["453 or 695, where’s the difference?","In the 10 seconds until the balancer notices. So: tell the balancer first, then stop."]},{"title":"Finish first: 153","m":[["1. Take no more","balancer knows"],["2. Finish","what’s running, 2 min"],["3. Switch off","when empty"],["Broken off","153: the very long ones"]],"o":{"s2":{"t":"amber","dead":0},"k":{"t":"amber","nm":"draining","rows":["1 not ready any more","2 finish, max 110 s","3 stop","broken off       153"],"hl":{"3":"amber"}},"z":{"p":"=closing time, finish eating","pt":"amber"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":4}],"what":"<b>Draining<\/b>: the server reports “not ready”, gets nothing new, writes to the end what it’s begun, and only then goes. In Kubernetes that’s a preStop hook and a long enough grace period (default: 30 seconds, <b>far too short<\/b> for model answers). 153 left: answers longer than two minutes.","say":"Readiness off → drain → terminate; raise the grace period.","ask":["How long should the period be?","Your longest answer plus a bit. For your own updates 5 to 10 minutes, on spot what the cloud gives you."]},{"title":"Hand over the rest: 0 broken off","m":[["Text so far","goes to another server"],["It writes on","from there"],["Broken off","0"],["Handed over","153, a pause of a second"]],"o":{"s2":{"t":"gray"},"s3":{"t":"lime"},"k":{"t":"lime","nm":"broken off in 24 h","rows":["no plan          695","at once          453","finish first     153","+ hand over        0"],"hl":{"3":"lime"}},"z":{"p":"=pass on the pen","pt":"lime"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s3"],"t":"lime","r":4}],"what":"What’s not finished in time goes to another server: the question <b>plus the text so far<\/b> as the beginning. It reads both and writes on. The user notices a pause of a second. For that the gateway has to keep the text written so far, not only the server.","say":"Resume by re-prompting with the partial output.","ask":["Is the rest the same as without moving?","At temperature 0 nearly, otherwise simply a different but fitting continuation."]}]},"ze":{"own":1,"vb":[420,236],"label":"Switch off completely when nobody comes","mean":{"red":"Dear","amber":"So-so","lime":"Good value","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"on","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2 h","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"30’","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"10’","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"API","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"₹ thousand a month"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"internal tool, 8B model","rows":["120 questions a day"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Always on: ₹258,480 for 120 questions","m":[["A card","₹359 an hour"],["Month","₹258,480"],["Questions","2,640"],["Per question","!₹98"]],"o":{"x1":{"t":"red","h":3},"k":{"t":"red","nm":"one card, always on","rows":["720 h × ₹359","=         ₹258,480","2,640 questions","=   ₹98 per question"],"hl":{"3":"red"}},"z":{"p":"=taxi waiting all month","pt":"red"}},"f":[],"what":"An internal tool, 120 questions a day during office hours. A card that’s always on costs ₹258,480 a month, so <b>₹98 per question<\/b>. At night and at weekends it waits for nobody.","say":"Low traffic makes always-on GPUs absurd.","ask":["Is that a realistic case?","Very. Most models in companies have so little traffic."]},{"title":"Off after 10 minutes: ₹34,974","m":[["Off after 2 hours","₹80,633, 1% wait"],["30 minutes","₹54,358, 5%"],["10 minutes","₹34,974, 9%"],["2 minutes","₹22,573, 22%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":0.94},"x3":{"t":"amber","h":0.63},"x4":{"t":"lime","h":0.41},"k":{"t":"lime","nm":"off after / ₹ / wait","rows":["2 h     80,633    1%","30 min  54,358    5%","10 min  34,974    9%","2 min   22,573   22%"],"hl":{"2":"lime"}},"z":{"p":"=engine off at the lights","pt":"lime"}},"f":[],"what":"<b>Scale to zero<\/b>: after 10 minutes without a question the card’s given back. ₹34,974 instead of ₹258,480. But 9% of the questions hit a switched-off model and <b>wait 4 minutes<\/b>. The shorter you wait before switching off, the cheaper, and the more people wait.","say":"Idle timeout trades cost against cold-start hits.","ask":["What do those 9% see?","Tell them: “The model’s starting, about 4 minutes.” Better still: switch it on at 8:45, before the first ones come."]},{"title":"A quick start changes the choice","m":[["Start 4 min","9% wait 4 minutes"],["Start 20 s","10% wait 20 seconds"],["Then off after 2 min","₹17,658"],["32% wait","20 seconds each"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"lime","h":0.41},"k":{"t":"lime","nm":"start: 4 min / 20 s","rows":["off after 10 min","  9% × 4 min","  10% × 20 s","→ 20 s is bearable"],"hl":{"2":"lime"}},"z":{"p":"=wake up quickly","pt":"lime"}},"f":[],"what":"With a start of 20 seconds the same scheme is suddenly <b>pleasant<\/b>: about the same number of people wait, but 20 seconds instead of 4 minutes. A small model from a local disk manages that. So with little traffic too the work on the cold start pays off first.","say":"Fast cold starts make scale-to-zero usable.","ask":["Which models start in 20 seconds?","Up to about 8B, image and weights already on the machine. Serverless providers specialise in it."]},{"title":"Honest: an interface costs ₹517","m":[["The same questions","at a provider"],["₹0.196 each","2,640 × = ₹517"],["Against ₹34,974","68 times cheaper"],["Own card only","if data or model demand it"]],"o":{"x4":{"t":"gray"},"x5":{"t":"lime","h":0.05},"k":{"t":"lime","nm":"₹ a month","rows":["always on    258,480","off at 10 min 34,974","interface         517",""],"hl":{"2":"lime"}},"z":{"p":"=take the bus","pt":"lime"}},"f":[],"what":"Before you build all of that: the same 2,640 questions cost <b>₹517<\/b> a month at a provider of open models. Scale to zero is right if the model’s your own or the data mustn’t leave. Otherwise it’s a clever solution to a problem you don’t have.","say":"At low volume, per-token APIs beat any self-hosting.","ask":["And many small own models?","Then as extra weights (LoRA) on one shared base model: topic 116."]}]}};
+const QA=[{"g":"Cold start","q":"Name the parts.","a":"Machine, image, weights over the network, weights onto the card, engine preparation, health check."},{"g":"Cold start","q":"How do you shorten it most?","a":"Weights in many streams straight to the card, and machines with the image ready."},{"g":"Cold start","q":"What piles up meanwhile?","a":"Excess per second × length: 5 × 478 = 2,390 people."},{"g":"Signals","q":"Why not GPU utilisation?","a":"It’s near 100% from the first person on; it can’t tell 1 from 33."},{"g":"Signals","q":"Which signal, then?","a":"Running + waiting requests per server, with a goal at about 70% of what it holds."},{"g":"Signals","q":"What do you do about the daily wave?","a":"A timetable as a minimum, the head count on top."},{"g":"Warm pool","q":"How large?","a":"What the wave adds during a cold start ÷ capacity of a server, minus free room."},{"g":"Warm pool","q":"What does the spare do meanwhile?","a":"Work that may be interrupted: evals, embeddings, batch."},{"g":"Weights","q":"Why is one stream slow?","a":"The object store limits each connection; 32 connections bring 32 times."},{"g":"Weights","q":"And with 20 servers at once?","a":"Pass it on from neighbour to neighbour: 1, 2, 4, 8, 16."},{"g":"Sharing","q":"MIG in one sentence?","a":"Up to 7 slices with calculating units and memory of their own."},{"g":"Sharing","q":"What’s dangerous about time slicing and MPS?","a":"The memory is shared: a neighbour that takes too much takes you down too."},{"g":"Draining","q":"In which order?","a":"Not ready, wait until the balancer knows, finish, stop."},{"g":"Draining","q":"What do you do with very long answers?","a":"Hand them over: question + text so far to another server."},{"g":"Zero","q":"When is scale to zero right?","a":"Own model or strict data, little traffic, and people who can wait for a start."},{"g":"Zero","q":"And the honest alternative?","a":"An interface per token: ₹517 instead of ₹34,974."},{"g":"Zero","q":"How do you make the start bearable?","a":"Say how long it takes, start when the page opens, timetable for the morning."},{"g":"Signals","q":"Up and down equally quickly?","a":"No: up at once, down slowly, otherwise it flaps."},{"g":"Leading","q":"Every rollout produces 400 complaints about broken answers. What do you do?","a":"Readiness off first, preStop, grace period as long as the longest answer, handing over; then measure broken streams per rollout."},{"g":"Leading","q":"The finance department wants everything on spot. Your suggestion?","a":"Base load reserved, peaks and batch on spot in several regions, handing over tested beforehand; show the saving and the risk."},{"g":"Leading","q":"Eleven teams each have a card, use 8% on average. Your plan?","a":"A shared platform: one engine with LoRA for language models, MIG or MPS for small ones, prices per team visible."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["zV","zW","zB","zE","zR","zC","zP"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(v,g,b,e,r,c,p,f)=>{const s=v+g/b+e,add=r*s/60,wait=r/60*s*s/2,sp=Math.ceil(add/c-1e-9);return ['Cold start: <b>'+(s>=120?(s/60).toFixed(1)+' minutes':Math.round(s)+' seconds')+'</b>, of which weights '+Math.round(g/b)+' s','In that time the wave rises by '+add.toFixed(1)+' people a second; without spare room '+f(Math.round(wait))+' people are waiting at the end','<b>Warm spares: '+sp+'</b> (or as much free room on the others)','That’s ₹'+f(Math.round(sp*p*720))+' a month if they do nothing else'+(s>120?'. Shorten the start first':'')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

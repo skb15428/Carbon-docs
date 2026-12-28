@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speculative decoding</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-110">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.2 Serving LLMs / Topic 110</p>
+  <h1>Speculative decoding</h1>
+  <p class="sub">The only trick that makes writing two to three times quicker and provably doesn’t change a word. A small helper guesses ahead, the large model ticks off in one go what it would have written anyway. You build it, count 400,000 draws to believe it, and find out when it makes everything slower.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Three ticks, one correction</h3><p>Four tokens in one round of the large model.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Each further guess is worth less</h3><p>It only counts if all before it were right.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Looking up is measured with the real tiny model on a laptop. Hit rates come from two models of our own (2.2 and 0.2 million weights), trained on Python files; large real pairs are much better. The speeds with many people are calculated for a 70B model.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#id">1 Draft and check</a><a href="#sm">2 Same output</a><a href="#ac">3 Acceptance rate</a><a href="#he">4 Medusa, EAGLE, MTP</a><a href="#sl">5 When it slows down</a><a href="#pl">6 Draft length</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Measured</th><th>Rule</th></tr></thead><tbody><tr><th>What does it bring?</th><td>correct a text 29 → 77 tokens/s, story 29 → 28</td><td>for predictable texts</td></tr><tr><th>Does the text change?</th><td>400,000 draws: 40.0% = 40.0%</td><td>no, if the rule is right</td></tr><tr><th>How many are right?</th><td>chain: 33, 13, 7, 4%; looked up 61%</td><td>1 + a + a² + … per round</td></tr><tr><th>Which helper?</th><td>tiny 1.57, Medusa 1.21, EAGLE 2.13 per round</td><td>built-in or EAGLE</td></tr><tr><th>Many people?</th><td>1 person 2.2 ×, 256: 1.18 ×; badly guessed 0.53 ×</td><td>for little load</td></tr><tr><th>How many guesses?</th><td>4 fixed: 96, adjusting itself: 102 tokens/s</td><td>3 to 5, better adaptive</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Checking five costs hardly more than writing one.</li><li>Accepted up to the first mistake, plus one free.</li><li>A bad helper only makes it slower, never wrong.</li><li>It needs idle calculating power.</li><li>Helps writing, not the first token.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How does speculative decoding work, and why is it lossless?”</h3>
+  <div class="frame"><div><b>1. Idea</b><span>draft k, verify in one pass</span></div><div><b>2. Proof</b><span>accept p/q, resample residual</span></div><div><b>3. Gain</b><span>acceptance × spare compute</span></div><div><b>4. Use</b><span>EAGLE/MTP, per route, adaptive</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Speculative decoding costs a bit of quality.” It doesn’t: done correctly, the texts come from exactly the same distribution. What it costs is calculating power, and that’s why it can make a full server slower.</p>
+ </div>
+</section>
+
+<section class="band topic" id="id">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>A small model drafts, the big one checks</h2>
+  <p class="lede">A trainee drafts the letter, the boss reads it through and corrects the first mistake. That’s quicker than dictating every word.</p>
+  <div class="scene" data-scene="id"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The large model’s calculator is idle when writing for one person. Checking <b>several</b> tokens at once costs hardly more than writing one.</p>
+  <p style="max-width:78ch;color:var(--body)">A helper guesses, for example, four. The large one checks all of them in <b>one round</b>, accepts up to the first mistake and corrects that one.</p>
+  <p style="max-width:78ch;color:var(--body)">Measured: correcting a text 2.6 × quicker, changing code 1.4 ×, a story not at all.</p>
+  <div class="scroll"><table><thead><tr><th>Task (tiny model, laptop)</th><th>Alone</th><th>With guesses</th><th>Rounds per 100 tokens</th></tr></thead><tbody><tr><td><b>correct a text</b></td><td>29 tokens/s</td><td><b>77</b></td><td>17</td></tr><tr><td>change code</td><td>29</td><td>40</td><td>57</td></tr><tr><td>tell a story</td><td>29</td><td>28</td><td>100</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one round in detail</h3>
+  <ol class="oneline"><li>Certain so far: “The kettle holds 1.7”. Guesses: litres, and, costs, 1,400.</li><li>The large model reads “1.7 litres and costs 1,400” in one round and gives its own choice for each place.</li><li>litres ✓, and ✓, costs ✓, instead of 1,400 it’d say 1,499.</li><li>New text: “… 1.7 litres and costs 1,499”. <b>4 tokens</b>, 1 round. The notes for 1,400 are deleted again.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also: speculative decoding, assisted generation.</li><li>Always at least one token per round.</li><li>Looking it up in the text needs no second model.</li><li>Both have to use the same tokens.</li><li>Refused guesses: take back their notes.</li></ul></div>
+  <details class="code"><summary>Python: looking up, guessing, checking, with a stopwatch</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_1.py</a></div><pre><code><span class="c"># Purpose: guess ahead without a second model. Many answers repeat pieces of the question (shorten a text, correct it, change code). So: search for the last words further up and suggest what came after them there. The real tiny model then checks up to 8 guesses in ONE go. Measured with the clock.</span>
+import time, numpy as np
+import lab
+DOC = "The Kaveri Classic kettle holds 1.7 litres and costs 1,499 rupees. It switches itself off when the water boils. The warranty is two years, for the heating element three years. The base is made of steel, the handle stays cool. Please rinse the kettle with vinegar once a month, that keeps the limescale away. Spare lids are available in our shop in Pune and online."
+CODE = "def total(items):\n    result = 0\n    for item in items:\n        price = item['price']\n        count = item['count']\n        result = result + price * count\n    return result\n"
+TASKS = {"correct a text": f"Copy this text exactly, but write “dollars” instead of “rupees”:\n{DOC}", "change code": f"Write this Python code again, but rename the variable result to amount:\n{CODE}", "tell a story": "Tell a short story about a fisherman and his cat."}
+def guess(ids, k):          <span class="c"># what came after the last 3 (or 2) tokens the last time they appeared?</span>
+    for m in (3, 2):
+        for i in range(len(ids) - m - 1, -1, -1):
+            if ids[i:i + m] == ids[-m:]: return ids[i + m:i + m + k]
+    return []
+def write(m, ids, n, k):
+    ids = list(ids); m.reset(); m.eval(ids[:-1]); start, calls, ok = len(ids), 0, 0; t = time.perf_counter()
+    while len(ids) - start &lt; n:
+        g = guess(ids, k) if k else []; m.n_tokens = len(ids) - 1; m._ctx.kv_cache_seq_rm(0, len(ids) - 1, -1); m.eval([ids[-1]] + g); calls += 1; top = [int(np.argmax(m.scores[len(ids) - 1 + j])) for j in range(len(g) + 1)]; a = 0
+        while a &lt; len(g) and g[a] == top[a]: a += 1
+        ok += a; ids += g[:a] + [top[a]]
+        if m.token_eos() in ids[start:]: ids = ids[:ids.index(m.token_eos(), start)]; break
+    return ids[start:start + n], time.perf_counter() - t, calls
+if __name__ == "__main__":
+    from llama_cpp import Llama; m = Llama(f"{lab.DIR}/qwen3-0.6b-q4.gguf", n_ctx=1024, n_threads=2, logits_all=True, verbose=False); print("task            | alone       | with guesses | faster | large-model calls per 100 tokens | same text?")
+    for n, q in TASKS.items():
+        ids = m.tokenize(f"&lt;|im_start|&gt;user\n{q} /no_think&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n".encode(), special=True); a, ta, _ = write(m, ids, 120, 0); b, tb, c = write(m, ids, 120, 8); print(f"{n:15} | {len(a) / ta:4.0f} tokens/s | {len(b) / tb:5.0f} tokens/s | {(len(b) / tb) / (len(a) / ta):5.2f}× | {c / len(b) * 100:32.0f} | {a[:len(b)] == b[:len(a)]}")
+    d = [(lambda t: (m.reset(), m.eval(ids[:200]), setattr(m, "x", time.perf_counter()), m.eval([5] * k), time.perf_counter() - m.x)[-1])(0) for k in (1, 1, 5, 9)]; print(f"\nchecking 1 token {d[1] * 1000:.0f} ms, 5 at once {d[2] * 1000:.0f} ms, 9 at once {d[3] * 1000:.0f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># task            | alone       | with guesses | faster | large-model calls per 100 tokens | same text?</span>
+<span class="c"># correct a text  |   29 tokens/s |    77 tokens/s |  2.64× |                               17 | True</span>
+<span class="c"># change code     |   29 tokens/s |    40 tokens/s |  1.37× |                               57 | True</span>
+<span class="c"># tell a story    |   29 tokens/s |    28 tokens/s |  0.96× |                              100 | False</span>
+<span class="c"># </span>
+<span class="c"># checking 1 token 34 ms, 5 at once 68 ms, 9 at once 107 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sm">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Why the output stays the same</h2>
+  <p class="lede">A strict teacher only lets through what he’d have written himself. Whether the pupil is good or bad: what’s on the board at the end is always the teacher’s.</p>
+  <div class="scene" data-scene="sm"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Temperature 0</b>: accept only what the large one would have taken too. Identical by construction.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>With chance</b>: accept with large ÷ small; if refused, draw from what’s missing. Counted 400,000 times: 40.0% = 40.0%.</p>
+  <p style="max-width:78ch;color:var(--body)">The popular mistake (if refused, simply draw again) gives 30% instead of 40, without any error message.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>the</th><th>a</th><th>kettle</th><th>mixer</th><th>Accepted</th></tr></thead><tbody><tr><td>large model</td><td>40.0%</td><td>25.0%</td><td>7.0%</td><td>3.0%</td><td></td></tr><tr><td>good draft → result</td><td>40.0%</td><td>25.0%</td><td>7.0%</td><td>3.0%</td><td><b>94%</b></td></tr><tr><td>bad draft (mixer 50%) → result</td><td><b>40.0%</b></td><td>25.1%</td><td>7.0%</td><td>3.0%</td><td><b>30%</b></td></tr><tr><td>wrong rule</td><td><b>30.0%</b></td><td></td><td></td><td>5.1%</td><td></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: two words, by hand</h3>
+  <ol class="oneline"><li>Large one: tea 80%, coffee 20%. Draft: tea 50%, coffee 50%.</li><li>Draft says tea (50%): 80 ÷ 50 > 1 → always accept. That’s <b>50%</b> tea.</li><li>Draft says coffee (50%): 20 ÷ 50 = 40% accept → <b>20%</b> coffee. 30% are refused.</li><li>Missing: tea 80 − 50 = 30, coffee 20 − 50 < 0. So all the refused become tea: 50 + 30 = <b>80%</b> ✓.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Accept with min(1, large ÷ small).</li><li>Refused: draw from the gaps (large − small, only the positive ones).</li><li>Accepted overall: the sum of the smaller ones.</li><li>Quality of the helper: only speed.</li><li>Tiny differences come from rounding, not from guessing.</li></ul></div>
+  <details class="code"><summary>Python: 400,000 draws</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_2.py</a></div><pre><code><span class="c"># Purpose: why the text stays the same although a small model guesses ahead. The rule: accept a guess with probability min(1, large ÷ small); if it's refused, draw from what the small one gave too little. Calculated 400,000 times: the distribution is the large model's, to within chance, however bad the small one is.</span>
+import numpy as np
+W = ["the", "a", "one", "this", "kettle", "mixer"]; LARGE = np.array([.40, .25, .15, .10, .07, .03])
+DRAFTS = {"good": np.array([.36, .28, .14, .12, .06, .04]), "mediocre": np.array([.20, .20, .20, .20, .10, .10]), "bad": np.array([.02, .03, .05, .10, .30, .50])}
+def one(p, q, r): x = r.choice(len(p), p=q); ok = r.random() &lt; min(1., p[x] / q[x]); rest = np.maximum(p - q, 0); return (x, True) if ok else (r.choice(len(p), p=rest / rest.sum()), False)
+def many(p, q, r, n): x = r.choice(len(p), n, p=q); ok = r.random(n) &lt; np.minimum(1, p[x] / q[x]); rest = np.maximum(p - q, 0); y = np.where(ok, x, r.choice(len(p), n, p=rest / rest.sum())); return np.bincount(y, minlength=len(p)) / n, ok.mean()
+if __name__ == "__main__":
+    r = np.random.default_rng(0); n = 400_000; print(f"{'':18} | " + " | ".join(f"{w:&gt;6}" for w in W) + " | accepted\n" + f"{'large model':18} | " + " | ".join(f"{p:6.1%}" for p in LARGE) + " |")
+    for k, q in DRAFTS.items(): f, a = many(LARGE, q, r, n); print(f"{k + ' draft':18} | " + " | ".join(f"{x:6.1%}" for x in q) + f" |\n{'  → result':18} | " + " | ".join(f"{x:6.1%}" for x in f) + f" | {a:.0%} (by formula, sum of the smaller ones: {np.minimum(LARGE, q).sum():.0%})")
+    direct = np.bincount(r.choice(6, n, p=LARGE), minlength=6) / n; print(f"\nlargest deviation from the large model: with the bad draft {np.abs(f - LARGE).max():.2%}, drawn directly {np.abs(direct - LARGE).max():.2%}: only chance")
+    x = r.choice(6, n, p=DRAFTS["bad"]); naive = np.where(r.random(n) &lt; np.minimum(1, LARGE[x] / DRAFTS["bad"][x]), x, r.choice(6, n, p=LARGE)); print(f"the popular mistake: after a refusal simply draw from the large model again: “the” {np.mean(naive == 0):.1%} instead of 40.0%, “mixer” {np.mean(naive == 5):.1%} instead of 3.0%")
+
+<span class="c"># Output:</span>
+<span class="c">#                    |    the |      a |    one |   this | kettle |  mixer | accepted</span>
+<span class="c"># large model        |  40.0% |  25.0% |  15.0% |  10.0% |   7.0% |   3.0% |</span>
+<span class="c"># good draft         |  36.0% |  28.0% |  14.0% |  12.0% |   6.0% |   4.0% |</span>
+<span class="c">#   → result         |  40.0% |  25.0% |  15.1% |  10.0% |   7.0% |   3.0% | 94% (by formula, sum of the smaller ones: 94%)</span>
+<span class="c"># mediocre draft     |  20.0% |  20.0% |  20.0% |  20.0% |  10.0% |  10.0% |</span>
+<span class="c">#   → result         |  40.0% |  24.9% |  15.0% |  10.0% |   7.0% |   3.0% | 75% (by formula, sum of the smaller ones: 75%)</span>
+<span class="c"># bad draft          |   2.0% |   3.0% |   5.0% |  10.0% |  30.0% |  50.0% |</span>
+<span class="c">#   → result         |  40.0% |  25.1% |  14.9% |  10.0% |   7.0% |   3.0% | 30% (by formula, sum of the smaller ones: 30%)</span>
+<span class="c"># </span>
+<span class="c"># largest deviation from the large model: with the bad draft 0.11%, drawn directly 0.10%: only chance</span>
+<span class="c"># the popular mistake: after a refusal simply draw from the large model again: “the” 30.0% instead of 40.0%, “mixer” 5.1% instead of 3.0%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ac">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Acceptance rate</h2>
+  <p class="lede">Finishing somebody else’s sentences: with “Happy birthday to …” everybody can do it. With a philosopher nobody can.</p>
+  <div class="scene" data-scene="ac"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Each further guess only counts if <b>all before it</b> were right: 61, 56, 32, 25%.</p>
+  <p style="max-width:78ch;color:var(--body)">Per round you get 1 + a + a² + … tokens. At 70% and four guesses 2.77.</p>
+  <p style="max-width:78ch;color:var(--body)">It depends on the text: copying high, code medium, poetry low. So measure and switch per task.</p>
+  <div class="scroll"><table><thead><tr><th>Helper (our own small models)</th><th>1</th><th>2</th><th>3</th><th>4</th><th>In a row on average</th></tr></thead><tbody><tr><td>tiny model</td><td>33%</td><td>13%</td><td>7%</td><td>4%</td><td>0.7</td></tr><tr><td><b>look it up in the text</b></td><td><b>61%</b></td><td>56%</td><td>32%</td><td>25%</td><td><b>2.1</b></td></tr><tr><td>always “,”</td><td>5%</td><td>0%</td><td>0%</td><td>0%</td><td>0.0</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the formula with numbers</h3>
+  <ol class="oneline"><li>Hit rate a = 0.7, four guesses.</li><li>1 + 0.7 + 0.49 + 0.343 + 0.240 = <b>2.77 tokens</b> per round.</li><li>If a round with checking takes 25% longer (plus the draft): 2.77 ÷ 1.25 = 2.2 × quicker.</li><li>With 8 guesses: 3.2 tokens, but the round takes 50% longer: 2.1 ×. More isn’t better.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>(1 − aᵏ⁺¹) ÷ (1 − a).</li><li>Good pairs: 70 to 90% for the first.</li><li>Higher temperature: usually fewer hits.</li><li>New large model → measure again, retrain.</li><li>Per task on the dashboard.</li></ul></div>
+  <details class="code"><summary>Python: hit rates of three helpers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_3.py</a></div><pre><code><span class="c"># Purpose: how often are the guesses right? Our own “large” model (2.2 million weights) writes Python files, three helpers guess: a tiny model (0.2 million), looking it up in the text, and always the most frequent token. Hit rate for guess 1, 2, 3 …, and how it depends on the text.</span>
+import torch
+from a110_1 import guess
+from spec import CTX, corpus, large, tiny
+@torch.no_grad()
+def alone(L, x, n):          <span class="c"># what the large one writes, always the most likely token</span>
+    for _ in range(n): x = torch.cat([x, L(x[:, -CTX:])[:, -1].argmax(-1, keepdim=True)], 1)
+    return x
+@torch.no_grad()
+def hits(draft, X, start, K=8):          <span class="c"># at every place: how many guesses in a row are right?</span>
+    out = []
+    for p in range(start, X.shape[1] - K, 3): g = draft(X[:, :p], K); out.append((g == X[:, p:p + K]).long().cumprod(1))
+    return torch.cat(out).float()
+def model(S):
+    def f(x, K):
+        for _ in range(K): x = torch.cat([x, S(x[:, -CTX:])[:, -1].argmax(-1, keepdim=True)], 1)
+        return x[:, -K:]
+    return f
+def lookup(x, K): return torch.tensor([(lambda g: (g + [0] * K)[:K])(guess(r, K)) for r in x.tolist()])
+if __name__ == "__main__":
+    t, a, b = corpus(); L, S = large(), tiny(); torch.manual_seed(0); P = torch.stack([b[i:i + 64] for i in torch.randint(0, len(b) - 64, (48,)).tolist()]); X = alone(L, P, 64); D = {"tiny model": model(S), "look it up in the text": lookup, "always “,”": lambda x, K: torch.full((len(x), K), t.encode(",").ids[0])}
+    print("the first k guesses are all right\n" + f"{'':24} |   1 |   2 |   3 |   4 |   8 | right in a row on average"); H = {}
+    for n, f in D.items(): h = H[n] = hits(f, X, 64); print(f"{n:24} | " + " | ".join(f"{h[:, k - 1].mean():3.0%}" for k in (1, 2, 3, 4, 8)) + f" | {h.sum(1).mean():.1f}")
+    h = H["tiny model"].sum(1).view(-1, len(P)).mean(0); i, j = int(h.argmax()), int(h.argmin()); s = lambda k: t.decode(X[k, 64:110].tolist()).replace("\n", "⏎")[:90]; print(f"\neasiest text ({h[i]:.1f} in a row): {s(i)}\nhardest ({h[j]:.1f}): {s(j)}")
+    r = torch.cumsum(torch.softmax(L(P)[:, -1] / .8, -1), 1); print("\nwith temperature: overlap of the two distributions (= hit rate for the first guess)"); [print(f"  temperature {T}: {torch.minimum(torch.softmax(L(P) / T, -1), torch.softmax(S(P) / T, -1)).sum(-1).mean():.0%}") for T in (.3, .7, 1., 1.5)]
+
+<span class="c"># Output:</span>
+<span class="c"># the first k guesses are all right</span>
+<span class="c">#                          |   1 |   2 |   3 |   4 |   8 | right in a row on average</span>
+<span class="c"># tiny model               | 33% | 13% |  7% |  4% |  4% | 0.7</span>
+<span class="c"># look it up in the text   | 61% | 56% | 32% | 25% |  5% | 2.1</span>
+<span class="c"># always “,”               |  5% |  0% |  0% |  0% |  0% | 0.0</span>
+<span class="c"># </span>
+<span class="c"># easiest text (7.6 in a row): ')⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎#⏎</span>
+<span class="c"># hardest (0.0): ⏎                    "⏎                    "⏎                    "⏎                    "⏎ </span>
+<span class="c"># </span>
+<span class="c"># with temperature: overlap of the two distributions (= hit rate for the first guess)</span>
+<span class="c">#   temperature 0.3: 29%</span>
+<span class="c">#   temperature 0.7: 35%</span>
+<span class="c">#   temperature 1.0: 39%</span>
+<span class="c">#   temperature 1.5: 47%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="he">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Draft heads (Medusa, EAGLE) and multi-token prediction</h2>
+  <p class="lede">Who can best finish somebody’s sentence? Not a stranger from the street, but someone who can read their thoughts.</p>
+  <div class="scene" data-scene="he"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Medusa</b>: additional heads for token 2, 3, 4, all at the same time. Quick, but they know nothing of each other: 1.21 per round.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>EAGLE</b>: a small layer thinks the large model’s thoughts ahead: first guess 69% right, 2.13 per round.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>MTP</b>: the helper’s built in by the maker. Look at the model card first.</p>
+  <div class="scroll"><table><thead><tr><th>Helper</th><th>Weights</th><th>1</th><th>2</th><th>3</th><th>4</th><th>Tokens per round</th></tr></thead><tbody><tr><td>tiny model of its own</td><td>186,304</td><td>31%</td><td>14%</td><td>7%</td><td>5%</td><td>1.57</td></tr><tr><td>Medusa heads</td><td>148,224</td><td>16%</td><td>3%</td><td>1%</td><td>1%</td><td>1.21</td></tr><tr><td><b>EAGLE layer</b></td><td>397,056</td><td><b>69%</b></td><td>29%</td><td>11%</td><td>5%</td><td><b>2.13</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why does EAGLE know more?</h3>
+  <ol class="oneline"><li>Large model after “The kettle”: thought h₁ (192 numbers). From that comes “holds”.</li><li>Tiny model: only sees the words “The kettle holds” and has to work out everything itself.</li><li>EAGLE: gets h₁ <b>and</b> “holds”. h₁ already contains: it’s about capacity, a number’s coming.</li><li>So it guesses h₂, from that “1.7”, then h₃ and so on. The mistakes in the thoughts add up: that’s why 69 → 29 → 11%.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Own model: needs memory, notes, same tokenizer.</li><li>Medusa: parallel, blind to each other.</li><li>EAGLE: thought + token; EAGLE-3 is the usual choice.</li><li>MTP: comes with the model.</li><li>Train on the large one’s own answers.</li></ul></div>
+  <details class="code"><summary>Python: three helpers for one model</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_4.py</a></div><pre><code><span class="c"># Purpose: helpers that sit inside the large model. Medusa: additional heads guess the tokens after the next one directly from the large model's last thought. EAGLE: a small layer thinks the large one's thoughts ahead. Compared with the tiny separate model: hit rates, size, time for four guesses.</span>
+import time, torch
+from a110_3 import alone, model
+from spec import CTX, corpus, heads, large, size, tiny
+@torch.no_grad()
+def rates(L, X, S, M, E, K=4):          <span class="c"># in a row right for guess 1 … 4. The large model has just written token p; the helpers guess p + 1 …</span>
+    W, out = L.e.weight, {"tiny model": [], "Medusa": [], "EAGLE": []}
+    for p in range(70, X.shape[1] - K - 1, 3):
+        x = X[:, max(0, p - CTX + 1):p]; h = L.hidden(x); T = X[:, p + 1:p + 1 + K]; new = X[:, p:p + 1]          <span class="c"># new: the token the large one has just chosen for certain</span>
+        out["tiny model"].append(model(S)(X[:, :p + 1], K) == T); out["Medusa"].append(torch.stack([z.argmax(-1) for z in M(h[:, -1], W)], 1) == T); H, e, g = h, torch.cat([L.e(x[:, 1:]), L.e(new)], 1), []
+        for _ in range(K): f = E(H, e); y = (f[:, -1] @ W.T).argmax(-1, keepdim=True); g.append(y); H = torch.cat([H, f[:, -1:]], 1); e = torch.cat([e, L.e(y)], 1)
+        out["EAGLE"].append(torch.cat(g, 1) == T)
+    return {k: torch.cat(v).long().cumprod(1).float() for k, v in out.items()}
+if __name__ == "__main__":
+    t, a, b = corpus(); L, S = large(), tiny(); M, E = heads(L); torch.manual_seed(0); P = torch.stack([b[i:i + 64] for i in torch.randint(0, len(b) - 64, (48,)).tolist()]); X = alone(L, P, 64); R = rates(L, X, S, M, E); n = {"tiny model": size(S), "Medusa": size(M), "EAGLE": size(E)}
+    print(f"large model: {size(L):,} weights\nhelper     | weights | first k guesses all right: 1 |   2 |   3 |   4 | tokens per round (+1)"); [print(f"{k:10} | {n[k]:7,} | {v[:, 0].mean():28.0%} | {v[:, 1].mean():3.0%} | {v[:, 2].mean():3.0%} | {v[:, 3].mean():3.0%} | {1 + v.sum(1).mean():.2f}") for k, v in R.items()]
+
+<span class="c"># Output:</span>
+<span class="c"># large model: 2,188,416 weights</span>
+<span class="c"># helper     | weights | first k guesses all right: 1 |   2 |   3 |   4 | tokens per round (+1)</span>
+<span class="c"># tiny model | 186,304 |                          31% | 14% |  7% |  5% | 1.57</span>
+<span class="c"># Medusa     | 148,224 |                          16% |  3% |  1% |  1% | 1.21</span>
+<span class="c"># EAGLE      | 397,056 |                          69% | 29% | 11% |  5% | 2.13</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sl">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>When it slows you down</h2>
+  <p class="lede">A trainee who drafts letters for you is worth gold when you’ve got time. If twenty people are standing at the counter, he’s in the way.</p>
+  <div class="scene" data-scene="sl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Guessing uses <b>idle</b> calculating power. One person: 2.2 ×. 256 people: 1.18 ×.</p>
+  <p style="max-width:78ch;color:var(--body)">Bad guesses on a full server: <b>0.53 ×</b>, half as quick.</p>
+  <p style="max-width:78ch;color:var(--body)">It only helps with writing. The first token doesn’t come any earlier.</p>
+  <div class="scroll"><table><thead><tr><th>Guesses right</th><th>1 person</th><th>32</th><th>128</th><th>256 people</th></tr></thead><tbody><tr><td>20%</td><td>1.00 ×</td><td>0.78</td><td>0.60</td><td><b>0.53</b></td></tr><tr><td>40%</td><td>1.31</td><td>1.04</td><td>0.79</td><td>0.70</td></tr><tr><td>60%</td><td>1.84</td><td>1.45</td><td>1.10</td><td>0.98</td></tr><tr><td>80%</td><td>2.68</td><td>2.11</td><td>1.61</td><td>1.43</td></tr><tr><td><b>95%</b></td><td><b>3.60</b></td><td>2.84</td><td>2.16</td><td>1.92</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: 256 people, 20% right</h3>
+  <ol class="oneline"><li>A round without guessing: 17.4 ms weights + 25 ms notes + 18 ms calculating + 2 = 62 ms.</li><li>With 4 guesses five times as many tokens are calculated: 18 → 91 ms. Plus the drafts. About 145 ms.</li><li>Tokens per round: 1.25.</li><li>145 ÷ 1.25 = 116 ms per token instead of 62: <b>0.53 ×</b>.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Only for idle cards or very good guesses.</li><li>Fewer guesses under load, or none.</li><li>Test with your real number of people.</li><li>First look it up: costs nothing.</li><li>Report speed-up per task, not an average.</li></ul></div>
+  <details class="code"><summary>Python: speed-up by people and hit rate</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_5.py</a></div><pre><code><span class="c"># Purpose: when does guessing ahead slow things down? Every guess has to be checked, that costs calculating power. With one person it's lying idle anyway, with many it isn't. Rounds calculated for a 70B model on 2 × H100 with a draft model of 1.5 GB.</span>
+from gpusim import GPU
+g = GPU(); D = GPU(weights=1.5, per_token=3e9, kv=.02, fixed=.0008)
+def tokens(a, k): return (1 - a ** (k + 1)) / (1 - a) if a &lt; 1 else k + 1          <span class="c"># tokens per round on average: each further one only counts if all before it were right; +1 from the large model itself</span>
+def pace(n, a, k): t = g.fixed + (g.w + n * 1.2 * g.kv) / g.bw + n * (k + 1) * g.pt / g.flop + sum(D.step(0, n, n * 1200) for _ in range(k)); return tokens(a, k) / t
+if __name__ == "__main__":
+    print("70% of the guesses are right, 4 guesses per round: on average", f"{tokens(.7, 4):.2f} tokens per round instead of 1\npeople | without, tokens/s each | with | faster by"); [print(f"{n:6} | {pace(n, .7, 0):22.0f} | {pace(n, .7, 4):4.0f} | {pace(n, .7, 4) / pace(n, .7, 0):.2f} ×") for n in (1, 16, 64, 128, 256)]
+    print("\nhow good do the guesses have to be? Speed-up with 4 guesses\nright | " + " | ".join(f"{n:4} people" for n in (1, 32, 128, 256))); [print(f"{a:5.0%} | " + " | ".join(f"{pace(n, a, 4) / pace(n, a, 0):9.2f} ×" for n in (1, 32, 128, 256))) for a in (.2, .4, .6, .8, .95)]
+
+<span class="c"># Output:</span>
+<span class="c"># 70% of the guesses are right, 4 guesses per round: on average 2.77 tokens per round instead of 1</span>
+<span class="c"># people | without, tokens/s each | with | faster by</span>
+<span class="c">#      1 |                     51 |  113 | 2.21 ×</span>
+<span class="c">#     16 |                     45 |   87 | 1.93 ×</span>
+<span class="c">#     64 |                     33 |   50 | 1.53 ×</span>
+<span class="c">#    128 |                     24 |   32 | 1.33 ×</span>
+<span class="c">#    256 |                     16 |   19 | 1.18 ×</span>
+<span class="c"># </span>
+<span class="c"># how good do the guesses have to be? Speed-up with 4 guesses</span>
+<span class="c"># right |    1 people |   32 people |  128 people |  256 people</span>
+<span class="c">#   20% |      1.00 × |      0.78 × |      0.60 × |      0.53 ×</span>
+<span class="c">#   40% |      1.31 × |      1.04 × |      0.79 × |      0.70 ×</span>
+<span class="c">#   60% |      1.84 × |      1.45 × |      1.10 × |      0.98 ×</span>
+<span class="c">#   80% |      2.68 × |      2.11 × |      1.61 × |      1.43 ×</span>
+<span class="c">#   95% |      3.60 × |      2.84 × |      2.16 × |      1.92 ×</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pl">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Picking the draft length</h2>
+  <p class="lede">In fog you drive slowly, on a clear motorway quickly. Whoever always drives the same speed is either too slow or in the ditch.</p>
+  <div class="scene" data-scene="pl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">On a mixed text: 2 guesses 90, <b>4: 96</b>, 16: 72 tokens a second.</p>
+  <p style="max-width:78ch;color:var(--body)">The better the hits, the more: 50% → 3, 80% → 7, copying → 16. The more people, the fewer.</p>
+  <p style="max-width:78ch;color:var(--body)">Best of all it <b>adjusts itself</b>: two more after a full hit, halfway back after a mistake. 102.</p>
+  <div class="scroll"><table><thead><tr><th>Right</th><th>1 person</th><th>64 people</th><th>200 people</th></tr></thead><tbody><tr><td>30%</td><td>2</td><td>1</td><td>0</td></tr><tr><td>50%</td><td>3</td><td>1</td><td>1</td></tr><tr><td><b>70%</b></td><td><b>5</b></td><td>3</td><td>2</td></tr><tr><td>80%</td><td>7</td><td>4</td><td>3</td></tr><tr><td>90%</td><td>12</td><td>6</td><td>5</td></tr><tr><td>97%</td><td>16+</td><td>14</td><td>10</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: adjusting itself, step by step</h3>
+  <ol class="oneline"><li>Start with 4. All right → 6. All right → 8. (Somebody’s being quoted.)</li><li>Round with 8: 3 right, then a mistake → (8 + 3) ÷ 2 = 5.</li><li>Round with 5: 0 right → 2. 0 right → 1. (Now something new’s being invented.)</li><li>1 right → 3 → 5 … <b>Nobody has set anything.</b></li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Without knowledge: 4.</li><li>Longer for copying, shorter for free text.</li><li>Shorter under load.</li><li>Adaptive beats every fixed number.</li><li>Trees: several ways at once, if the card’s idle.</li></ul></div>
+  <details class="code"><summary>Python: the best number, and a rule that finds it</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_6.py</a></div><pre><code><span class="c"># Purpose: how many tokens to guess ahead? Too few: gains little. Too many: the later ones are hardly ever right and cost all the same. The best number by hit rate, and a rule that adjusts itself while writing: one more after a full hit, fewer after a miss.</span>
+import numpy as np
+from a110_5 import pace
+KS = range(0, 17); best = lambda n, a: max(KS, key=lambda k: pace(n, a, k))
+def text(r, n=3000):          <span class="c"># a text with easy stretches (copied, code) and difficult ones: hit rate changes every 100 tokens</span>
+    return np.repeat(r.choice([.97, .8, .5, .25], n // 100, p=[.3, .25, .25, .2]), 100)
+def write(A, rule, r, n=1):          <span class="c"># one person; rule(k, right) → next k. Returns tokens per second</span>
+    i, t, k = 0, 0., rule(None, None)
+    while i &lt; len(A):
+        right = 0
+        while right &lt; k and i + right &lt; len(A) and r.random() &lt; A[i + right]: right += 1
+        t += 1 / pace(n, 0., k); i += right + 1; k = rule(k, right)          <span class="c"># pace(…, 0) = one token per round: gives the length of a round</span>
+    return len(A) / t
+fixed = lambda k: lambda *_: k
+def adaptive(k, right): return 4 if k is None else min(16, k + 2) if right == k else max(1, (k + right) // 2)
+if __name__ == "__main__":
+    print("best number of guesses\nright | 1 person | 64 people | 200 people"); [print(f"{a:5.0%} | {best(1, a):8} | {best(64, a):9} | {best(200, a)}") for a in (.3, .5, .7, .8, .9, .97)]
+    r = np.random.default_rng(0); T = [text(r) for _ in range(40)]; print("\na mixed text, one person: tokens per second"); [print(f"  {n:34} {np.mean([write(A, f, np.random.default_rng(1)) for A in T]):.0f}") for n, f in [("without guessing", fixed(0))] + [(f"always {k}", fixed(k)) for k in (2, 4, 8, 16)] + [("adjusts itself (1 to 16)", adaptive)]]
+
+<span class="c"># Output:</span>
+<span class="c"># best number of guesses</span>
+<span class="c"># right | 1 person | 64 people | 200 people</span>
+<span class="c">#   30% |        2 |         1 | 0</span>
+<span class="c">#   50% |        3 |         1 | 1</span>
+<span class="c">#   70% |        5 |         3 | 2</span>
+<span class="c">#   80% |        7 |         4 | 3</span>
+<span class="c">#   90% |       12 |         6 | 5</span>
+<span class="c">#   97% |       16 |        14 | 10</span>
+<span class="c"># </span>
+<span class="c"># a mixed text, one person: tokens per second</span>
+<span class="c">#   without guessing                   51</span>
+<span class="c">#   always 2                           90</span>
+<span class="c">#   always 4                           96</span>
+<span class="c">#   always 8                           90</span>
+<span class="c">#   always 16                          72</span>
+<span class="c">#   adjusts itself (1 to 16)           102</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “explain speculative decoding”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Slack</b><span>decode is bandwidth-bound</span></div><div><b>2. Mechanism</b><span>draft k, verify once</span></div><div><b>3. Correctness</b><span>rejection sampling</span></div><div><b>4. Economics</b><span>acceptance, load, k</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Decoding is limited by memory bandwidth, so at low batch size the compute is mostly idle, and verifying five tokens in one pass costs almost the same as producing one. Speculative decoding uses that: a cheap drafter proposes a few tokens, the target model scores them all in a single forward pass, and we keep the longest correct prefix plus one token from the target itself. It’s lossless. With greedy decoding we only accept exact matches. With sampling we accept a drafted token with probability p over q, and on rejection sample from the normalised positive part of p minus q; I checked with four hundred thousand draws that the output distribution is exactly the target’s even with a terrible draft. So draft quality affects speed only. The expected tokens per pass are one plus a plus a squared and so on, about two point eight at seventy percent acceptance with four drafts. Drafters can be a small model, prompt lookup, which made text editing two point six times faster in my test for free, or heads inside the target such as EAGLE, which predicts the next hidden state, or multi-token prediction shipped with the model. It improves time per token, not the first token, and it needs spare compute: in my calculation one user got two point two times, two hundred fifty-six users one point two, and with poor acceptance it halved throughput. So I enable it per route, watch acceptance, and let the draft length adapt.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Prove that it’s lossless.</li><li>Why doesn’t it help TTFT?</li><li>Medusa versus EAGLE?</li><li>What happens at high load?</li><li>How would you choose the draft for a fine-tuned model?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>A product question</th><td>Whom does 2 × quicker help? Reading people not at all from 25 tokens a second on. Agents and code: a great deal.</td></tr><tr><th>With enforced formats</th><td>Guesses have to respect the grammar as well, otherwise nearly all are refused. In JSON many tokens are certain anyway: no guessing needed (topic 37).</td></tr><tr><th>After fine-tuning</th><td>The helper imitates the old model. Plan its retraining into the release, a day on a few cards.</td></tr><tr><th>Billing</th><td>Refused guesses aren’t tokens for the customer. Check that your metering doesn’t count them.</td></tr><tr><th>Memory</th><td>A helper with 1.5 GB plus notes costs seats. EAGLE and MTP need much less than a model of their own.</td></tr><tr><th>Repeatability</th><td>Whoever needs the same text word for word: group size and rounding can tip ties, with and without guessing.</td></tr><tr><th>Measure honestly</th><td>Alone in the demo 2.5 ×, in production 1.1 ×. Always show the curve over the number of people.</td></tr><tr><th>Numbers that matter</th><td>Accepted per suggested, tokens per round, speed-up at p50 and p95 load, memory for the helper.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write <code>speculate(large, draft, …)</code>: it must produce exactly the text that the large model would have written alone, however bad the draft is, never more than ordered, and stop at an end sign in the middle of the guesses. Count the calls of the large one.</p>
+  <p style="max-width:78ch;color:var(--body)">Then a draft without a model: search for the last three tokens further up in the text. Compare calls: good draft, bad draft, looking up.</p>
+  <details class="code"><summary>Solution: guessing, checking, stopping properly</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a110_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a110_7.py</a></div><pre><code><span class="c"># Purpose: the exercise: writing with guesses, for any two models given as functions. Must write exactly what the large one would have written alone (greedy), never more than ordered, stop at the end sign even if it's in the middle of the guesses, and count how often the large model was called.</span>
+import random
+def speculate(large, draft, start, n, k=4, end=None):          <span class="c"># large(ids) → for every place the next token; draft(ids) → its next token</span>
+    ids, calls, right, tried = list(start), 0, 0, 0; goal = len(start) + n
+    while len(ids) &lt; goal:
+        g = []
+        for _ in range(min(k, goal - len(ids) - 1)): g.append(draft(ids + g))
+        out = large(ids + g); calls += 1; at = len(ids) - 1; ok = 0          <span class="c"># one call checks all the guesses at the same time</span>
+        while ok &lt; len(g) and g[ok] == out[at + ok]: ok += 1
+        new = g[:ok] + [out[at + ok]]; right += ok; tried += len(g)          <span class="c"># the right ones + one from the large model for free</span>
+        if end in new: return ids + new[:new.index(end) + 1], dict(calls=calls, right=right / max(1, tried))
+        ids += new
+    return ids, dict(calls=calls, right=right / max(1, tried))
+def lookup(size=3, k=1):          <span class="c"># draft without a model: search for the last words further up in the text and suggest what came after them there</span>
+    def f(ids):
+        for m in range(size, 0, -1):
+            for i in range(len(ids) - m - 1, -1, -1):
+                if ids[i:i + m] == ids[-m:]: return ids[i + m]
+        return ids[-1]
+    return f
+if __name__ == "__main__":
+    r = random.Random(0); T = {}; nxt = lambda c: T.setdefault(tuple(c[-3:]), r.choice("abcdefgh"))          <span class="c"># a pretend language: the next letter hangs on the last three</span>
+    large = lambda ids: [nxt(ids[:i + 1]) for i in range(len(ids))]; bad = lambda ids: r.choice("abcdefgh"); good = lambda ids: nxt(ids) if r.random() &lt; .8 else "a"
+    alone = list("abc")
+    while len(alone) &lt; 203: alone.append(nxt(alone))
+    for name, d in (("good draft (80%)", good), ("bad draft (1 in 8)", bad), ("look it up in the text", lookup())): out, s = speculate(large, d, "abc", 200); assert out == alone; print(f"{name:24}: the same 200 letters, {s['calls']} calls instead of 200, {s['right']:.0%} of the guesses right")
+    e = alone[50]; out, _ = speculate(large, good, "abc", 200, end=e); assert out == alone[:alone.index(e, 3) + 1]; out, s = speculate(large, good, "abc", 5, k=16); assert len(out) == 8; print("end sign in the middle of the guesses: stops right there; never more than ordered")
+
+<span class="c"># Output:</span>
+<span class="c"># good draft (80%)        : the same 200 letters, 60 calls instead of 200, 60% of the guesses right</span>
+<span class="c"># bad draft (1 in 8)      : the same 200 letters, 175 calls instead of 200, 4% of the guesses right</span>
+<span class="c"># look it up in the text  : the same 200 letters, 65 calls instead of 200, 52% of the guesses right</span>
+<span class="c"># end sign in the middle of the guesses: stops right there; never more than ordered</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much does guessing bring?</h2>
+  <p class="lede">Hit rate, guesses, people → tokens per round, speed-up, best number.</p>
+  <div class="calc">
+   <div>
+    <label for="sA">Guesses right in %<input id="sA" type="number" inputmode="decimal" min="0" step="any" value="70"></label>
+    <label for="sK">Guesses per round<input id="sK" type="number" inputmode="decimal" min="0" step="any" value="4"></label>
+    <label for="sN">People at the same time<input id="sN" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="sG">Model in GB<input id="sG" type="number" inputmode="decimal" min="0" step="any" value="70"></label>
+    <label for="sB">Memory speed of all cards (TB/s)<input id="sB" type="number" inputmode="decimal" min="1" step="any" value="6.7"></label>
+    <label for="sF">Calculating speed of all cards (trillion/s)<input id="sF" type="number" inputmode="decimal" min="0" step="any" value="3958"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="70|4|1|70|6.7|3958">One person</button><button class="chip" type="button" data-p="70|4|128|70|6.7|3958">128 people</button><button class="chip" type="button" data-p="95|8|8|70|6.7|3958">Editing texts</button><button class="chip" type="button" data-p="25|4|256|70|6.7|3958">Bad guesses, full</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>29 → 77</b><span>tokens/s: correcting a text</span></div><div><b>17</b><span>rounds per 100 tokens</span></div><div><b>40.0 = 40.0%</b><span>400,000 draws</span></div><div><b>30%</b><span>with the wrong rule</span></div><div><b>2.77</b><span>tokens per round: 70%, 4 guesses</span></div><div><b>1.57 / 1.21 / 2.13</b><span>tiny, Medusa, EAGLE</span></div><div><b>2 – 5%</b><span>size of an EAGLE helper</span></div><div><b>2.2 → 1.18 ×</b><span>1 person, 256 people</span></div><div><b>0.53 ×</b><span>bad guesses, full server</span></div><div><b>3 – 5</b><span>guesses: a good default</span></div><div><b>96 → 102</b><span>tokens/s: fixed, adjusting itself</span></div><div><b>0</b><span>effect on the first token</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 110 in AI Engineer, Volume 3. Next: topic 111, splitting prefill and decode. Some servers read, others write.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"The small one guesses, the large one checks","objects":[{"id":"s","type":"server","x":50,"y":60,"w":1.1,"d":1.1,"h":1.1,"t":"amber","name":""},{"id":"t0","type":"box","x":104,"y":84,"w":1,"d":1,"h":0.35,"t":"lime","name":""},{"id":"t1","type":"box","x":132,"y":95,"w":1,"d":1,"h":0.35,"t":"lime","name":""},{"id":"t2","type":"box","x":160,"y":106,"w":1,"d":1,"h":0.35,"t":"lime","name":""},{"id":"t3","type":"box","x":188,"y":117,"w":1,"d":1,"h":0.35,"t":"red","name":""},{"id":"L","type":"server","x":250,"y":92,"w":1.6,"d":1.6,"h":1.8,"t":"purple","name":""}],"steps":[{"o":{},"f":[{"p":["s","t0"],"t":"amber","r":4},{"p":["t3","L"],"t":"purple","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"A chain of guesses","objects":[{"id":"b0","type":"box","x":36,"y":124,"w":1.2,"d":1.2,"h":2.6,"t":"lime","name":""},{"id":"b1","type":"box","x":81,"y":124,"w":1.2,"d":1.2,"h":1.9,"t":"lime","name":""},{"id":"b2","type":"box","x":126,"y":124,"w":1.2,"d":1.2,"h":1.4,"t":"teal","name":""},{"id":"b3","type":"box","x":171,"y":124,"w":1.2,"d":1.2,"h":1,"t":"teal","name":""},{"id":"b4","type":"box","x":216,"y":124,"w":1.2,"d":1.2,"h":0.7,"t":"amber","name":""},{"id":"b5","type":"box","x":261,"y":124,"w":1.2,"d":1.2,"h":0.5,"t":"coral","name":""}],"steps":[{"o":{},"f":[]}]},"id":{"own":1,"vb":[420,242],"label":"The small one guesses, the large one checks","mean":{"blue":"Certain","amber":"Guessed","lime":"Accepted","red":"Refused","purple":"Large model","gray":"Not yet"},"objects":[{"id":"s","type":"server","x":34,"y":66,"w":1,"d":1,"h":1,"t":"gray","name":"small"},{"id":"t1","type":"box","x":76,"y":96,"w":1,"d":1,"h":0.35,"t":"gray","name":""},{"id":"t2","type":"box","x":103,"y":106,"w":1,"d":1,"h":0.35,"t":"gray","name":""},{"id":"t3","type":"box","x":130,"y":116,"w":1,"d":1,"h":0.35,"t":"gray","name":""},{"id":"t4","type":"box","x":157,"y":126,"w":1,"d":1,"h":0.35,"t":"gray","name":""},{"id":"t5","type":"box","x":184,"y":136,"w":1,"d":1,"h":0.35,"t":"gray","name":""},{"id":"L","type":"server","x":226,"y":92,"w":1.5,"d":1.5,"h":1.7,"t":"gray","name":"large","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"“The kettle holds …”","rows":["writing on"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Alone: one token per round","m":[["Large model","1 token per round"],["A round","fetch all the weights"],["Calculator","idle 99%"],["Idea","use the idle time"]],"o":{"L":{"t":"purple"},"t1":{"t":"blue"},"k":{"t":"blue","nm":"5 tokens alone","rows":["round 1  1.7","round 2  litres","round 3  and","…        5 rounds"],"hl":{"3":"blue"}},"z":{"p":"=one word per trip","pt":"blue"}},"f":[{"p":["L","t1"],"t":"purple","r":1}],"what":"When writing for one person the calculator is idle nearly all the time (topic 102). Reading five tokens at once costs hardly more than one, because the weights only have to be fetched <b>once<\/b>. But for that you’d have to know the next five beforehand. You don’t. But you can guess them.","say":"Verification of k tokens ≈ cost of one decode step.","ask":["Measured here?","On this laptop: checking 1 token 34 ms, 9 at once 107. On a graphics card nearly equal."]},{"title":"A small model guesses four ahead","m":[["Small model","quick, often right"],["Guess","“litres and costs 1,400”"],["Time","a fraction"],["Not yet","certain"]],"o":{"s":{"t":"amber"},"t1":{"t":"blue"},"t2":{"t":"amber","h":0.35},"t3":{"t":"amber","h":0.35},"t4":{"t":"amber","h":0.35},"t5":{"t":"amber","h":0.35},"L":{"t":"gray"},"k":{"t":"amber","nm":"guesses","rows":["1.7 → litres","    → and","    → costs","    → 1,400"],"hl":{"3":"amber"}},"z":{"p":"=the trainee drafts","pt":"amber"}},"f":[{"p":["s","t2","t3","t4","t5"],"t":"amber","r":5}],"what":"A small, quick helper guesses the next <b>four<\/b> tokens. Much of a text is easy: after “1.7” comes “litres”, after “Thank you for your” comes “message”. For things like that you don’t need a giant.","say":"Draft model proposes k tokens autoregressively.","ask":["Which helper?","A small model of the same family, an extra head, or simply looking it up in the text. All of that comes in a moment."]},{"title":"The large one checks all at one go","m":[["In one round","4 guesses checked"],["Right","litres, and, costs"],["Wrong","!1,400 → 1,499"],["Result","4 tokens in 1 round"]],"o":{"s":{"t":"gray"},"t2":{"t":"lime","h":0.35},"t3":{"t":"lime","h":0.35},"t4":{"t":"lime","h":0.35},"t5":{"t":"red","h":0.35},"L":{"t":"purple"},"k":{"t":"lime","nm":"one round","rows":["litres  ✓","and     ✓","costs   ✓","1,400   ✗ → 1,499"],"hl":{"3":"red"}},"z":{"p":"=three ticks, one correction","pt":"lime"}},"f":[{"p":["t5","L"],"t":"purple","r":6}],"what":"The large model reads all four guesses in <b>one<\/b> round and says for each place what it would have written itself. Up to the first mistake everything’s accepted. And for the wrong place it gives the right word straight away. Four tokens in one round instead of four rounds.","say":"Accept the longest matching prefix + 1 bonus token.","ask":["And what came after the mistake?","Is thrown away. That was work for nothing."]},{"title":"Copying: 2.6 × quicker, for real","m":[["Correct a text","29 → 77 tokens a second"],["Change code","29 → 40"],["Tell a story","29 → 28"],["Text","the same"]],"o":{"t1":{"t":"lime","h":0.35},"t2":{"t":"lime","h":0.35},"t3":{"t":"lime","h":0.35},"t4":{"t":"lime","h":0.35},"t5":{"t":"lime","h":0.35},"L":{"t":"purple"},"k":{"t":"lime","nm":"measured, laptop","rows":["task      alone  with","correct      29    77","code         29    40","story        29    28"],"hl":{"1":"lime"}},"z":{"p":"=easy text, quick text","pt":"lime"}},"f":[{"p":["L","t5"],"t":"lime","r":5}],"what":"Really measured with the tiny model, the guesses simply looked up in the text above. Correcting a text: <b>2.6 times<\/b> quicker, only 17 rounds per 100 tokens. Changing code: 1.4. An invented story: no gain, there’s nothing to look up. So it depends on how predictable the text is.","say":"Prompt-lookup decoding: free, great for edits.","ask":["Was the text really the same?","For the first two word for word. For the story a rounding difference tipped a tie; that happens with any change of the group size."]}]},"sm":{"own":1,"vb":[420,236],"label":"Why the result stays the same","mean":{"purple":"Large model","amber":"Small model","lime":"Result","red":"Wrong rule","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"large","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"draft","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"result","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"chance of “the”, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"next word","rows":["the 40%, a 25%, …"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Without chance: just compare","m":[["Temperature 0","always the most likely"],["Guess = the same?","accept"],["Otherwise","take the large one’s"],["So","identical, by construction"]],"o":{"x1":{"t":"purple","h":1.6},"k":{"t":"purple","nm":"temperature 0","rows":["guess: costs","large: costs   → ✓","guess: 1,400","large: 1,499   → ✗"],"hl":{"1":"lime","3":"red"}},"z":{"p":"=dictation with checking","pt":"purple"}},"f":[],"what":"If the most likely token is always taken (temperature 0), it’s simple: is the guess the same as what the large one would have taken? Then accept, otherwise take the large one’s. The text is <b>by construction<\/b> the one it would have written alone.","say":"Greedy: exact match ⇒ identical output.","ask":["And with temperature?","Then there’s no single right answer, but chances. That needs a cleverer rule."]},{"title":"With chance: accept large ÷ small","m":[["The draft says “mixer”","far too often: 50%"],["Large one","3%"],["Accept with","3 ÷ 50 = 6%"],["Otherwise","draw from the rest"]],"o":{"x1":{"t":"purple","h":1.6},"x2":{"t":"amber","h":0.08},"k":{"t":"amber","nm":"a bad draft","rows":["        large  draft","the       40%     2%","kettle     7%    30%","mixer      3%    50%"],"hl":{"3":"red"}},"z":{"p":"=too eager? then rarely","pt":"amber"}},"f":[],"what":"If the small one suggests a word too often, it’s accepted <b>more rarely<\/b>: with the chance large ÷ small. “Mixer” is suggested in 50% of the cases but only accepted in 6% of these: makes 3%. If it’s refused, one draws from what the small one gave too little.","say":"Accept with min(1, p/q); else resample from (p−q)₊.","ask":["What’s “too little”?","“the”: 40% wanted, 2% suggested, so 38 are missing. The refused cases are shared out by these gaps."]},{"title":"400,000 draws: exactly 40%","m":[["Good draft","40.0%"],["Mediocre","40.0%"],["Bad","40.0%"],["Deviation","0.11%: chance"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"lime","h":1.6},"k":{"t":"lime","nm":"after 400,000 draws","rows":["         the     mixer","large   40.0%     3.0%","bad →   40.0%     3.0%","accepted: 30%"],"hl":{"2":"lime"}},"z":{"p":"=no loss, whoever drafts","pt":"lime"}},"f":[],"what":"Tried 400,000 times: whether the draft is good, mediocre or terrible, the result is <b>always<\/b> the distribution of the large model, 40.0% and 3.0%. A bad helper doesn’t make the text worse, it only makes it slower (30% accepted instead of 94).","say":"Provably unbiased: draft quality affects speed only.","ask":["Is that the only trick for speed without any loss?","Together with paging and caching, yes. Quantising always changes something."]},{"title":"The popular mistake: 30% instead of 40","m":[["Wrong rule","if refused: draw anew"],["“the”","!30.0% instead of 40"],["“mixer”","!5.1% instead of 3"],["Notice it","only by counting"]],"o":{"x3":{"t":"red","h":1.2},"k":{"t":"red","nm":"simply draw again","rows":["         the     mixer","right   40.0%     3.0%","wrong   30.0%     5.1%","→ use a ready engine"],"hl":{"2":"red"}},"z":{"p":"=nearly right is wrong","pt":"red"}},"f":[],"what":"Whoever builds it themselves likes to do it like this: “if refused, simply draw from the large model again.” Sounds sensible, but it’s <b>wrong<\/b>: “the” comes in 30 instead of 40% of the cases. No error message, only subtly different texts. So test with counting, or take a finished engine.","say":"Resampling from p instead of the residual biases output.","ask":["Would a customer notice?","Hardly directly. But your evals would become a little worse, and nobody would know why."]}]},"ac":{"own":1,"vb":[420,236],"label":"How many in a row are right?","mean":{"amber":"Tiny model","teal":"Look it up","lime":"Tokens per round","red":"Rarely","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1st","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"2nd","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"3rd","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"4th","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"all right up to here, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"our own two models","rows":["trained on Python files"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Each further one is more difficult","m":[["Tiny model","33, 13, 7, 4%"],["Look it up in the text","61, 56, 32, 25%"],["Only counts","if all before are right"],["On average","0.7 and 2.1 in a row"]],"o":{"x1":{"t":"teal","h":1.83},"x2":{"t":"teal","h":1.68},"x3":{"t":"teal","h":0.96},"x4":{"t":"teal","h":0.75},"k":{"t":"teal","nm":"all right up to …","rows":["guess     1  2  3  4","tiny     33 13  7  4%","look up  61 56 32 25%","in a row: 0.7 / 2.1"],"hl":{"2":"teal"}},"z":{"p":"=a chain of dominoes","pt":"teal"}},"f":[],"what":"For this I trained two small models of my own on Python files. The guesses of the tiny one are right in 33% of the cases, two in a row in 13%, four in 4%. Looking it up in the text is better here, because program code repeats itself a lot. A guess only counts if <b>all before it<\/b> are right.","say":"Acceptance decays geometrically with depth.","ask":["Are 33% usual?","No, bad. Our models are tiny. Good pairs reach 70 to 90% for the first guess."]},{"title":"From hit rate to tokens per round","m":[["Hit rate a, k guesses","1 + a + a² + …"],["70%, 4 guesses","2.77 tokens"],["90%, 4","4.10"],["30%, 4","1.42"]],"o":{"x1":{"t":"lime","h":1.42,"p":"=30%"},"x2":{"t":"lime","h":2,"p":"=50%"},"x3":{"t":"lime","h":2.77,"p":"=70%"},"x4":{"t":"lime","h":3,"p":"=90%"},"n":{"p":"=tokens per round, 4 guesses"},"k":{"t":"lime","nm":"(1 − a⁵) ÷ (1 − a)","rows":["30%     1.42 tokens","50%     1.94","70%     2.77","90%     4.10"],"hl":{"2":"lime"}},"z":{"p":"=one formula for the exam","pt":"lime"}},"f":[],"what":"If each guess is right with the chance a, you get 1 + a + a² + … tokens per round. The 1 always comes from the large model itself. At 70% and four guesses <b>2.77<\/b>. Even with useless guesses it’s one, never fewer. What it costs is another matter.","say":"E[tokens/round] = (1 − a^(k+1)) / (1 − a).","ask":["Is the chance really always the same?","No, it jumps with the text. The formula’s good for planning, the metric in operation for the truth."]},{"title":"The text decides","m":[["Copy, correct","very high"],["Code, JSON","high"],["Ordinary prose","medium"],["Poem, temperature 1.2","low"]],"o":{"x1":{"t":"lime","h":2.8,"p":"=copy"},"x2":{"t":"lime","h":2.2,"p":"=code"},"x3":{"t":"amber","h":1.5,"p":"=text"},"x4":{"t":"red","h":0.7,"p":"=poem"},"n":{"p":"=how predictable?"},"k":{"t":"amber","nm":"rounds per 100 tokens","rows":["correct a text      17","change code         57","tell a story       100","(looked up, measured)"],"hl":{"0":"lime","2":"red"}},"z":{"p":"=small talk or poetry?","pt":"amber"}},"f":[],"what":"How predictable is what’s coming? When copying, a glance at the text above is enough: 17 rounds per 100 tokens. In a story you can’t look anything up: 100. So <b>switch it on per task<\/b>: for editing, extracting, code and formats yes, for free writing rather not.","say":"Acceptance is workload-dependent; enable per route.","ask":["And the language?","Drafts are mostly trained in English. In Marathi the hit rate is lower. Measure it separately."]},{"title":"Measure it in operation","m":[["Metric","accepted ÷ suggested"],["Per task","not only the average"],["Below about 50%","fewer guesses or off"],["After each new model","the helper has to fit"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"lime","nm":"dashboard (example)","rows":["extraction    82%  k 6","chat          61%  k 3","stories       28%  off","new model → retrain"],"hl":{"2":"red"}},"z":{"p":"=watch the hit rate","pt":"lime"}},"f":[],"what":"Engines report how many of the guesses were accepted. Look at it <b>per task<\/b>. And if you change or fine-tune the large model, the helper no longer fits so well: he’s learnt to imitate the old one. Then he has to be trained again.","say":"Track acceptance per route; retrain drafts after model changes.","ask":["Does it become wrong then?","Never. Only slower. That’s the beauty of it."]}]},"he":{"own":1,"vb":[420,236],"label":"Helpers that sit inside the large model","mean":{"amber":"A model of its own","pink":"Medusa","lime":"EAGLE","purple":"Large model","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"tiny","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"Medusa","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"EAGLE","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"tokens per round"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"who guesses best?","rows":["our own large model"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"A model of its own: 1.57","m":[["Tiny model","186,000 weights"],["Knows","only the text"],["First guess right","31%"],["Needs","its own memory and notes"]],"o":{"x1":{"t":"amber","h":1.57},"k":{"t":"amber","nm":"tiny model","rows":["guess   1   2   3   4","right  31  14   7   5%","per round  1.57 tokens","reads the text itself"],"hl":{"2":"amber"}},"z":{"p":"=trainee from outside","pt":"amber"}},"f":[],"what":"The classic way: a <b>small model of its own<\/b> from the same family. It reads the text itself and knows nothing of the large one’s thoughts. In our little world 31% right with the first guess. It needs its own place in memory, its own notes, and the same tokenizer.","say":"Separate draft model: simple, but blind to target features.","ask":["Is there one for every model?","For families like Llama or Qwen yes: 70B with 1B or 3B. Otherwise it gets difficult."]},{"title":"Medusa: more heads. 1.21","m":[["Additional heads","guess token 2, 3, 4 …"],["All at the same time","very quick"],["But","they don’t know token 1"],["First guess right","!16%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"pink","h":1.21},"k":{"t":"pink","nm":"Medusa","rows":["guess   1   2   3   4","right  16   3   1   1%","per round  1.21 tokens","each head by itself"],"hl":{"1":"red"}},"z":{"p":"=four heads, no talking","pt":"pink"}},"f":[],"what":"<b>Medusa<\/b> puts additional heads on the large model: from the same thought one says the next token, one the one after it, and so on. Very quick, no second model. But head 2 doesn’t know what head 1 has said. So they don’t fit together: only 16% here.","say":"Medusa: parallel heads on the last hidden state.","ask":["Is it really that bad?","In our miniature. In the paper it brought about 2 times with large models. Later methods are better, though."]},{"title":"EAGLE: think the thoughts ahead. 2.13","m":[["A small layer","guesses the next thought"],["Knows","the token just chosen"],["First guess right","69%"],["Per round","2.13 tokens"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":2.13},"k":{"t":"lime","nm":"EAGLE","rows":["guess   1   2   3   4","right  69  29  11   5%","per round  2.13 tokens","sees thought + token"],"hl":{"2":"lime"}},"z":{"p":"=he can read its mind","pt":"lime"}},"f":[],"what":"<b>EAGLE<\/b> uses the best source there is: the large model’s <b>thoughts<\/b> (the numbers before the last step). A single small layer gets them plus the token just chosen and guesses the next thought. 69% instead of 31, though it’s hardly any larger. Today EAGLE-3 is what most people take.","say":"EAGLE: autoregress in feature space; EAGLE-3 is the 2026 default.","ask":["How large is it with a real model?","2 to 5% of the large one. Trained in a day or two on its own answers."]},{"title":"Built in from the start: MTP","m":[["Multi-token prediction","trained along with it"],["DeepSeek and others","ship it"],["You need","only one setting"],["Typical","1.5 to 3 × for one person"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"lime","h":2.13},"k":{"t":"lime","nm":"December 2026","rows":["MTP: in the model","EAGLE-3: ready-made","lookup: always there","→ look at the card"],"hl":{"0":"lime"}},"z":{"p":"=delivered with helper","pt":"lime"}},"f":[],"what":"More and more models bring their helper with them: already in training they learn to say <b>several tokens<\/b> ahead (multi-token prediction). Then one setting in vLLM or SGLang is enough. Otherwise there are ready-made EAGLE-3 helpers for the well-known models. You seldom train one yourself.","say":"MTP heads ship with the checkpoint.","ask":["And if I’ve fine-tuned my model?","Then train the helper on it again, or at least measure the hit rate."]}]},"sl":{"own":1,"vb":[420,236],"label":"When does it slow you down?","mean":{"lime":"Quicker","red":"Slower","amber":"Hardly any gain","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"16","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"64","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"128","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"256","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"speed-up, by people at once"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"70% right, 4 guesses","rows":["70B on 2 × H100"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Alone 2.2 times, in company 1.2","m":[["1 person","51 → 113 tokens a second"],["64","1.53 ×"],["256","1.18 ×"],["Because","the idle time’s gone"]],"o":{"x1":{"t":"lime","h":2.21},"x2":{"t":"lime","h":1.93},"x3":{"t":"lime","h":1.53},"x4":{"t":"amber","h":1.33},"x5":{"t":"amber","h":1.18},"k":{"t":"lime","nm":"people / speed-up","rows":["  1    51 → 113  2.21","  64   33 →  50  1.53"," 128   24 →  32  1.33"," 256   16 →  19  1.18"],"hl":{"0":"lime"}},"z":{"p":"=free only while it’s empty","pt":"lime"}},"f":[],"what":"For one person guessing uses calculating power that’s lying idle: <b>2.2 times<\/b> quicker. With 256 people nothing is idle any more: each guess takes something away from the others. Only 1.18 times is left. The fuller the server, the less it’s worth.","say":"Speculation trades spare compute for latency; gains shrink with batch.","ask":["So do you switch it off when it’s full?","Good engines do that by themselves: fewer guesses under load."]},{"title":"Bad guesses and many people: 0.53","m":[["20% right, 256 people","!0.53 ×"],["20%, 1 person","1.00 ×"],["40%, 128 people","!0.79 ×"],["So","it can halve the speed"]],"o":{"x1":{"t":"gray","h":1},"x2":{"t":"gray","h":0.78},"x3":{"t":"red","h":0.7},"x4":{"t":"red","h":0.6},"x5":{"t":"red","h":0.53},"n":{"p":"=speed-up with 20% right"},"k":{"t":"red","nm":"right: 1/32/128/256","rows":["20%  1.0  .8  .6  .53","40%  1.3 1.0  .8  .70","60%  1.8 1.4 1.1  .98","80%  2.7 2.1 1.6 1.43"],"hl":{"0":"red"}},"z":{"p":"=many hands, much rubbish","pt":"red"}},"f":[],"what":"If only 20% are right and the server’s full, guessing <b>halves<\/b> the speed: 0.53 times. Four guesses are calculated and nearly all thrown away, while others are waiting. That’s how somebody switches it on, sees a nice demo with one user, and in production everything becomes slower.","say":"Low acceptance at high load is net negative.","ask":["Where’s the limit?","At 256 people at about 60% right, at 32 people at 40%."]},{"title":"It only helps with writing","m":[["First token","not quicker, rather later"],["Long question, short answer","no gain"],["Memory","for helper and its notes"],["So","for long answers"]],"o":{"x1":{"t":"red","h":0.98,"p":"=20 tok"},"x2":{"t":"amber","h":1.4,"p":"=100"},"x3":{"t":"lime","h":2,"p":"=500"},"x4":false,"x5":false,"n":{"p":"=total time, by answer length"},"k":{"t":"amber","nm":"question of 4,000","rows":["answer  alone   with","20        0.7    0.5 s","100       2.2    1.2","500      10.1    4.7"],"hl":{"2":"lime"}},"z":{"p":"=no help with reading","pt":"amber"}},"f":[],"what":"Guessing only speeds up the <b>writing<\/b>. The first token doesn’t come earlier, and the helper has to read the question too. With 20 tokens of answer you hardly notice anything, with 500 it’s 4.7 instead of 10 seconds. And the helper takes a few GB away from the notes.","say":"Improves TPOT, not TTFT.","ask":["For whom is it right, then?","Few people, long predictable answers: code assistants, editing, agents with JSON."]},{"title":"Try it out in this order","m":[["1. Look it up","free, one setting"],["2. EAGLE or MTP","if there’s one ready"],["3. Load test","at your real load"],["4. Only then","per task"]],"o":{"x1":{"t":"lime","h":0.8,"p":"=1"},"x2":{"t":"lime","h":1.3,"p":"=2"},"x3":{"t":"lime","h":1.8,"p":"=3"},"x4":{"t":"lime","h":2.3,"p":"=4"},"x5":false,"n":{"p":"=one step at a time"},"k":{"t":"lime","nm":"vLLM, one setting","rows":["--speculative-config","{\"method\": \"eagle3\","," \"num_speculative_","  tokens\": 4}"],"hl":{"1":"lime"}},"z":{"p":"=cheap things first","pt":"lime"}},"f":[],"what":"Start with <b>looking it up<\/b>: free, no second model, great for editing. Then a ready-made EAGLE or the built-in MTP. Test with your real number of people, not alone. And switch it on per task, not for everything.","say":"Prompt lookup → EAGLE/MTP → load test → per-route.","ask":["Does it cost quality?","No. If something’s different, it’s a bug or rounding."]}]},"pl":{"own":1,"vb":[420,236],"label":"How many to guess ahead?","mean":{"lime":"Best","amber":"Too few or too many","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"0","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"4","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"8","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"16","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"tokens/s, one person, mixed text"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"how brave?","rows":["0 to 16 guesses"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Too few, too many: 90, 96, 72","m":[["2 guesses","90 tokens a second"],["4","96"],["16","!72"],["None","51"]],"o":{"x1":{"t":"gray","h":1.5},"x2":{"t":"amber","h":2.65},"x3":{"t":"lime","h":2.82},"x4":{"t":"amber","h":2.65},"x5":{"t":"amber","h":2.12},"k":{"t":"lime","nm":"guesses / tokens/s","rows":[" 0        51"," 2        90"," 4        96","16        72"],"hl":{"2":"lime"}},"z":{"p":"=not too timid, not too bold","pt":"lime"}},"f":[],"what":"A mixed text, one person: with 2 guesses you leave speed lying around, with 16 you draft a great deal for the bin. <b>Four<\/b> are the best fixed number here. The usual default in engines is 3 to 5, for good reason.","say":"k ≈ 3–5 is a robust default.","ask":["Why does 16 cost so much?","Guess 16 is only worth something if all 15 before it were right."]},{"title":"The better the guesses, the longer","m":[["50% right","3"],["80%","7"],["97%","16 and more"],["30%","2"]],"o":{"x1":{"t":"lime","h":0.38,"p":"=30%"},"x2":{"t":"lime","h":0.56,"p":"=50%"},"x3":{"t":"lime","h":1.3,"p":"=80%"},"x4":{"t":"lime","h":2.25,"p":"=90%"},"x5":{"t":"lime","h":3,"p":"=97%"},"n":{"p":"=best number, one person"},"k":{"t":"lime","nm":"right: 1/64/200 p.","rows":["50%      3    1    1","80%      7    4    3","90%     12    6    5","97%     16   14   10"],"hl":{"1":"lime"}},"z":{"p":"=confidence pays","pt":"lime"}},"f":[],"what":"The best number depends on the hit rate: at 50% three, at 80% seven, when copying as many as you like. And on the <b>load<\/b>: with 200 people at the same time 80% only justify three. So there’s no single right value.","say":"Optimal k grows with acceptance, shrinks with load.","ask":["Can I work that out?","Yes, the calculator at the end does it."]},{"title":"Better: adjust while writing","m":[["All right?","two more next time"],["Mistake?","halfway back"],["Mixed text","102 instead of 96"],["No setting","needed"]],"o":{"x1":{"t":"gray","h":1.5,"p":"=0"},"x2":{"t":"gray","h":2.65,"p":"=2"},"x3":{"t":"gray","h":2.82,"p":"=4"},"x4":{"t":"gray","h":2.65,"p":"=8"},"x5":{"t":"lime","h":3,"p":"=self"},"n":{"p":"=tokens/s, one person, mixed text"},"k":{"t":"lime","nm":"adjusts itself","rows":["easy stretch  4 6 8 10","mistake       → 5","hard stretch  3 2 1","= 102 tokens/s"],"hl":{"3":"lime"}},"z":{"p":"=feel your way forward","pt":"lime"}},"f":[],"what":"A text has easy and hard stretches: a quoted address, then a free sentence. So let the number <b>adjust itself<\/b>: two more after a full hit, halfway back after a mistake. 102 tokens a second, better than any fixed number, and nobody has to set anything.","say":"Adaptive k: additive increase, multiplicative-ish decrease.","ask":["Is there something still better?","Stop guessing as soon as the helper itself is unsure. Newer versions do that."]},{"title":"A tree instead of a chain","m":[["Unsure between two?","guess both"],["The large one","checks the whole tree"],["Hits","more, at more calculating"],["Good for","one person, idle card"]],"o":{"x1":{"t":"gray","h":0.6,"p":"=chain"},"x2":{"t":"lime","h":1,"p":"=tree"},"x3":false,"x4":false,"x5":false,"n":{"p":"=several ways at once"},"k":{"t":"amber","nm":"“The kettle …”","rows":["holds ─ 1.7 ─ litres","costs ─ 1,499","is ─┬─ made","    └─ a"],"hl":{"2":"amber"}},"z":{"p":"=several routes in mind","pt":"amber"}},"f":[],"what":"If the helper hesitates between “holds” and “costs”, it can guess <b>both<\/b>, as a little tree. The large model checks all the branches in the same round and takes the right one. More hits, but also more calculating: only sensible if the card’s bored.","say":"Tree drafts: higher acceptance, more compute.","ask":["Do I need to know that?","For the interview the idea’s enough: “EAGLE drafts trees, verified in one pass with a tree mask”."]}]}};
+const QA=[{"g":"Idea","q":"Why is checking so cheap?","a":"All the guesses share one trip to the memory; calculating power is idle anyway."},{"g":"Idea","q":"How many tokens per round at least?","a":"One: the large model’s own."},{"g":"Idea","q":"When does looking it up help?","a":"If the answer repeats parts of the question: editing, code, extracting."},{"g":"Same text","q":"Why lossless at temperature 0?","a":"Only what the large one would have chosen as well is accepted."},{"g":"Same text","q":"And with sampling?","a":"Accept with min(1, p/q), otherwise draw from the positive part of p − q."},{"g":"Same text","q":"What if you draw from p after a refusal?","a":"The distribution shifts: 30 instead of 40%."},{"g":"Hits","q":"Expected tokens per round?","a":"(1 − aᵏ⁺¹) ÷ (1 − a): 2.77 at 70% and four guesses."},{"g":"Hits","q":"Why does it fall with each guess?","a":"A guess only counts if all before it were right."},{"g":"Hits","q":"What lowers it in operation?","a":"Another language, high temperature, a changed large model."},{"g":"Helpers","q":"Medusa in one sentence?","a":"Several heads guess the next tokens at the same time from the last thought, without knowing each other."},{"g":"Helpers","q":"EAGLE in one sentence?","a":"A small layer guesses the large model’s next thought from thought + chosen token."},{"g":"Helpers","q":"What’s MTP?","a":"The model has been trained to guess several tokens, the helper comes with it."},{"g":"Slower","q":"Why does it help less with many people?","a":"The calculating power isn’t idle any more."},{"g":"Slower","q":"Worst case here?","a":"20% right, 256 people: 0.53 ×."},{"g":"Slower","q":"Does it help the first token?","a":"No, only the writing."},{"g":"Length","q":"Good fixed number?","a":"3 to 5; four were best here."},{"g":"Length","q":"How does it adjust itself?","a":"More after a full hit, back after a mistake: 102 instead of 96 tokens a second."},{"g":"Length","q":"And under load?","a":"Fewer guesses: at 200 people and 80% three instead of seven."},{"g":"Leading","q":"In the demo 2.5 × quicker, in production complaints. What happened?","a":"Full server, bad hit rate. Look at the curve by people and tasks, switch it on only for editing and code."},{"g":"Leading","q":"Legal asks whether the texts change through it.","a":"No, provably the same distribution; show the counting test and the evals before and after."},{"g":"Leading","q":"Would you train an EAGLE helper of your own?","a":"Only if there’s none ready, the model stays for months and few people wait for long answers."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["sA","sK","sN","sG","sB","sF"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(a,k,n,g,b,c,f)=>{const A=a/100,pt=2e9*g,B=b*600,F=c*5e11,T=k=>A>=1?k+1:(1-Math.pow(A,k+1))/(1-A),R=k=>.002+(g+n*1200*.000328)/B+n*(k+1)*pt/F+k*(.0008+(1.5+n*1200*.00002)/B+n*3e9/F),S=k=>T(k)/R(k)/(1/R(0));let m=0;for(let i=0;i<=16;i++)if(S(i)>S(m))m=i;return ['Tokens per round: '+T(k).toFixed(2)+', a round takes '+(R(k)/R(0)).toFixed(2)+' times as long','<b>'+S(k).toFixed(2)+' × '+(S(k)>=1?'quicker':'as quick: slower')+'</b> ('+(1/R(0)).toFixed(0)+' → '+(T(k)/R(k)).toFixed(0)+' tokens a second for each)','Best number of guesses here: '+m+(m?' ('+S(m).toFixed(2)+' ×)':': none'),S(k)<1.1?'Hardly worth it: better guesses, fewer people, or switch it off.':'']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

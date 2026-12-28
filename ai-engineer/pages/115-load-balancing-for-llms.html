@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load balancing for LLMs</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-115">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.2 Serving LLMs / Topic 115</p>
+  <h1>Load balancing for LLMs</h1>
+  <p class="sub">An ordinary load balancer counts requests. With language models one request is a letter and the next one a piano. You simulate four to eight servers and see 13 seconds become 0.3, an update without a single broken answer, and one customer who sends 3,000 questions without the other 19 noticing.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>A letter and a piano</h3><p>Both count as one request.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Where is least waiting?</h3><p>Work in tokens, not heads.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything’s simulated step by step with servers for a 70B model in FP8 on 2 × H100. “In time”: first token within 1 s and at least 20 tokens a second after that.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#rr">1 Why turns fail</a><a href="#tk">2 Outstanding tokens</a><a href="#ca">3 Cache-aware routing</a><a href="#ro">4 Rolling deploys</a><a href="#la">5 Priority lanes</a><a href="#te">6 Noisy tenants</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Question</th><th>Result</th><th>Rule</th></tr></thead><tbody><tr><th>Why not in turn?</th><td>1 in 20 heavy: 57 ms → 5.5 s</td><td>requests differ 100 ×</td></tr><tr><th>By what, then?</th><td>people 1.7 s, work 0.3 s, turn 13.4 s</td><td>outstanding tokens + your own books</td></tr><tr><th>And the cache?</th><td>in turn 5%, fixed home 47%, both 92% in time</td><td>work + what has to be read</td></tr><tr><th>Updates?</th><td>1,105 broken → 0, in time 100%</td><td>one more first, then finish, then go</td></tr><tr><th>Night work?</th><td>mixed 22%, only in the gaps 99%</td><td>hold it back in front of the servers</td></tr><tr><th>One floods everything?</th><td>47.5 s → 0.4 s for the others</td><td>fair queue + a ceiling + few servers each</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Count tokens, not requests.</li><li>Old numbers create herds.</li><li>The cheapest place is where it’s already known.</li><li>Priority at the door doesn’t make it emptier inside.</li><li>Fair shares, plus a ceiling, plus few servers each.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How do you load balance LLM requests?”</h3>
+  <div class="frame"><div><b>1. Cost</b><span>tokens in + 8 × out</span></div><div><b>2. Locality</b><span>uncached prefix</span></div><div><b>3. Lifecycle</b><span>ready, drain, surge</span></div><div><b>4. Policy</b><span>lanes, fairness, shards</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We use sticky sessions so that the cache works.” Fixed homes bring hits, but also hot spots: in my example the busiest server had 1.68 times the average, and only 47% were in time. Weigh both in one number instead: waiting work plus what has to be read anew.</p>
+ </div>
+</section>
+
+<section class="band topic" id="rr">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Why round robin fails when requests differ 100x</h2>
+  <p class="lede">Two post office counters, taking turns. The person in front of you has a letter, the one at the other counter is posting a piano. Next time it’s the other way round.</p>
+  <div class="scene" data-scene="rr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Round robin</b> gives each server the same number of requests. That’s only fair if all are the same amount of work.</p>
+  <p style="max-width:78ch;color:var(--body)">Here one in twenty has 24,000 instead of 240 tokens: <b>22 times the work</b>, 64 times the room for notes.</p>
+  <p style="max-width:78ch;color:var(--body)">Same number of questions everywhere (675), but the slowest 5% wait 5.5 s instead of 57 ms.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Light question</th><th>Heavy question</th><th>Times</th></tr></thead><tbody><tr><td>reads</td><td>240 tokens</td><td>24,000</td><td><b>100</b></td></tr><tr><td>writes</td><td>150</td><td>1,000</td><td>7</td></tr><tr><td>work (written ones count 8 ×)</td><td>1,440</td><td>32,000</td><td><b>22</b></td></tr><tr><td>room for notes</td><td>390 tokens</td><td>25,000</td><td>64</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: eight questions in turn, by hand</h3>
+  <ol class="oneline"><li>Four servers. The questions: L L H L, L L H L (H = heavy, 32,000; L = 1,440).</li><li>In turn: servers 1, 2, 4 get L + L = 2,880. Server 3 gets H + H = <b>64,000</b>.</li><li>The next light one lands on server 3 again at some time and waits behind both.</li><li>By work: the second H goes to server 1, the L’s go around it. 32,000 / 32,000 / 5,760 / 2,880.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also called: round robin, head-of-line blocking.</li><li>Fine for web pages and embeddings of the same length.</li><li>Averages hide it: the middle stays at 63 ms.</li><li>Look at p95 per server.</li><li>What counts: tokens and room for notes.</li></ul></div>
+  <details class="code"><summary>Python: in turn, with equal and unequal questions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_1.py</a></div><pre><code><span class="c"># Purpose: distribute questions in turn, one server after the other. With questions of the same size that's perfect. And if one in twenty is a hundred times as heavy? Four servers (70B on 2 × H100 each), simulated step by step, five minutes.</span>
+import numpy as np
+from fleet import Req, fleet, in_turn, report
+def traffic(rate, sec, heavy, seed=0):          <span class="c"># heavy: share of the requests with a long document (24,000 tokens) and a long answer</span>
+    r = np.random.default_rng(seed); T = np.sort(r.uniform(0, sec, int(rate * sec))); return [Req(t, 24000, 1000, tag="heavy") if h else Req(t, 240, 150, tag="light") for t, h in zip(T, r.random(len(T)) &lt; heavy)]
+def show(name, F, sec):
+    R = [r for s in F for r in s.all]; L = report([r for r in R if r.tag == "light"], sec); heavy = [sum(r.tag == "heavy" for r in s.all) for s in F]; print(f"{name:30} | {L['ttft'] * 1000:7.0f} ms | {L['ttft95'] * 1000:10,.0f} ms | {L['ok']:7.0%} | {[len(s.all) for s in F]} | {heavy}")
+if __name__ == "__main__":
+    print("four servers, in turn; times of the light questions\n                               | first token: middle | slowest 5% | in time | requests per server | of which heavy")
+    show("all the same (16 per second)", fleet(traffic(16, 300, 0), 4, in_turn()), 300); show("1 in 20 is heavy (9 per second)", fleet(traffic(9, 300, .05), 4, in_turn()), 300)
+    print(f"\nlight: 240 tokens in, 150 out: 240 + 8 × 150 = {240 + 8 * 150:,} units of work\nheavy: 24,000 in, 1,000 out: 24,000 + 8 × 1,000 = {24000 + 8000:,}, {32000 / 1440:.0f} times as much, {24000 / 240:.0f} times as much to read, {25000 / 390:.0f} times the room for notes")
+
+<span class="c"># Output:</span>
+<span class="c"># four servers, in turn; times of the light questions</span>
+<span class="c">#                                | first token: middle | slowest 5% | in time | requests per server | of which heavy</span>
+<span class="c"># all the same (16 per second)   |      48 ms |         57 ms |    100% | [1200, 1200, 1200, 1200] | [0, 0, 0, 0]</span>
+<span class="c"># 1 in 20 is heavy (9 per second) |      63 ms |      5,516 ms |     74% | [675, 675, 675, 675] | [27, 34, 30, 35]</span>
+<span class="c"># </span>
+<span class="c"># light: 240 tokens in, 150 out: 240 + 8 × 150 = 1,440 units of work</span>
+<span class="c"># heavy: 24,000 in, 1,000 out: 24,000 + 8 × 1,000 = 32,000, 22 times as much, 100 times as much to read, 64 times the room for notes</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tk">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Counting outstanding tokens</h2>
+  <p class="lede">At the supermarket you don’t look at how many people are in the queue, but at how full their trolleys are.</p>
+  <div class="scene" data-scene="tk"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Outstanding work</b> = tokens still to be read + 8 × those still to be written. The length of the answer is guessed (250).</p>
+  <p style="max-width:78ch;color:var(--body)">Slowest 5%: in turn 13.4 s, fewest people 1.7, least work <b>0.3</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Old numbers cause herds (5.1 s). Remedy: keep your own books, or pick two by chance and take the freer.</p>
+  <div class="scroll"><table><thead><tr><th>Next one goes to</th><th>Light: first token, slowest 5%</th><th>In time</th><th>Heavy: first token</th></tr></thead><tbody><tr><td>in turn</td><td><b>13.44 s</b></td><td>68%</td><td>18.3 s</td></tr><tr><td>chance</td><td>7.47 s</td><td>67%</td><td>11.0 s</td></tr><tr><td>fewest people</td><td>1.72 s</td><td>83%</td><td>5.5 s</td></tr><tr><td><b>least work</b></td><td><b>0.30 s</b></td><td><b>90%</b></td><td>2.5 s</td></tr><tr><td>two by chance, the freer</td><td>0.58 s</td><td>89%</td><td>2.7 s</td></tr><tr><td>least work, 5 s old</td><td>5.07 s</td><td>36%</td><td>8.0 s</td></tr><tr><td>5 s old + own books</td><td>0.15 s</td><td>89%</td><td>3.3 s</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the balancer’s book</h3>
+  <ol class="oneline"><li>Last report: A 40,000, B 22,000, C 25,000 units of work.</li><li>Question 1 (6,000 in): B has least → B. Book: B + 6,000 + 8 × 250 = <b>30,000</b>.</li><li>Question 2 (300 in): now C has least (25,000) → C, 27,300.</li><li>New report after a second: replace the numbers, set the book to zero.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>least_request: the quick win, one line.</li><li>A written token ≈ 8 read ones (measure it).</li><li>A rough guess of the length is enough.</li><li>Several balancers: power of two choices.</li><li>The engine reports running, waiting, room for notes.</li></ul></div>
+  <details class="code"><summary>Python: seven ways to choose</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_2.py</a></div><pre><code><span class="c"># Purpose: which server gets the next question? Six ways to decide, on the same traffic: 19 in 20 light, 1 in 20 a hundred times as long. And: what if the balancer's picture of the servers is five seconds old?</span>
+import numpy as np
+from a115_1 import traffic
+from fleet import fleet, in_turn, report
+R = np.random.default_rng(5)
+def chance(S, r, t): return S[R.integers(len(S))]
+def fewest(S, r, t): return min(S, key=lambda s: s.count())
+def two(S, r, t): a, b = R.choice(len(S), 2, replace=False); return min(S[a], S[b], key=lambda s: s.work_left())
+def tokens(S, r, t): return min(S, key=lambda s: s.work_left())
+def old_picture(every=5., own=False):          <span class="c"># the servers only report their work every 5 seconds; own=True: the balancer adds what it has sent itself since then</span>
+    m = dict(t=-9., v={}, sent={})
+    def f(S, r, t):
+        if t - m["t"] &gt;= every: m.update(t=t, v={s.name: s.work_left() for s in S}, sent={})
+        s = min(S, key=lambda s: m["v"][s.name] + (m["sent"].get(s.name, 0) if own else 0)); m["sent"][s.name] = m["sent"].get(s.name, 0) + r.inp + 8 * 250; return s
+    return f
+WAYS = [("in turn", in_turn), ("by chance", lambda: chance), ("fewest people", lambda: fewest), ("least work (tokens)", lambda: tokens), ("two by chance, the freer one", lambda: two), ("least work, 5 s old", lambda: old_picture()), ("5 s old + what I sent myself", lambda: old_picture(own=True))]
+def test(way, rate=9., sec=400, n=4, seeds=3):
+    out = []
+    for k in range(seeds):
+        F = fleet(traffic(rate, sec, .05, seed=k), n, way()); L = [report([r for s in F for r in s.all if r.tag == g], sec) for g in ("light", "heavy")]; out.append((L[0]["ttft95"], L[0]["ok"], L[0]["stall"], L[1]["ttft95"]))
+    return np.mean(out, 0)
+if __name__ == "__main__":
+    print("4 servers, 9 questions per second, 5% of them with 24,000 tokens; mean of three runs\nhow it's distributed          | light ones: first token, slowest 5% | in time | longest gap | heavy ones: first token")
+    for n, w in WAYS: a = test(w); print(f"{n:29} | {a[0]:33.2f} s | {a[1]:7.0%} | {a[2] * 1000:8.0f} ms | {a[3]:.1f} s")
+
+<span class="c"># Output:</span>
+<span class="c"># 4 servers, 9 questions per second, 5% of them with 24,000 tokens; mean of three runs</span>
+<span class="c"># how it's distributed          | light ones: first token, slowest 5% | in time | longest gap | heavy ones: first token</span>
+<span class="c"># in turn                       |                             13.44 s |     68% |      186 ms | 18.3 s</span>
+<span class="c"># by chance                     |                              7.47 s |     67% |      184 ms | 11.0 s</span>
+<span class="c"># fewest people                 |                              1.72 s |     83% |      180 ms | 5.5 s</span>
+<span class="c"># least work (tokens)           |                              0.30 s |     90% |      180 ms | 2.5 s</span>
+<span class="c"># two by chance, the freer one  |                              0.58 s |     89% |      180 ms | 2.7 s</span>
+<span class="c"># least work, 5 s old           |                              5.07 s |     36% |      184 ms | 8.0 s</span>
+<span class="c"># 5 s old + what I sent myself  |                              0.15 s |     89% |      181 ms | 3.3 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ca">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Cache-aware routing</h2>
+  <p class="lede">You go to the doctor who already knows your story. Unless twenty people are waiting there and her colleague is free.</p>
+  <div class="scene" data-scene="ca"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">In turn each server has to read the same document again: 20% from the cache, <b>5%</b> in time.</p>
+  <p style="max-width:78ch;color:var(--body)">A fixed home brings 58% from the cache, but a few servers are overrun: 47%.</p>
+  <p style="max-width:78ch;color:var(--body)">Best: <b>waiting work + tokens it’d have to read anew</b>. 57% from the cache and 92% in time.</p>
+  <div class="scroll"><table><thead><tr><th>400 documents, 8 servers</th><th>From the cache</th><th>First token, slowest 5%</th><th>In time</th><th>Busiest server</th></tr></thead><tbody><tr><td>in turn</td><td>20%</td><td>4.37 s</td><td><b>5%</b></td><td>1.00 ×</td></tr><tr><td>least work</td><td>21%</td><td>1.93 s</td><td>3%</td><td>1.02 ×</td></tr><tr><td>fixed home</td><td><b>58%</b></td><td>5.31 s</td><td>47%</td><td><b>1.68 ×</b></td></tr><tr><td>fixed home, unless too full</td><td>50%</td><td>1.42 s</td><td>48%</td><td>1.49 ×</td></tr><tr><td><b>work + unread part</b></td><td>57%</td><td><b>0.78 s</b></td><td><b>92%</b></td><td>1.35 ×</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: who’s done first?</h3>
+  <ol class="oneline"><li>Question: contract of 8,000 tokens + 150 new ones.</li><li>Server A: 12,000 waiting, knows the contract. 12,000 + 150 = <b>12,150</b>.</li><li>Server B: 5,000 waiting, doesn’t know it. 5,000 + 8,150 = 13,150. → A.</li><li>A minute later A has 20,000 waiting: 20,150 against 13,150 → B. Now B knows it too.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Hits and load in one number.</li><li>Popular ones spread by themselves.</li><li>Consistent hashing: 11 instead of 89% move.</li><li>Stable beginnings first (topic 108).</li><li>The balancer’s list may be a bit wrong: it only costs time.</li></ul></div>
+  <details class="code"><summary>Python: five ways, 400 documents</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_3.py</a></div><pre><code><span class="c"># Purpose: send the question where its beginning is already known. 8 servers, 400 documents of 8,000 tokens, some asked about often; each server can remember 12 of them. Five ways, and what happens when a ninth server joins?</span>
+import numpy as np, hashlib
+from collections import OrderedDict
+from fleet import Req, fleet, in_turn, report
+DOC = 8000
+class Memory:          <span class="c"># what does a server remember? The last 12 documents</span>
+    def __init__(s): s.d = {}
+    def of(s, S): return s.d.setdefault(S.name, OrderedDict())
+    def knows(s, S, doc): return doc in s.of(S)
+    def use(s, S, r):
+        m = s.of(S); r.cached = DOC if r.tag in m else 0; r.left = r.inp - r.cached; m[r.tag] = 1; m.move_to_end(r.tag); len(m) &gt; 12 and m.popitem(last=False)
+H = lambda x: int(hashlib.md5(str(x).encode()).hexdigest()[:8], 16)
+def ring(names, points=100): return sorted((H((n, p)), n) for n in names for p in range(points))          <span class="c"># consistent hashing: servers have many places on a circle, a document belongs to the next one</span>
+def owner(R, doc): h = H(doc); return next((n for p, n in R if p &gt;= h), R[0][1])
+def traffic(rate, sec, seed=0): r = np.random.default_rng(seed); p = 1 / np.arange(1, 401) ** .9; T = np.sort(r.uniform(0, sec, int(rate * sec))); return [Req(t, DOC + int(r.lognormal(5, .5)), int(r.lognormal(5.2, .5)), tag=int(d)) for t, d in zip(T, r.choice(400, len(T), p=p / p.sum()))]
+def ways():
+    M = Memory(); R = ring(range(8)); turn = in_turn()
+    def wrap(f):
+        def g(S, r, t): s = f(S, r, t); M.use(s, r); return s
+        return g
+    def bounded(S, r, t):          <span class="c"># the owner, unless he has clearly more to do than the average: then the next one on the circle</span>
+        w = {s.name: s.work_left() for s in S}; lim = 1.25 * (np.mean(list(w.values())) + 4000); i = owner(R, r.tag); return next(S[(i + k) % 8] for k in range(9) if w[(i + k) % 8] &lt;= lim or k == 8)
+    return {"in turn": wrap(turn), "least work": wrap(lambda S, r, t: min(S, key=lambda s: s.work_left())), "always the same (fingerprint)": wrap(lambda S, r, t: S[H(r.tag) % 8]), "the same, unless too full": wrap(bounded), "work + what has to be read": wrap(lambda S, r, t: min(S, key=lambda s: s.work_left() + (0 if M.knows(s, r.tag) else DOC)))}
+if __name__ == "__main__":
+    print("8 servers, 10 questions per second about 400 documents\nhow it's distributed           | from the cache | first token: middle | slowest 5% | in time | busiest server")
+    for n, w in ways().items():
+        X = traffic(10, 300); F = fleet(X, 8, w); q = report(X, 300); c = [len(s.all) for s in F]; print(f"{n:30} | {sum(r.cached for r in X) / sum(r.inp for r in X):14.0%} | {q['ttft'] * 1000:16.0f} ms | {q['ttft95']:8.2f} s | {q['ok']:7.0%} | {max(c) / np.mean(c):.2f} × the average")
+    A, B = ring(range(8)), ring(range(9)); print(f"\na ninth server joins: how many documents get a new home?\n  number % servers       {np.mean([H(d) % 8 != H(d) % 9 for d in range(4000)]):.0%}\n  places on a circle     {np.mean([owner(A, d) != owner(B, d) for d in range(4000)]):.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># 8 servers, 10 questions per second about 400 documents</span>
+<span class="c"># how it's distributed           | from the cache | first token: middle | slowest 5% | in time | busiest server</span>
+<span class="c"># in turn                        |            20% |             1007 ms |     4.37 s |      5% | 1.00 × the average</span>
+<span class="c"># least work                     |            21% |              775 ms |     1.93 s |      3% | 1.02 × the average</span>
+<span class="c"># always the same (fingerprint)  |            58% |              708 ms |     5.31 s |     47% | 1.68 × the average</span>
+<span class="c"># the same, unless too full      |            50% |              685 ms |     1.42 s |     48% | 1.49 × the average</span>
+<span class="c"># work + what has to be read     |            57% |              327 ms |     0.78 s |     92% | 1.35 × the average</span>
+<span class="c"># </span>
+<span class="c"># a ninth server joins: how many documents get a new home?</span>
+<span class="c">#   number % servers       89%</span>
+<span class="c">#   places on a circle     11%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ro">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Long streams and rolling deploys</h2>
+  <p class="lede">Renovating a restaurant during opening hours: one table after the other, and only when the guests have finished. Best with an additional table in the garden first.</p>
+  <div class="scene" data-scene="ro"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Model answers run for 10 seconds to minutes. Whoever switches off breaks sentences: <b>1,105</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Finish first: 0 broken, but the place is missing longer: 85% in time.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>First one more</b>, then one by one, each finishing: 0 broken and 100% in time.</p>
+  <div class="scroll"><table><thead><tr><th>Update of 8 servers</th><th>Broken off</th><th>In time</th><th>Takes</th></tr></thead><tbody><tr><td>4 at once, switched off</td><td><b>1,105</b></td><td>85%</td><td>1.5 min</td></tr><tr><td>1 at a time, switched off</td><td>394</td><td>91%</td><td>6.1 min</td></tr><tr><td>1 at a time, finish first</td><td>0</td><td>85%</td><td>8.3 min</td></tr><tr><td><b>1 more first, then one by one</b></td><td><b>0</b></td><td><b>100%</b></td><td>8.9 min</td></tr><tr><td>the same, 2 at a time</td><td>0</td><td>94%</td><td>5.1 min</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how long does an update of 40 servers take?</h3>
+  <ol class="oneline"><li>Per server: finishing 15 s + starting 45 s = 60 s.</li><li>One by one: 40 minutes. In an emergency far too long.</li><li>4 more first, then 4 at a time: 10 minutes, 4 × 10 min × ₹718 per hour = <b>₹479</b>.</li><li>Before that: 1 server with 2% of the traffic for an hour (topic 145).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>maxSurge > 0, maxUnavailable 0.</li><li>Ready only means: the model has answered.</li><li>New servers slowly: first 10%, full after 30 s.</li><li>Distribute requests, not connections.</li><li>Long sessions: set a maximum and hand over.</li></ul></div>
+  <details class="code"><summary>Python: five ways to update</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_4.py</a></div><pre><code><span class="c"># Purpose: an update of all 8 servers while 38 people per second keep asking. Four ways to do it: how many answers are broken off, how many people get theirs in time, how long does it take? And why does a balancer that counts connections not see any of it?</span>
+import numpy as np
+from fleet import fleet, report, work
+least = lambda S, r, t: min(S, key=lambda s: s.work_left())
+def rollout(at_once, drain, extra, start=45., rate=38., sec=600, seed=0):
+    lost, log, todo = [], dict(done=0, end=0.), list(range(8)); spare = []
+    def tick(F, t):          <span class="c"># looks every second: who's finished starting, who may go next?</span>
+        for s in F:
+            if getattr(s, "back", None) is not None and t &gt;= s.back: s.back, s.ready = None, True; log["done"] += 1; log["end"] = t
+            if getattr(s, "leaving", None) is not None and (not s.A and not s.W or t - s.leaving &gt; drain): lost.extend(r for r in s.A + s.W); s.A, s.W, s.leaving, s.back = [], [], None, t + start
+        away = sum(not s.ready for s in F[:8]); free = at_once - away
+        if extra and not F[8].ready: free = 0          <span class="c"># first wait for the additional one</span>
+        for _ in range(max(0, free)):
+            if todo: s = F[todo.pop(0)]; s.ready, s.leaving = False, t
+        if extra and t &gt;= start + 20: F[8].ready = log["done"] &lt; 8
+    X = work(rate, sec, seed, 800, 200, .6)
+    F = fleet(X, 9 if extra else 8, least, events=[(t, lambda F, t=t: tick(F, t)) for t in np.arange(20., sec, 1.)] + ([(0., lambda F: setattr(F[8], "ready", False))] if extra else [])); q = report([r for r in X if 20 &lt; r.t &lt; 20 + 500], 500); return len(lost), q["ok"], q["ttft95"], (log["end"] - 20) / 60
+if __name__ == "__main__":
+    print("8 servers, 38 questions per second, a new version needs 45 s to start\nhow the update goes                       | broken off | in time | first token, slowest 5% | takes")
+    for n, k in (("4 at a time, switched off at once", (4, 0., False)), ("1 at a time, switched off at once", (1, 0., False)), ("1 at a time, may finish first", (1, 300., False)), ("1 more first, then one by one, finish", (1, 300., True)), ("the same, 2 at a time", (2, 300., True))): a = rollout(*k); print(f"{n:41} | {a[0]:10} | {a[1]:7.0%} | {a[2]:21.2f} s | {a[3]:.1f} min")
+    r = np.random.default_rng(3); load = r.lognormal(0, .7, 12); C = np.zeros(8)
+    for i, l in enumerate(load): C[i % 8] += l          <span class="c"># twelve programs, each with one connection that stays open</span>
+    print(f"\ntwelve programs, each keeps one connection open. The balancer distributes connections: {[2] * 4 + [1] * 4} per server, looks fair\nquestions per server, in % of the average: {[int(x) for x in C / C.mean() * 100]}")
+
+<span class="c"># Output:</span>
+<span class="c"># 8 servers, 38 questions per second, a new version needs 45 s to start</span>
+<span class="c"># how the update goes                       | broken off | in time | first token, slowest 5% | takes</span>
+<span class="c"># 4 at a time, switched off at once         |       1105 |     85% |                  0.42 s | 1.5 min</span>
+<span class="c"># 1 at a time, switched off at once         |        394 |     91% |                  0.26 s | 6.1 min</span>
+<span class="c"># 1 at a time, may finish first             |          0 |     85% |                  0.27 s | 8.3 min</span>
+<span class="c"># 1 more first, then one by one, finish     |          0 |    100% |                  0.24 s | 8.9 min</span>
+<span class="c"># the same, 2 at a time                     |          0 |     94% |                  0.25 s | 5.1 min</span>
+<span class="c"># </span>
+<span class="c"># twelve programs, each keeps one connection open. The balancer distributes connections: [2, 2, 2, 2, 1, 1, 1, 1] per server, looks fair</span>
+<span class="c"># questions per server, in % of the average: [173, 382, 92, 53, 26, 31, 8, 31]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="la">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Priority lanes</h2>
+  <p class="lede">On a motorway the lorries may drive, but not in the left lane during the rush hour. At night they’ve got the whole road.</p>
+  <div class="scene" data-scene="la"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Chat and night work in one queue: <b>22%</b> of the chat in time.</p>
+  <p style="max-width:78ch;color:var(--body)">“Chat first” only helps at the door. Inside it’s just as crowded: 22%.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Fill gaps</b>: at most 18 on a server, night work only where there’s room. 99% in time and 46% more done than with separate servers.</p>
+  <div class="scroll"><table><thead><tr><th>4 servers, 10 minutes</th><th>Chat: first token, slowest 5%</th><th>Chat in time</th><th>Done from the pile</th></tr></thead><tbody><tr><td>all in one queue</td><td>0.72 s</td><td><b>22%</b></td><td>5,356</td></tr><tr><td>3 servers chat, 1 pile</td><td>0.17 s</td><td>100%</td><td>1,829</td></tr><tr><td>chat first</td><td>0.35 s</td><td><b>22%</b></td><td>5,347</td></tr><tr><td><b>chat first, pile in the gaps</b></td><td>0.23 s</td><td><b>99%</b></td><td><b>2,663</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the gap filler, every quarter of a second</h3>
+  <ol class="oneline"><li>Server 1: 11 from the chat, 6 from the pile = 17. Goal 18 → <b>1</b> more from the pile.</li><li>Server 2: 21 from the chat (peak) → nothing. The chat may go above the goal.</li><li>Server 3: 4 from the chat, 14 from the pile = 18 → nothing.</li><li>Night: 0 from the chat → 18 from the pile, or 60, because nobody’s in a hurry now.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Three lanes are enough: now, soon, tonight.</li><li>The pile waits in front, not on the server.</li><li>Limit the number on the server, not only the order.</li><li>At night raise the goal: more throughput.</li><li>A maximum waiting time, otherwise the pile starves.</li></ul></div>
+  <details class="code"><summary>Python: four ways for two lanes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_5.py</a></div><pre><code><span class="c"># Purpose: chat and a pile of night work on the same servers. Four ways: all in one queue, separate servers, chat first, or chat first and the pile only fills the gaps. The chat has a wave: 4 → 14 → 4 questions per second.</span>
+import numpy as np
+from fleet import Req, fleet, report
+least = lambda S, r, t: min(S, key=lambda s: s.work_left())
+def chat(sec=600, seed=0): r = np.random.default_rng(seed); T = np.sort(r.uniform(0, sec, 14 * sec)); T = T[r.uniform(0, 14, len(T)) &lt; 4 + 10 * np.exp(-((T - 300) / 110) ** 2)]; return [Req(t, int(r.lognormal(6.6, .5)), int(r.lognormal(5.2, .5)), tag="chat") for t in T]
+def pile(n=6000, seed=1): r = np.random.default_rng(seed); return [Req(0, int(r.lognormal(8, .3)), 150, tag="pile") for _ in range(n)]
+def play(way, sec=600):
+    X, P = chat(), pile(); rest = list(P); order = (lambda r: (r.tag != "chat", r.t)) if way in ("first", "gaps") else None
+    def feed(F):          <span class="c"># every quarter of a second: hand out from the pile</span>
+        for s in F:
+            if way == "apart" and s.name != 3: continue
+            goal = 18 if way == "gaps" else 60; room = goal - s.count()
+            for _ in range(max(0, room)):
+                if rest: r = rest.pop(0); r.t = s.t; s.add(r)
+    ch = (lambda S, r, t: least(S[:3], r, t)) if way == "apart" else least; F = fleet(X, 4, ch, tail=0, order=order, events=[(t, feed) for t in np.arange(0, sec, .25)]); q = report([r for r in X if r.t &lt; sec - 30], sec); peak = report([r for r in X if 220 &lt; r.t &lt; 380], sec); return q["ttft95"], q["ok"], peak["ok"], sum(r.end is not None for r in P)
+if __name__ == "__main__":
+    print("4 servers, ten minutes\nway                              | chat: first token, slowest 5% | in time | in time at the peak | done from the pile")
+    for n, w in (("all in one queue", "mixed"), ("separate: 3 for chat, 1 for the pile", "apart"), ("chat first", "first"), ("chat first, the pile fills the gaps", "gaps")): a = play(w); print(f"{n:37} | {a[0]:21.2f} s | {a[1]:7.0%} | {a[2]:19.0%} | {a[3]:,}")
+
+<span class="c"># Output:</span>
+<span class="c"># 4 servers, ten minutes</span>
+<span class="c"># way                              | chat: first token, slowest 5% | in time | in time at the peak | done from the pile</span>
+<span class="c"># all in one queue                      |                  0.72 s |     22% |                 36% | 5,356</span>
+<span class="c"># separate: 3 for chat, 1 for the pile  |                  0.17 s |    100% |                100% | 1,829</span>
+<span class="c"># chat first                            |                  0.35 s |     22% |                 38% | 5,347</span>
+<span class="c"># chat first, the pile fills the gaps   |                  0.23 s |     99% |                100% | 2,663</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="te">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Keeping one tenant from starving the rest</h2>
+  <p class="lede">A coach stops at a small kiosk. If everybody queues up behind the 50 passengers, the regulars go home.</p>
+  <div class="scene" data-scene="te"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">First come, first served: the other 19 customers wait <b>47.5 s</b>.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Fair</b>: whoever has fewest running is next. 0.4 s, and the large one hardly loses anything (95 instead of 86 s).</p>
+  <p style="max-width:78ch;color:var(--body)">Plus a <b>ceiling</b> per customer against accidents, and only a few servers each, so that a crash doesn’t hit everybody.</p>
+  <div class="scroll"><table><thead><tr><th>One sends 3,000 at once</th><th>Other 19: first token, slowest 5%</th><th>Customers who notice</th><th>The large one is done after</th></tr></thead><tbody><tr><td>first come, first served</td><td><b>47.5 s</b></td><td>19</td><td>86 s</td></tr><tr><td><b>fair</b></td><td><b>0.4 s</b></td><td><b>0</b></td><td>95 s</td></tr><tr><td>at most 60 at once</td><td>0.1 s</td><td>0</td><td>262 s</td></tr><tr><td>each only on 2 of 8</td><td>0.1 s</td><td>0</td><td>255 s</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: pairs out of eight</h3>
+  <ol class="oneline"><li>2 of 8 servers: 8 × 7 ÷ 2 = <b>28 pairs</b>.</li><li>Customer 0 has {1, 4} and makes both crash.</li><li>Another one is only completely down if he has exactly {1, 4}: 1 in 28 = 3.6%.</li><li>With 3 of 20: 1,140 groups, 0.09%. The more servers, the better it works.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Noisy neighbour: name of the problem.</li><li>Fair by tokens, not by requests.</li><li>Ceiling: against bugs and huge bills.</li><li>Shuffle sharding: small blast radius.</li><li>Large customers: own servers, own contract.</li></ul></div>
+  <details class="code"><summary>Python: one large, nineteen small</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_6.py</a></div><pre><code><span class="c"># Purpose: 20 customers share 8 servers. One of them suddenly sends 3,000 questions at once. What do the other 19 notice? Four ways to deal with it. And: a customer whose questions make servers crash.</span>
+import numpy as np
+from itertools import combinations
+from fleet import Req, fleet, report
+least = lambda S, r, t: min(S, key=lambda s: s.work_left())
+def traffic(sec=300, seed=0): r = np.random.default_rng(seed); X = [Req(t, int(r.lognormal(6.4, .5)), int(r.lognormal(5.2, .5)), tag=int(c)) for t, c in zip(r.uniform(0, sec, 12 * sec), r.integers(1, 20, 12 * sec))]; return X + [Req(60 + i * 1e-4, int(r.lognormal(6.4, .5)), int(r.lognormal(5.2, .5)), tag=0) for i in range(3000)]
+PAIR = list(combinations(range(8), 2)); HOME = {c: PAIR[(c * 11 + 3) % 28] for c in range(20)}
+def play(way):
+    X = traffic(); now = {}; k = dict(batch=45)
+    if way == "fair": k["order"] = lambda r: (now.get(r.tag, 0), r.t)
+    def count(F): now.clear(); [now.__setitem__(r.tag, now.get(r.tag, 0) + 1) for s in F for r in s.A]
+    hold = [r for r in X if r.tag == 0] if way == "limit" else []; Y = [r for r in X if not (way == "limit" and r.tag == 0)]
+    def let_in(F):          <span class="c"># at most 60 of one customer at the same time, the rest waits at the door</span>
+        n = sum(r.tag == 0 for s in F for r in s.A + s.W)
+        while hold and n &lt; 60: r = hold.pop(0); s = min(F, key=lambda s: s.work_left()); r.left = r.inp; s.add(r); n += 1
+    ch = (lambda S, r, t: least([S[i] for i in HOME[r.tag]], r, t)) if way == "shard" else least; ev = [(t, count) for t in np.arange(60, 300, .1)] if way == "fair" else [(t, let_in) for t in np.arange(60, 700, .1)] if way == "limit" else None
+    fleet(Y, 8, ch, tail=600, events=ev, **k); S = [r for r in X if r.tag and r.t &gt; 60]; q = report(S, 240); B = [r.end for r in X if r.tag == 0 and r.end]; hit = [c for c in range(1, 20) if (lambda L: L and np.mean([(r.first or 1e9) - r.t &gt; 2 for r in L]) &gt; .05)([r for r in S if r.tag == c])]; return q["ttft95"], q["ok"], len(hit), (max(B) - 60 if len(B) == 3000 else None)
+if __name__ == "__main__":
+    print("way                                    | the other 19: first token, slowest 5% | in time | customers who notice | the big one's done after")
+    for n, w in (("first come, first served", "fifo"), ("fair: whoever has fewest running", "fair"), ("at most 60 per customer at once", "limit"), ("each customer only on 2 of the 8", "shard")): a = play(w); print(f"{n:38} | {a[0]:35.1f} s | {a[1]:7.0%} | {a[2]:20} | {f'{a[3]:.0f} s' if a[3] else 'not in 14 minutes'}")
+    both = [len(set(HOME[0]) &amp; set(HOME[c])) for c in range(1, 20)]; print(f"\na customer whose questions make servers crash:\n  everybody everywhere: 8 of 8 servers down, 19 of 19 others hit\n  2 of 8 each:          2 servers down; {both.count(2)} of 19 lose both, {both.count(1)} lose one of their two, {both.count(0)} notice nothing")
+
+<span class="c"># Output:</span>
+<span class="c"># way                                    | the other 19: first token, slowest 5% | in time | customers who notice | the big one's done after</span>
+<span class="c"># first come, first served               |                                47.5 s |     67% |                   19 | 86 s</span>
+<span class="c"># fair: whoever has fewest running       |                                 0.4 s |    100% |                    0 | 95 s</span>
+<span class="c"># at most 60 per customer at once        |                                 0.1 s |    100% |                    0 | 262 s</span>
+<span class="c"># each customer only on 2 of the 8       |                                 0.1 s |    100% |                    0 | 255 s</span>
+<span class="c"># </span>
+<span class="c"># a customer whose questions make servers crash:</span>
+<span class="c">#   everybody everywhere: 8 of 8 servers down, 19 of 19 others hit</span>
+<span class="c">#   2 of 8 each:          2 servers down; 0 of 19 lose both, 10 lose one of their two, 9 notice nothing</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “load balance LLM traffic”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Cost model</b><span>tokens, not requests</span></div><div><b>2. Score</b><span>queue + uncached prefix</span></div><div><b>3. Lifecycle</b><span>ready, slow start, surge</span></div><div><b>4. Fairness</b><span>lanes, tenants, shards</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Round robin assumes requests cost the same, and with LLMs they differ a hundredfold. In a simulation with five percent long documents, round robin gave a p95 time to first token of thirteen seconds; least requests brought it to one point seven, and routing by outstanding tokens, counting an output token as about eight input tokens, to zero point three on the same hardware. Metrics from the engines are always a bit old, which causes herding, so the router adds what it has sent since the last report, or with several routers I use the power of two choices. The second part is the prefix cache. Pure affinity gives hits but hot spots, so I combine both in one score: queued work plus the prefix tokens this replica would have to compute. That took requests in time from five to ninety-two percent. For rollouts I surge one replica first, take the old one out of readiness, let streams finish, and slow-start the new one; no broken streams. I balance per request, not per connection, because HTTP/2 clients pin to one server. Interactive and batch are separate lanes: priority at admission isn’t enough, I hold batch at the gateway and only backfill to a target concurrency, which kept ninety-nine percent of chats in time and still did forty-six percent more batch work than a separate pool. And between tenants I use fair queueing plus a ceiling, and shuffle sharding to limit the blast radius.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why does least-connections still fail?</li><li>How does the router know what’s cached?</li><li>What’s wrong with sticky sessions?</li><li>How do you roll out without breaking streams?</li><li>Fair queueing or rate limits?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Buy or build</th><td>First least_request in the existing proxy, then the vLLM router or the Kubernetes Inference Extension. A balancer of your own only with a measured reason.</td></tr><tr><th>Balancer as a bottleneck</th><td>It sees every token of every stream. Several copies, no state that can’t be lost, a limit on its memory.</td></tr><tr><th>When its picture is wrong</th><td>If the list of the caches is wrong, it only costs time. Never let it decide about right or wrong.</td></tr><tr><th>Health</th><td>A server that answers quickly with mistakes attracts everybody (“black hole”). Count errors, not only speed.</td></tr><tr><th>Sessions with a memory</th><td>Voice and agents with state on the server: hand over the state or bind the session, with a maximum length.</td></tr><tr><th>Several regions</th><td>First the nearest with room. Moving costs 100 ms, a queue costs seconds.</td></tr><tr><th>Say no at the right place</th><td>The balancer knows first that all are full. 429 with a time there, not a queue on each server.</td></tr><tr><th>Numbers that matter</th><td>p95 per server and its spread, hit rate, broken streams per rollout, waiting time per customer, share of the largest customer.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a balancer: least work (plus its own bookkeeping since the last report), known beginnings cost nothing, servers that aren’t ready get nothing, new ones start slowly, and if everybody’s full it says so at once.</p>
+  <p style="max-width:78ch;color:var(--body)">Test: least work beats fewest requests; no herd without news; a known beginning wins, but not at any price; a new empty server doesn’t get everything.</p>
+  <details class="code"><summary>Solution: a balancer in 25 lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a115_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a115_7.py</a></div><pre><code><span class="c"># Purpose: a load balancer for language models as an exercise: work instead of number of requests, known beginnings, its own bookkeeping between two reports, slow start for new servers, and an honest “full”.</span>
+class Balancer:
+    WRITE, GUESS, LIMIT, WARM = 8, 250, 120_000, 30.          <span class="c"># a written token counts like 8 read ones; guessed length of an answer; most work per server; seconds of slow start</span>
+    def __init__(s): s.S = {}
+    def report(s, name, work, ready=True, now=0.):          <span class="c"># a server reports about once a second</span>
+        old = s.S.get(name); born = old["born"] if old and old["ready"] else now; s.S[name] = dict(work=work, sent=0, ready=ready, born=born, docs=old["docs"] if old else {})
+    def cost(s, name, doc, inp): e = s.S[name]; return max(0, inp - e["docs"].get(doc, 0)) + s.WRITE * s.GUESS
+    def choose(s, doc, inp, now=0.):
+        best = None
+        for n, e in s.S.items():
+            if not e["ready"]: continue
+            c = s.cost(n, doc, inp); share = min(1., .1 + .9 * (now - e["born"]) / s.WARM) if e["born"] else 1.; total = (e["work"] + e["sent"] + c) / share          <span class="c"># a fresh server counts as fuller than it is</span>
+            if e["work"] + e["sent"] + c &lt;= s.LIMIT and (best is None or total &lt; best[0]): best = (total, n, c)
+        if best is None: return None          <span class="c"># everybody full: 429 with Retry-After</span>
+        _, n, c = best; e = s.S[n]; e["sent"] += c; e["docs"][doc] = inp; return n
+if __name__ == "__main__":
+    b = Balancer(); [b.report(n, w) for n, w in (("A", 50_000), ("B", 10_000), ("C", 90_000))]
+    assert b.choose("x", 500) == "B"; print("least work, not fewest requests: B")
+    got = [b.choose(f"q{i}", 20_000) for i in range(4)]; assert got.count("B") &lt; 4 and len(set(got)) &gt; 1; print("no news for a second, own bookkeeping:", got)
+    b = Balancer(); [b.report(n, w) for n, w in (("A", 20_000), ("B", 15_000))]; b.S["A"]["docs"]["contract"] = 24_000; assert b.choose("contract", 24_200) == "A"; b.report("A", 100_000); assert b.choose("contract", 24_200) == "B"; print("known beginning: A. A much too full: B in spite of it")
+    b.report("B", 0, ready=False); assert b.choose("y", 100) == "A"; b.report("A", 0, ready=False); assert b.choose("y", 100) is None; print("not ready: gets nothing")
+    b = Balancer(); [b.report(n, 30_000, now=0.) for n in "AB"]; b.report("C", 0, now=100.); first = [b.choose(f"n{i}", 1000, now=101.) for i in range(12)]; assert 0 &lt; first.count("C") &lt; 9; print("new and empty: C gets", first.count("C"), "of 12, not all of them")
+    b = Balancer(); b.report("A", 119_500); assert b.choose("z", 5000) is None; print("everybody full: said at once (429)")
+
+<span class="c"># Output:</span>
+<span class="c"># least work, not fewest requests: B</span>
+<span class="c"># no news for a second, own bookkeeping: ['B', 'B', 'A', 'B']</span>
+<span class="c"># known beginning: A. A much too full: B in spite of it</span>
+<span class="c"># not ready: gets nothing</span>
+<span class="c"># new and empty: C gets 2 of 12, not all of them</span>
+<span class="c"># everybody full: said at once (429)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Which server is done first?</h2>
+  <p class="lede">One question, two servers: work, known part → where to?</p>
+  <div class="calc">
+   <div>
+    <label for="lI">Question, tokens<input id="lI" type="number" inputmode="decimal" min="0" step="any" value="8150"></label>
+    <label for="lO">Expected answer, tokens<input id="lO" type="number" inputmode="decimal" min="0" step="any" value="250"></label>
+    <label for="lA">Server A: work waiting<input id="lA" type="number" inputmode="decimal" min="0" step="any" value="12000"></label>
+    <label for="lK">A knows of the question (tokens)<input id="lK" type="number" inputmode="decimal" min="0" step="any" value="8000"></label>
+    <label for="lB">Server B: work waiting<input id="lB" type="number" inputmode="decimal" min="0" step="any" value="5000"></label>
+    <label for="lF">Reading speed, tokens a second<input id="lF" type="number" inputmode="decimal" min="0" step="any" value="14000"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="8150|250|12000|8000|5000|14000">Known, a bit fuller</button><button class="chip" type="button" data-p="8150|250|20000|8000|5000|14000">Known, but full</button><button class="chip" type="button" data-p="240|150|31000|0|3000|14000">Letter behind a piano</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>100 ×</b><span>to read: heavy against light</span></div><div><b>57 → 5,516 ms</b><span>in turn, 1 in 20 heavy</span></div><div><b>13.4 / 1.7 / 0.3 s</b><span>turn, people, work</span></div><div><b>5.1 → 0.15 s</b><span>old numbers, own books</span></div><div><b>8</b><span>a written token ≈ read ones</span></div><div><b>5 → 92%</b><span>in time: work + unread part</span></div><div><b>89 / 11%</b><span>move when a server’s added</span></div><div><b>1,105 → 0</b><span>broken by an update</span></div><div><b>8 – 382%</b><span>load with fixed connections</span></div><div><b>22 → 99%</b><span>chat, night work in the gaps</span></div><div><b>47.5 → 0.4 s</b><span>the other 19 customers</span></div><div><b>28</b><span>pairs out of 8 servers</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 115 in AI Engineer, Volume 3. Next: topic 116, serving many LoRA adapters. One model, hundreds of versions of it, on the same card.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A letter and a piano: both count as one","objects":[{"id":"a","type":"box","x":90,"y":112,"w":0.9,"d":0.9,"h":0.25,"t":"blue","name":""},{"id":"b","type":"box","x":200,"y":116,"w":2.6,"d":2.6,"h":2.2,"t":"red","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"The next one goes to where least is waiting","objects":[{"id":"s1","type":"server","x":76,"y":70,"w":1.3,"d":1.3,"h":1.6,"t":"red","name":""},{"id":"s2","type":"server","x":150,"y":70,"w":1.3,"d":1.3,"h":1.6,"t":"lime","name":""},{"id":"s3","type":"server","x":224,"y":70,"w":1.3,"d":1.3,"h":1.6,"t":"red","name":""},{"id":"u","type":"box","x":150,"y":124,"w":2.2,"d":2.2,"h":0.3,"t":"purple","name":""}],"steps":[{"o":{},"f":[{"p":["u","s2"],"t":"lime","r":7}]}]},"rr":{"own":1,"vb":[420,250],"label":"One after the other: fair or not?","mean":{"blue":"Light question","red":"Heavy question, full server","purple":"Balancer","lime":"Good","gray":"Not looked at"},"objects":[{"id":"s1","type":"server","x":36,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s2","type":"server","x":92,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s3","type":"server","x":148,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s4","type":"server","x":204,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"u","type":"box","x":120,"y":166,"w":2.6,"d":2.6,"h":0.35,"t":"purple","name":"load balancer","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"four servers, taking turns"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"in turn","rows":["1, 2, 3, 4, 1, 2, …"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":224,"name":""}],"steps":[{"title":"All the same size: perfect","m":[["Questions","16 per second"],["First token","48 ms"],["Slowest 5%","57 ms"],["Per server","1,200 each"]],"o":{"s1":{"t":"blue"},"s2":{"t":"blue"},"s3":{"t":"blue"},"s4":{"t":"blue"},"k":{"t":"lime","nm":"all the same","rows":["first token     48 ms","slowest 5%      57","in time        100%","each server  1,200"],"hl":{"2":"lime"}},"z":{"p":"=dealing out cards","pt":"lime"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s2"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":4},{"p":["u","s4"],"t":"blue","r":4}],"what":"<b>Round robin<\/b>: the first question to server 1, the next to 2, and so on. With web pages that’s nearly always good enough, because each one is about the same work. With 16 equal questions a second it’s perfect here too.","say":"Round robin assumes uniform cost.","ask":["So why is it the default everywhere?","Because it needs to know nothing about the servers. That’s its strength and its weakness."]},{"title":"1 in 20 is 100 times as long","m":[["Light","240 tokens in, 150 out"],["Heavy","24,000 in, 1,000 out"],["To read","100 ×"],["Room for notes","64 ×"]],"o":{"s1":{"t":"gray"},"s2":{"t":"gray"},"s3":{"t":"gray"},"s4":{"t":"gray"},"k":{"t":"red","nm":"one question","rows":["          light heavy","reads       240 24,000","writes      150  1,000","work      1,440 32,000"],"hl":{"3":"red"}},"z":{"p":"=a letter and a piano","pt":"red"}},"f":[],"what":"Now one question in twenty brings a whole contract: 24,000 tokens. It counts as <b>one request<\/b> like all the others, but it’s 22 times as much work and takes 64 times the room for notes. Someone posts a letter, and someone a piano.","say":"Request cost varies by 100× with token counts.","ask":["How do I convert reading and writing?","Roughly: one written token costs like 8 read ones here. Measure it for your model."]},{"title":"Same number, different load","m":[["Per server","675 questions each"],["Of which heavy","27, 34, 30, 35"],["Slowest 5%","!5.5 s"],["In time","!74%"]],"o":{"s1":{"t":"blue"},"s2":{"t":"red"},"s3":{"t":"blue"},"s4":{"t":"red"},"k":{"t":"red","nm":"in turn, 5% heavy","rows":["questions 675 675 675","heavy     27  34  35","slowest 5%   5,516 ms","in time          74%"],"hl":{"3":"red"}},"z":{"p":"=fair by number, not by work","pt":"red"}},"f":[{"p":["u","s1"],"t":"blue","r":2},{"p":["u","s2"],"t":"red","r":2},{"p":["u","s3"],"t":"blue","r":2},{"p":["u","s4"],"t":"red","r":2}],"what":"Each server gets exactly 675 questions. But if two or three heavy ones happen to land on the same one, it’s busy for seconds, and <b>the light ones queue up behind them<\/b>, although the server beside it is idle. 57 ms become 5,516.","say":"Equal counts ≠ equal load; head-of-line blocking.","ask":["Isn’t that rare?","With 5% heavy ones it happens all the time: three out of 20 questions in a row on one server aren’t unusual."]},{"title":"What the balancer has to know","m":[["Not","how many requests"],["But","how much work is waiting"],["And","what’s already known there"],["And","is it ready at all?"]],"o":{"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"lime"},"k":{"t":"lime","nm":"good to know","rows":["outstanding tokens","known beginnings","ready / starting","whose question it is"],"hl":{"0":"lime"}},"z":{"p":"=ask before you send","pt":"lime"}},"f":[{"p":["u","s1"],"t":"lime","r":3},{"p":["u","s2"],"t":"lime","r":3},{"p":["u","s3"],"t":"lime","r":3},{"p":["u","s4"],"t":"lime","r":3}],"what":"An ordinary balancer sees connections. One for language models has to see <b>tokens<\/b>: how much work is waiting where, which beginnings lie where in the cache, who’s ready, and whose question it is. That’s what the rest of this topic is about.","say":"LLM-aware routing: load, cache, readiness, tenant.","ask":["Are there ready-made ones?","Yes: the gateway extension for Kubernetes (Inference Extension), llm-d, NVIDIA Dynamo, the router of vLLM and of SGLang."]}]},"tk":{"own":1,"vb":[420,236],"label":"Which server gets the next one?","mean":{"red":"Bad","amber":"Better","lime":"Good","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"turn","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"luck","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"few","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"work","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"two","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"first token, slowest 5%, in s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"4 servers, 9 a second","rows":["5% are heavy"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Count people: 1.7 instead of 13 s","m":[["In turn","!13.4 s"],["By chance","7.5 s"],["Fewest people","1.7 s"],["Sees","heads, not pianos"]],"o":{"x1":{"t":"red","h":3},"x2":{"t":"red","h":1.67},"x3":{"t":"amber","h":0.38},"k":{"t":"amber","nm":"slowest 5% / in time","rows":["in turn   13.4 s  68%","chance     7.5    67%","fewest     1.7    83%",""],"hl":{"2":"amber"}},"z":{"p":"=the shortest queue","pt":"amber"}},"f":[],"what":"First improvement, and nearly every balancer can do it: send it to the server with the <b>fewest running requests<\/b>. 13.4 → 1.7 seconds. But a server with two pianos counts as emptier than one with three letters.","say":"Least-requests: big win, still cost-blind.","ask":["What’s it called?","least_request, or least_conn. With nginx, Envoy, HAProxy one line."]},{"title":"Count work: 0.3 s","m":[["Work","tokens to read + 8 × to write"],["Slowest 5%","0.30 s"],["In time","90%"],["Heavy ones too","18.3 → 2.5 s"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"lime","h":0.07},"k":{"t":"lime","nm":"slowest 5% / in time","rows":["in turn   13.4 s  68%","fewest     1.7    83%","least work 0.3    90%","(guess: 250 written)"],"hl":{"2":"lime"}},"z":{"p":"=weigh, don’t count","pt":"lime"}},"f":[],"what":"Now count <b>outstanding work<\/b>: tokens still to be read plus 8 times the ones probably still to be written. 0.30 s, 45 times better than in turn, with the same servers. How long an answer will be nobody knows; the guess “250” is good enough.","say":"Route by outstanding tokens; a rough output estimate suffices.","ask":["Is it worth predicting the length better?","Hardly. The mistake evens out, and with each token written the balancer knows more."]},{"title":"Five-second-old news: 5 s again","m":[["Report every 5 s","all go to the same one"],["Slowest 5%","!5.1 s"],["Add your own","0.15 s"],["Remedy","bookkeeping"]],"o":{"x4":{"t":"red","h":1.13,"p":"=old"},"x5":{"t":"lime","h":0.04,"p":"=own"},"k":{"t":"red","nm":"picture is 5 s old","rows":["fresh           0.30 s","5 s old         5.07","+ what I sent   0.15","→ keep your own books"],"hl":{"1":"red"}},"z":{"p":"=everybody to till 3","pt":"red"}},"f":[],"what":"If the numbers are 5 seconds old, for 5 seconds <b>everybody goes to the same<\/b> server that was empty before: 5.07 s. Remedy: the balancer adds what it’s sent itself since then. 0.15 s, as good as fresh.","say":"Stale metrics cause herding; add local accounting.","ask":["And if there are several balancers?","Then none knows what the others send. That’s what the next step’s for."]},{"title":"Two by chance, the freer one","m":[["Look at","only two random ones"],["Take","the one with less work"],["Slowest 5%","0.58 s"],["Good with","several balancers"]],"o":{"x4":{"t":"gray","p":""},"x5":{"t":"lime","h":0.13,"p":""},"k":{"t":"lime","nm":"two choices","rows":["one by chance   7.47 s","two, the freer  0.58","look at all     0.30","no herd, no agreement"],"hl":{"1":"lime"}},"z":{"p":"=try two doors","pt":"lime"}},"f":[],"what":"Pick two servers by chance and take the <b>freer<\/b> of the two: 7.5 → 0.58 s, without looking at all of them. The chance in it prevents several balancers from storming the same server. It’s one of the finest tricks in the trade (“power of two choices”).","say":"Power of two choices avoids herding with many routers.","ask":["When do I take which?","One balancer: least work with your own books. Several: two by chance."]}]},"ca":{"own":1,"vb":[420,236],"label":"400 documents, 8 servers, each remembers 12","mean":{"red":"Bad","amber":"Better","lime":"Good","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"turn","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"same","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"limit","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"both","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"in time, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"questions on documents","rows":["8,000 tokens each"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"In turn: 20% known, 5% in time","m":[["Document","8,000 tokens"],["Each server","knows 12 of 400"],["From the cache","20%"],["In time","!5%"]],"o":{"x1":{"t":"red","h":0.16},"k":{"t":"red","nm":"known / in time","rows":["in turn      20%   5%","least work   21%   3%","","→ reads all day long"],"hl":{"0":"red"}},"z":{"p":"=a new doctor every time","pt":"red"}},"f":[],"what":"People ask about documents of 8,000 tokens. Whoever distributes in turn sends the same document to a <b>different server<\/b> each time, and it reads it anew each time: 0.57 s of work. Only 20% from the cache, 5% in time. Counting work doesn’t help here at all: 3%.","say":"Prefix locality matters more than balance here.","ask":["Only 5%, isn’t that broken?","Exactly: the servers are full of reading the same thing again and again."]},{"title":"Always the same server: 58%, crooked","m":[["Fingerprint of the document","chooses the server"],["From the cache","58%"],["Busiest server","!1.68 × the average"],["Slowest 5%","!5.3 s"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":1.4},"k":{"t":"amber","nm":"known / in time","rows":["in turn      20%   5%","same server  58%  47%","but one server has","  168% of the average"],"hl":{"1":"amber"}},"z":{"p":"=star doctor, long queue","pt":"amber"}},"f":[],"what":"Each document gets a <b>home<\/b>: its fingerprint decides on the server. 58% from the cache. But a few documents are asked about by everybody, and their server gets 1.68 times the average. There people wait up to 5 seconds, while others are idle.","say":"Hash affinity: high hit rate, hot spots.","ask":["Does it help to give the popular ones two homes?","Yes, that’s what “the same, unless too full” does: from 125% on to the next one. 48%, slowest 5% at 1.4 s."]},{"title":"Work + what has to be read: 92%","m":[["Cost of a server","its work + unknown part"],["From the cache","57%"],["Slowest 5%","0.78 s"],["In time","92%"]],"o":{"x2":{"t":"gray"},"x3":{"t":"amber","h":1.44},"x4":{"t":"lime","h":2.76},"k":{"t":"lime","nm":"known / in time","rows":["same server  58%  47%","with a limit 50%  48%","work + unread","             57%  92%"],"hl":{"3":"lime"}},"z":{"p":"=who’d be done first?","pt":"lime"}},"f":[],"what":"The best rule asks each server: <b>how long until you’re done with this one?<\/b> Its waiting work plus the part it’d have to read anew. If it knows the document, that’s nothing. Popular documents end up on several servers by themselves. 92% in time.","say":"Score = queue + uncached prefix tokens.","ask":["How does the balancer know what lies where?","Either it keeps its own list of what it sent where, or the engines report their cache (KV events in vLLM)."]},{"title":"A ninth server: 89% or 11% move","m":[["Number % servers","!89% get a new home"],["Places on a circle","11%"],["Called","consistent hashing"],["Otherwise","a cold cache everywhere"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"gray"},"k":{"t":"red","nm":"8 → 9 servers","rows":["number % servers  89%","on a circle       11%","","moved = read again"],"hl":{"0":"red","1":"lime"}},"z":{"p":"=don’t reshuffle everybody","pt":"red"}},"f":[],"what":"If you simply calculate “fingerprint modulo number of servers”, at the ninth server <b>89% of all documents<\/b> get a new home, and all the caches are worthless. On a circle (consistent hashing) only the 11% move that the new one takes over.","say":"Consistent hashing limits remapping to 1/n.","ask":["When does that hurt most?","When scaling up. That’s exactly when it’s full, and then everything’s read again as well."]}]},"ro":{"own":1,"vb":[420,250],"label":"A new version while 38 people a second ask","mean":{"blue":"Old version, working","lime":"New version","amber":"Finishing","red":"Broken off","purple":"Balancer","gray":"Starting"},"objects":[{"id":"s1","type":"server","x":36,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s2","type":"server","x":92,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s3","type":"server","x":148,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s4","type":"server","x":204,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"u","type":"box","x":120,"y":166,"w":2.6,"d":2.6,"h":0.35,"t":"purple","name":"load balancer","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"4 of the 8 servers"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"rollout","rows":["new version: 45 s start"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":224,"name":""}],"steps":[{"title":"Half of them at once: 1,105 broken","m":[["4 servers off","at once"],["Broken off","!1,105 answers"],["In time","85%"],["Takes","1.5 minutes"]],"o":{"s1":{"t":"red","dead":1},"s2":{"t":"red","dead":1},"s3":{"t":"blue"},"s4":{"t":"blue"},"k":{"t":"red","nm":"broken/in time/min","rows":["4 at once  1,105","             85%  1.5","the rest gets double","  the load"],"hl":{"0":"red"}},"z":{"p":"=change tyres at 100 km/h","pt":"red"}},"f":[{"p":["u","s3"],"t":"blue","r":5},{"p":["u","s4"],"t":"blue","r":5}],"what":"The quickest way: switch off four of eight, start the new version, then the other four. 90 seconds, but <b>1,105 answers<\/b> are broken off in the middle, and for 45 seconds half the servers carry everything.","say":"Recreate-style rollouts break streams and halve capacity.","ask":["Who does something like that?","Nobody on purpose. But a node update or a scaler that removes four at once does exactly that."]},{"title":"One by one, finishing first: 0 broken","m":[["Not ready","gets nothing new"],["Finishes","what’s running"],["Broken off","0"],["In time","85%: one is always missing"]],"o":{"s1":{"t":"amber","dead":0},"s2":{"t":"blue","dead":0},"s3":{"t":"blue"},"s4":{"t":"blue"},"k":{"t":"amber","nm":"broken/in time/min","rows":["off at once 394 91%","            6.1 min","finish first  0 85%","            8.3 min"],"hl":{"2":"amber"}},"z":{"p":"=nobody is cut off","pt":"amber"}},"f":[{"p":["u","s2"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":4},{"p":["u","s4"],"t":"blue","r":4}],"what":"One at a time, and it may finish first (topic 114): <b>no broken answer<\/b>. But in time only 85%, even less than when switching off (91%): the place is missing longer now, for the finishing <b>and<\/b> for the start.","say":"Draining lengthens the capacity gap.","ask":["How long does finishing take?","Here about 15 seconds. With agents and voice sessions it can be half an hour: then you need a maximum."]},{"title":"First one more, then one by one","m":[["A ninth server","starts first"],["Then","one after the other"],["Broken off","0"],["In time","100%"]],"o":{"s1":{"t":"gray"},"s2":{"t":"blue"},"s3":{"t":"blue"},"s4":{"t":"lime"},"k":{"t":"lime","nm":"broken/in time/min","rows":["1 more first  0 100%","            8.9 min","2 at a time   0  94%","            5.1 min"],"hl":{"0":"lime"}},"z":{"p":"=a substitute on the pitch","pt":"lime"}},"f":[{"p":["u","s2"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":4},{"p":["u","s4"],"t":"lime","r":3}],"what":"A <b>ninth server<\/b> with the new version starts first. Only then does the first old one go. So eight are always working: nobody broken off, everybody in time. Costs one server for 9 minutes: ₹108.","say":"maxSurge 1, maxUnavailable 0, drain.","ask":["In Kubernetes?","maxSurge: 1, maxUnavailable: 0, a preStop hook, a long enough grace period, and a readiness check that really asks the model."]},{"title":"Connections that stay open","m":[["12 programs","one connection each"],["Balancer distributes","connections: 2 or 1 each"],["Questions","!8 to 382% of the average"],["Remedy","distribute requests"]],"o":{"s1":{"t":"blue"},"s2":{"t":"red"},"s3":{"t":"blue"},"s4":{"t":"blue"},"k":{"t":"red","nm":"% of the average load","rows":["connections 2 2 2 2","            1 1 1 1","questions 173 382 92","  53 26 31 8 31"],"hl":{"2":"red"}},"z":{"p":"=one lane per company","pt":"red"}},"f":[{"p":["u","s1"],"t":"blue","r":2},{"p":["u","s2"],"t":"red","r":9},{"p":["u","s3"],"t":"blue","r":1},{"p":["u","s4"],"t":"blue","r":1}],"what":"The quiet trap: programs keep <b>one connection open<\/b> and send everything through it (HTTP/2, gRPC). A simple balancer distributes connections. Each server has one or two: looks fair. In fact one has 382% of the average and another 8%, and new servers get nothing at all.","say":"L4 balancing pins HTTP/2 clients; balance per request (L7).","ask":["How do I solve it?","A balancer that understands HTTP and distributes each request, or connections that are renewed every few minutes."]}]},"la":{"own":1,"vb":[420,236],"label":"Chat and night work on the same servers","mean":{"blue":"Chat in time","amber":"Night work","lime":"Both good","red":"Chat suffers","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"mixed","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"apart","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"first","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"gaps","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"chat in time, in %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"4 servers, 10 minutes","rows":["chat + 6,000 documents"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"All in one queue: 22% in time","m":[["Chat","4 → 14 → 4 a second"],["Pile","6,000 documents"],["Chat in time","!22%"],["Pile done","5,356"]],"o":{"x1":{"t":"red","h":0.66},"k":{"t":"red","nm":"chat in time / pile","rows":["mixed      22%  5,356"],"hl":{"0":"red"}},"z":{"p":"=lorries in the bike lane","pt":"red"}},"f":[],"what":"Somebody has 6,000 documents summarised and sends them all at once. They sit in the same servers as the chat. The chat writes at less than 20 tokens a second: <b>22%<\/b> in time. The pile runs splendidly.","say":"Batch in the interactive queue destroys TPOT.","ask":["Whose fault is it?","Nobody’s. Without lanes the system can’t know that one is urgent and the other isn’t."]},{"title":"Separate servers: 100%, and gaps","m":[["3 for chat, 1 for the pile","clean"],["Chat in time","100%"],["Pile done","1,829"],["But","3 servers often idle"]],"o":{"x1":{"t":"gray"},"x2":{"t":"blue","h":3},"k":{"t":"blue","nm":"chat in time / pile","rows":["mixed      22%  5,356","apart     100%  1,829"],"hl":{"1":"blue"}},"z":{"p":"=a road of their own","pt":"blue"}},"f":[],"what":"Three servers for the chat, one for the pile. Simple, sturdy, and the chat’s perfect. But the three are half <b>empty<\/b> outside the peak, and the pile only gets a third done. For many teams nevertheless the right start.","say":"Dedicated pools: isolation at the cost of utilisation.","ask":["When is that right in the long run?","If the lanes need different settings or models, or somebody guarantees something in a contract."]},{"title":"“Chat first” alone doesn’t help: 22%","m":[["Chat overtakes","in the queue"],["First token","0.72 → 0.35 s"],["But the writing","!still 60 on the server"],["In time","!22%"]],"o":{"x2":{"t":"gray"},"x3":{"t":"red","h":0.66},"k":{"t":"red","nm":"chat in time / pile","rows":["mixed      22%  5,356","apart     100%  1,829","chat first 22%  5,347",""],"hl":{"2":"red"}},"z":{"p":"=first in, then stuck","pt":"red"}},"f":[],"what":"Priority: the chat overtakes in the queue. The first token comes quicker, but then the chat sits among 60 others who are all writing, and <b>each one is slow<\/b>. Still 22%. A priority at the door doesn’t change how crowded it is inside.","say":"Admission priority alone doesn’t protect TPOT.","ask":["Doesn’t the engine throw the pile out?","vLLM can do that (priority scheduling), but only when there’s no room left for notes. Not because it’s slow."]},{"title":"Only fill the gaps: 99% and 2,663","m":[["Per server at most","18 people, chat included"],["Room left?","one from the pile"],["Chat in time","99%"],["Pile done","2,663, +46%"]],"o":{"x3":{"t":"gray"},"x4":{"t":"lime","h":2.97},"k":{"t":"lime","nm":"chat in time / pile","rows":["mixed      22%  5,356","apart     100%  1,829","chat first 22%  5,347","fill gaps  99%  2,663"],"hl":{"3":"lime"}},"z":{"p":"=sand between the stones","pt":"lime"}},"f":[],"what":"The pile waits <b>in front of<\/b> the servers, and only so much is let in that no more than 18 are on a server. If the chat has 15, 3 from the pile come. At the peak none. 99% in time <b>and<\/b> 46% more done than with separate servers.","say":"Hold batch at the gateway; backfill to a target concurrency.","ask":["Where does the 18 come from?","Measured: at 24 only 90% were in time, at 14 all, but less got done. The turning point is your number."]}]},"te":{"own":1,"vb":[420,250],"label":"One of 20 customers sends 3,000 at once","mean":{"red":"The other 19 suffer","lime":"The other 19 notice nothing","amber":"With a price","blue":"Small customers","gray":"Not looked at"},"objects":[{"id":"s1","type":"server","x":36,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s2","type":"server","x":92,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s3","type":"server","x":148,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"s4","type":"server","x":204,"y":100,"w":1.35,"d":1.35,"h":1.6,"t":"gray","name":""},{"id":"u","type":"box","x":120,"y":166,"w":2.6,"d":2.6,"h":0.35,"t":"purple","name":"19 small ones, one large","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"4 of the 8 servers"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"at 12:01","rows":["customer 0: 3,000 at once"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":224,"name":""}],"steps":[{"title":"First come, first served: 47 s","m":[["3,000 questions","fill every server"],["The other 19","!47.5 s"],["Notice it","!19 of 19"],["The large one","done after 86 s"]],"o":{"s1":{"t":"red"},"s2":{"t":"red"},"s3":{"t":"red"},"s4":{"t":"red"},"k":{"t":"red","nm":"others wait / big one","rows":["fifo     47.5 s   86 s","","19 of 19 customers","  notice it"],"hl":{"0":"red"}},"z":{"p":"=coach party at the kiosk","pt":"red"}},"f":[{"p":["u","s1"],"t":"red","r":6},{"p":["u","s2"],"t":"red","r":6},{"p":["u","s3"],"t":"red","r":6},{"p":["u","s4"],"t":"red","r":6}],"what":"One customer starts a script and sends 3,000 questions at once. They fill all eight servers. The other 19, who only want one answer, stand behind them: <b>47 seconds<\/b> until the first token. This is called a “noisy neighbour”.","say":"FIFO lets one tenant starve the rest.","ask":["Isn’t he paying for it?","Perhaps. But so are the others, and 19 are complaining."]},{"title":"Fair: whoever has fewest is next","m":[["Next one","from the customer with fewest"],["The other 19","0.4 s"],["The large one","95 instead of 86 s"],["Nobody loses","anything"]],"o":{"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"lime"},"k":{"t":"lime","nm":"others wait / big one","rows":["fifo     47.5 s   86 s","fair      0.4     95","","0 of 19 notice it"],"hl":{"1":"lime"}},"z":{"p":"=one per person, please","pt":"lime"}},"f":[{"p":["u","s1"],"t":"blue","r":4},{"p":["u","s2"],"t":"red","r":4},{"p":["u","s3"],"t":"blue","r":4},{"p":["u","s4"],"t":"red","r":4}],"what":"Rule: whoever has the <b>fewest running<\/b> requests is next. The 19 small ones slip straight in: 0.4 seconds. The large one gets everything that’s left over and is done after 95 instead of 86 seconds. Practically nobody pays anything for it.","say":"Fair queueing: idle capacity still goes to the heavy tenant.","ask":["Why isn’t that built in?","Often the engine doesn’t know whose question it is. Pass the customer on, or be fair in the gateway."]},{"title":"Fixed limit: safe, but idle","m":[["At most 60","at once per customer"],["The other 19","0.1 s"],["The large one","!262 s"],["Meanwhile","servers half empty"]],"o":{"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"gray"},"s4":{"t":"gray"},"k":{"t":"amber","nm":"others wait / big one","rows":["fifo     47.5 s   86 s","fair      0.4     95","max. 60   0.1    262","→ stands about idle"],"hl":{"2":"amber"}},"z":{"p":"=speed limit at night too","pt":"amber"}},"f":[{"p":["u","s1"],"t":"blue","r":2},{"p":["u","s2"],"t":"blue","r":2},{"p":["u","s3"],"t":"blue","r":1},{"p":["u","s4"],"t":"blue","r":1}],"what":"A fixed limit: 60 at the same time per customer. The others notice nothing. But the large one takes three times as long, <b>although there’d be room<\/b>. Fixed limits protect against accidents and bills; fairness distributes what’s there. You need both.","say":"Hard caps waste idle capacity; use them as a ceiling.","ask":["How high do you set the limit?","So that one customer can never take more than about half. And higher for those who pay for it."]},{"title":"Only 2 of 8 each: crashes stay small","m":[["Customer A","servers 1 + 4, B: 2 + 7 …"],["28 different pairs","out of 8"],["One crashes his two","0 of 19 lose both"],["Not needed for that","a single extra server"]],"o":{"s1":{"t":"red","dead":1},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"red","dead":1},"k":{"t":"lime","nm":"somebody crashes them","rows":["all on all: 19 of 19","  are down","2 of 8 each: 0 lose","  both, 10 lose one"],"hl":{"2":"lime"}},"z":{"p":"=not all eggs in one basket","pt":"lime"}},"f":[{"p":["u","s2"],"t":"blue","r":4},{"p":["u","s3"],"t":"blue","r":4}],"what":"What if a customer’s questions make the servers <b>crash<\/b>? If everybody’s on all servers, he takes everybody down. If each customer only has 2 of the 8, there are 28 different pairs: he crashes his two, 10 others lose one of theirs, <b>nobody loses both<\/b>.","say":"Shuffle sharding limits the blast radius.","ask":["Doesn’t that contradict good balancing?","A little. That’s why you take 3 or 4 of 20 rather than 1, and combine it with the least work."]}]}};
+const QA=[{"g":"In turn","q":"When is round robin good enough?","a":"If all the requests are about the same amount of work."},{"g":"In turn","q":"What makes requests so different here?","a":"Tokens to read and to write, and room for notes: up to 100 times."},{"g":"In turn","q":"Why don’t you see it in the average?","a":"The middle stays quick (63 ms); only the slowest 5% go from 57 to 5,516 ms."},{"g":"Tokens","q":"What does the best simple rule count?","a":"Outstanding work: tokens to read + 8 × those to write."},{"g":"Tokens","q":"What’s a herd here?","a":"With old numbers everybody goes to the same server that used to be empty."},{"g":"Tokens","q":"Power of two choices?","a":"Pick two by chance, take the freer: nearly as good, without agreement between balancers."},{"g":"Cache","q":"What’s the disadvantage of fixed homes?","a":"Popular documents overload their server: 1.68 × the average."},{"g":"Cache","q":"The combined rule?","a":"Waiting work + part of the beginning that would have to be read anew."},{"g":"Cache","q":"Why consistent hashing?","a":"A new server moves 11% of the documents instead of 89."},{"g":"Updates","q":"The settings in Kubernetes?","a":"maxSurge 1, maxUnavailable 0, readiness that asks the model, preStop, long grace period."},{"g":"Updates","q":"Why did “finish first” alone get worse?","a":"The place is missing longer; one additional server beforehand fills it."},{"g":"Updates","q":"What’s the trap with HTTP/2?","a":"One connection per program: the simple balancer distributes connections, not requests."},{"g":"Lanes","q":"Why isn’t priority in the queue enough?","a":"Inside the server the chat still shares every step with 60 others."},{"g":"Lanes","q":"What’s “filling gaps”?","a":"Night work waits in front and is only let in up to a target number per server."},{"g":"Customers","q":"Fair queue against a fixed limit?","a":"Fair gives idle room to the large one, a limit doesn’t; the limit protects against accidents."},{"g":"Customers","q":"What does shuffle sharding bring?","a":"A customer that crashes servers only completely hits those with exactly the same servers."},{"g":"Customers","q":"Fair by what?","a":"Tokens or running requests, never by number of requests alone."},{"g":"Cache","q":"How does the balancer know the caches?","a":"Its own list of what it sent where, or reports from the engines."},{"g":"Leading","q":"p95 is bad, average load only 50%. Where do you look?","a":"At the spread between servers: heavy requests, connections instead of requests, a cold new server."},{"g":"Leading","q":"Sales promises a customer guaranteed speed. How do you deliver?","a":"Own lane with reserved capacity, own ceiling, measured per customer; price including the reserve."},{"g":"Leading","q":"A team wants to write its own balancer. Your questions?","a":"What does least_request bring? What does the ready router bring? Which measured gap is left, and who looks after it?"}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["lI","lO","lA","lK","lB","lF"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(q,o,a,k,b,v,f)=>{const A=a+Math.max(0,q-k),B=b+q,w=q+8*o;return ['This question: '+f(q)+' + 8 × '+f(o)+' = '+f(w)+' units of work ('+(w/1440).toFixed(1)+' × a light one)','A: '+f(a)+' waiting + '+f(Math.max(0,q-k))+' to read = <b>'+f(A)+'</b> → first token after about '+(A/v).toFixed(2)+' s','B: '+f(b)+' waiting + '+f(q)+' to read = <b>'+f(B)+'</b> → about '+(B/v).toFixed(2)+' s','<b>→ '+(A<=B?'A':'B')+'</b>'+(A<=B&&k>0?', because it already knows '+Math.round(100*Math.min(k,q)/q)+'% of it':'')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
