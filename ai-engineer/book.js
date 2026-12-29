@@ -3558,6 +3558,11 @@
   "127": "pages/127-when-to-fine-tune.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
-  "136": "pages/136-long-training-jobs.html"
+  "136": "pages/136-long-training-jobs.html",
+  "137": "pages/137-prompt-injection.html",
+  "139": "pages/139-securing-agents-and-tools.html",
+  "140": "pages/140-privacy-and-data-protection.html",
+  "142": "pages/142-responsible-ai-and-regulation.html",
+  "145": "pages/145-ci-cd-for-ai.html"
  }
 };

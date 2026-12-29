@@ -1,0 +1,10 @@
+# Purpose: “Please delete my data.” We look for all the places where something of Asha's lies, delete in the right order, prove it, and see what the trick with a key per customer can do about backups.
+import hashlib, os
+PLACES = {"customer record": ("primary", "delete"), "conversations": ("primary", "delete"), "search index": ("from conversations", "delete by id"), "answer cache": ("from conversations", "by itself after 1 day"), "memory of the assistant": ("from conversations", "delete"), "traces and logs": ("from conversations", "delete by pseudonym"), "eval cases": ("copied by hand", "delete or make anonymous"), "training data": ("copied by hand", "take out, before the next training"), "fine-tuned model": ("from training data", "can't be deleted: train again or never put it in"), "backups": ("copy of everything", "throw the key away"), "model provider": ("sent", "by itself after 0–30 days"), "e-mail to the team": ("sent", "delete by hand")}
+class Vault:          # each customer has a key of their own; backups only hold encrypted things
+    def __init__(s): s.keys, s.backup = {}, {}
+    def enc(s, u, t): k = s.keys.setdefault(u, os.urandom(32)); p = hashlib.shake_256(k).digest(len(t.encode())); s.backup[u] = bytes(a ^ b for a, b in zip(t.encode(), p))
+    def read(s, u): k = s.keys.get(u); return None if k is None else bytes(a ^ b for a, b in zip(s.backup[u], hashlib.shake_256(k).digest(len(s.backup[u])))).decode()
+if __name__ == "__main__":
+    print(f"{len(PLACES)} places; most teams think of 2 or 3\n"); order = ["primary", "from conversations", "copied by hand", "sent", "copy of everything", "from training data"]; [print(f"   {o}: " + "; ".join(f"{p} ({w})" for p, (s, w) in PLACES.items() if s == o)) for o in order]
+    v = Vault(); v.enc("asha", "Asha Kulkarni, 14 Lake Road"); v.enc("ravi", "Ravi Menon, Goa"); print("\nbackup before:", v.read("asha")); del v.keys["asha"]; print("key thrown away → Asha:", v.read("asha"), "| Ravi:", v.read("ravi"), "| the backup itself wasn't touched"); print("\nproof for the file: which places, when, how many entries, who; without Asha's name in it")
