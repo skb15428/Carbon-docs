@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Splitting the model</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-135">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.5 Distributed training / Topic 135</p>
+  <h1>Splitting the model</h1>
+  <p class="sub">When the model doesn’t fit on a card any more, you have to cut it up. You share out the bookkeeping, move things into the cupboard, cut a layer into slices without the result changing, build an assembly line with its bubble, and in the end let a function look for the best combination.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One layer, four cards</h3><p>The same result to 0.00002.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The bubble</h3><p>75% waiting, with portions 16%.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">ZeRO, tensor parallelism and the assembly line are really calculated with our small model or as a timetable, several “cards” in one process. Speeds of the cards and lines (900 and 50 GB/s) are assumptions in the usual order of magnitude; times are calculated from them.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ze">1 ZeRO and FSDP</a><a href="#of">2 Offloading</a><a href="#te">3 Tensor parallelism</a><a href="#pi">4 Pipeline and bubble</a><a href="#cm">5 All three together</a><a href="#ch">6 7B or 400B?</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Cut</th><th>What it shares out</th><th>Price</th><th>Where</th></tr></thead><tbody><tr><th>FSDP / ZeRO 3</th><td>weights, gradients, Adam: 96 → 12 GB</td><td>1.5 × the line</td><td>always first</td></tr><tr><th>Offloading</th><td>Adam into ordinary memory</td><td>card works 54%</td><td>only one card</td></tr><tr><th>Tensor</th><td>each layer into slices</td><td>2 × talking per layer</td><td>inside a server</td></tr><tr><th>Pipeline</th><td>layers one after the other</td><td>bubble 16–43%</td><td>between servers</td></tr><tr><th>Copies</th><td>the examples</td><td>limit: the group</td><td>everywhere</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Whoever talks most sits closest together.</li><li>FSDP is the first answer, not the last.</li><li>Tensor inside the server, stations between them.</li><li>Bubble = (S−1) ÷ (P+S−1).</li><li>The simplest cut that fits.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you train a 400B model?”</h3>
+  <div class="frame"><div><b>1. Fit</b><span>12 bytes per weight ÷ cards</span></div><div><b>2. Map</b><span>tensor in node, pipeline across</span></div><div><b>3. Replicate</b><span>until the batch runs out</span></div><div><b>4. Measure</b><span>tokens per second per card</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We take tensor and pipeline parallelism, that’s what the big ones do.” For 7B on 8 cards our function finds: FSDP or plain copies are the fastest, and one line of configuration. The big ones cut the model because they run out of texts per step, not because it’s nicer.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ze">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>FSDP and ZeRO stages</h2>
+  <p class="lede">Four students each buy the same four expensive books. Or each buys one and they lend them to each other.</p>
+  <div class="scene" data-scene="ze"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">With DDP every card holds everything: 12 bytes per weight, 96 GB for 8 billion. It’s the same on all the cards.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>ZeRO</b> shares it out in stages: 1. Adam’s notes, 2. gradients, 3. weights. With 8 cards 96 → 40 → 26 → <b>12 GB</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Stage 3 is called <b>FSDP</b> in PyTorch. The result is exactly the same; half as much again goes over the line.</p>
+  <div class="scroll"><table><thead><tr><th>8 cards, 8B</th><th>GB per card</th><th>Over the line</th><th>Result</th></tr></thead><tbody><tr><td>DDP</td><td>96</td><td>1 ×</td><td></td></tr><tr><td>ZeRO 1: Adam</td><td>40</td><td>1 ×</td><td>the same</td></tr><tr><td>ZeRO 2: + gradients</td><td>26</td><td>1 ×</td><td>the same</td></tr><tr><td><b>ZeRO 3 = FSDP</b></td><td><b>12</b></td><td>1.5 ×</td><td>the same</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: does 32B fit on 8 cards with 80 GB?</h3>
+  <ol class="oneline"><li>Weights 2 + gradients 2 + Adam 8 = 12 bytes. 32 billion × 12 = 384 GB.</li><li>DDP: 384 GB per card. No.</li><li>FSDP over 8: 384 ÷ 8 = 48 GB, plus the layer at hand and the notes, about 10 GB.</li><li><b>58 GB</b> per card. Fits, with a bit of room.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>12 bytes per weight: 2 + 2 + 8.</li><li>Stages 1 and 2 cost nothing.</li><li>FSDP: fetch before the layer, throw away after it.</li><li>Save checkpoints in pieces, not on one card.</li><li>ZeRO is DeepSpeed’s name, FSDP PyTorch’s.</li></ul></div>
+  <details class="code"><summary>Python: four stages, the same result</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_1.py</a></div><pre><code><span class="c"># Purpose: with DDP every card holds everything, eight times the same. ZeRO (in PyTorch: FSDP) shares out Adam's averages, then the gradients, then the weights too. We train the same small model with eight workers in all the stages, compare the result and weigh what each worker holds.</span>
+import torch
+from tune import Net, batch, make
+import torch.nn.functional as F
+N, LR, STEPS = 8, 1e-3, 5
+torch.set_num_threads(1); flat = lambda ts: torch.cat([t.flatten() for t in ts])
+def put(m, v): i = 0; [(p.data.copy_(v[i:i + p.numel()].view_as(p)), globals().__setitem__("_", 0), (i := i + p.numel())) for p in m.parameters()]
+def grad(m, b): m.zero_grad(); x, y = batch(b); (F.cross_entropy(m(x).flatten(0, 1), y.flatten(), ignore_index=-100, reduction="sum") / 900).backward(); return flat([p.grad for p in m.parameters()]).double()
+def adam(w, g, a, b, t): a.mul_(.9).add_(g, alpha=.1); b.mul_(.999).addcmul_(g, g, value=.001); return w - LR * (a / (1 - .9 ** t)) / ((b / (1 - .999 ** t)).sqrt() + 1e-8)
+def train(stage):          <span class="c"># stage 0: everything everywhere; 1: averages shared out; 2: + gradients; 3: + weights</span>
+    m = Net(); W = flat([p.detach() for p in m.parameters()]).double(); n = len(W); cut = lambda v: list(v.split(-(-n // N))); w = cut(W.clone()); A, B = [torch.zeros_like(x) for x in w], [torch.zeros_like(x) for x in w]; full_a, full_b = torch.zeros(n).double(), torch.zeros(n).double(); D = make(STEPS * 16, 1); line = 0
+    for s in range(STEPS):
+        put(m, torch.cat(w)); G = sum(grad(m, D[16 * s + 2 * k:16 * s + 2 * k + 2]) for k in range(N))          <span class="c"># each worker calculates its 2 examples; the sum stands for passing round</span>
+        if stage == 0: w = cut(adam(torch.cat(w), G, full_a, full_b, s + 1)); line += 2 * n * (N - 1) / N
+        else: w = [adam(x, g, a, b, s + 1) for x, g, a, b in zip(w, cut(G), A, B)]; line += 2 * n * (N - 1) / N + (n * (N - 1) / N if stage == 3 else 0)          <span class="c"># worker k only updates its eighth; then everybody gets the others. Stage 3 collects the weights once more for the way back</span>
+    return torch.cat(w), n, line / STEPS / n
+def held(stage): return (1 if stage &lt; 3 else 1 / N) * 2 + (1 if stage &lt; 2 else 1 / N) * 2 + (1 if stage &lt; 1 else 1 / N) * 8          <span class="c"># bytes per weight and worker: weights 2, gradients 2, Adam 8</span>
+if __name__ == "__main__":
+    base = None; print("8 workers                       | bytes per weight, each worker | for 8 billion weights | over the line per step | same result")
+    for s, name in enumerate(("DDP: everything 8 times", "ZeRO 1: Adam shared out", "ZeRO 2: + gradients", "ZeRO 3 = FSDP: + weights")): w, n, line = train(s); base = w if base is None else base; print(f"{name:31} | {held(s):29.1f} | {held(s) * 8:18.0f} GB | {line:12.2f} × model   | {float((w - base).abs().max()):.1e}", flush=True)
+    print(f"\nwith 64 workers and stage 3: {12 / 64 * 8:.1f} GB each instead of 96 (plus the layer being calculated at the moment and the notes)")
+
+<span class="c"># Output:</span>
+<span class="c"># 8 workers                       | bytes per weight, each worker | for 8 billion weights | over the line per step | same result</span>
+<span class="c"># DDP: everything 8 times         |                          12.0 |                 96 GB |         1.75 × model   | 0.0e+00</span>
+<span class="c"># ZeRO 1: Adam shared out         |                           5.0 |                 40 GB |         1.75 × model   | 0.0e+00</span>
+<span class="c"># ZeRO 2: + gradients             |                           3.2 |                 26 GB |         1.75 × model   | 0.0e+00</span>
+<span class="c"># ZeRO 3 = FSDP: + weights        |                           1.5 |                 12 GB |         2.62 × model   | 0.0e+00</span>
+<span class="c"># </span>
+<span class="c"># with 64 workers and stage 3: 1.5 GB each instead of 96 (plus the layer being calculated at the moment and the notes)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="of">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Offloading</h2>
+  <p class="lede">The desk is small, the cupboard large. What you only need once an hour doesn’t have to lie on the desk.</p>
+  <div class="scene" data-scene="of"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Adam’s notes are needed <b>once per step</b>. Off into ordinary memory with them: 32B needs 70 instead of 390 GB on the card.</p>
+  <p style="max-width:78ch;color:var(--body)">Price: the road (55 instead of 900 GB/s). The card works about <b>half</b> of the time.</p>
+  <p style="max-width:78ch;color:var(--body)">On the disk: 24%. Then a second card is usually cheaper.</p>
+  <div class="scroll"><table><thead><tr><th>32B, one card of 80 GB</th><th>On the card</th><th>Seconds per step</th><th>Card works</th></tr></thead><tbody><tr><td>everything on it</td><td>390 GB</td><td colspan="2">doesn’t fit</td></tr><tr><td><b>Adam in memory</b></td><td>70 GB</td><td>10.1</td><td><b>54%</b></td></tr><tr><td>+ weights in memory</td><td>8 GB</td><td>11.5</td><td>48%</td></tr><tr><td>Adam on the disk</td><td>8 GB</td><td>22.9</td><td>24%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: offload or rent a second card?</h3>
+  <ol class="oneline"><li>A run of 10 hours of calculating on 1 card with offloading (54%): 18.5 hours × ₹359 = ₹6,640.</li><li>The same with 8 cards and FSDP: 384 GB fit, 1.4 hours × 8 × ₹359 = ₹4,020.</li><li>Faster <b>and</b> cheaper, if you can get 8 cards.</li><li>Your own computer under the desk: offloading costs nothing but patience.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Rarely needed things first.</li><li>Ordinary memory: 4 × the weights in GB.</li><li>Fetch the next layer in advance.</li><li>Good for trying out, dear in continuous use.</li><li>First LoRA, then offloading.</li></ul></div>
+  <details class="code"><summary>Python: what the slow road costs</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_2.py</a></div><pre><code><span class="c"># Purpose: the card's full: put what isn't needed right now into ordinary memory or on the disk (offloading). A calculation of what fits then, and what the slow road costs per step.</span>
+LINE = {"card to card (NVLink 5)": 900e9, "ordinary memory (PCIe 5)": 55e9, "disk (4 NVMe)": 24e9}
+def step(n, card_gb, tok=6e3 * 8e9, tokens=8192, adam="card", weights="card"):          <span class="c"># seconds per step, GB on the card</span>
+    calc = tokens / (tok / n); road = {"card": 0, "memory": 55e9, "disk": 24e9}; move = (2 * n * 2 / road[adam] if adam != "card" else 0) * (1 if adam == "memory" else 4) + (2 * n * 2 / road[weights] if weights != "card" else 0); host = n * 10 / 60e9 * .6 if adam != "card" else 0
+    on = (n * 2 if weights == "card" else n * 2 / 40) + (n * 10 if adam == "card" else 0) + 6e9; return calc, max(calc, calc + move * .6 + host), on / 1e9
+if __name__ == "__main__":
+    print("one card with 80 GB, everything is trained     | on the card | seconds per step | of which calculating")
+    for n, name in ((8e9, "8B"), (32e9, "32B")):
+        for t, kw in (("everything on the card", {}), ("Adam in ordinary memory", dict(adam="memory")), ("Adam and weights in ordinary memory", dict(adam="memory", weights="memory")), ("Adam on the disk", dict(adam="disk", weights="memory"))): c, s, g = step(n, 80, **kw); print(f"{name:4} {t:41} | {g:8.0f} GB | " + (f"{s:16.1f} | {c / s:.0%}" if g &lt; 78 else "doesn't fit"))
+    print("\nhow long 16 GB (8B with 16 bits) are on the road:"); [print(f"   {k:26} {16e9 / v:5.2f} s") for k, v in LINE.items()]
+
+<span class="c"># Output:</span>
+<span class="c"># one card with 80 GB, everything is trained     | on the card | seconds per step | of which calculating</span>
+<span class="c"># 8B   everything on the card                    |      102 GB | doesn't fit</span>
+<span class="c"># 8B   Adam in ordinary memory                   |       22 GB |              2.5 | 54%</span>
+<span class="c"># 8B   Adam and weights in ordinary memory       |        6 GB |              2.9 | 48%</span>
+<span class="c"># 8B   Adam on the disk                          |        6 GB |              5.7 | 24%</span>
+<span class="c"># 32B  everything on the card                    |      390 GB | doesn't fit</span>
+<span class="c"># 32B  Adam in ordinary memory                   |       70 GB |             10.1 | 54%</span>
+<span class="c"># 32B  Adam and weights in ordinary memory       |        8 GB |             11.5 | 48%</span>
+<span class="c"># 32B  Adam on the disk                          |        8 GB |             22.9 | 24%</span>
+<span class="c"># </span>
+<span class="c"># how long 16 GB (8B with 16 bits) are on the road:</span>
+<span class="c">#    card to card (NVLink 5)     0.02 s</span>
+<span class="c">#    ordinary memory (PCIe 5)    0.29 s</span>
+<span class="c">#    disk (4 NVMe)               0.67 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="te">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Tensor parallelism (Megatron)</h2>
+  <p class="lede">A large jigsaw, four people round one table. Each has a corner, and after every row they push their parts together.</p>
+  <div class="scene" data-scene="te"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The <b>table itself</b> gets cut up: each card has some attention heads and a slice of the middle part.</p>
+  <p style="max-width:78ch;color:var(--body)">After each half layer the partial results get added up. In our test the result’s the same to <b>0.00002</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">That’s a lot of talking: 136 GB per step with 400B. So only <b>inside one server</b>.</p>
+  <div class="scroll"><table><thead><tr><th>Cards</th><th>Weights per card</th><th>Largest difference</th><th>Adding up per step</th></tr></thead><tbody><tr><td>1</td><td>1,769,472</td><td>0.000015</td><td>none</td></tr><tr><td>2</td><td>884,736</td><td>0.000016</td><td>8 times, 5.3 MB</td></tr><tr><td>4</td><td>442,368</td><td>0.000018</td><td>8 times, 5.3 MB</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: server or network?</h3>
+  <ol class="oneline"><li>400B: 126 layers × 2 = 252 times adding up on the way there, 68 GB.</li><li>And the same again on the way back: 136 GB.</li><li>Inside the server: 136 ÷ 900 = <b>0.15 s</b>.</li><li>Over the network: 136 ÷ 50 = <b>2.7 s</b>, in every step.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Column slices in, row slices out.</li><li>Heads have to be divisible by the cards.</li><li>Up to 8 cards, or an NVLink rack.</li><li>The same trick when serving (topic 112).</li><li>FSDP shares storage, tensor shares work.</li></ul></div>
+  <details class="code"><summary>Python: cut up the real model, compare</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_3.py</a></div><pre><code><span class="c"># Purpose: one layer too large for one card: cut the tables themselves (tensor parallelism, as in Megatron). We split the attention heads and the middle part of our real model between 2 and 4 “cards”, check that exactly the same comes out, and count how often they have to talk.</span>
+import torch, torch.nn.functional as F
+from tune import Net, batch, make
+def split(m, N):          <span class="c"># what each card holds: a slice of the columns for q, k, v, up; a slice of the rows for o, down</span>
+    c = lambda w, d: w.chunk(N, d); return [[{n: (c(L[n].w, 0)[k], c(L[n].b, 0)[k]) for n in ("q", "k", "v", "up")} | {n: (c(L[n].w, 1)[k], L[n].b) for n in ("o", "down")} for L in m.L] for k in range(N)]
+def forward(m, S, x):
+    N, talk = len(S), 0; n = x.shape[1]; mask = torch.ones(n, n, dtype=torch.bool).tril()[None, None]; ln = lambda h, i: F.layer_norm(h, h.shape[-1:], m.N[i], m.N[i + 1]); h = m.e[x] + m.p[:n]
+    for l in range(4):
+        z, part = ln(h, 4 * l), []
+        for k in range(N):          <span class="c"># each card: its own heads only</span>
+            q, a, v = (F.linear(z, *S[k][l][t]).unflatten(-1, (4 // N, -1)).transpose(1, 2) for t in "qkv"); part.append(F.linear(F.scaled_dot_product_attention(q, a, v, attn_mask=mask).transpose(1, 2).flatten(-2), S[k][l]["o"][0]))
+        h = h + sum(part) + S[0][l]["o"][1]; talk += h.numel()          <span class="c"># one adding-up over the line</span>
+        z = ln(h, 4 * l + 2); part = [F.linear(F.gelu(F.linear(z, *S[k][l]["up"])), S[k][l]["down"][0]) for k in range(N)]; h = h + sum(part) + S[0][l]["down"][1]; talk += h.numel()
+    return ln(h, 16) @ m.e.T, talk
+if __name__ == "__main__":
+    m = Net(); x, _ = batch(make(8, 1))
+    with torch.no_grad():
+        ref = m(x); print("cards | weights of the layers per card | largest difference | adding up over the line per step")
+        for N in (1, 2, 4): S = split(m, N); y, t = forward(m, S, x); print(f"{N:5} | {sum(v[0].numel() for L in S[0] for v in L.values()):30,} | {float((y - ref).abs().max()):18.1e} | {'none' if N == 1 else f'{2 * len(m.L)} times, {t * 4 / 1e6:.1f} MB'}")
+    d, L, tok = 16384, 126, 8192; b = 2 * L * tok * d * 2; print(f"\nfor a 400-billion model (126 layers, width 16,384), 8,192 tokens: {2 * L} times on the way there, {b / 1e9:.0f} GB; and as much again on the way back\nwithin one server (900 GB/s): {2 * b / 900e9:.2f} s; over the network (50 GB/s): {2 * b / 50e9:.1f} s → only within one server")
+
+<span class="c"># Output:</span>
+<span class="c"># cards | weights of the layers per card | largest difference | adding up over the line per step</span>
+<span class="c">#     1 |                      1,769,472 |            1.5e-05 | none</span>
+<span class="c">#     2 |                        884,736 |            1.6e-05 | 8 times, 5.3 MB</span>
+<span class="c">#     4 |                        442,368 |            1.8e-05 | 8 times, 5.3 MB</span>
+<span class="c"># </span>
+<span class="c"># for a 400-billion model (126 layers, width 16,384), 8,192 tokens: 252 times on the way there, 68 GB; and as much again on the way back</span>
+<span class="c"># within one server (900 GB/s): 0.15 s; over the network (50 GB/s): 2.7 s → only within one server</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pi">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Pipeline parallelism and bubbles</h2>
+  <p class="lede">A car factory: station 1 puts in the engine, station 2 the doors. If there’s only one car on the line, three stations always stand around.</p>
+  <div class="scene" data-scene="pi"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Card 1 has the first layers, card 2 the next ones. Only the result at the edge goes across, so it also works over the network.</p>
+  <p style="max-width:78ch;color:var(--body)">At the start and at the end cards wait: the <b>bubble</b>. With one portion 75%, with 16 portions 16%.</p>
+  <p style="max-width:78ch;color:var(--body)">Few stations, many portions, and the way back has priority, then little memory’s needed for notes.</p>
+  <div class="scroll"><table><thead><tr><th>Waiting</th><th>1 portion</th><th>4</th><th>8</th><th>16</th></tr></thead><tbody><tr><td>2 stations</td><td>50%</td><td>20%</td><td>11%</td><td>6%</td></tr><tr><td><b>4 stations</b></td><td>75%</td><td>43%</td><td>27%</td><td><b>16%</b></td></tr><tr><td>8 stations</td><td>88%</td><td>64%</td><td>47%</td><td>30%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how many portions do I need?</h3>
+  <ol class="oneline"><li>Bubble = (S − 1) ÷ (P + S − 1).</li><li>4 stations, 8 portions: 3 ÷ 11 = 27%.</li><li>Goal 10%: 3 ÷ (P + 3) ≤ 0.10, so P ≥ <b>27</b>.</li><li>8 stations: P ≥ 63. So better fewer stations and more tensor or copies.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Little traffic, some waiting.</li><li>Balance the stations: the slowest one counts.</li><li>1F1B: way back first.</li><li>Not needed as long as FSDP’s enough.</li><li>Zero-bubble timetables: a few per cent more.</li></ul></div>
+  <details class="code"><summary>Python: draw the timetable</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_4.py</a></div><pre><code><span class="c"># Purpose: an assembly line: the first card has layers 1 to 20, the second 21 to 40 … While the first group of examples is being worked on, the others wait: the bubble. We draw the timetable and see how small portions shrink the bubble.</span>
+def plan(P, M):          <span class="c"># P stations, M portions; the way there and back, each station does one thing at a time; the way back has priority (1F1B)</span>
+    done_f, done_b, free, T, row = {}, {}, [0] * P, 0, [[] for _ in range(P)]; todo = {("F", p, m) for p in range(P) for m in range(M)} | {("B", p, m) for p in range(P) for m in range(M)}
+    while todo:
+        now = []
+        for p in range(P):
+            ready = [("B", p, m) for m in range(M) if ("B", p, m) in todo and (p, m) in done_f and (p == P - 1 or (p + 1, m) in done_b)] + [("F", p, m) for m in range(M) if ("F", p, m) in todo and (p == 0 or (p - 1, m) in done_f) and sum((p, k) in done_f and (p, k) not in done_b for k in range(M)) &lt; P - p + 0]
+            if ready: now.append(ready[0])
+        for p in range(P): j = next((n for n in now if n[1] == p), None); row[p].append("·" if not j else str(j[2] + 1) if j[0] == "F" else "abcdefghijklmnop"[j[2]])
+        for k, p, m in now: todo.remove((k, p, m)); (done_f if k == "F" else done_b)[p, m] = T
+        T += 1
+    return row, 1 - 2 * P * M / (P * T)
+if __name__ == "__main__":
+    for M in (1, 4): R, b = plan(4, M); print(f"4 stations, {M} portion{'s' if M &gt; 1 else ''} (numbers: there, letters: back, · = waiting)"); [print(f"   card {i + 1}: {' '.join(r)}") for i, r in enumerate(R)]; print(f"   waiting: {b:.0%}\n")
+    print("waiting with | " + " | ".join(f"{m:2} portions" for m in (1, 4, 8, 16))); [print(f"{p:2} stations  | " + " | ".join(f"{plan(p, m)[1]:11.0%}" for m in (1, 4, 8, 16))) for p in (2, 4, 8)]; print("\nformula: (stations − 1) ÷ (portions + stations − 1), e.g. 3 ÷ 11 =", f"{3 / 11:.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># 4 stations, 1 portion (numbers: there, letters: back, · = waiting)</span>
+<span class="c">#    card 1: 1 · · · · · · a</span>
+<span class="c">#    card 2: · 1 · · · · a ·</span>
+<span class="c">#    card 3: · · 1 · · a · ·</span>
+<span class="c">#    card 4: · · · 1 a · · ·</span>
+<span class="c">#    waiting: 75%</span>
+<span class="c"># </span>
+<span class="c"># 4 stations, 4 portions (numbers: there, letters: back, · = waiting)</span>
+<span class="c">#    card 1: 1 2 3 4 · · · a · b · c · d</span>
+<span class="c">#    card 2: · 1 2 3 · · a 4 b · c · d ·</span>
+<span class="c">#    card 3: · · 1 2 · a 3 b 4 c · d · ·</span>
+<span class="c">#    card 4: · · · 1 a 2 b 3 c 4 d · · ·</span>
+<span class="c">#    waiting: 43%</span>
+<span class="c"># </span>
+<span class="c"># waiting with |  1 portions |  4 portions |  8 portions | 16 portions</span>
+<span class="c">#  2 stations  |         50% |         20% |         11% |          6%</span>
+<span class="c">#  4 stations  |         75% |         43% |         27% |         16%</span>
+<span class="c">#  8 stations  |         88% |         64% |         47% |         30%</span>
+<span class="c"># </span>
+<span class="c"># formula: (stations − 1) ÷ (portions + stations − 1), e.g. 3 ÷ 11 = 27%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cm">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Combining all three</h2>
+  <p class="lede">A concert: the string quartet sits close together, the choir stands further back, and in 256 cities the same thing is being played at the same time.</p>
+  <div class="scene" data-scene="cm"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>Tensor</b> inside the server, <b>stations</b> between servers, <b>copies</b> across the whole hall. Whoever talks most sits closest.</p>
+  <p style="max-width:78ch;color:var(--body)">400B on 8,192 cards: 8 × 4 × 256. Copies alone don’t work, because each copy needs at least one text per step.</p>
+  <p style="max-width:78ch;color:var(--body)">A function tries out all the ways, throws out what doesn’t fit, and sorts by tokens per second and card.</p>
+  <div class="scroll"><table><thead><tr><th>Model, cards</th><th>Copies × tensor × stations</th><th>GB per card</th><th>Tokens/s per card</th></tr></thead><tbody><tr><td>7B, 8</td><td>8 × 1 × 1, FSDP</td><td>12</td><td>9,524</td></tr><tr><td>400B, 64</td><td colspan="3">nothing fits</td></tr><tr><td>400B, 512</td><td>128 × 4 × 1, FSDP</td><td>15</td><td>163</td></tr><tr><td><b>400B, 8,192</b></td><td><b>256 × 8 × 4</b>, FSDP</td><td>2</td><td>117</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why not 8,192 copies?</h3>
+  <ol class="oneline"><li>One step: about 2 million tokens. More doesn’t help learning any longer.</li><li>One copy needs at least one text: 8,192 tokens.</li><li>2,097,152 ÷ 8,192 = <b>256 copies</b> at most.</li><li>8,192 cards ÷ 256 = 32 cards per copy: 8 (tensor) × 4 (stations).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>dp × tp × pp = number of cards.</li><li>The size of the group limits the copies.</li><li>Memory decides what’s possible, the line what’s fast.</li><li>Calculate first, then measure with 50 steps.</li><li>With experts comes a fourth cut.</li></ul></div>
+  <details class="code"><summary>Python: try out all the ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_5.py</a></div><pre><code><span class="c"># Purpose: all three cuts at once. For a model and a cluster we go through every way of sharing out (copies × tensor × pipeline), throw out what doesn't fit into memory, and calculate the time per step. Which one wins, and why?</span>
+from dataclasses import dataclass
+@dataclass
+class Model: name: str; n: float; layers: int; width: int
+SMALL, BIG = Model("7B", 7e9, 32, 4096), Model("400B", 405e9, 126, 16384)
+FLOPS, INSIDE, OUTSIDE, MEM = 4e14, 900e9, 50e9, 74e9          <span class="c"># useful calculations per second and card; line within a server of 8 and between servers; usable memory</span>
+def step(m, dp, tp, pp, group, portions=8, zero=False):          <span class="c"># dp copies, tp cards share each layer, pp stations; group: tokens of all the copies together per step</span>
+    cards, tokens = tp * pp, group / dp
+    if tokens &lt; 8192: return None, 0          <span class="c"># a copy can't work on less than one text</span>
+    hold = m.n / cards * (2 + 2 + (8 / dp if zero else 8)) + m.layers / pp * (tokens / portions * min(portions, pp)) * m.width * 2 / tp * 2; zero_talk = 0
+    if zero: hold = m.n / cards * (12 / dp) + m.n / m.layers / tp * 2 * 2 + m.layers / pp * tokens / portions * m.width * 2 / tp * 2; zero_talk = m.n / cards * 2 * (dp - 1) / dp / (INSIDE if dp * cards &lt;= 8 else OUTSIDE)
+    if hold &gt; MEM: return None, hold
+    calc = 6 * m.n * tokens / cards / FLOPS; bubble = (pp - 1) / (portions + pp - 1); t = calc / (1 - bubble); t += 4 * m.layers / pp * tokens * m.width * 2 * (tp - 1) / tp / (INSIDE if tp &lt;= 8 else OUTSIDE) if tp &gt; 1 else 0; t += 2 * tokens * m.width * 2 / OUTSIDE if pp &gt; 1 else 0; g = 2 * m.n / cards * 2 * (dp - 1) / dp / (INSIDE if dp * cards &lt;= 8 else OUTSIDE); return t + max(0, g - .7 * calc) + max(0, zero_talk - .5 * calc), hold
+def ways(m, cards, group):
+    out = []
+    for tp in (1, 2, 4, 8, 16):
+        for pp in (1, 2, 4, 8, 16, 32):
+            if cards % (tp * pp) == 0 and pp &lt;= m.layers:
+                for z in (False, True):
+                    t, h = step(m, cards // (tp * pp), tp, pp, group, zero=z)
+                    if t: out.append((group / t / cards, cards // (tp * pp), tp, pp, z, h / 1e9))
+    return sorted(out, reverse=True)
+if __name__ == "__main__":
+    for m, cards, group in ((SMALL, 8, 2 ** 17), (BIG, 64, 2 ** 20), (BIG, 512, 2 ** 20), (BIG, 8192, 2 ** 21)):
+        W = ways(m, cards, group); print(f"\n{m.name} on {cards:,} cards, {group:,} tokens per step: {len(W)} ways fit\n   copies × tensor × stations | ZeRO 3 | GB per card | tokens per second and card"); [print(f"   {d:6} × {t:6} × {p:8} | {'yes' if z else 'no':6} | {h:11.0f} | {s:.0f}") for s, d, t, p, z, h in W[:3]]
+
+<span class="c"># Output:</span>
+<span class="c"># </span>
+<span class="c"># 7B on 8 cards, 131,072 tokens per step: 19 ways fit</span>
+<span class="c">#    copies × tensor × stations | ZeRO 3 | GB per card | tokens per second and card</span>
+<span class="c">#         8 ×      1 ×        1 | yes    |          12 | 9524</span>
+<span class="c">#         4 ×      2 ×        1 | yes    |          12 | 9419</span>
+<span class="c">#         4 ×      2 ×        1 | no     |          43 | 9419</span>
+<span class="c"># </span>
+<span class="c"># 400B on 64 cards, 1,048,576 tokens per step: 0 ways fit</span>
+<span class="c">#    copies × tensor × stations | ZeRO 3 | GB per card | tokens per second and card</span>
+<span class="c"># </span>
+<span class="c"># 400B on 512 cards, 1,048,576 tokens per step: 33 ways fit</span>
+<span class="c">#    copies × tensor × stations | ZeRO 3 | GB per card | tokens per second and card</span>
+<span class="c">#       128 ×      4 ×        1 | yes    |          15 | 163</span>
+<span class="c">#        64 ×      8 ×        1 | yes    |          13 | 161</span>
+<span class="c">#       128 ×      2 ×        2 | yes    |          18 | 146</span>
+<span class="c"># </span>
+<span class="c"># 400B on 8,192 cards, 2,097,152 tokens per step: 21 ways fit</span>
+<span class="c">#    copies × tensor × stations | ZeRO 3 | GB per card | tokens per second and card</span>
+<span class="c">#       256 ×      8 ×        4 | yes    |           2 | 117</span>
+<span class="c">#       256 ×      4 ×        8 | yes    |           4 | 87</span>
+<span class="c">#       128 ×      8 ×        8 | yes    |           2 | 86</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ch">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Choosing for a 7B vs a 400B model</h2>
+  <p class="lede">For the weekly shopping you take the bicycle, for moving house a lorry. Nobody rents the lorry for the milk.</p>
+  <div class="scene" data-scene="ch"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)"><b>7B</b>: LoRA on one card; several cards: copies; everything trained: FSDP over a server.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>70B</b>: with LoRA one server, everything trained two servers.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>400B</b>: at least 80 cards, sensibly 512 and up, tensor + FSDP or stations, and a team for operations.</p>
+  <div class="scroll"><table><thead><tr><th>Model</th><th>Cards</th><th>What’s trained</th><th>Plan</th></tr></thead><tbody><tr><td>7B</td><td>1</td><td>LoRA</td><td>1 card</td></tr><tr><td>7B</td><td>8</td><td>everything</td><td>FSDP, 20 GB each</td></tr><tr><td>70B</td><td>8</td><td>LoRA</td><td>FSDP, 28 GB each</td></tr><tr><td>70B</td><td>16</td><td>everything</td><td>tensor + FSDP, 62 GB each</td></tr><tr><td>405B</td><td>16</td><td>everything</td><td><b>too few: at least 80</b></td></tr><tr><td>405B</td><td>512</td><td>everything</td><td>tensor + FSDP/stations, 19 GB each</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: 405B: how many cards at least?</h3>
+  <ol class="oneline"><li>405 billion × 12 bytes = 4,860 GB.</li><li>Per card 74 GB usable, of which 10 for the layer at hand and notes: 64 GB.</li><li>4,860 ÷ 64 = 76. In whole servers of 8: <b>80 cards</b>.</li><li>80 × ₹359 = ₹28,720 an hour. That’s the point at which you ask about LoRA once more.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>First: is LoRA enough?</li><li>Then: one card, one server, several.</li><li>The first yes wins.</li><li>Every cut costs debugging time.</li><li>For the interview: be able to calculate 12 bytes × weights ÷ cards.</li></ul></div>
+  <details class="code"><summary>Python: a plan in one minute</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_6.py</a></div><pre><code><span class="c"># Purpose: a plan in one minute. From the size of the model, the cards and the length of the texts: the simplest way that fits, in the order in which you'd try it. For 7, 32, 70 and 400 billion weights.</span>
+def gb(n, how): return n / 1e9 * {"QLoRA": .52, "LoRA": 2.05, "everything": 12}[how]          <span class="c"># weights + learning, without the notes</span>
+def plan(n, cards, server=8, how="everything", mem=74, notes=10):          <span class="c"># the first line that fits is the answer</span>
+    one = gb(n, how) + notes
+    if one &lt;= mem: return "1 card" if cards == 1 else f"DDP, {cards} copies"
+    need = lambda c: gb(n, how) / c + notes
+    if cards == 1: return f"doesn't fit ({one:.0f} GB): LoRA, QLoRA or more cards"
+    if cards &lt;= server and need(cards) &lt;= mem: return f"FSDP over {cards} cards ({need(cards):.0f} GB each)"
+    if need(server) &lt;= mem: return f"FSDP, {cards // server} copies of {server} cards" if n &lt; 3e10 else f"FSDP over all {cards} cards ({need(cards):.0f} GB each)"
+    if need(cards) &gt; mem: return f"too few cards: at least {next(c for c in range(cards, 9999, server) if need(c) &lt;= mem)}"
+    return f"tensor parallel within each server ({server}) + FSDP or pipeline between {cards // server} servers ({need(cards):.0f} GB each)"
+if __name__ == "__main__":
+    print("model | cards | what is trained | plan"); [print(f"{int(n / 1e9):4}B | {c:5} | {h:15} | {plan(n, c, how=h)}") for n, c, h in ((7e9, 1, "everything"), (7e9, 1, "LoRA"), (7e9, 8, "everything"), (7e9, 8, "LoRA"), (32e9, 8, "everything"), (70e9, 1, "QLoRA"), (70e9, 8, "LoRA"), (70e9, 16, "everything"), (405e9, 16, "everything"), (405e9, 16, "LoRA"), (405e9, 512, "everything"))]
+
+<span class="c"># Output:</span>
+<span class="c"># model | cards | what is trained | plan</span>
+<span class="c">#    7B |     1 | everything      | doesn't fit (94 GB): LoRA, QLoRA or more cards</span>
+<span class="c">#    7B |     1 | LoRA            | 1 card</span>
+<span class="c">#    7B |     8 | everything      | FSDP over 8 cards (20 GB each)</span>
+<span class="c">#    7B |     8 | LoRA            | DDP, 8 copies</span>
+<span class="c">#   32B |     8 | everything      | FSDP over 8 cards (58 GB each)</span>
+<span class="c">#   70B |     1 | QLoRA           | 1 card</span>
+<span class="c">#   70B |     8 | LoRA            | FSDP over 8 cards (28 GB each)</span>
+<span class="c">#   70B |    16 | everything      | tensor parallel within each server (8) + FSDP or pipeline between 2 servers (62 GB each)</span>
+<span class="c">#  405B |    16 | everything      | too few cards: at least 80</span>
+<span class="c">#  405B |    16 | LoRA            | tensor parallel within each server (8) + FSDP or pipeline between 2 servers (62 GB each)</span>
+<span class="c">#  405B |   512 | everything      | tensor parallel within each server (8) + FSDP or pipeline between 64 servers (19 GB each)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “train a 400B model”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Memory</b><span>12 bytes per weight</span></div><div><b>2. Topology</b><span>TP in node, PP across</span></div><div><b>3. Batch</b><span>caps the copies</span></div><div><b>4. Reality</b><span>bubble, failures, tokens/s</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I start with memory. Full training needs about twelve bytes per parameter: two for weights, two for gradients, eight for Adam. For four hundred billion that’s nearly five terabytes, so at least eighty cards before I even think about speed. The first tool is always FSDP, which is ZeRO stage three: every card owns a slice of weights, gradients and optimizer state, and gathers each layer just before using it. The result’s mathematically identical and traffic goes up by about half. For seven billion parameters on one node that’s the whole answer. At four hundred billion on thousands of cards something else limits me: the global batch. If a step has two million tokens and a sequence has eight thousand, I can’t have more than two hundred and fifty-six replicas, so each replica has to span several cards. Then I map communication to hardware. Tensor parallelism all-reduces twice per layer, over a hundred gigabytes per step at this size, so it stays inside a node on NVLink. Between nodes I use pipeline stages, which only send activations at the boundary, but create a bubble of stages minus one over microbatches plus stages minus one. So I keep stages few and microbatches many. A layout like eight by four by two hundred and fifty-six comes out of that. I’d enumerate the options against a memory and bandwidth model, benchmark the best three for fifty steps, and compare tokens per second per card. And I’d ask first whether LoRA would do, because then it’s one node.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s the difference between ZeRO stages 2 and 3?</li><li>Why does tensor parallelism need NVLink?</li><li>Derive the pipeline bubble.</li><li>When would you use offloading?</li><li>What does MoE change?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Measure, don’t believe</th><td>50 steps with each of the three best plans. The calculation’s often 20% off, the order’s usually right.</td></tr><tr><th>Checkpoints in pieces</th><td>With FSDP every card saves its own piece. Test early that it can also be loaded with a different number of cards.</td></tr><tr><th>Largest risk: wrong wiring</th><td>If the ranks are arranged wrongly, tensor runs over the network, and everything’s 5 times slower without an error message.</td></tr><tr><th>Notes are the other half</th><td>With long texts not the weights fill the card but the notes. Recompute (topic 134), then cut the length as well.</td></tr><tr><th>Choose tools that somebody knows</th><td>FSDP in PyTorch, Megatron-Core, DeepSpeed, TorchTitan. A tool that nobody understands costs more than 10% of speed.</td></tr><tr><th>The same cuts for serving</th><td>Tensor and stations are also used for answering (topic 112), only without a way back.</td></tr><tr><th>Uneven stations</th><td>The first and the last one have extra work (word list). Give them fewer layers.</td></tr><tr><th>Numbers that matter</th><td>Tokens per second and card, share of the theoretical maximum (MFU 35–50% is good), waiting in %, GB free.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write <code>bubble(stations, portions)</code> and <code>zero(n, cards, stage)</code>: the share of waiting and the GB per card for the four stages. Check the bubble against the timetable.</p>
+  <p style="max-width:78ch;color:var(--body)">And <code>portions_for(stations, most)</code>: how many portions are needed so that at most this share is waiting?</p>
+  <details class="code"><summary>Solution: bubble and stages</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a135_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a135_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: the bubble by formula and by timetable, and memory per card for ZeRO.</span>
+from a135_4 import plan
+def bubble(stations, portions): return (stations - 1) / (portions + stations - 1)
+def zero(n, cards, stage, weight=2, grad=2, adam=8): return n * (weight / (cards if stage &gt;= 3 else 1) + grad / (cards if stage &gt;= 2 else 1) + adam / (cards if stage &gt;= 1 else 1)) / 1e9
+def portions_for(stations, most): m = 1; [m := m + 1 for _ in range(999) if bubble(stations, m) &gt; most]; return m
+if __name__ == "__main__":
+    for p, m in ((4, 1), (4, 8), (8, 16)): a, b = bubble(p, m), plan(p, m)[1]; print(f"{p} stations, {m:2} portions: formula {a:.0%}, timetable {b:.0%}"); assert abs(a - b) &lt; .011
+    print("portions needed for at most 10% waiting:", {p: portions_for(p, .10) for p in (2, 4, 8, 16)}); print("8B on 8 cards, GB each:", {f"stage {s}": round(zero(8e9, 8, s), 1) for s in range(4)}); assert zero(8e9, 8, 0) == 96 and zero(8e9, 8, 3) == 12 and portions_for(4, .1) == 27
+
+<span class="c"># Output:</span>
+<span class="c"># 4 stations,  1 portions: formula 75%, timetable 75%</span>
+<span class="c"># 4 stations,  8 portions: formula 27%, timetable 27%</span>
+<span class="c"># 8 stations, 16 portions: formula 30%, timetable 30%</span>
+<span class="c"># portions needed for at most 10% waiting: {2: 9, 4: 27, 8: 63, 16: 135}</span>
+<span class="c"># 8B on 8 cards, GB each: {'stage 0': 96.0, 'stage 1': 40.0, 'stage 2': 26.0, 'stage 3': 12.0}</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Does it fit, and how?</h2>
+  <p class="lede">Size, cards, stations → GB per card and share of waiting.</p>
+  <div class="calc">
+   <div>
+    <label for="zN">Weights in billions<input id="zN" type="number" inputmode="decimal" min="0" step="any" value="70"></label>
+    <label for="zC">Cards per copy<input id="zC" type="number" inputmode="decimal" min="0" step="any" value="16"></label>
+    <label for="zB">Bytes per weight (everything 12, LoRA about 2.05)<input id="zB" type="number" inputmode="decimal" min="2" step="any" value="12"></label>
+    <label for="zM">Usable GB per card<input id="zM" type="number" inputmode="decimal" min="0" step="any" value="74"></label>
+    <label for="zS">Stations<input id="zS" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="zP">Portions<input id="zP" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="70|16|12|74|2|8">70B, two servers</button><button class="chip" type="button" data-p="7|1|2.05|74|1|1">7B, LoRA, one card</button><button class="chip" type="button" data-p="405|512|12|74|4|16">405B, 512 cards</button><button class="chip" type="button" data-p="32|8|12|74|1|1">32B, one server</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>12 bytes</b><span>per weight: 2 + 2 + 8</span></div><div><b>96 → 40 → 26 → 12</b><span>GB: DDP, ZeRO 1, 2, 3</span></div><div><b>1.5 ×</b><span>over the line with FSDP</span></div><div><b>54%</b><span>card works, with offloading</span></div><div><b>0.00002</b><span>difference after cutting</span></div><div><b>0.15 / 2.7 s</b><span>server / network</span></div><div><b>75% → 16%</b><span>bubble: 1 → 16 portions</span></div><div><b>(S−1) ÷ (P+S−1)</b><span>the bubble</span></div><div><b>8 × 4 × 256</b><span>400B on 8,192 cards</span></div><div><b>256</b><span>copies at most</span></div><div><b>80</b><span>cards at least for 405B</span></div><div><b>35–50%</b><span>of the maximum is good</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 135 in AI Engineer, Volume 3. Next: topic 136, running long training jobs. Queues, saving in time, a card that quietly calculates wrongly, and what a weekend without supervision costs.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A model cut between four cards","objects":[{"id":"b0","type":"box","x":72,"y":112,"w":1.4,"d":1.4,"h":1.4,"t":"blue","name":""},{"id":"b1","type":"box","x":124,"y":112,"w":1.4,"d":1.4,"h":1.4,"t":"blue","name":""},{"id":"b2","type":"box","x":176,"y":112,"w":1.4,"d":1.4,"h":1.4,"t":"blue","name":""},{"id":"b3","type":"box","x":228,"y":112,"w":1.4,"d":1.4,"h":1.4,"t":"blue","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"An assembly line with a gap","objects":[{"id":"b0","type":"box","x":46,"y":116,"w":1.1,"d":1.1,"h":0.1,"t":"gray","name":""},{"id":"b1","type":"box","x":88,"y":116,"w":1.1,"d":1.1,"h":0.1,"t":"gray","name":""},{"id":"b2","type":"box","x":130,"y":116,"w":1.1,"d":1.1,"h":1.4,"t":"amber","name":""},{"id":"b3","type":"box","x":172,"y":116,"w":1.1,"d":1.1,"h":1.4,"t":"amber","name":""},{"id":"b4","type":"box","x":214,"y":116,"w":1.1,"d":1.1,"h":1.4,"t":"amber","name":""},{"id":"b5","type":"box","x":256,"y":116,"w":1.1,"d":1.1,"h":0.1,"t":"gray","name":""}],"steps":[{"o":{},"f":[]}]},"ze":{"own":1,"vb":[420,236],"label":"Eight workers, one set of books","mean":{"red":"Four times the same","amber":"Partly shared","lime":"Shared out","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 1","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 2","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 3","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 4","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"GB per card (8 cards, 4 shown)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"8 billion weights","rows":["weights       16 GB","gradients     16 GB","Adam          64 GB"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"DDP: everybody has everything","m":[["Each card","96 GB"],["All 8 together","!768 GB"],["Really different","96 GB"],["Does it fit?","no"]],"o":{"x1":{"t":"red","h":3,"p":"=96"},"x2":{"t":"red","h":3,"p":"=96"},"x3":{"t":"red","h":3,"p":"=96"},"x4":{"t":"red","h":3,"p":"=96"},"k":{"t":"red","nm":"DDP","rows":["weights       8 × 16","gradients     8 × 16","Adam          8 × 64","= 672 GB for nothing"],"hl":{"3":"red"}},"z":{"p":"=eight encyclopaedias","pt":"red"}},"f":[],"what":"With DDP (last topic) each card keeps <b>everything<\/b>: weights, gradients and Adam’s notes, 96 GB for 8 billion weights. Eight cards, eight times the same. No 80 GB card manages that.","say":"DDP replicates 12 bytes per parameter on every rank.","ask":["12 bytes?","Weights 2, gradients 2, Adam’s two averages with 32 bits: 8."]},{"title":"ZeRO 1: share out Adam’s notes","m":[["Each card","40 GB"],["Updates","only its eighth"],["Over the line","the same as DDP"],["Result","the same"]],"o":{"x1":{"t":"amber","h":1.25,"p":"=40"},"x2":{"t":"amber","h":1.25,"p":"=40"},"x3":{"t":"amber","h":1.25,"p":"=40"},"x4":{"t":"amber","h":1.25,"p":"=40"},"k":{"t":"amber","nm":"stage 1","rows":["weights           16","gradients         16","Adam 64 ÷ 8 =      8","40 instead of 96 GB"],"hl":{"2":"lime"}},"z":{"p":"=each keeps one volume","pt":"amber"}},"f":[],"what":"The largest pile first: each card keeps Adam’s notes for <b>an eighth<\/b> of the weights and updates only those. Then they give each other the finished pieces. 96 → 40 GB, and not a byte more goes over the line.","say":"Stage 1: shard optimizer state. Free lunch.","ask":["Why not more on the line?","DDP’s passing round consists of two halves: add up, distribute. In between is exactly the place at which each one has its own piece."]},{"title":"ZeRO 2: the gradients too","m":[["Each card","26 GB"],["Gradients","straight to the owner"],["Over the line","still the same"],["Result","the same"]],"o":{"x1":{"t":"amber","h":0.81,"p":"=26"},"x2":{"t":"amber","h":0.81,"p":"=26"},"x3":{"t":"amber","h":0.81,"p":"=26"},"x4":{"t":"amber","h":0.81,"p":"=26"},"k":{"t":"amber","nm":"stage 2","rows":["weights           16","gradients 16 ÷ 8 = 2","Adam      64 ÷ 8 = 8","26 instead of 96 GB"],"hl":{"1":"lime","2":"lime"}},"z":{"p":"=post goes to its owner","pt":"amber"}},"f":[],"what":"Nobody needs the whole gradient: each piece goes <b>straight to its owner<\/b>. 26 GB are left, most of it the weights. Up to here ZeRO costs practically nothing.","say":"Stage 2: shard gradients as well.","ask":["Does somebody still use stages 1 and 2?","Yes, when the weights fit comfortably: they’re the simplest ones."]},{"title":"ZeRO 3 = FSDP: the weights too","m":[["Each card","12 GB"],["Before each layer","fetch it quickly"],["Over the line","1.5 × as much"],["With 64 cards","1.5 GB each"]],"o":{"x1":{"t":"lime","h":0.38,"p":"=12"},"x2":{"t":"lime","h":0.38,"p":"=12"},"x3":{"t":"lime","h":0.38,"p":"=12"},"x4":{"t":"lime","h":0.38,"p":"=12"},"k":{"t":"lime","nm":"stage 3 = FSDP","rows":["everything ÷ 8 =  12","+ the layer at hand","+ notes","over the line: × 1.5"],"hl":{"0":"lime","3":"amber"}},"z":{"p":"=borrow, read, give back","pt":"lime"}},"f":[],"what":"Now the weights as well: each card owns an eighth. Before a layer’s turn everybody fetches it, calculates, and throws it away again. <b>12 GB instead of 96<\/b>. Price: half as much again over the line. In PyTorch it’s called <b>FSDP<\/b>.","say":"Stage 3 / FSDP: shard parameters, all-gather per layer.","ask":["And the result?","Exactly the same as with one large card: in our test after five steps not one digit was different."]}]},"of":{"own":1,"vb":[420,236],"label":"The desk’s full: use the cupboard","mean":{"red":"Doesn’t fit","amber":"Slower","lime":"Fits","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"all","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Adam","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"both","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"disk","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"GB on the card: 32 billion weights"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"how fast is the road?","rows":["card–card    900 GB/s","memory        55 GB/s","disk          24 GB/s"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"390 GB don’t fit into 80","m":[["32B, everything","390 GB"],["The card has","80 GB"],["Second card?","you only have this one"],["So","put it somewhere else"]],"o":{"x1":{"t":"red","h":3,"p":"=390"},"k":{"t":"red","nm":"32B, all of it","rows":["weights          64 GB","gradients        64 GB","Adam            256 GB","card: 80 GB"],"hl":{"3":"red"}},"z":{"p":"=desk too small","pt":"red"}},"f":[],"what":"One card, 32 billion weights, everything’s to be trained: <b>390 GB<\/b>. The card has 80. But most of it isn’t needed most of the time: Adam’s notes are needed once per step.","say":"Most training state is idle most of the time.","ask":["When is each thing needed?","Weights and notes all the time, a layer’s weights only in its turn, Adam once at the end."]},{"title":"Adam’s notes into the cupboard","m":[["On the card","70 GB"],["In ordinary memory","320 GB"],["Per step","5.5 → 10.1 s"],["Card works","54%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":0.54,"p":"=70"},"k":{"t":"amber","nm":"Adam in the memory","rows":["on the card     70 GB","in the memory  320 GB","step            10.1 s","card works        54%"],"hl":{"0":"lime","3":"amber"}},"z":{"p":"=cupboard, once per step","pt":"amber"}},"f":[],"what":"Adam’s notes and the gradients move into <b>ordinary memory<\/b>, and the processor makes the update there. 70 GB fit. Price: the card only works <b>54%<\/b> of the time, the rest it waits for the cupboard.","say":"Optimizer offload: fits, at about half the speed.","ask":["What does it take?","A server with enough ordinary memory: here 320 GB. That’s much cheaper than cards."]},{"title":"The weights too: only 8 GB","m":[["On the card","8 GB"],["Each layer","fetched, calculated, away"],["Per step","11.5 s"],["Even 200B","would run"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":0.1,"p":"=8"},"k":{"t":"amber","nm":"weights out as well","rows":["on the card       8 GB","step            11.5 s","card works        48%","room for long texts"],"hl":{"0":"lime","2":"amber"}},"z":{"p":"=one book on the desk","pt":"amber"}},"f":[],"what":"The weights also wait outside and come <b>layer by layer<\/b>. 8 GB on the card, and a step takes 11.5 instead of 10.1 seconds: not much slower, because fetching and calculating overlap.","say":"Parameter streaming: prefetch the next layer while computing.","ask":["Why isn’t it much worse?","While layer 7 is calculating, layer 8’s already on the road."]},{"title":"On the disk: a quarter of the speed","m":[["Per step","22.9 s"],["Card works","!24%"],["Costs","four times the hours"],["Good for","trying things out"]],"o":{"x3":{"t":"gray"},"x4":{"t":"red","h":0.1,"p":"=8"},"k":{"t":"red","nm":"seconds per step, 32B","rows":["calculating only   5.5","Adam in memory    10.1","+ weights         11.5","Adam on the disk  22.9"],"hl":{"3":"red"}},"z":{"p":"=fetch it from the cellar","pt":"red"}},"f":[],"what":"On the disk it always fits, but the card works only <b>24%<\/b> of the time and you pay for 100%. Rule: offloading is for “it has to run <b>at all<\/b>”. If you train every day, LoRA or a second card is cheaper.","say":"Offload trades GPU-hours for capacity.","ask":["And unified memory, as in Grace Hopper?","There the road to the ordinary memory’s about 7 times as wide. That makes offloading much less painful."]}]},"te":{"own":1,"vb":[420,236],"label":"One layer, several cards","mean":{"blue":"Its slice","purple":"Adding up","lime":"The same result","red":"Too slow","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 1","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 2","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 3","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"card 4","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"one layer of the model"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the table for “up”","rows":["192 × 768 numbers","every card gets","  a slice of columns"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Cut the table, not the pile","m":[["Until now","each card whole layers"],["Now","each a slice of EVERY layer"],["Heads","4 → 1 per card"],["Middle part","a quarter each"]],"o":{"x1":{"t":"blue","h":0.7},"x2":{"t":"blue","h":0.7},"x3":{"t":"blue","h":0.7},"x4":{"t":"blue","h":0.7},"k":{"t":"blue","nm":"weights per card","rows":["1 card     1,769,472","2 cards      884,736","4 cards      442,368",""],"hl":{"2":"blue"}},"z":{"p":"=four people, one jigsaw","pt":"blue"}},"f":[],"what":"FSDP shares out <b>storage<\/b>, but each card still calculates whole layers. Here we share out the <b>calculating<\/b>: each card has some of the attention heads and a slice of the middle part. It never sees the rest.","say":"Tensor parallelism splits the matrix multiply itself.","ask":["Why heads?","They work independently of each other anyway. A natural place to cut."]},{"title":"Then add up what each one found","m":[["After attention","add up once"],["After the middle part","once more"],["Per layer","2 times"],["Every card","then knows the same"]],"o":{"x1":{"t":"purple","h":0.7},"x2":{"t":"purple","h":0.7},"x3":{"t":"purple","h":0.7},"x4":{"t":"purple","h":0.7},"k":{"t":"purple","nm":"twice per layer","rows":["slices calculate","  → partial results","→ add up over the line","→ next slice"],"hl":{"2":"purple"}},"z":{"p":"=put the pieces together","pt":"purple"}},"f":[],"what":"Each card has a <b>partial result<\/b>. Adding them up gives exactly what the whole table would’ve given. That happens twice in every layer, and nobody can go on before it’s finished.","say":"Column-split in, row-split out, one all-reduce each.","ask":["Why exactly columns, then rows?","Then the intermediate result can stay cut up. So one adding-up per pair of tables, not two."]},{"title":"Really tried out: the same answer","m":[["Our model","cut into 1, 2, 4"],["Difference","0.00002"],["That’s","only rounding"],["Over the line","5.3 MB, 8 times"]],"o":{"x1":{"t":"lime","h":0.7},"x2":{"t":"lime","h":0.7},"x3":{"t":"lime","h":0.7},"x4":{"t":"lime","h":0.7},"k":{"t":"lime","nm":"largest difference","rows":["1 card      0.000015","2 cards     0.000016","4 cards     0.000018","→ rounding, no more"],"hl":{"3":"lime"}},"z":{"p":"=nobody notices the cut","pt":"lime"}},"f":[],"what":"We cut our own model up this way and compare: with 1, 2 and 4 cards the <b>same numbers<\/b>, apart from rounding in the fifth place. The model doesn’t notice that it’s been cut up.","say":"Mathematically identical, up to float error.","ask":["Does that work with any number of cards?","The heads have to be divisible. 32 heads: 2, 4, 8, 16, 32 cards."]},{"title":"Only inside one server","m":[["400B, 8,192 tokens","252 times adding up"],["There and back","136 GB"],["In the server","0.15 s"],["Over the network","!2.7 s"]],"o":{"x1":{"t":"red","h":1.5},"x2":{"t":"red","h":1.5},"x3":{"t":"red","h":1.5},"x4":{"t":"red","h":1.5},"k":{"t":"red","nm":"136 GB per step","rows":["NVLink 900 GB/s 0.15 s","network 50 GB/s 2.7  s","","→ at most 8 cards"],"hl":{"0":"lime","1":"red"}},"z":{"p":"=shout across the table, not by post","pt":"red"}},"f":[],"what":"With a 400-billion model that’s <b>136 GB per step<\/b>. Inside a server (900 GB/s) 0.15 seconds, over the network 2.7. So the rule: tensor parallelism only <b>within one server<\/b>, i.e. up to 8 cards (or a rack that’s wired like one).","say":"TP needs NVLink. Keep it inside the node.","ask":["What about racks with 72 cards?","NVL72 wires 72 cards as if in one server. There TP can be larger."]}]},"pi":{"own":1,"vb":[420,236],"label":"The assembly line and its bubble","mean":{"amber":"There","teal":"Back","red":"Waiting","lime":"Little waiting","gray":"Not looked at"},"objects":[{"id":"g1","type":"box","x":134.1,"y":65.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g2","type":"box","x":119.4,"y":74.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g3","type":"box","x":104.6,"y":82.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g4","type":"box","x":89.9,"y":91.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g5","type":"box","x":75.2,"y":99.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g6","type":"box","x":60.5,"y":108.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g7","type":"box","x":45.8,"y":116.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g8","type":"box","x":148.8,"y":74.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g9","type":"box","x":134.1,"y":82.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g10","type":"box","x":119.4,"y":91.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g11","type":"box","x":104.6,"y":99.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g12","type":"box","x":89.9,"y":108.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g13","type":"box","x":75.2,"y":116.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g14","type":"box","x":60.5,"y":125.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g15","type":"box","x":163.5,"y":82.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g16","type":"box","x":148.8,"y":91.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g17","type":"box","x":134.1,"y":99.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g18","type":"box","x":119.4,"y":108.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g19","type":"box","x":104.6,"y":116.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g20","type":"box","x":89.9,"y":125.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g21","type":"box","x":75.2,"y":133.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g22","type":"box","x":178.2,"y":91.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g23","type":"box","x":163.5,"y":99.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g24","type":"box","x":148.8,"y":108.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g25","type":"box","x":134.1,"y":116.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g26","type":"box","x":119.4,"y":125.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g27","type":"box","x":104.6,"y":133.8,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"g28","type":"box","x":89.9,"y":142.3,"w":0.93,"d":0.93,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":110,"y":30,"name":"4 cards (rows), time →"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"4 stations","rows":["card 1: layers 1–20","card 2: layers 21–40","card 3, card 4 …"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One portion: 75% waiting","m":[["Card 1","works, then waits"],["Card 4","waits, then works"],["Working","25%"],["Waiting","!75%"]],"o":{"g1":{"t":"amber","h":0.5},"g2":{"t":"gray","h":0.05},"g3":{"t":"gray","h":0.05},"g4":{"t":"gray","h":0.05},"g5":{"t":"gray","h":0.05},"g6":{"t":"gray","h":0.05},"g7":{"t":"gray","h":0.05},"g8":{"t":"gray","h":0.05},"g9":{"t":"amber","h":0.5},"g10":{"t":"gray","h":0.05},"g11":{"t":"gray","h":0.05},"g12":{"t":"gray","h":0.05},"g13":{"t":"gray","h":0.05},"g14":{"t":"gray","h":0.05},"g15":{"t":"gray","h":0.05},"g16":{"t":"gray","h":0.05},"g17":{"t":"amber","h":0.5},"g18":{"t":"gray","h":0.05},"g19":{"t":"gray","h":0.05},"g20":{"t":"gray","h":0.05},"g21":{"t":"gray","h":0.05},"g22":{"t":"gray","h":0.05},"g23":{"t":"gray","h":0.05},"g24":{"t":"gray","h":0.05},"g25":{"t":"amber","h":0.5},"g26":{"t":"teal","h":0.5},"g27":{"t":"gray","h":0.05},"g28":{"t":"gray","h":0.05},"k":{"t":"red","nm":"one portion","rows":["1 · · · · · · a","· 1 · · · · a ·","· · 1 · · a · ·","· · · 1 a · · ·"],"hl":{"0":"red"}},"z":{"p":"=one car on the line","pt":"red"}},"f":[],"what":"Each card has 20 layers. The group goes through card 1, then 2, 3, 4, and then all the way back. At any moment <b>only one<\/b> card’s working: four cards, 75% waiting. That’s the <b>bubble<\/b>.","say":"Naive pipeline: utilisation 1/p.","ask":["Why do it at all, then?","Little goes over the line: only the result at the edge, once per portion. So it also works between servers."]},{"title":"Four small portions: 43%","m":[["The same work","in 4 portions"],["Card 1","begins portion 2 at once"],["Waiting","43%"],["At the start and end","unavoidable"]],"o":{"g1":{"t":"amber","h":0.5},"g2":{"t":"amber","h":0.5},"g3":{"t":"amber","h":0.5},"g4":{"t":"amber","h":0.5},"g5":{"t":"gray","h":0.05},"g6":{"t":"gray","h":0.05},"g7":{"t":"gray","h":0.05},"g8":{"t":"gray","h":0.05},"g9":{"t":"amber","h":0.5},"g10":{"t":"amber","h":0.5},"g11":{"t":"amber","h":0.5},"g12":{"t":"gray","h":0.05},"g13":{"t":"gray","h":0.05},"g14":{"t":"teal","h":0.5},"g15":{"t":"gray","h":0.05},"g16":{"t":"gray","h":0.05},"g17":{"t":"amber","h":0.5},"g18":{"t":"amber","h":0.5},"g19":{"t":"gray","h":0.05},"g20":{"t":"teal","h":0.5},"g21":{"t":"amber","h":0.5},"g22":{"t":"gray","h":0.05},"g23":{"t":"gray","h":0.05},"g24":{"t":"gray","h":0.05},"g25":{"t":"amber","h":0.5},"g26":{"t":"teal","h":0.5},"g27":{"t":"amber","h":0.5},"g28":{"t":"teal","h":0.5},"k":{"t":"amber","nm":"four portions","rows":["1 2 3 4 · · · a · b","· 1 2 3 · · a 4 b ·","· · 1 2 · a 3 b 4 c","· · · 1 a 2 b 3 c 4"],"hl":{"3":"amber"}},"z":{"p":"=more cars on the line","pt":"amber"}},"f":[],"what":"Cut the group into <b>four portions<\/b>: while card 2’s working on portion 1, card 1 begins with portion 2. Waiting falls to 43%. It’s left over at the start, until the line has filled, and at the end.","say":"Microbatches fill the pipeline.","ask":["What do the letters mean?","a is the way back of portion 1, b of portion 2. Without gradients no learning."]},{"title":"The formula","m":[["4 stations, 8 portions","27%"],["4 stations, 16","16%"],["8 stations, 16","30%"],["Waiting =","(S−1) ÷ (P+S−1)"]],"o":{"g1":{"t":"amber","h":0.5},"g2":{"t":"gray","h":0.05},"g3":{"t":"gray","h":0.05},"g4":{"t":"gray","h":0.05},"g5":{"t":"teal","h":0.5},"g6":{"t":"gray","h":0.05},"g7":{"t":"teal","h":0.5},"g8":{"t":"amber","h":0.5},"g9":{"t":"gray","h":0.05},"g10":{"t":"gray","h":0.05},"g11":{"t":"teal","h":0.5},"g12":{"t":"amber","h":0.5},"g13":{"t":"teal","h":0.5},"g14":{"t":"gray","h":0.05},"g15":{"t":"amber","h":0.5},"g16":{"t":"gray","h":0.05},"g17":{"t":"teal","h":0.5},"g18":{"t":"amber","h":0.5},"g19":{"t":"teal","h":0.5},"g20":{"t":"amber","h":0.5},"g21":{"t":"teal","h":0.5},"g22":{"t":"amber","h":0.5},"g23":{"t":"teal","h":0.5},"g24":{"t":"amber","h":0.5},"g25":{"t":"teal","h":0.5},"g26":{"t":"amber","h":0.5},"g27":{"t":"teal","h":0.5},"g28":{"t":"amber","h":0.5},"k":{"t":"lime","nm":"waiting","rows":["stations:   2   4    8","4 port.  20%  43%  64%","8 port.  11%  27%  47%","16 port.  6%  16%  30%"],"hl":{"3":"lime"}},"z":{"p":"=few stations, many portions","pt":"lime"}},"f":[],"what":"Waiting = (stations − 1) ÷ (portions + stations − 1). So <b>few stations, many portions<\/b>. For at most 10% waiting with 4 stations you need 27 portions.","say":"Bubble = (p−1)/(m+p−1).","ask":["Why not simply 100 portions?","The portions get so small that the cards don’t calculate efficiently any more, and the notes of all the portions lie around."]},{"title":"Way back first","m":[["Portion finished?","way back at once"],["Notes","can be thrown away"],["Kept on card 1","at most 4 portions"],["Called","1F1B"]],"o":{"g1":{"t":"amber","h":0.5},"g2":{"t":"gray","h":0.05},"g3":{"t":"gray","h":0.05},"g4":{"t":"gray","h":0.05},"g5":{"t":"teal","h":0.5},"g6":{"t":"gray","h":0.05},"g7":{"t":"teal","h":0.5},"g8":{"t":"amber","h":0.5},"g9":{"t":"gray","h":0.05},"g10":{"t":"gray","h":0.05},"g11":{"t":"teal","h":0.5},"g12":{"t":"amber","h":0.5},"g13":{"t":"teal","h":0.5},"g14":{"t":"gray","h":0.05},"g15":{"t":"amber","h":0.5},"g16":{"t":"gray","h":0.05},"g17":{"t":"teal","h":0.5},"g18":{"t":"amber","h":0.5},"g19":{"t":"teal","h":0.5},"g20":{"t":"amber","h":0.5},"g21":{"t":"teal","h":0.5},"g22":{"t":"amber","h":0.5},"g23":{"t":"teal","h":0.5},"g24":{"t":"amber","h":0.5},"g25":{"t":"teal","h":0.5},"g26":{"t":"amber","h":0.5},"g27":{"t":"teal","h":0.5},"g28":{"t":"amber","h":0.5},"k":{"t":"lime","nm":"who has priority?","rows":["all there, then back:","  notes of 16 portions","way back first:","  notes of 4 portions"],"hl":{"3":"lime"}},"z":{"p":"=wash up as you go","pt":"lime"}},"f":[],"what":"A card that has a choice does the <b>way back first<\/b>: then the notes of this portion are gone. So card 1 never keeps more portions than there are stations. The same time, a quarter of the memory.","say":"1F1B schedule: same bubble, bounded memory.","ask":["Is it possible without a bubble?","Nearly: newer timetables (zero bubble) split the way back into two parts. More complicated, a few per cent."]}]},"cm":{"own":1,"vb":[420,236],"label":"Three cuts, one large machine","mean":{"blue":"Tensor","amber":"Pipeline","lime":"Copies","red":"Doesn’t work","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"tensor","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"line","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"copies","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"ZeRO","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"400B on 8,192 cards"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"three distances","rows":["in the server   fast","server–server   slow","whole hall      slow"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Inside the server: tensor","m":[["8 cards","share each layer"],["Line","900 GB/s"],["Talks","twice per layer"],["So","as close as possible"]],"o":{"x1":{"t":"blue","h":0.6,"p":"=8"},"k":{"t":"blue","nm":"1. tensor: 8","rows":["talks the most","→ fastest line","→ inside one server",""],"hl":{"1":"blue"}},"z":{"p":"=the same table","pt":"blue"}},"f":[],"what":"The rule is simple: <b>whoever talks most sits closest together<\/b>. Cards that share a layer talk twice per layer. They belong in the same server.","say":"Map the chattiest dimension to the fastest link.","ask":["And with experts (MoE)?","Then comes a fourth cut: sharing out the experts. Also very talkative."]},{"title":"Between servers: the assembly line","m":[["4 servers","one after the other"],["Goes over the line","only the edge"],["32 cards","hold one copy"],["Bubble","27% with 8 portions"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":0.35,"p":"=4"},"k":{"t":"amber","nm":"2. stations: 4","rows":["talk little","→ the network will do","8 × 4 = 32 cards","  = one whole model"],"hl":{"3":"amber"}},"z":{"p":"=the next room","pt":"amber"}},"f":[],"what":"32 cards aren’t in one server. Between servers the <b>assembly line<\/b> helps: only the result at the edge goes across. 8 × 4 = 32 cards together hold one copy of the model.","say":"Pipeline across nodes: low traffic, some bubble.","ask":["When do you leave it out?","As long as FSDP across the network is fast enough. In our calculation 400B on 512 cards does without it."]},{"title":"And 256 copies of all that","m":[["256 copies","work on different texts"],["8 × 4 × 256","= 8,192 cards"],["Each copy","one text of 8,192 tokens"],["More copies?","!no more texts"]],"o":{"x2":{"t":"gray"},"x3":{"t":"lime","h":3,"p":"=256"},"k":{"t":"lime","nm":"3. copies: 256","rows":["talk once per step","→ across the hall","2 million tokens per","  step ÷ 256 = 1 text"],"hl":{"3":"red"}},"z":{"p":"=256 identical kitchens","pt":"lime"}},"f":[],"what":"Copies are the simplest cut, but there’s a limit: a step has about 2 million tokens. With 256 copies each one gets <b>one text<\/b>. More isn’t possible. That’s exactly why with thousands of cards you <b>have to<\/b> cut the model.","say":"Global batch caps data parallelism, so the model must be split.","ask":["Why not a larger group?","From a certain size on a step doesn’t learn more from more examples. Then you’re only burning electricity."]},{"title":"What does it cost? Speed per card","m":[["7B on 8 cards","9,524 tokens/s"],["400B on 512","163"],["400B on 8,192","117"],["Bubble and line","−28%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"k":{"t":"amber","nm":"best way, per card","rows":["  7B, 8        9,524","400B, 512        163","400B, 8,192      117","→ −28% per card"],"hl":{"3":"amber"}},"z":{"p":"=more people, more talk","pt":"amber"}},"f":[],"what":"Per card 163 tokens a second with 512 cards, <b>117 with 8,192<\/b>: bubble and line cost 28%. Still, the model’s finished 11 times earlier. Our function tries out all the ways and takes the best.","say":"Search the mesh: dp × tp × pp, subject to memory and batch.","ask":["Does somebody really do it like that?","Yes. Llama 3 405B: 8 tensor × 16 stations × 128 copies on 16,384 cards."]}]},"ch":{"own":1,"vb":[420,236],"label":"7 or 400 billion: which way?","mean":{"lime":"Simple","amber":"With effort","red":"Doesn’t fit","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"7B","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"32B","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"70B","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"70B","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"405B","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"GB per card, everything trained"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"ask in this order","rows":["1. fits on one card?","2. fits on one server?","3. several servers"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"7B: never cut the model","m":[["LoRA","1 card"],["Several cards","copies (DDP)"],["Everything","FSDP over 8: 20 GB"],["Not needed","tensor, pipeline"]],"o":{"x1":{"t":"lime","h":0.8,"p":"=20"},"k":{"t":"lime","nm":"7 billion","rows":["LoRA        1 card","LoRA, fast  DDP","everything  FSDP, 8","→ 1 line in the config"],"hl":{"3":"lime"}},"z":{"p":"=a van will do","pt":"lime"}},"f":[],"what":"For 95% of all companies the answer’s boring: <b>LoRA on one card<\/b>, or copies on several. If everything’s to be trained: FSDP over a server, 20 GB per card. That’s one line in the configuration.","say":"7B: DDP or FSDP. No model surgery.","ask":["What do the tools do?","accelerate, TRL, Axolotl switch FSDP on with one setting."]},{"title":"32 and 70B: one or two servers","m":[["32B on 8 cards","58 GB each"],["70B on 8 cards","!115 GB: no"],["70B on 16","62 GB each"],["70B, LoRA","8 cards: 28 GB"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":2.3,"p":"=58"},"x3":{"t":"red","h":3,"p":"=115"},"x4":{"t":"amber","h":2.48,"p":"=62"},"k":{"t":"amber","nm":"cards → GB each","rows":["32B on  8     58  fits","70B on  8    115  no","70B on 16     62  fits","70B LoRA, 8   28  fits"],"hl":{"1":"red","2":"amber"}},"z":{"p":"=one lorry, or two","pt":"amber"}},"f":[],"what":"32B just fits into one server. <b>70B doesn’t<\/b>, if everything’s trained: two servers, and with that the network comes into play. Before that, ask once more: is LoRA enough? Then one server will do.","say":"70B full: two nodes. 70B LoRA: one.","ask":["And QLoRA?","70B on a single card with 80 GB (topic 130). Slow, but it works."]},{"title":"405B: a different job","m":[["On 16 cards","!doesn’t fit"],["At least","80 cards"],["On 512","19 GB each"],["Needed","a team, not a weekend"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"gray"},"x5":{"t":"red","h":3,"p":"=314"},"k":{"t":"red","nm":"405 billion","rows":["16 cards   314 GB each","80 cards    71 GB each","512 cards   19 GB each","tensor × copies × FSDP"],"hl":{"0":"red","3":"amber"}},"z":{"p":"=a ship, with a crew","pt":"red"}},"f":[],"what":"405 billion, everything trained: at least <b>80 cards<\/b>, sensibly 512. Then you need tensor parallelism, FSDP or stations, somebody for the network, and topic 136: with that many cards something breaks every day or two.","say":"400B: TP × PP × DP and an on-call rota.","ask":["Who does that?","A few dozen companies in the world. In an interview you should still be able to explain it."]},{"title":"The order of the questions","m":[["1. Fits on one card?","copies"],["2. On one server?","FSDP"],["3. Several servers?","tensor inside, rest outside"],["Always first","“is LoRA enough?”"]],"o":{"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"gray","p":""},"x4":{"t":"amber"},"x5":{"t":"amber","p":"=19","h":0.75},"k":{"t":"lime","nm":"the first yes wins","rows":["0. is LoRA enough?","1. one card  → DDP","2. one server → FSDP","3. more → tensor, FSDP"],"hl":{"0":"lime"}},"z":{"p":"=the first yes wins","pt":"lime"}},"f":[],"what":"Go through the questions from the top, <b>the first yes wins<\/b>. Every further step brings speed or room, and costs a day of debugging. Nobody gets a prize for the most complicated cut.","say":"Simplest scheme that fits. Then stop.","ask":["What if it fits but is slow?","First more copies. Only then faster cuts."]}]}};
+const QA=[{"g":"ZeRO and FSDP","q":"What does DDP waste?","a":"Every card holds weights, gradients and Adam completely: 12 bytes per weight, everywhere the same."},{"g":"ZeRO and FSDP","q":"What do the three stages share out?","a":"1: Adam’s averages, 2: gradients as well, 3: weights too."},{"g":"ZeRO and FSDP","q":"What does stage 3 cost?","a":"Weights have to be fetched before every layer: about 1.5 times as much over the line."},{"g":"Offloading","q":"What do you move out first?","a":"Adam’s averages: the largest part, needed only once per step."},{"g":"Offloading","q":"What does it cost?","a":"The card works only about half of the time, with a disk a quarter."},{"g":"Offloading","q":"When is it the right thing?","a":"If you only have one card or just want to try it out."},{"g":"Tensor parallelism","q":"What gets cut?","a":"The tables of every layer: attention heads and the middle part."},{"g":"Tensor parallelism","q":"How often do the cards talk?","a":"Twice per layer on the way there, and again on the way back."},{"g":"Tensor parallelism","q":"Why only inside a server?","a":"136 GB per step for 400B: 0.15 s there, 2.7 s over the network."},{"g":"Pipeline and bubble","q":"What’s the bubble?","a":"Cards at the end wait at the start, and those at the start at the end."},{"g":"Pipeline and bubble","q":"The formula?","a":"(stations − 1) ÷ (portions + stations − 1)."},{"g":"Pipeline and bubble","q":"What’s 1F1B good for?","a":"Way back first, so only a few portions’ notes have to be kept."},{"g":"All three together","q":"Who sits closest together?","a":"Whoever talks most: tensor in the server, stations between servers, copies anywhere."},{"g":"All three together","q":"Why aren’t copies enough?","a":"The group per step is limited; each copy needs at least one text."},{"g":"All three together","q":"How do you find the best split?","a":"List all of them, throw out what doesn’t fit, calculate, measure the best three."},{"g":"7B or 400B?","q":"A plan for 7B on 8 cards?","a":"LoRA: copies. Everything: FSDP."},{"g":"7B or 400B?","q":"How many cards does 405B need at least?","a":"405 × 12 = 4,860 GB, ÷ 64 usable: 76, so 80."},{"g":"7B or 400B?","q":"What do you ask first?","a":"Whether LoRA’s enough."},{"g":"Leading","q":"A colleague wants to introduce Megatron for a 7B fine-tune. What do you say?","a":"FSDP does that with one line; show the calculation; Megatron when the model or the number of cards really calls for it."},{"g":"Leading","q":"The run’s 5 times slower than calculated. Where do you look?","a":"Order of the ranks (does tensor run over the network?), waiting for data, one slow card, size of the portions."},{"g":"Leading","q":"You get 512 cards for a month. How do you use the first week?","a":"Small runs: benchmark of the plans, saving and loading, an artificial failure, alarms. Only then the large run."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["zN","zC","zB","zM","zS","zP"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,c,b,m,s,p,f)=>{const g=n*b/c+10,q=(s-1)/(p+s-1),k=Math.ceil(n*b/(m-10));return [n+' billion × '+b+' bytes = '+f(Math.round(n*b))+' GB, ÷ '+c+' + 10 GB = <b>'+g.toFixed(0)+' GB per card</b>','<b>→ '+(g<=m?'fits':'doesn’t fit')+'</b> (usable: '+m+' GB); at least '+k+' cards','Waiting with '+s+' stations and '+p+' portions: <b>'+(q*100).toFixed(0)+'%</b>',c<=8?'Inside one server: FSDP':'Several servers: tensor inside, FSDP or stations between them']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

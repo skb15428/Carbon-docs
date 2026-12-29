@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Training on several GPUs</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-134">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.5 Distributed training / Topic 134</p>
+  <h1>Training on several GPUs</h1>
+  <p class="sub">You weigh what’s lying on a card during learning, let real processes agree on one gradient in a ring, simulate a large group on a small card, throw notes away and calculate them again, take half the bits, and calculate when more cards no longer help.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>Passed round in a ring</h3><p>Never more than twice the model.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>The notes are the giant</h3><p>32 examples: 241 of 276 MB.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Memory, ring, accumulation, recomputing and rounding are really measured with our small model on two processor cores; the ring with two real processes. The scaling to 512 cards is a calculation with 6,000 tokens per second and card and the stated lines.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#me">1 Where memory goes</a><a href="#dd">2 DDP and all-reduce</a><a href="#ac">3 Accumulating</a><a href="#ck">4 Recomputing</a><a href="#mx">5 Mixed precision</a><a href="#sc">6 How well it scales</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Trick</th><th>What it saves</th><th>Price</th></tr></thead><tbody><tr><th>Several cards (DDP)</th><td>time: 8 cards 7.7 ×</td><td>line: twice the model</td></tr><tr><th>Accumulating</th><td>notes ÷ number of groups</td><td>no speed gained</td></tr><tr><th>Recomputing</th><td>notes 252 → 36 MB</td><td>19% time</td></tr><tr><th>Mixed precision</th><td>notes ÷ 2, 2–4 × as fast</td><td>bf16: nothing</td></tr><tr><th>Not a trick</th><td>fixed part = 4 × the weights</td><td>LoRA, or share out (135)</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Fixed: 4 × the weights. The rest: notes.</li><li>A ring, not a boss.</li><li>Sum the losses, divide by all the tokens.</li><li>bf16 for calculating, fp32 for the weights.</li><li>More cards buy time, not money.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“You run out of memory while training. What do you do?”</h3>
+  <div class="frame"><div><b>1. Which pile?</b><span>weights, grads, Adam, notes</span></div><div><b>2. Free tricks</b><span>bf16, checkpointing</span></div><div><b>3. Accumulate</b><span>small groups, big batch</span></div><div><b>4. More cards</b><span>DDP, then FSDP</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Out of memory, we need larger cards.” In the measurement the notes were 241 of 276 MB. bf16, recomputing and smaller groups make a fourteenth of them, without a new card and without a different result.</p>
+ </div>
+</section>
+
+<section class="band topic" id="me">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Where training memory goes</h2>
+  <p class="lede">Reading a cookbook only needs the book. Improving it needs notes on every dish, a diary, and all the dirty pans until you’ve finished tasting.</p>
+  <div class="scene" data-scene="me"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Fixed: <b>weights, gradients, Adam’s two averages</b>. Together four times the weights, however many examples you take.</p>
+  <p style="max-width:78ch;color:var(--body)">Variable: the <b>notes</b> of the way there that the way back needs. They grow with examples × length × layers.</p>
+  <p style="max-width:78ch;color:var(--body)">With 32 examples the notes are 241 of 276 MB. So most “out of memory” errors are about notes.</p>
+  <div class="scroll"><table><thead><tr><th>Examples at once</th><th>Weights</th><th>Gradients</th><th>Adam</th><th>Notes</th><th>Together, MB</th></tr></thead><tbody><tr><td>1</td><td>8.8</td><td>8.8</td><td>17.5</td><td>7.8</td><td>43</td></tr><tr><td>8</td><td>8.8</td><td>8.8</td><td>17.5</td><td>60.5</td><td>96</td></tr><tr><td><b>32</b></td><td>8.8</td><td>8.8</td><td>17.5</td><td><b>241.3</b></td><td><b>276</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: 8 billion weights</h3>
+  <ol class="oneline"><li>Weights with 16 bits: 16 GB. Gradients: 16 GB.</li><li>Adam’s two averages with 32 bits: 8 × 8 = 64 GB. Fixed: <b>96 GB</b>.</li><li>Notes for one text of 2,048 tokens: about 10 GB.</li><li>So over 100 GB for a single text. With LoRA the 80 GB for gradients and Adam disappear.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Answering: weights. Learning: 4 × + notes.</li><li>Notes ~ examples × tokens × layers.</li><li>One example crashes as well? Then it’s the fixed part.</li><li>LoRA makes gradients and Adam tiny.</li><li>Measure, don’t guess.</li></ul></div>
+  <details class="code"><summary>Python: weigh one real step</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_1.py</a></div><pre><code><span class="c"># Purpose: where does the memory go while training? We weigh it during one real step of our small model: weights, gradients, Adam's two averages and the notes that the way back needs. What grows when the group of examples gets larger?</span>
+import torch, torch.nn.functional as F
+from tune import CTX, Net, corpus
+MB = 1e6
+def step(m, o, B):          <span class="c"># one training step; every table that PyTorch keeps for the way back is weighed once</span>
+    seen, notes = set(), 0; own = {p.untyped_storage().data_ptr() for p in m.parameters()}; x = corpus()[1]; b = torch.stack([x[i * 200:i * 200 + CTX + 1] for i in range(B)])
+    def weigh(t):
+        nonlocal notes; s = t.untyped_storage()
+        if s.data_ptr() not in seen | own: seen.add(s.data_ptr()); notes += s.nbytes()
+        return t
+    with torch.autograd.graph.saved_tensors_hooks(weigh, lambda t: t): l = F.cross_entropy(m(b[:, :-1]).flatten(0, 1), b[:, 1:].flatten())
+    l.backward(); o.step(); return notes
+if __name__ == "__main__":
+    m = Net(); o = torch.optim.AdamW(m.parameters(), 1e-4); w = sum(p.numel() * 4 for p in m.parameters()); print(f"{'examples at once':17}| weights | gradients | Adam | notes for the way back | together (MB)")
+    for B in (1, 8, 32): n = step(m, o, B); g = sum(p.grad.numel() * 4 for p in m.parameters() if p.grad is not None); a = sum(t.numel() * 4 for s in o.state.values() for t in s.values() if torch.is_tensor(t) and t.numel() &gt; 1); print(f"{B:16} | {w / MB:7.1f} | {g / MB:9.1f} | {a / MB:4.1f} | {n / MB:22.1f} | {(w + g + a + n) / MB:.0f}"); o.zero_grad()
+    print("\nthe three fixed parts together: 4 × the weights (32 bits); the notes grow with every example and every token")
+    d, L, T = 4096, 32, 2048; print(f"calculated for 8 billion weights with 16 bits, Adam with 32: weights 16 GB, gradients 16, Adam 64, notes per text of {T} tokens about {L * T * (d * 2 * 9 + 14336 * 2 * 3) / 1e9:.0f} GB → that's why one card isn't enough")
+
+<span class="c"># Output:</span>
+<span class="c"># examples at once | weights | gradients | Adam | notes for the way back | together (MB)</span>
+<span class="c">#                1 |     8.8 |       8.8 | 17.5 |                    7.8 | 43</span>
+<span class="c">#                8 |     8.8 |       8.8 | 17.5 |                   60.5 | 96</span>
+<span class="c">#               32 |     8.8 |       8.8 | 17.5 |                  241.3 | 276</span>
+<span class="c"># </span>
+<span class="c"># the three fixed parts together: 4 × the weights (32 bits); the notes grow with every example and every token</span>
+<span class="c"># calculated for 8 billion weights with 16 bits, Adam with 32: weights 16 GB, gradients 16, Adam 64, notes per text of 2048 tokens about 10 GB → that's why one card isn't enough</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="dd">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Data parallel (DDP) and all-reduce</h2>
+  <p class="lede">Four teachers correct a quarter of the papers each. Then they sit in a circle and pass their notes to the left until each has the total.</p>
+  <div class="scene" data-scene="dd"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Every card has <b>the same model</b> and different examples. After each step they agree on the average gradient.</p>
+  <p style="max-width:78ch;color:var(--body)">Not through a boss (126 × the model with 64 cards), but <b>in a ring</b>: each sends at most twice the model, however many there are.</p>
+  <p style="max-width:78ch;color:var(--body)">With real processes: the same gradient as one process with all the examples, difference 0.0000001.</p>
+  <div class="scroll"><table><thead><tr><th>Workers</th><th>Ring: sent by each</th><th>Boss: sent and received</th></tr></thead><tbody><tr><td>2</td><td>1.00 × the model</td><td>2 ×</td></tr><tr><td>4</td><td>1.50</td><td>6</td></tr><tr><td>8</td><td>1.75</td><td>14</td></tr><tr><td><b>64</b></td><td><b>1.97</b></td><td><b>126</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one piece on its way (4 workers, piece 1)</h3>
+  <ol class="oneline"><li>A has 3, B has 5, C has 2, D has 6. Wanted by everybody: 16.</li><li>A → B: 3, B now has 8. B → C: 8, C has 10. C → D: 10, D has <b>16</b>. 3 rounds.</li><li>D → A: 16, A → B: 16, B → C: 16. 3 more rounds.</li><li>Meanwhile pieces 2, 3 and 4 go round shifted by one. Nobody’s waiting.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Same weights, different examples.</li><li>2 × (N − 1) ÷ N, never more than 2.</li><li>Each worker its own part of the data.</li><li>torchrun + DDP: ten lines.</li><li>Save only on one worker.</li></ul></div>
+  <details class="code"><summary>Python: the ring by hand and with real processes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_2.py</a></div><pre><code><span class="c"># Purpose: several workers, one model. Each calculates its part of the examples, then they pass their gradients round in a ring until all have the average. We build the ring by hand, count what goes over the line, and check with real processes that the result's the same as with one large worker.</span>
+import os, tempfile, time, numpy as np, torch, torch.distributed as dist, torch.multiprocessing as mp, torch.nn.functional as F
+from tune import CTX, Net, corpus
+def ring(G):          <span class="c"># G: one long list of numbers per worker; returns the sums and what each one has sent</span>
+    N = len(G); P = [np.array_split(g.copy(), N) for g in G]; sent = 0
+    for s in range(N - 1):          <span class="c"># round 1: each passes one piece on, the neighbour adds it up</span>
+        out = [P[w][(w - s) % N].copy() for w in range(N)]; [P[(w + 1) % N].__setitem__((w - s) % N, P[(w + 1) % N][(w - s) % N] + out[w]) for w in range(N)]; sent += len(out[0])
+    for s in range(N - 1):          <span class="c"># round 2: the finished sums go round</span>
+        out = [P[w][(w + 1 - s) % N].copy() for w in range(N)]; [P[(w + 1) % N].__setitem__((w + 1 - s) % N, out[w]) for w in range(N)]; sent += len(out[0])
+    return [np.concatenate(p) for p in P], sent
+def group(n=16): x = corpus()[1]; return torch.stack([x[i * 200:i * 200 + CTX + 1] for i in range(n)])
+def grads(m, b): F.cross_entropy(m(b[:, :-1]).flatten(0, 1), b[:, 1:].flatten()).backward(); return torch.cat([p.grad.flatten() for p in m.parameters()])
+def worker(rank, N, port, out):
+    os.environ.update(GLOO_SOCKET_IFNAME="lo", TORCH_CPP_LOG_LEVEL="ERROR", MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)); torch.set_num_threads(1); dist.init_process_group("gloo", rank=rank, world_size=N); m = Net(); g = grads(m, group()[rank::N]); t = time.time(); dist.all_reduce(g); g /= N; t = time.time() - t
+    if rank == 0: torch.save((g, t), out)
+    dist.barrier(); dist.destroy_process_group()
+if __name__ == "__main__":
+    r = np.random.default_rng(0); print("workers | sent by each, in sizes of the model | over one central worker (it sends and receives)")
+    for N in (2, 4, 8, 64): G = [r.normal(size=6400) for _ in range(N)]; R, s = ring(G); assert all(np.allclose(x, sum(G)) for x in R); print(f"{N:7} | {s / 6400:34.2f} | {2 * (N - 1)}")
+    one = grads(Net(), group()).numpy(); os.environ["TORCH_CPP_LOG_LEVEL"] = "ERROR"; out = tempfile.mktemp(); mp.spawn(worker, (2, 29533, out), nprocs=2); two, t = torch.load(out); two = two.numpy(); os.remove(out)
+    print(f"\n16 examples in one process, or 8 + 8 in two real ones: largest difference between the gradients {np.abs(one - two).max():.1e} (largest gradient {np.abs(one).max():.2f}); passing round {len(one) * 4 / 1e6:.1f} MB took {t * 1000:.0f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># workers | sent by each, in sizes of the model | over one central worker (it sends and receives)</span>
+<span class="c">#       2 |                               1.00 | 2</span>
+<span class="c">#       4 |                               1.50 | 6</span>
+<span class="c">#       8 |                               1.75 | 14</span>
+<span class="c">#      64 |                               1.97 | 126</span>
+<span class="c"># </span>
+<span class="c"># 16 examples in one process, or 8 + 8 in two real ones: largest difference between the gradients 1.2e-07 (largest gradient 0.16); passing round 8.8 MB took 18 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ac">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Gradient accumulation</h2>
+  <p class="lede">The pan’s too small for sixteen pancakes. You bake four times four, and only then does everybody sit down to eat.</p>
+  <div class="scene" data-scene="ac"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Calculate small groups one after the other, add the gradients up, <b>change the weights once</b>. Memory as for 4, learning as with 16.</p>
+  <p style="max-width:78ch;color:var(--body)">Mistake 1: not divided. The step’s 4.4 times too large.</p>
+  <p style="max-width:78ch;color:var(--body)">Mistake 2: average of averages. A group with 40 answer tokens counts as much as one with 220. Right: add sums, divide by <b>all</b> the tokens.</p>
+  <div class="scroll"><table><thead><tr><th>4 groups of 4 instead of 16</th><th>Direction (1 = exact)</th><th>Length of the step</th></tr></thead><tbody><tr><td><b>÷ all the tokens</b></td><td><b>1.0000</b></td><td><b>1.00 ×</b></td></tr><tr><td>average of averages</td><td>0.9295</td><td>1.10 ×</td></tr><tr><td>forgot to divide</td><td>0.9295</td><td><b>4.38 ×</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: who counts how much?</h3>
+  <ol class="oneline"><li>Groups with 215, 220, 218 and 40 answer tokens. Together 693.</li><li>Right: every token counts 1 ÷ 693.</li><li>Average of averages: a token in group 4 counts 1 ÷ (4 × 40) = 1 ÷ 160, in group 2 only 1 ÷ 880.</li><li>So <b>5.5 times</b> as much, only because it sits in a small group.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Memory ÷ groups, time the same.</li><li>Sum, count, divide once.</li><li>With several cards count the tokens of all of them.</li><li>The same trick with more cards: fewer groups.</li><li>Batch norm doesn’t like it, layer norm doesn’t care.</li></ul></div>
+  <details class="code"><summary>Python: three ways of adding up</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_3.py</a></div><pre><code><span class="c"># Purpose: a large group with little memory: calculate four small ones, add up the gradients, then take one step. When is that exactly the same, and which two mistakes does almost everybody make once?</span>
+import torch, torch.nn.functional as F
+from tune import Net, batch, make
+def grad(m, parts, how):          <span class="c"># how: how the small groups' losses are put together</span>
+    m.zero_grad(); n = [int((y != -100).sum()) for _, y in parts]
+    for (x, y), k in zip(parts, n):
+        s = F.cross_entropy(m(x).flatten(0, 1), y.flatten(), ignore_index=-100, reduction="sum"); (s / sum(n) if how == "per token" else s / k / len(parts) if how == "average of averages" else s / k).backward()
+    return torch.cat([p.grad.flatten() for p in m.parameters()])
+if __name__ == "__main__":
+    m, P = Net(), make(16, 1); P = [(q, a) for q, a in P[:12]] + [(q, '{"name": "Asha"}') for q, _ in P[12:]]          <span class="c"># the last four have very short answers</span>
+    big = grad(m, [batch(P)], "per token"); parts = [batch(P[i:i + 4]) for i in range(0, 16, 4)]; print("answer tokens in the four small groups:", [int((y != -100).sum()) for _, y in parts], "\n\nfour groups of 4 instead of one of 16 | direction the same (1 = exactly) | length of the step")
+    for n in ("per token", "average of averages", "forgot to divide"): g = grad(m, parts, n); print(f"{n:37} | {float(F.cosine_similarity(g, big, dim=0)):31.4f} | {float(g.norm() / big.norm()):.2f} ×")
+    print("\nmemory: only one small group's notes at a time; time: the same number of examples, so the same")
+
+<span class="c"># Output:</span>
+<span class="c"># answer tokens in the four small groups: [215, 220, 218, 40] </span>
+<span class="c"># </span>
+<span class="c"># four groups of 4 instead of one of 16 | direction the same (1 = exactly) | length of the step</span>
+<span class="c"># per token                             |                          1.0000 | 1.00 ×</span>
+<span class="c"># average of averages                   |                          0.9295 | 1.10 ×</span>
+<span class="c"># forgot to divide                      |                          0.9295 | 4.38 ×</span>
+<span class="c"># </span>
+<span class="c"># memory: only one small group's notes at a time; time: the same number of examples, so the same</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ck">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Recomputing to save memory (checkpointing)</h2>
+  <p class="lede">You don’t keep every intermediate cake. You keep the recipe and bake that one layer again if somebody asks about it.</p>
+  <div class="scene" data-scene="ck"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">On the way there only the <b>entrance</b> of each block is kept. On the way back the block’s calculated once more.</p>
+  <p style="max-width:78ch;color:var(--body)">24 layers: 252 → <b>36 MB</b> of notes, for 19% more time.</p>
+  <p style="max-width:78ch;color:var(--body)">The result’s the same. With LoRA it’s nearly always on.</p>
+  <div class="scroll"><table><thead><tr><th>Block</th><th>Notes, MB</th><th>Share</th><th>Time per step</th></tr></thead><tbody><tr><td>keep everything</td><td>252</td><td>100%</td><td>799 ms</td></tr><tr><td><b>1 layer</b></td><td><b>36</b></td><td>14%</td><td>954 ms (+19%)</td></tr><tr><td>2 layers</td><td>34</td><td>13%</td><td>1,008 ms (+26%)</td></tr><tr><td>4 layers</td><td>48</td><td>19%</td><td>1,035 ms (+30%)</td></tr><tr><td>6 layers</td><td>67</td><td>27%</td><td>1,039 ms (+30%)</td></tr><tr><td>12 layers</td><td>128</td><td>51%</td><td>1,068 ms (+34%)</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where does the extra time come from?</h3>
+  <ol class="oneline"><li>A step: way there 1 part, way back about 2 parts.</li><li>With recomputing the way there twice: 1 + 1 + 2 = 4 instead of 3 parts.</li><li>At most <b>+33%</b>. Measured: 19%.</li><li>In return: notes 7 times smaller, so 7 times longer texts on the same card.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Also: gradient or activation checkpointing.</li><li>Not the same as saving a checkpoint.</li><li>1 layer per block is the usual setting.</li><li>The same dice for dropout.</li><li>Off if there’s room to spare.</li></ul></div>
+  <details class="code"><summary>Python: 24 layers, six block sizes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_4.py</a></div><pre><code><span class="c"># Purpose: throw notes away and calculate them again when they're needed (checkpointing). Measured on a stack of 24 layers: how much memory does it save, how much time does it cost, and where's the best compromise?</span>
+import math, time, torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+torch.set_num_threads(1); torch.manual_seed(0); D, L = 256, 24
+class Layer(nn.Module):
+    def __init__(s): super().__init__(); s.n, s.a, s.b = nn.LayerNorm(D), nn.Linear(D, 4 * D), nn.Linear(4 * D, D)
+    def forward(s, x): return x + s.b(F.gelu(s.a(s.n(x))))
+N = nn.ModuleList(Layer() for _ in range(L)); X = torch.randn(8, 128, D)
+def run(every):          <span class="c"># every: so many layers form a block of which only the entrance is kept (0 = keep everything)</span>
+    now = most = 0; own = {p.untyped_storage().data_ptr() for p in N.parameters()}; live = {}
+    def put(t): k = t.untyped_storage(); live[k.data_ptr()] = k.nbytes() if k.data_ptr() not in own else 0; nonlocal most; most = max(most, sum(live.values())); return t
+    def get(t): return t
+    seq = lambda i, j: (lambda x: [x := l(x) for l in N[i:j]][-1]); x = X.clone().requires_grad_(); t = time.time(); ends = 0
+    if every:
+        for i in range(0, L, every): ends += x.untyped_storage().nbytes(); x = checkpoint(seq(i, i + every), x, use_reentrant=False)
+        t1 = time.time(); x.pow(2).mean().backward(); t = time.time() - t; live.clear(); most = 0
+        with torch.autograd.graph.saved_tensors_hooks(put, get): seq(0, every)(X.clone().requires_grad_())
+        return (ends + most) / 1e6, t
+    x.pow(2) if False else None
+    with torch.autograd.graph.saved_tensors_hooks(put, get): y = seq(0, L)(x)
+    y.pow(2).mean().backward(); return most / 1e6, time.time() - t
+def best(K, rounds=12): R = {k: [] for k in K}; [R[k].append(run(k)) for _ in range(rounds) for k in K]; return {k: (v[0][0], min(t for _, t in v)) for k, v in R.items()}          <span class="c"># taking turns, the best of 12: fewer disturbances</span>
+if __name__ == "__main__":
+    M = best((0, 1, 2, 4, 6, 12)); m0, t0 = M[0]; print(f"{L} layers | notes in MB | share | time per step\nkeep everything       | {m0:6.0f} | 100% | {t0 * 1000:.0f} ms")
+    for k in (1, 2, 4, 6, 12): m, t = M[k]; print(f"blocks of {k:2} layers   | {m:6.0f} | {m / m0:4.0%} | {t * 1000:.0f} ms ({t / t0 - 1:+.0%})")
+    print(f"\nrule: blocks of √{L} ≈ {math.sqrt(L):.0f} layers; whole libraries simply take 1 layer per block")
+
+<span class="c"># Output:</span>
+<span class="c"># 24 layers | notes in MB | share | time per step</span>
+<span class="c"># keep everything       |    252 | 100% | 799 ms</span>
+<span class="c"># blocks of  1 layers   |     36 |  14% | 954 ms (+19%)</span>
+<span class="c"># blocks of  2 layers   |     34 |  13% | 1008 ms (+26%)</span>
+<span class="c"># blocks of  4 layers   |     48 |  19% | 1035 ms (+30%)</span>
+<span class="c"># blocks of  6 layers   |     67 |  27% | 1039 ms (+30%)</span>
+<span class="c"># blocks of 12 layers   |    128 |  51% | 1068 ms (+34%)</span>
+<span class="c"># </span>
+<span class="c"># rule: blocks of √24 ≈ 5 layers; whole libraries simply take 1 layer per block</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="mx">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Mixed precision</h2>
+  <p class="lede">While shopping you round to whole rupees. In the account book the paise are there.</p>
+  <div class="scene" data-scene="mx"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Multiply with 16 bits: half the memory for notes, two to four times as fast. The loss: 3.8223 instead of 3.8215.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>fp16</b> loses very small numbers (3.7% of the gradients become 0) and needs loss scaling. <b>bf16</b> doesn’t.</p>
+  <p style="max-width:78ch;color:var(--body)">The weights stay with <b>32 bits</b>: in bf16 65% of them wouldn’t react to a step of 0.0001.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>fp32</th><th>fp16</th><th>bf16</th></tr></thead><tbody><tr><td>smallest number</td><td>10⁻³⁸</td><td>6 × 10⁻⁸</td><td>10⁻³⁸</td></tr><tr><td>largest</td><td>10³⁸</td><td>65,504</td><td>10³⁸</td></tr><tr><td>next number after 1</td><td>1.0000001</td><td>1.00098</td><td>1.00781</td></tr><tr><td>gradients that become 0</td><td>0%</td><td>3.7%</td><td>0%</td></tr><tr><td>weights that don’t move</td><td>0%</td><td>14%</td><td><b>65%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why doesn’t 0.5 + 0.0001 work in bf16?</h3>
+  <ol class="oneline"><li>Between 0.5 and 1 bf16 has 128 steps, each 0.0039.</li><li>0.5001 lies between 0.5 and 0.5039. Nearest: 0.5.</li><li>Even 100 such steps one after the other: still 0.5.</li><li>With 32 bits the steps are 0.00000006 apart. There it works.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>bf16 if the card can do it.</li><li>fp16 only with loss scaling.</li><li>Weights and Adam: 32 bits.</li><li>Add up losses in 32 bits too.</li><li>torch.autocast does the choosing.</li></ul></div>
+  <details class="code"><summary>Python: what disappears, what stands still</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_5.py</a></div><pre><code><span class="c"># Purpose: calculating with 16 instead of 32 bits. Which numbers disappear? Why do gradients have to be made larger first with fp16 and not with bf16? And why are the weights still kept with 32 bits?</span>
+import torch, torch.nn.functional as F
+from tune import CTX, Net, corpus
+x = corpus()[1]; B = torch.stack([x[i * 200:i * 200 + CTX + 1] for i in range(16)]); loss = lambda m: F.cross_entropy(m(B[:, :-1]).flatten(0, 1).float(), B[:, 1:].flatten())
+if __name__ == "__main__":
+    print("format | smallest number | largest   | next number after 1"); [print(f"{n:6} | {torch.finfo(t).smallest_normal * (torch.finfo(t).eps if t == torch.float16 else 1):.0e}           | {torch.finfo(t).max:.1e} | 1 + {torch.finfo(t).eps:.5f}") for n, t in (("fp32", torch.float32), ("fp16", torch.float16), ("bf16", torch.bfloat16))]
+    m = Net(); loss(m).backward(); g = torch.cat([p.grad.flatten() for p in m.parameters()]); g = g[g != 0]; small = g / 128          <span class="c"># as with a loss averaged over far more tokens and layers</span>
+    print(f"\ngradients of our model ÷ 128, how many become exactly 0?  fp16 {float((small.half() == 0).float().mean()):.1%} | fp16, first × 1,024: {float(((small * 1024).half() == 0).float().mean()):.2%} | bf16 {float((small.bfloat16() == 0).float().mean()):.2%}")
+    w = torch.cat([p.detach().flatten() for p in m.parameters()]); step = 1e-4 * torch.sign(torch.randn(len(w), generator=torch.Generator().manual_seed(0)))          <span class="c"># Adam's steps are about as large as the learning rate</span>
+    print("a step of 0.0001: how many weights don't move at all?  " + " | ".join(f"{n} {float((w.to(t) + step.to(t) == w.to(t)).float().mean()):.0%}" for n, t in (("fp32", torch.float32), ("fp16", torch.float16), ("bf16", torch.bfloat16))))
+    a = float(loss(m).detach())
+    with torch.autocast("cpu", dtype=torch.bfloat16): b = float(loss(m).detach())
+    print(f"\nthe loss with 32 bits {a:.4f}, calculated with bf16 and weights in fp32 {b:.4f}\nmemory for 8 billion weights: fp32 weights + bf16 calculation: notes and communication half as large, tables multiplied 2 to 4 times as fast on a graphics card")
+
+<span class="c"># Output:</span>
+<span class="c"># format | smallest number | largest   | next number after 1</span>
+<span class="c"># fp32   | 1e-38           | 3.4e+38 | 1 + 0.00000</span>
+<span class="c"># fp16   | 6e-08           | 6.6e+04 | 1 + 0.00098</span>
+<span class="c"># bf16   | 1e-38           | 3.4e+38 | 1 + 0.00781</span>
+<span class="c"># </span>
+<span class="c"># gradients of our model ÷ 128, how many become exactly 0?  fp16 3.7% | fp16, first × 1,024: 0.05% | bf16 0.00%</span>
+<span class="c"># a step of 0.0001: how many weights don't move at all?  fp32 0% | fp16 14% | bf16 65%</span>
+<span class="c"># </span>
+<span class="c"># the loss with 32 bits 3.8215, calculated with bf16 and weights in fp32 3.8223</span>
+<span class="c"># memory for 8 billion weights: fp32 weights + bf16 calculation: notes and communication half as large, tables multiplied 2 to 4 times as fast on a graphics card</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sc">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>How well it scales</h2>
+  <p class="lede">Two people peel potatoes twice as fast. Sixty-four in a small kitchen spend most of the time passing each other the peeler.</p>
+  <div class="scene" data-scene="sc"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">8 cards are 7.7 times as fast, because passing round happens <b>beside</b> calculating.</p>
+  <p style="max-width:78ch;color:var(--body)">The same work shared between more and more cards: 32 cards 46%, 64 cards only <b>25%</b> arrive.</p>
+  <p style="max-width:78ch;color:var(--body)">More work with more cards: 93% even with 64. If the line’s good; with 5 GB/s it’s 20%.</p>
+  <div class="scroll"><table><thead><tr><th>Cards</th><th>The same 65,536 tokens shared out</th><th>8,192 tokens each, 50 GB/s</th><th>8,192 each, 5 GB/s</th></tr></thead><tbody><tr><td>2</td><td>2.0 × (98%)</td><td>98%</td><td>38%</td></tr><tr><td>8</td><td>7.7 × (96%)</td><td>96%</td><td>23%</td></tr><tr><td><b>64</b></td><td><b>15.8 × (25%)</b></td><td><b>93%</b></td><td><b>20%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: will the line be enough?</h3>
+  <ol class="oneline"><li>8 billion weights with 16 bits: 16 GB. Ring: twice = 32 GB per step.</li><li>Over 50 GB/s: 0.64 s.</li><li>Calculating 8,192 tokens at 6,000 a second: 1.37 s. Passing round fits in beside it.</li><li>1,024 tokens: 0.17 s of calculating, but still 0.64 s of passing round. <b>Tipped.</b></li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Efficiency = speed-up ÷ cards.</li><li>Under 80%: look for the cause.</li><li>Line ÷ calculating under 0.5.</li><li>More cards → larger group → adjust the learning rate.</li><li>Bugs on one card, not on 64.</li></ul></div>
+  <details class="code"><summary>Python: 1 to 512 cards, three lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_6.py</a></div><pre><code><span class="c"># Purpose: twice the cards, twice as fast? A calculation: work per card, gradients over the line, waiting for the slowest. For 8 billion weights, with fast and slow connections, up to 512 cards.</span>
+import numpy as np
+W, TOK = 8e9, 6e3          <span class="c"># weights; tokens per second one card manages (training, 8B)</span>
+def step(N, per_card, net, overlap=.7, jitter=.03, seed=0):          <span class="c"># seconds per step: calculate (the slowest of N counts) + passing round what doesn't fit beside the calculation</span>
+    c = per_card / TOK; slow = c * (1 + np.random.default_rng(seed).normal(0, jitter, (400, N)).max(1).mean() if N &gt; 1 else 1); talk = 0 if N == 1 else 2 * (N - 1) / N * W * 2 / net; return slow + max(0, talk - overlap * c), talk
+if __name__ == "__main__":
+    print("each card always calculates 8,192 tokens per step\ncards | fast line, 400 GB/s: speed, efficiency | network, 50 GB/s | network, 5 GB/s")
+    for N in (1, 2, 8, 64, 512): print(f"{N:5} | " + " | ".join((lambda s: f"{s:7.1f} × {s / N:5.0%}")(N * step(1, 8192, n)[0] / step(N, 8192, n)[0]) for n in (400e9, 50e9, 5e9)))
+    print("\nthe same large group of 65,536 tokens shared out (50 GB/s)\ncards | tokens per card | speed | efficiency"); [print(f"{N:5} | {65536 // N:15,} | {step(1, 65536, 50e9)[0] / step(N, 65536 // N, 50e9)[0]:5.1f} | {step(1, 65536, 50e9)[0] / step(N, 65536 // N, 50e9)[0] / N:.0%}") for N in (1, 2, 8, 32, 64)]
+    H = 359; T = 1e9; print(f"\n1 billion tokens of training at ₹{H} per card and hour:"); [print(f"   {N:3} cards: {T / (8192 * N) * step(N, 8192, 50e9)[0] / 3600:6.1f} hours, ₹{T / (8192 * N) * step(N, 8192, 50e9)[0] / 3600 * N * H:,.0f}") for N in (1, 8, 64)]
+
+<span class="c"># Output:</span>
+<span class="c"># each card always calculates 8,192 tokens per step</span>
+<span class="c"># cards | fast line, 400 GB/s: speed, efficiency | network, 50 GB/s | network, 5 GB/s</span>
+<span class="c">#     1 |     1.0 ×  100% |     1.0 ×  100% |     1.0 ×  100%</span>
+<span class="c">#     2 |     2.0 ×   98% |     2.0 ×   98% |     0.8 ×   38%</span>
+<span class="c">#     8 |     7.7 ×   96% |     7.7 ×   96% |     1.8 ×   23%</span>
+<span class="c">#    64 |    59.8 ×   93% |    59.8 ×   93% |    12.8 ×   20%</span>
+<span class="c">#   512 |   469.0 ×   92% |   469.0 ×   92% |   101.0 ×   20%</span>
+<span class="c"># </span>
+<span class="c"># the same large group of 65,536 tokens shared out (50 GB/s)</span>
+<span class="c"># cards | tokens per card | speed | efficiency</span>
+<span class="c">#     1 |          65,536 |   1.0 | 100%</span>
+<span class="c">#     2 |          32,768 |   2.0 | 98%</span>
+<span class="c">#     8 |           8,192 |   7.7 | 96%</span>
+<span class="c">#    32 |           2,048 |  14.7 | 46%</span>
+<span class="c">#    64 |           1,024 |  15.8 | 25%</span>
+<span class="c"># </span>
+<span class="c"># 1 billion tokens of training at ₹359 per card and hour:</span>
+<span class="c">#      1 cards:   46.3 hours, ₹16,620</span>
+<span class="c">#      8 cards:    6.0 hours, ₹17,309</span>
+<span class="c">#     64 cards:    0.8 hours, ₹17,778</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “you run out of memory”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Weigh</b><span>fixed vs activations</span></div><div><b>2. Free wins</b><span>bf16, checkpointing</span></div><div><b>3. Batch</b><span>accumulate, right scaling</span></div><div><b>4. Scale</b><span>DDP ring, efficiency</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I’d find out what fills the card. There’s a fixed part: weights, gradients and Adam’s two moments, in full precision four times the weights, or twelve bytes per parameter with sixteen-bit weights. And there’s a variable part, the activations kept for the backward pass, which grows with batch, length and layers. In a small measurement with thirty-two sequences the activations were two hundred and forty of two hundred and seventy-six megabytes. If even one sample fails, it’s the fixed part, and I need LoRA or sharding. Otherwise I go through the cheap tricks. bf16 autocast halves activations and is faster; the master weights stay in thirty-two bits, because in bf16 most small updates would round to nothing. Gradient checkpointing keeps only each layer’s input and recomputes the rest; it cut activations to fourteen percent for roughly a fifth more time. Gradient accumulation gives me a large effective batch, but I sum the losses and divide by the total number of tokens, because averaging averages is wrong when answers differ in length. For speed I add cards with DDP: same weights, different data, and a ring all-reduce in which each rank sends less than twice the model regardless of the number of ranks. I watch efficiency. If I split a fixed batch over too many cards, communication exceeds compute and it collapses; if every card keeps enough tokens and the network’s good, it stays above ninety percent. More cards buy time, not money.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why four times the weights?</li><li>Walk me through ring all-reduce.</li><li>Why isn’t mean of means correct?</li><li>fp16 or bf16, and why?</li><li>What’s the difference between weak and strong scaling?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>The order of the tricks</th><td>bf16, recomputing, smaller groups, LoRA, more cards. The first three cost an afternoon, the last one a budget.</td></tr><tr><th>A test for equality</th><td>Gradient of one large group against small groups and several cards. Runs in CI, finds the worst mistakes.</td></tr><tr><th>Learning rate and group</th><td>Twice the group: up to twice the rate for SGD, about √2 for Adam, with a warm-up. Then measure.</td></tr><tr><th>One card first</th><td>Let the whole recipe run on one card with 50 examples. Overfitting has to work before anybody scales.</td></tr><tr><th>Efficiency as an agreement</th><td>Under 80% nobody gets more cards. That ends the race for the largest number.</td></tr><tr><th>Measure the right thing</th><td>Tokens per second and card, not “GPU busy 100%”: that’s also shown when it’s waiting for the line.</td></tr><tr><th>Data per worker</th><td>The most frequent DDP bug: all of them read the same examples. Then 8 cards are just as slow as one, only dearer.</td></tr><tr><th>Numbers that matter</th><td>Tokens per second and card, efficiency, share of the line, GB of notes, ₹ per billion tokens.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write <code>step(m, D, workers, small)</code>: every worker goes through its share in small groups, then the gradients are added up. The result must be exactly that of one large group, whatever the split.</p>
+  <p style="max-width:78ch;color:var(--body)">One of the answers in the test is only “{}”. Whoever takes averages of averages fails.</p>
+  <details class="code"><summary>Solution: divide once, at the end</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a134_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a134_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: a training step with several workers, accumulation and the right average, however many answer tokens each part has.</span>
+import torch, torch.nn.functional as F
+from tune import Net, batch, make
+def step(m, D, workers, small):          <span class="c"># D: all the examples; every worker goes through its share in small groups</span>
+    G, n = None, 0
+    for w in range(workers):          <span class="c"># in reality at the same time on several cards</span>
+        m.zero_grad(); mine = D[w::workers]
+        for i in range(0, len(mine), small): x, y = batch(mine[i:i + small]); F.cross_entropy(m(x).flatten(0, 1), y.flatten(), ignore_index=-100, reduction="sum").backward(); n += int((y != -100).sum())
+        g = torch.cat([p.grad.flatten() for p in m.parameters()]); G = g if G is None else G + g          <span class="c"># all-reduce: sums, not averages</span>
+    return G / n, n          <span class="c"># divide once, at the end, by all the tokens</span>
+if __name__ == "__main__":
+    m, D = Net(), make(24, 1); D[3] = (D[3][0], "{}"); ref, n = step(m, D, 1, 24); print(f"one worker, one group of 24: {n} answer tokens")
+    for w, s in ((1, 4), (3, 8), (3, 2), (8, 1)): g, k = step(m, D, w, s); d = float((g - ref).abs().max()); print(f"{w} workers, small groups of {s}: largest difference {d:.1e}"); assert d &lt; 1e-5 and k == n
+
+<span class="c"># Output:</span>
+<span class="c"># one worker, one group of 24: 1252 answer tokens</span>
+<span class="c"># 1 workers, small groups of 4: largest difference 3.0e-07</span>
+<span class="c"># 3 workers, small groups of 8: largest difference 4.2e-07</span>
+<span class="c"># 3 workers, small groups of 2: largest difference 3.6e-07</span>
+<span class="c"># 8 workers, small groups of 1: largest difference 3.6e-07</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Does it fit? And how fast is it?</h2>
+  <p class="lede">Weights, texts, cards → GB per card, time per step, efficiency.</p>
+  <div class="calc">
+   <div>
+    <label for="mN">Weights in billions<input id="mN" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <label for="mB">Bytes per weight for learning (all 12, LoRA 2.05)<input id="mB" type="number" inputmode="decimal" min="2" step="any" value="2.05"></label>
+    <label for="mT">Texts per card<input id="mT" type="number" inputmode="decimal" min="0" step="any" value="4"></label>
+    <label for="mL">Tokens per text<input id="mL" type="number" inputmode="decimal" min="0" step="any" value="2048"></label>
+    <label for="mC">Cards<input id="mC" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <label for="mW">Line in GB/s<input id="mW" type="number" inputmode="decimal" min="0" step="any" value="50"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="8|2.05|4|2048|8|50">8B, LoRA</button><button class="chip" type="button" data-p="8|12|4|2048|8|50">8B, everything</button><button class="chip" type="button" data-p="8|12|4|2048|8|5">… slow network</button><button class="chip" type="button" data-p="1|12|32|512|2|50">1B, everything</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>4 ×</b><span>the weights: the fixed part</span></div><div><b>241 of 276 MB</b><span>are notes</span></div><div><b>96 GB</b><span>8B, everything, fixed</span></div><div><b>< 2 ×</b><span>the model in a ring</span></div><div><b>126 ×</b><span>through a boss, 64 workers</span></div><div><b>0.0000001</b><span>DDP against one process</span></div><div><b>4.38 ×</b><span>forgot to divide</span></div><div><b>252 → 36 MB</b><span>recomputing</span></div><div><b>+33%</b><span>time at most</span></div><div><b>65%</b><span>stand still in bf16</span></div><div><b>96% / 25%</b><span>8 / 64 cards, same work</span></div><div><b>₹16,620 / 17,778</b><span>46 hours / 50 minutes</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 134 in AI Engineer, Volume 3. Next: topic 135, splitting the model. What you do when it doesn’t fit on one card any more, even with all these tricks.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Four workers pass pieces round in a ring","objects":[{"id":"a","type":"box","x":96,"y":52,"w":1.4,"d":1.4,"h":0.8,"t":"blue","name":""},{"id":"b","type":"box","x":204,"y":52,"w":1.4,"d":1.4,"h":0.8,"t":"blue","name":""},{"id":"c","type":"box","x":204,"y":112,"w":1.4,"d":1.4,"h":0.8,"t":"blue","name":""},{"id":"d","type":"box","x":96,"y":112,"w":1.4,"d":1.4,"h":0.8,"t":"blue","name":""}],"steps":[{"o":{},"f":[{"p":["a","b"],"t":"amber","r":3},{"p":["b","c"],"t":"amber","r":3},{"p":["c","d"],"t":"amber","r":3},{"p":["d","a"],"t":"amber","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Weights, gradients, Adam and a tower of notes","objects":[{"id":"a","type":"box","x":70,"y":116,"w":1.3,"d":1.3,"h":0.4,"t":"blue","name":""},{"id":"b","type":"box","x":122,"y":116,"w":1.3,"d":1.3,"h":0.4,"t":"amber","name":""},{"id":"c","type":"box","x":174,"y":116,"w":1.3,"d":1.3,"h":0.8,"t":"purple","name":""},{"id":"d","type":"box","x":226,"y":116,"w":1.3,"d":1.3,"h":2.8,"t":"red","name":""}],"steps":[{"o":{},"f":[]}]},"me":{"own":1,"vb":[420,236],"label":"What’s lying on the card while it learns?","mean":{"blue":"Weights","amber":"Gradients","purple":"Adam","red":"Notes","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"wght","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"grad","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"Adam","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"notes","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"MB, our small model"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one training step","rows":["1. there: predict","2. back: whose fault?","3. change the weights"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Answering needs only the weights","m":[["Weights","8.8 MB"],["To answer","that’s nearly all"],["To learn","that’s only the start"],["The rest?","step by step"]],"o":{"x1":{"t":"blue","h":0.45,"p":"=9"},"k":{"t":"blue","nm":"weights","rows":["2.2 million × 4 bytes","= 8.8 MB","","when serving: finished"],"hl":{"1":"blue"}},"z":{"p":"=the textbook","pt":"blue"}},"f":[],"what":"Our small model has 2.2 million weights: 8.8 MB. If it’s only to <b>answer<\/b>, that’s nearly all of it. Learning needs three more piles.","say":"Inference memory ≈ weights. Training memory is not.","ask":["How large is 8B?","With 16 bits 16 GB. To answer with, one card is easily enough."]},{"title":"Gradients and Adam: 4 × fixed","m":[["Gradients","8.8 MB: “in which direction?”"],["Adam","17.5 MB: two averages"],["Together with the weights","35 MB"],["Doesn’t depend on","the size of the group"]],"o":{"x1":{"t":"blue"},"x2":{"t":"amber","h":0.45,"p":"=9"},"x3":{"t":"purple","h":0.9,"p":"=18"},"k":{"t":"purple","nm":"the fixed part","rows":["weights      8.8","gradients    8.8","Adam        17.5","= 4 × the weights"],"hl":{"3":"purple"}},"z":{"p":"=book, notes, diary","pt":"purple"}},"f":[],"what":"For every weight a <b>gradient<\/b> (which way?), and Adam keeps <b>two averages<\/b> as well (topic 20). Together four times the weights, always, whether you learn with one example or a hundred.","say":"Weights + grads + two moments: fixed cost.","ask":["With 16 bits, 8B?","16 + 16 + 64 (Adam stays at 32 bits) = 96 GB. No card with 80 GB manages that."]},{"title":"The notes for the way back","m":[["1 example","7.8 MB"],["8 examples","60.5"],["32 examples","!241.3 MB"],["Grows with","examples × length"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"red","h":3,"p":"=241"},"k":{"t":"red","nm":"notes by group","rows":[" 1 example      7.8 MB"," 8 examples    60.5"," 32 examples  241.3","grows with every token"],"hl":{"2":"red"}},"z":{"p":"=every intermediate step","pt":"red"}},"f":[],"what":"To work out whose fault it was on the way back, the card has to remember <b>every intermediate result<\/b> of the way there. With 32 examples that’s 241 MB: seven times as much as everything else.","say":"Activations scale with batch × sequence × layers.","ask":["Why isn’t that needed for answering?","There’s no way back there. As soon as a layer’s finished, its intermediate results can go."]},{"title":"Which pile is it? Then the remedy","m":[["Notes too large","smaller groups, recompute"],["Adam too large","LoRA, share out"],["Weights too large","quantise, cut up"],["Everything","half the bits"]],"o":{"x1":{"t":"blue"},"x2":{"t":"amber"},"x3":{"t":"purple"},"x4":{"t":"red"},"k":{"t":"lime","nm":"“out of memory”","rows":["notes → subtopics 3, 4","Adam  → LoRA, ZeRO","weights → cut (135)","all   → subtopic 5"],"hl":{"0":"lime"}},"z":{"p":"=first look which pile","pt":"lime"}},"f":[],"what":"“Out of memory” isn’t a diagnosis. First ask <b>which pile<\/b> it is. The rest of this page is one remedy per pile, and in the right order they cost nearly nothing.","say":"Diagnose the pile before reaching for more GPUs.","ask":["How do I see it?","<code>torch.cuda.memory_summary()<\/code>, or simply: does it also crash with one example? Then it’s not the notes."]}]},"dd":{"own":1,"vb":[420,236],"label":"Four workers pass their notes round","mean":{"blue":"Calculates its part","amber":"Passes a piece on","lime":"All have the average","gray":"Waits"},"objects":[{"id":"a","type":"box","x":70,"y":60,"w":1.5,"d":1.5,"h":0.8,"t":"blue","name":"A"},{"id":"b","type":"box","x":178,"y":60,"w":1.5,"d":1.5,"h":0.8,"t":"blue","name":"B"},{"id":"c","type":"box","x":178,"y":150,"w":1.5,"d":1.5,"h":0.8,"t":"blue","name":"C"},{"id":"d","type":"box","x":70,"y":150,"w":1.5,"d":1.5,"h":0.8,"t":"blue","name":"D"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"16 examples","rows":["A: 1–4    B: 5–8","C: 9–12   D: 13–16","each has the same model"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Everybody calculates its share","m":[["16 examples","4 for each"],["The model","4 times the same"],["Each one finds","its own gradient"],["Different","because of the examples"]],"o":{"a":{"t":"blue"},"b":{"t":"blue"},"c":{"t":"blue"},"d":{"t":"blue"},"k":{"t":"blue","nm":"each on its own","rows":["A: “weight 7 upwards”","B: “upwards a bit”","C: “down!”","D: “upwards”"],"hl":{}},"z":{"p":"=four correct the same test","pt":"blue"}},"f":[],"what":"Four cards, four times <b>the same model<\/b>. Each gets a quarter of the examples and works out in which direction the weights should go. Four opinions. Now they have to agree, otherwise the models drift apart.","say":"DDP: same weights, different shards of the batch.","ask":["Why not simply let everybody go on?","After a few steps you’d have four different models, not one good one."]},{"title":"Through one boss? Too much post","m":[["Everybody sends to A","A adds up"],["A sends","to everybody"],["4 workers","A: 6 × the model"],["64 workers","!126 × the model"]],"o":{"a":{"t":"amber"},"b":{"t":"gray"},"c":{"t":"gray"},"d":{"t":"gray"},"k":{"t":"red","nm":"post for the boss","rows":[" 4 workers     6 ×"," 8 workers    14 ×","64 workers   126 ×","(sizes of the model)"],"hl":{"2":"red"}},"z":{"p":"=everybody rings the office","pt":"red"}},"f":[{"p":["b","a"],"t":"amber","r":3},{"p":["c","a"],"t":"amber","r":3},{"p":["d","a"],"t":"amber","r":3}],"what":"The obvious thing: everybody sends to A, who adds up and sends it back. With 64 workers A has to send and receive <b>126 times<\/b> the model. All the others wait for A.","say":"A central parameter server becomes the bottleneck.","ask":["Did people do that?","Yes, until about 2017. Then came the ring."]},{"title":"In a ring: a piece to the neighbour","m":[["Cut into","4 pieces"],["Everybody passes","1 piece on, adds it up"],["3 rounds","each piece is summed up"],["3 more rounds","everybody has everything"]],"o":{"a":{"t":"amber"},"b":{"t":"amber"},"c":{"t":"amber"},"d":{"t":"amber"},"k":{"t":"amber","nm":"the ring","rows":["rounds 1–3: pass a","  piece on, add up","rounds 4–6: pass the","  finished sums on"],"hl":{"0":"amber","2":"lime"}},"z":{"p":"=pass it to your neighbour","pt":"amber"}},"f":[{"p":["a","b"],"t":"amber","r":4},{"p":["b","c"],"t":"amber","r":4},{"p":["c","d"],"t":"amber","r":4},{"p":["d","a"],"t":"amber","r":4}],"what":"Cut the list into as many pieces as there are workers. Each passes <b>one piece to its neighbour<\/b>, who adds its own. After 3 rounds every piece has been summed up once, after 3 more everybody has everything. All the lines are busy at the same time.","say":"Ring all-reduce: bandwidth-optimal.","ask":["How much does each one send?","2 × (N − 1) ÷ N times the model: with 4 workers 1.5 times, with 64 1.97. <b>Never more than twice<\/b>."]},{"title":"And it’s the same as one large card","m":[["One process","16 examples"],["Two real processes","8 + 8"],["Difference","0.0000001"],["Passing round","18 ms"]],"o":{"a":{"t":"lime","h":1},"b":{"t":"lime","h":1},"c":{"t":"lime","h":1},"d":{"t":"lime","h":1},"k":{"t":"lime","nm":"really tried out","rows":["1 process,  16 exampl.","2 processes, 8 + 8","difference 0.0000001","→ the same model"],"hl":{"2":"lime"}},"z":{"p":"=four hands, one opinion","pt":"lime"}},"f":[],"what":"With two real processes on this computer: the averaged gradient’s <b>the same<\/b> as from one process with all 16 examples, apart from rounding. That’s DDP: exactly the same result, only faster.","say":"DDP ≡ large batch on one device.","ask":["What do I have to write for that?","In PyTorch: start with <code>torchrun<\/code>, wrap the model in <code>DDP<\/code>, and give each worker its own part of the data."]}]},"ac":{"own":1,"vb":[420,236],"label":"A group of 16 on a card with room for 4","mean":{"blue":"Small group","lime":"Exactly right","red":"Wrong","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1–4","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"5–8","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"9–12","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"13–16","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"answer tokens per small group"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the plan","rows":["4 × calculate","add the gradients up","1 × change"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Calculate four times, change once","m":[["Room for","4 examples"],["Wanted","a group of 16"],["So","4 × 4, add up"],["Notes","only for 4 at a time"]],"o":{"x1":{"t":"blue","h":2.4,"p":"=215"},"x2":{"t":"blue","h":2.45,"p":"=220"},"x3":{"t":"blue","h":2.43,"p":"=218"},"x4":{"t":"blue","h":0.45,"p":"=40"},"k":{"t":"blue","nm":"accumulate","rows":["calculate 1–4, add","calculate 5–8, add","calculate 9–12, add","13–16, add → 1 step"],"hl":{"3":"lime"}},"z":{"p":"=four trips, one meal","pt":"blue"}},"f":[],"what":"The card has room for the notes of 4 examples. So: calculate four small groups one after the other, <b>add the gradients up<\/b>, and only then change the weights. Notes as for 4, learning as with 16.","say":"Gradient accumulation: big batch, small memory.","ask":["Does it take longer?","Just as long as 16 examples take. Only memory’s saved, not time."]},{"title":"Mistake 1: forgot to divide","m":[["Added up","4 gradients"],["Divided","!not at all"],["The step","4.4 × too large"],["Looks like","“learning rate’s too high”"]],"o":{"x1":{"t":"red"},"x2":{"t":"red"},"x3":{"t":"red"},"x4":{"t":"red"},"k":{"t":"red","nm":"length of the step","rows":["right           1.00 ×","not divided     4.38 ×","","→ the loss jumps"],"hl":{"1":"red"}},"z":{"p":"=four spoons of salt","pt":"red"}},"f":[],"what":"Whoever adds up four times without dividing takes a step that’s <b>4.4 times too large<\/b>. Loss jumps, somebody lowers the learning rate, it runs again, and nobody finds out why.","say":"Forgetting to scale the loss multiplies the LR.","ask":["And if I change the number of groups later?","Then the learning rate changes secretly as well. So divide properly at once."]},{"title":"Mistake 2: average of averages","m":[["Group 4","only 40 tokens"],["The others","215 to 220"],["Average of averages","!40 count as much as 220"],["Direction","only 93% right"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"red"},"k":{"t":"red","nm":"who counts how much?","rows":["a token in group 1: 1×","a token in group 4: 5×","","direction 0.93, not 1"],"hl":{"1":"red"}},"z":{"p":"=small class, large voice","pt":"red"}},"f":[],"what":"The more hidden one: average per small group, then the average of these. The last group only has 40 answer tokens, so each of them counts <b>five times as much<\/b>. In 2024 exactly this mistake was found in many well-known libraries.","say":"Mean of means ≠ mean when token counts differ.","ask":["Is it really that bad?","With answers of the same length you don’t notice anything. With very different ones it learns measurably worse."]},{"title":"Right: divide by all the tokens","m":[["Per small group","sum, not average"],["At the end","÷ all the tokens (693)"],["Direction","1.0000"],["Length","1.00 ×"]],"o":{"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"lime"},"x4":{"t":"lime"},"k":{"t":"lime","nm":"exactly the same","rows":["sum of the losses","÷ 693 tokens","direction 1.0000","length    1.00 ×"],"hl":{"2":"lime","3":"lime"}},"z":{"p":"=one large pot","pt":"lime"}},"f":[],"what":"Add up <b>sums<\/b>, count the tokens, divide once at the end. Then it’s exactly the same as a group of 16, to the last digit. With several cards the same: also pass round the number of tokens.","say":"Sum losses, divide by the global token count.","ask":["How do I test that?","A test with a very short answer in it: gradient once with one group, once with four. It has to be the same."]}]},"ck":{"own":1,"vb":[420,236],"label":"Throw notes away, calculate them again","mean":{"red":"Kept","lime":"Thrown away","amber":"Calculated twice","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"all","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"4","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"12","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"notes, MB (24 layers)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"by blocks","rows":["keep only the entrance","of each block, and","calculate the rest again"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Keep everything: 252 MB","m":[["24 layers","all the intermediate steps"],["Notes","252 MB"],["Needed","much later, on the way back"],["Layer 1","waits the longest"]],"o":{"x1":{"t":"red","h":3,"p":"=252"},"k":{"t":"red","nm":"keep everything","rows":["layer  1: kept ▓▓▓▓▓","layer 12: kept ▓▓▓","layer 24: kept ▓","needed on the way back"],"hl":{"0":"red"}},"z":{"p":"=keep every receipt","pt":"red"}},"f":[],"what":"The way back begins at the last layer. So the notes of layer 1 lie around <b>longest<\/b>, doing nothing: 252 MB in our tower of 24 layers.","say":"Activations of early layers sit idle the longest.","ask":["Can’t they be put somewhere else?","Yes, into ordinary memory. Calculating them again is usually faster."]},{"title":"Throw away and calculate again","m":[["Kept","only the entrance of each layer"],["Notes","36 MB = 14%"],["On the way back","calculate the layer once more"],["Time","+19%"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":0.42,"p":"=36"},"k":{"t":"lime","nm":"blocks of 1 layer","rows":["way there: only keep","  the entrance","way back: calculate","  the layer once more"],"hl":{"1":"lime","2":"amber"}},"z":{"p":"=keep the recipe, not the cake","pt":"lime"}},"f":[],"what":"Keep only the <b>entrance<\/b> of each layer. When the way back needs its notes, calculate the layer once more, and then throw them away again. <b>14% of the memory<\/b> for 19% more time.","say":"Gradient checkpointing: trade compute for memory.","ask":["Why only so much more time?","A step consists of the way there (1 part) and back (2 parts). The way there once more: at most a third extra."]},{"title":"Larger blocks?","m":[["Blocks of 2","34 MB"],["Blocks of 4","48"],["Blocks of 12","128"],["Best","about √24 ≈ 5, or less"]],"o":{"x2":{"t":"lime"},"x3":{"t":"lime","h":0.4,"p":"=34"},"x4":{"t":"amber","h":0.58,"p":"=48"},"x5":{"t":"amber","h":1.52,"p":"=128"},"k":{"t":"amber","nm":"block → MB","rows":[" 1 layer      36"," 2 layers     34"," 4 layers     48","12 layers    128"],"hl":{"1":"lime"}},"z":{"p":"=neither crumbs nor boulders","pt":"amber"}},"f":[],"what":"Large blocks: few entrances, but on the way back a whole block has to be kept at once. Small ones: many entrances. The minimum’s at 2 here; the old rule of thumb says √24. In practice you take <b>one layer per block<\/b>.","say":"Classic result: √L segments, O(√L) memory.","ask":["Is the result different?","No. The same calculation, only done twice. Watch out with dropout: the same dice both times."]},{"title":"When do you switch it on?","m":[["The notes are the problem?","yes, first of all"],["LoRA","nearly always"],["Short texts, room left?","no, only slower"],["One line","use_reentrant=False"]],"o":{"x1":{"t":"red"},"x2":{"t":"lime"},"x3":{"t":"gray"},"x4":{"t":"gray"},"x5":{"t":"gray"},"k":{"t":"lime","nm":"worth it?","rows":["8B, 1 text of 2,048:","  notes 10 GB → 1.4","longer texts, not","  a second card"],"hl":{"1":"lime"}},"z":{"p":"=the cheapest second card","pt":"lime"}},"f":[],"what":"With LoRA the weights are fixed and small; the notes are <b>the largest pile<\/b>. So nearly every recipe has it switched on. It’s one line, and often replaces a second card. If there’s room to spare: off, it only makes things slower.","say":"Default on for LoRA; off when memory is free.","ask":["Is there anything cleverer?","Yes: only recalculate what’s cheap and keep what’s dear (attention). “Selective checkpointing”."]}]},"mx":{"own":1,"vb":[420,236],"label":"Half the digits","mean":{"lime":"Good","amber":"With tricks","red":"Goes wrong","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"fp32","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"fp16","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"bf16","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"16 bits: which 16?"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a number consists of","rows":["sign","size    (how large?)","digits  (how exact?)"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"16 instead of 32 bits","m":[["Notes","half as large"],["Over the line","half as much"],["Multiplying","2 to 4 × as fast"],["Exactness","only 3 digits"]],"o":{"x1":{"t":"gray","h":3,"p":"=32 bits"},"x2":{"t":"amber","h":1.5,"p":"=16"},"x3":{"t":"lime","h":1.5,"p":"=16"},"k":{"t":"lime","nm":"what you gain","rows":["notes          ÷ 2","over the line  ÷ 2","multiplying  2–4 ×",""],"hl":{"2":"lime"}},"z":{"p":"=round the prices","pt":"lime"}},"f":[],"what":"32 bits have 7 exact digits, 16 only 3. For multiplying tables that’s <b>enough<\/b>: small errors cancel each other out. The reward: half the memory for notes and two to four times the speed.","say":"Mixed precision: compute in 16, keep weights in 32.","ask":["And the result?","Loss with 32 bits 3.8215, with bf16 3.8223. Nobody notices that."]},{"title":"fp16: small numbers vanish","m":[["Smallest number","0.00000006"],["Small gradients","3.7% become exactly 0"],["Remedy","first × 1,024"],["Then","0.05%"]],"o":{"x1":{"t":"gray"},"x3":{"t":"gray"},"x2":{"t":"red","h":1.5},"k":{"t":"red","nm":"gradients → 0","rows":["fp16            3.7%","fp16, × 1,024   0.05%","bf16            0%","→ “loss scaling”"],"hl":{"0":"red","2":"lime"}},"z":{"p":"=no coin small enough","pt":"red"}},"f":[],"what":"<b>fp16<\/b> spends its bits on digits. Then very small numbers don’t exist: 3.7% of the gradients become zero. The trick: make everything 1,024 times as large first and divide later (<b>loss scaling<\/b>). It also overflows, from 65,504 on.","say":"fp16 underflows; needs loss scaling.","ask":["Is it still used?","On older cards. From A100 on everybody takes bf16."]},{"title":"bf16: small numbers, few digits","m":[["Range","as large as with 32 bits"],["Digits","only 2 to 3"],["Loss scaling","not needed"],["Next number after 1","1.0078"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"lime","h":1.5},"k":{"t":"lime","nm":"bf16","rows":["range    like fp32","digits   2 to 3","after 1 comes 1.0078","no tricks needed"],"hl":{"0":"lime"}},"z":{"p":"=rough, but never lost","pt":"lime"}},"f":[],"what":"<b>bf16<\/b> spends its bits on the size: just as tiny and huge numbers as with 32 bits, but only 2 to 3 digits. Nothing vanishes, nothing overflows. That’s why it’s become the standard.","say":"bf16: fp32’s range, fewer digits, no loss scaling.","ask":["And 8 bits?","FP8 exists for training on new cards (DeepSeek-V3 was trained like that), with scales per block. For experts."]},{"title":"Why the weights stay in 32 bits","m":[["One step","changes a weight by 0.0001"],["bf16","!65% of the weights don’t move"],["fp16","14%"],["fp32","0%"]],"o":{"x1":{"t":"lime","h":3},"x2":{"t":"amber","h":1.5},"x3":{"t":"red","h":1.5},"k":{"t":"red","nm":"don’t move at all","rows":["0.5 + 0.0001 in bf16","      = 0.5","bf16  65% stand still","fp32   0%"],"hl":{"2":"red","3":"lime"}},"z":{"p":"=a scale without grams","pt":"red"}},"f":[],"what":"One step changes a weight by about 0.0001. bf16 can’t show so small a change: 0.5 + 0.0001 = 0.5. <b>65% of the weights wouldn’t move at all.<\/b> So: calculate with 16 bits, but keep the weights with 32.","say":"Keep a master copy in fp32, or updates round to zero.","ask":["Is that why it’s called “mixed”?","Exactly. Calculating rough, bookkeeping exact."]}]},"sc":{"own":1,"vb":[420,236],"label":"Twice the cards, twice as fast?","mean":{"lime":"Nearly all of it arrives","amber":"Some gets lost","red":"Hardly any gain","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"8","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"32","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"64","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"how much arrives? (cards)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"65,536 tokens per step","rows":["8 billion weights","network 50 GB/s"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"8 cards: 7.7 times as fast","m":[["8 cards","7.7 × the speed"],["Efficiency","96%"],["Lost","waiting for the slowest"],["Passing round","hidden beside calculating"]],"o":{"x1":{"t":"lime","h":2.94,"p":"=98%"},"x2":{"t":"lime","h":2.88,"p":"=96%"},"k":{"t":"lime","nm":"cards → speed","rows":[" 2 cards      2.0 ×"," 8 cards      7.7 ×","","→ 96% arrive"],"hl":{"1":"lime"}},"z":{"p":"=eight peel potatoes","pt":"lime"}},"f":[],"what":"8 cards are 7.7 times as fast. The rest’s lost because everybody waits for the slowest. Passing gradients round doesn’t cost anything here: it happens <b>while<\/b> the next layer’s still being calculated.","say":"Overlap communication with compute.","ask":["Why doesn’t the size of the model matter?","It does: more weights mean more to pass round, but also longer calculating. The ratio decides."]},{"title":"The same work, more cards: it tips","m":[["32 cards","14.7 ×: 46%"],["64 cards","!15.8 ×: 25%"],["Per card","only 1,024 tokens"],["Passing round","longer than calculating"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"amber","h":1.38,"p":"=46%"},"x4":{"t":"red","h":0.75,"p":"=25%"},"k":{"t":"red","nm":"65,536 tokens shared","rows":[" 8 cards    7.7 ×  96%","32 cards   14.7 ×  46%","64 cards   15.8 ×  25%","→ 32 more for +7%"],"hl":{"2":"red"}},"z":{"p":"=64 peel eight potatoes","pt":"red"}},"f":[],"what":"Share the <b>same<\/b> 65,536 tokens between 64 cards, and each has hardly anything to do, but has to pass round just as much. From 32 to 64 cards: twice the price, 7% faster.","say":"Strong scaling breaks when comm > compute per rank.","ask":["How do I see that coming?","Time for passing round ÷ time for calculating. Over 0.5 it’s getting tight."]},{"title":"More work as well: it stays good","m":[["8,192 tokens per card","always"],["64 cards","59.8 ×: 93%"],["Slow network, 5 GB/s","!20%"],["But","the group gets larger"]],"o":{"x1":{"t":"gray"},"x2":{"t":"gray"},"x3":{"t":"lime","h":2.8,"p":"=94%"},"x4":{"t":"lime","h":2.79,"p":"=93%"},"k":{"t":"lime","nm":"8,192 tokens per card","rows":["64 cards, 50 GB/s  93%","64 cards,  5 GB/s  20%","","the line decides"],"hl":{"0":"lime","1":"red"}},"z":{"p":"=more potatoes as well","pt":"lime"}},"f":[],"what":"If every card always gets 8,192 tokens, 93% arrive even with 64 cards. With a slow network (5 GB/s) it’s only <b>20%<\/b>. So: a good line is worth more than more cards.","say":"Weak scaling: grow the batch with the cards.","ask":["Can I make the group as large as I like?","No. From some size on it doesn’t learn more per step. Raise the learning rate a little with it, and measure."]},{"title":"Faster, but not cheaper","m":[["1 card","46.3 h, ₹16,620"],["8 cards","6.0 h, ₹17,309"],["64 cards","0.8 h, ₹17,778"],["+7%","for 58 × as fast"]],"o":{"x1":{"t":"gray"},"x2":{"t":"lime","h":2.88,"p":"=96%"},"x3":{"t":"gray"},"x4":{"t":"lime","h":2.79,"p":"=93%"},"k":{"t":"lime","nm":"1 billion tokens","rows":[" 1 card  46.3 h 16,620"," 8 cards  6.0 h 17,309","64 cards  0.8 h 17,778","→ time, not money"],"hl":{"3":"lime"}},"z":{"p":"=an hour instead of two days","pt":"lime"}},"f":[],"what":"More cards don’t save money, they save <b>time<\/b>: two days or 50 minutes for nearly the same price. That’s worth it, because you can try out more in a week. But only as long as the efficiency’s right.","say":"You buy iteration speed, at roughly constant cost.","ask":["What do you begin with?","One card, until everything runs. Then 8. Whoever looks for bugs on 64 cards pays 64 times."]}]}};
+const QA=[{"g":"Where memory goes","q":"Which four piles are there?","a":"Weights, gradients, Adam’s averages, notes for the way back."},{"g":"Where memory goes","q":"Which one grows with the size of the group?","a":"Only the notes."},{"g":"Where memory goes","q":"It also crashes with one example. What’s the cause?","a":"The fixed part: weights + gradients + Adam. LoRA or share out."},{"g":"DDP and all-reduce","q":"What’s the same on each card, what’s different?","a":"The same weights, different examples."},{"g":"DDP and all-reduce","q":"How much does each one send in a ring?","a":"2 × (N − 1) ÷ N times the model, so less than twice."},{"g":"DDP and all-reduce","q":"Why not through a central place?","a":"It’d have to send and receive N times as much: 126 × the model with 64."},{"g":"Accumulating","q":"What’s it good for?","a":"Large group with little memory; it isn’t faster."},{"g":"Accumulating","q":"Which mistake is hidden in averages of averages?","a":"Groups with few answer tokens count too much."},{"g":"Accumulating","q":"How is it right?","a":"Add up the sums of the losses, divide once by all the tokens."},{"g":"Recomputing","q":"What’s kept, what’s calculated again?","a":"The entrance of each block is kept, the inside is calculated again on the way back."},{"g":"Recomputing","q":"What does it cost?","a":"At most a third more time."},{"g":"Recomputing","q":"When do you leave it off?","a":"When there’s enough memory; it only makes things slower then."},{"g":"Mixed precision","q":"Why bf16 rather than fp16?","a":"The same range as 32 bits, so no loss scaling; fewer digits do no harm."},{"g":"Mixed precision","q":"What’s loss scaling?","a":"Multiply the loss so that small gradients don’t become 0 in fp16, divide again later."},{"g":"Mixed precision","q":"Why keep the weights in 32 bits?","a":"Small steps would be rounded away: 65% of the weights don’t move in bf16."},{"g":"How well it scales","q":"What’s strong, what’s weak scaling?","a":"Strong: the same work on more cards. Weak: the work grows with them."},{"g":"How well it scales","q":"When does it tip?","a":"When passing round takes longer than calculating."},{"g":"How well it scales","q":"Are more cards cheaper?","a":"No, about the same price, but much faster."},{"g":"Leading","q":"A team wants 64 cards instead of 8. What do you ask?","a":"Tokens per second and card now, efficiency calculated for 64, size of the group, what becomes possible because of the time gained."},{"g":"Leading","q":"With 8 cards the model learns worse than with one. Where do you look?","a":"The same data on all workers? Learning rate adjusted? Averages of averages? Test for equality of the gradient."},{"g":"Leading","q":"You’ve got one day to make a training run fit. Your order?","a":"Weigh the piles, bf16, recomputing, smaller groups with accumulation, shorter texts, LoRA; measure after each one."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["mN","mB","mT","mL","mC","mW"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,b,t,l,c,w,f)=>{const d=4096*Math.sqrt(n/8),L=32*Math.pow(n/8,.33),raw=L*t*l*(d*18+d*3.5*6)/1e9,ck=raw/L+L*t*l*d*2/1e9,fix=n*b,tok=6000*8/n,calc=t*l/tok,talk=c>1?2*(c-1)/c*n*(b>5?2:.02)/w:0,st=calc*(c>1?1.05:1)+Math.max(0,talk-.7*calc),e=calc/st;return ['Fixed: <b>'+fix.toFixed(0)+' GB</b>, notes: '+raw.toFixed(1)+' GB, with recomputing '+ck.toFixed(1)+' GB','<b>→ '+(fix+ck<74?'fits on a card with 80 GB':'too large: '+(b>5?'LoRA or share out (topic 135)':'QLoRA or smaller groups'))+'</b>','A step: calculating '+calc.toFixed(2)+' s, passing round '+talk.toFixed(2)+' s','Speed: <b>'+(c*e).toFixed(1)+' ×</b> with '+c+' cards ('+(e*100).toFixed(0)+'%)']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

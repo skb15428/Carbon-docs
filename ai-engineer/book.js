@@ -3554,6 +3554,10 @@
   "123": "pages/123-reliability-for-ai-features.html",
   "124": "pages/124-backend-design-for-ai-apps.html",
   "125": "pages/125-ai-on-aws-azure-and-google-cloud.html",
-  "126": "pages/126-infrastructure-as-code.html"
+  "126": "pages/126-infrastructure-as-code.html",
+  "127": "pages/127-when-to-fine-tune.html",
+  "134": "pages/134-training-on-several-gpus.html",
+  "135": "pages/135-splitting-the-model.html",
+  "136": "pages/136-long-training-jobs.html"
  }
 };

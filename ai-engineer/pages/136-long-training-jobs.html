@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Running long training jobs</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-136">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 3: AI in production / 3.5 Distributed training / Topic 136</p>
+  <h1>Running long training jobs</h1>
+  <p class="sub">A training run over weeks is less a question of mathematics than of operations. You see jobs block each other, kill a run and let it go on exactly where it was, calculate how often to save, find a lame card and one that quietly calculates wrongly, and stop the most expensive mistake: nobody’s looking.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>One lame card of 64</h3><p>Everybody’s half as fast.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>Killed, and on again</h3><p>Exactly the same weights.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Killing and restarting, feeding the data and cutting up are really tried out on two processor cores. Failures, queues and the 64 cards are simulated; one failure per card every 20,000 hours and ₹359 per card and hour are assumptions.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#sd">1 Schedulers</a><a href="#cp">2 Checkpoints</a><a href="#iv">3 How often to save</a><a href="#st">4 Slow and broken cards</a><a href="#fe">5 Feeding data</a><a href="#tr">6 Watching the run</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Trouble</th><th>What it costs</th><th>Remedy</th></tr></thead><tbody><tr><th>Jobs block each other</th><td>89%: nobody can start</td><td>all or nothing, small ones slip in</td></tr><tr><th>Killed</th><td>everything since the last saved state</td><td>weights + Adam + place + dice</td></tr><tr><th>Saved too rarely</th><td>+20%, or never finished</td><td>√(2 × save × failure)</td></tr><tr><th>Lame card</th><td>64 cards half as fast</td><td>time per card without waiting</td></tr><tr><th>Data too slow</th><td>card works 15%</td><td>one finished file: 97%</td></tr><tr><th>Nobody’s looking</th><td>₹14 lakh a weekend</td><td>guard on gradient and speed</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>With 1,000 cards something breaks every day.</li><li>A run that can’t be killed isn’t finished.</li><li>The slowest card sets the pace.</li><li>The gradient knows it before the loss does.</li><li>Feed expensive things well.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Your 3-week training run on 512 GPUs keeps failing. What do you do?”</h3>
+  <div class="frame"><div><b>1. Survive</b><span>atomic, complete checkpoints</span></div><div><b>2. Detect</b><span>stragglers, spikes, corruption</span></div><div><b>3. Recover</b><span>auto-requeue, hot spares</span></div><div><b>4. Account</b><span>goodput, not uptime</span></div></div>
+  <p class="trap"><b>Common trap:</b> “We save the weights every day.” Without Adam and the place in the data the restart isn’t the same run, and with a failure every 20 hours a daily state may never come. Save completely, atomically, and as often as the formula says.</p>
+ </div>
+</section>
+
+<section class="band topic" id="sd">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Schedulers: Slurm, Kubernetes, Ray</h2>
+  <p class="lede">A table for eight. If the restaurant hands out single chairs, in the end four families stand around with two chairs each, and nobody eats.</p>
+  <div class="scene" data-scene="sd"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Training needs all its cards <b>at the same time</b>. Handed out one by one, 16 cards with four jobs end up stuck in 89% of the cases.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>All or nothing</b> solves that. And small jobs may slip in as long as the large one isn’t delayed: 14 → 5 hours’ waiting.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Slurm</b>: made for that. <b>Kubernetes</b>: with Kueue, Volcano or KAI. <b>Ray</b>: many small tasks inside the cards you’ve got.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Slurm</th><th>Kubernetes + Kueue</th><th>Ray</th></tr></thead><tbody><tr><td>made for</td><td>calculating jobs</td><td>services, now jobs too</td><td>distributed Python</td></tr><tr><td>all or nothing</td><td>by itself</td><td>with an extra</td><td>placement groups</td></tr><tr><td>slip in</td><td>by itself</td><td>partly</td><td>no</td></tr><tr><td>good for</td><td>large training runs</td><td>training beside serving</td><td>data, tries, RL</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: a job that gets through the night</h3>
+  <ol class="oneline"><li>2 servers with 8 cards each, at most 24 hours.</li><li>On a kill: save quickly (you get 60 seconds’ warning), then back into the queue by itself.</li><li>On starting: is there a saved state? Then go on from there, otherwise from the beginning.</li><li>The same command at the first and at the tenth start. Nobody has to think at 3 a.m.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>All or nothing.</li><li>State an honest time limit.</li><li>The same command for start and restart.</li><li>Quotas per team, borrow what’s free.</li><li>Preemptible for tries, fixed for the large run.</li></ul></div>
+  <details class="code"><summary>Python: stuck, and slipping in</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_1.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_1.py</a></div><pre><code><span class="c"># Purpose: why does a cluster for training need a different scheduler from one for websites? Jobs that need 8 cards at the same time, handed out one card at a time or all together: who gets stuck? And what does the queue look like if small jobs may slip in front?</span>
+import random
+def onebyone(jobs, cards, seed=0):          <span class="c"># like Kubernetes without an extra: each part of a job gets a place as soon as one is free</span>
+    r = random.Random(seed); left = {j: n for j, n in jobs.items()}; got = {j: 0 for j in jobs}; free = cards
+    while free and any(left.values()): j = r.choice([j for j in jobs if left[j]]); left[j] -= 1; got[j] += 1; free -= 1
+    return got, [j for j in jobs if left[j] == 0]
+def queue(jobs, cards, fill):          <span class="c"># jobs: (name, cards, hours) in the order of arrival; all or nothing; fill: small ones may go first if they don't delay the first in the queue</span>
+    t, run, wait, out, use = 0, [], list(jobs), {}, 0
+    while wait or run:
+        free = cards - sum(c for _, c, _ in run)
+        while wait and wait[0][1] &lt;= free: n, c, h = wait.pop(0); run.append((t + h, c, n)); out[n] = t; free -= c; use += c * h
+        if wait and fill:
+            need, f, start = wait[0][1], free, None
+            for e, c, _ in sorted(run):
+                f += c
+                if f &gt;= need: start = e; break
+            for j in wait[1:]:
+                if j[1] &lt;= free and t + j[2] &lt;= start: wait.remove(j); run.append((t + j[2], j[1], j[0])); out[j[0]] = t; free -= j[1]; use += j[1] * j[2]
+        t = min(e for e, *_ in run); run = [x for x in run if x[0] &gt; t]
+    return out, t, use / cards / t
+if __name__ == "__main__":
+    J = {f"job {i}": 8 for i in "ABCD"}; got, ok = onebyone(J, 16); print("16 cards, four jobs with 8 each, handed out one by one:", got, "\n→ can start:", ok or "none: everybody waits for the others, 16 cards stand idle")
+    stuck = sum(not onebyone(J, 16, s)[1] for s in range(1000)); print(f"in 1,000 tries: nobody could start {stuck / 10:.0f}% of the time; all or nothing (gang scheduling): always two at once\n")
+    Q = [("train-1", 48, 10), ("train-2", 64, 8), ("eval-a", 8, 2), ("eval-b", 8, 4), ("tune-c", 16, 9), ("eval-d", 8, 2)]
+    for n, f in (("strictly in order", False), ("small ones may slip in (backfill)", True)): o, end, u = queue(Q, 64, f); print(f"{n:34}: start in hour {o}\n{'':36}waiting on average {sum(o.values()) / len(o):.0f} hours, everything finished after {end}")
+
+<span class="c"># Output:</span>
+<span class="c"># 16 cards, four jobs with 8 each, handed out one by one: {'job A': 2, 'job B': 4, 'job C': 5, 'job D': 5} </span>
+<span class="c"># → can start: none: everybody waits for the others, 16 cards stand idle</span>
+<span class="c"># in 1,000 tries: nobody could start 89% of the time; all or nothing (gang scheduling): always two at once</span>
+<span class="c"># </span>
+<span class="c"># strictly in order                 : start in hour {'train-1': 0, 'train-2': 10, 'eval-a': 18, 'eval-b': 18, 'tune-c': 18, 'eval-d': 18}</span>
+<span class="c">#                                     waiting on average 14 hours, everything finished after 27</span>
+<span class="c"># small ones may slip in (backfill) : start in hour {'train-1': 0, 'eval-a': 0, 'eval-b': 0, 'eval-d': 2, 'train-2': 10, 'tune-c': 18}</span>
+<span class="c">#                                     waiting on average 5 hours, everything finished after 27</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cp">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Checkpoints and restarts</h2>
+  <p class="lede">A bookmark is nice. But if you were in the middle of a calculation, you also need the slip of paper with the intermediate results.</p>
+  <div class="scene" data-scene="cp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A complete state: <b>weights, Adam’s averages, place in the data, state of the dice</b>. Three times as large as the weights.</p>
+  <p style="max-width:78ch;color:var(--body)">Killed hard at step 50, restarted from 40: with everything restored <b>exactly the same weights</b>. Without Adam or the place it’s another run, and there’s no error message.</p>
+  <p style="max-width:78ch;color:var(--body)">Write under another name, then rename. Otherwise half a file lies there under the right name.</p>
+  <div class="scroll"><table><thead><tr><th>Restored</th><th>Largest deviation of a weight</th></tr></thead><tbody><tr><td><b>everything</b></td><td><b>0, exactly the same</b></td></tr><tr><td>Adam’s averages forgotten</td><td>0.021</td></tr><tr><td>place in the data forgotten</td><td>0.016</td></tr><tr><td>for comparison: two threads, never interrupted</td><td>0.0014</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the test before the large run</h3>
+  <ol class="oneline"><li>Run A: 60 steps straight through.</li><li>Run B: <code>kill -9</code> at step 50, start again with the same command.</li><li>Compare weights and loss of A and B. The same? Good.</li><li>And once with a different number of cards: save with 8, load with 4.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Weights alone aren’t a state.</li><li>First complete, then the name.</li><li>Keep the last three and the best.</li><li>A second copy somewhere else.</li><li>Test loading, not only saving.</li></ul></div>
+  <details class="code"><summary>Python: a real kill, three restarts</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_2.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_2.py</a></div><pre><code><span class="c"># Purpose: the job is killed in the middle of the run and started again. Is the result the same as without the interruption? Really tried out, with a hard kill. And what happens if you forget something when saving?</span>
+import os, signal, subprocess, sys, tempfile, numpy as np, torch
+from tune import Net, loss, make
+torch.set_num_threads(1)          <span class="c"># with several threads the sums are added in a different order each time</span>
+def save(p, s): t = p + ".part"; torch.save(s, t); f = open(t, "rb+"); os.fsync(f.fileno()); f.close(); os.replace(t, p)          <span class="c"># first complete, then the name: never half a file under the right name</span>
+def run(folder, steps=60, every=20, die=None, forget=()):
+    p = f"{folder}/last.pt"; D = make(400, 1); torch.manual_seed(0); m = Net(); o = torch.optim.AdamW(m.parameters(), 1e-3); r, order, s0 = np.random.default_rng(0), [], 0
+    if os.path.exists(p):
+        c = torch.load(p, weights_only=False); m.load_state_dict(c["weights"]); s0 = c["step"]
+        if "adam" not in forget: o.load_state_dict(c["adam"])
+        if "data" not in forget: r.bit_generator.state = c["dice"]; order = c["order"]
+    for s in range(s0, steps):
+        if s == die: os.kill(os.getpid(), signal.SIGKILL)
+        if len(order) &lt; 8: order += r.permutation(len(D)).tolist()
+        b, order = [D[i] for i in order[:8]], order[8:]; loss(m, b).backward(); o.step(); o.zero_grad()
+        if (s + 1) % every == 0: save(p, dict(weights=m.state_dict(), adam=o.state_dict(), dice=r.bit_generator.state, order=order, step=s + 1))
+    return torch.cat([x.detach().flatten() for x in m.parameters()])
+if __name__ == "__main__":
+    if len(sys.argv) &gt; 1: run(sys.argv[1], die=50); sys.exit()
+    with tempfile.TemporaryDirectory() as d: ref = run(d); print(f"without interruption: 60 steps; one saved state: {os.path.getsize(d + '/last.pt') / 1e6:.0f} MB (weights + Adam = 3 × the weights)")
+    torch.set_num_threads(2); T = []; [T.append(run(d, steps=30)) for _ in range(2) for d in [tempfile.mkdtemp()]]; torch.set_num_threads(1); print(f"by the way: 30 steps twice with two threads, never interrupted: weights differ by up to {float((T[0] - T[1]).abs().max()):.1e}; with one thread: exactly the same\n")
+    for what, f in (("everything restored", ()), ("Adam's averages forgotten", ("adam",)), ("place in the data forgotten", ("data",))):
+        with tempfile.TemporaryDirectory() as d: c = subprocess.run([sys.executable, __file__, d]).returncode; w = run(d, forget=f); print(f"killed at step 50 (exit code {c}), restarted from step 40, {what:28}: weights differ by at most {float((w - ref).abs().max()):.1e}")
+
+<span class="c"># Output:</span>
+<span class="c"># without interruption: 60 steps; one saved state: 26 MB (weights + Adam = 3 × the weights)</span>
+<span class="c"># by the way: 30 steps twice with two threads, never interrupted: weights differ by up to 1.4e-03; with one thread: exactly the same</span>
+<span class="c"># </span>
+<span class="c"># killed at step 50 (exit code -9), restarted from step 40, everything restored         : weights differ by at most 0.0e+00</span>
+<span class="c"># killed at step 50 (exit code -9), restarted from step 40, Adam's averages forgotten   : weights differ by at most 2.1e-02</span>
+<span class="c"># killed at step 50 (exit code -9), restarted from step 40, place in the data forgotten : weights differ by at most 1.6e-02</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="iv">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>What a failure costs, and how often to save</h2>
+  <p class="lede">In a computer game: save after every step and you never get on. Save never, and you play the level ten times.</p>
+  <div class="scene" data-scene="iv"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One card fails every 20,000 hours, 1,024 cards every <b>20 hours</b>. On average half an interval is lost, plus saving and starting.</p>
+  <p style="max-width:78ch;color:var(--body)">The best interval: <b>√(2 × duration of saving × time between failures)</b>: 1.1 hours for 1,024 cards.</p>
+  <p style="max-width:78ch;color:var(--body)">Saving faster brings more than any fine-tuning of the interval: 2 minutes → 5 seconds means +8% → +3%.</p>
+  <div class="scroll"><table><thead><tr><th>Cards</th><th>A failure every</th><th>Best interval</th><th>every 5 min</th><th>rule</th><th>6 h</th><th>24 h</th></tr></thead><tbody><tr><td>8</td><td>2,500 h</td><td>12.9 h</td><td>+40%</td><td>+0%</td><td>+1%</td><td>+1%</td></tr><tr><td>64</td><td>312 h</td><td>4.6 h</td><td>+40%</td><td>+2%</td><td>+2%</td><td>+4%</td></tr><tr><td><b>1,024</b></td><td><b>20 h</b></td><td><b>1.1 h</b></td><td>+42%</td><td><b>+8%</b></td><td>+20%</td><td><b>never</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: a failure with 1,024 cards</h3>
+  <ol class="oneline"><li>Lost on average: half an interval, 0.57 hours.</li><li>Plus saving 0.03 and starting 0.25 hours: 0.85 hours.</li><li>× 1,024 cards × ₹359 = <b>₹3.1 lakh per failure</b>.</li><li>37 of them a month = ₹1.16 crore. So starting faster is worth it too.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Failures are normal, not bad luck.</li><li>Interval > time between failures: for ever.</li><li>Save in the background.</li><li>Shorten starting: load the model from the local disk.</li><li>Goodput = useful time ÷ paid time.</li></ul></div>
+  <details class="code"><summary>Python: a month with 8, 64 and 1,024 cards</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_3.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_3.py</a></div><pre><code><span class="c"># Purpose: how often should you save? Too often costs time, too rarely costs work when something breaks. The rule of thumb and a simulation of a month with 1, 64 and 1,024 cards.</span>
+import math, numpy as np
+def mtbf(cards, one=20000): return one / cards          <span class="c"># hours between two failures: one card about every 20,000 hours, everything around it included</span>
+def best(save_h, m): return math.sqrt(2 * save_h * m)          <span class="c"># Young's rule</span>
+def month(cards, every, save_h, restart=.25, work=720, seed=0):          <span class="c"># hours until 720 hours of work are done</span>
+    r = np.random.default_rng(seed); t = done = 0; nxt = r.exponential(mtbf(cards))
+    while done &lt; work:
+        leg = min(every, work - done); end = t + leg + save_h
+        if nxt &lt; end: t = nxt + restart; nxt = t + r.exponential(mtbf(cards))          <span class="c"># everything since the last saved state is lost</span>
+        else: t, done = end, done + leg
+    return t
+if __name__ == "__main__":
+    S = 2 / 60; print("saving takes 2 minutes, restarting 15; 720 hours of work\ncards | a failure every | best interval (rule) | extra time: every 5 min | rule | every 6 hours | every 24 hours")
+    for c in (8, 64, 1024): e = best(S, mtbf(c)); x = lambda h: np.mean([month(c, h, S, seed=s) for s in range(60 if h &lt; 12 or c &lt; 1000 else 3)]) / 720 - 1 if not (c &gt; 1000 and h &gt; 12) else None; F = lambda v: "never finishes" if v is None else f"{v:+.0%}"; print(f"{c:5} | {mtbf(c):13,.0f} h | {e:18.1f} h | {F(x(5 / 60)):&gt;24} | {F(x(e)):&gt;4} | {F(x(6)):&gt;13} | {F(x(24))}")
+    print("\nsaving in 5 seconds in the background instead of 2 minutes, 1,024 cards:", f"best every {best(5 / 3600, mtbf(1024)) * 60:.0f} min, extra time {np.mean([month(1024, best(5 / 3600, mtbf(1024)), 5 / 3600, seed=s) for s in range(60)]) / 720 - 1:+.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># saving takes 2 minutes, restarting 15; 720 hours of work</span>
+<span class="c"># cards | a failure every | best interval (rule) | extra time: every 5 min | rule | every 6 hours | every 24 hours</span>
+<span class="c">#     8 |         2,500 h |               12.9 h |                     +40% |  +0% |           +1% | +1%</span>
+<span class="c">#    64 |           312 h |                4.6 h |                     +40% |  +2% |           +2% | +4%</span>
+<span class="c">#  1024 |            20 h |                1.1 h |                     +42% |  +8% |          +20% | never finishes</span>
+<span class="c"># </span>
+<span class="c"># saving in 5 seconds in the background instead of 2 minutes, 1,024 cards: best every 14 min, extra time +3%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Slow and broken GPUs</h2>
+  <p class="lede">Eight people in a rowing boat. If one falls asleep, it’s not one eighth slower. It goes in a circle.</p>
+  <div class="scene" data-scene="st"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">All the cards wait for the slowest one. One with half the speed makes <b>all 64</b> half as fast: +₹1.3 crore a month.</p>
+  <p style="max-width:78ch;color:var(--body)">You only find it if you measure the time per card <b>without waiting</b> and compare with the median.</p>
+  <p style="max-width:78ch;color:var(--body)">Worst of all: a card that calculates wrongly without an error. Only recalculating at a neighbour’s shows it.</p>
+  <div class="scroll"><table><thead><tr><th>64 cards</th><th>Time per step</th><th>A month</th></tr></thead><tbody><tr><td>all healthy</td><td>1.12 s</td><td>₹1.65 crore</td></tr><tr><td>one 10% slower</td><td>1.13 s</td><td>₹1.68 crore</td></tr><tr><td><b>one at half speed</b></td><td><b>2.00 s</b></td><td><b>₹2.95 crore</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: “since yesterday the run’s been half as fast”</h3>
+  <ol class="oneline"><li>Calculating time per card, without waiting: card 17 at +100%.</li><li>Look at it: 88 °C, clock throttled, dust.</li><li>Card out of the pool, reserve server in, on from the last state: 15 minutes.</li><li>Test before it goes back in: an hour of full load with known results.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Step time = the slowest.</li><li>Measure per card, without waiting.</li><li>2 to 3% as a reserve.</li><li>Test every server before the start.</li><li>Sudden jump in the gradient: also think of the hardware.</li></ul></div>
+  <details class="code"><summary>Python: find the lame one and the liar</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_4.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_4.py</a></div><pre><code><span class="c"># Purpose: 64 cards calculate in step, so the slowest one sets the pace for all. What does one lame card cost, how do you find it in the logs, and what about the worst kind: a card that quietly calculates wrongly?</span>
+import numpy as np
+def steps(N, n=300, lame=None, by=1.0, seed=0): t = np.random.default_rng(seed).gamma(400, 1 / 400, (n, N)); t[:, lame] *= by if lame is not None else 1.; return t          <span class="c"># seconds each card needs for its share</span>
+def suspects(t, z=5):          <span class="c"># compare each card's median with the others' (robust: one outlier doesn't spoil the measure)</span>
+    m = np.median(t, 0); c = np.median(m); s = np.median(np.abs(m - c)) * 1.4826; return {int(i): f"{m[i] / c - 1:+.0%}" for i in np.nonzero((m - c) / s &gt; z)[0]}
+def check(grads, tol=1e-3):          <span class="c"># the same example calculated by neighbours too: who's outvoted?</span>
+    bad = []
+    for i in range(len(grads)): a, b, c = grads[i], grads[(i + 1) % len(grads)], grads[(i + 2) % len(grads)]; bad += [i] if np.abs(a - b).max() &gt; tol and np.abs(a - c).max() &gt; tol and np.abs(b - c).max() &lt;= tol else []
+    return bad
+if __name__ == "__main__":
+    print("64 cards, 1 second of work each                 | time per step | cost of the month at ₹359 per card and hour")
+    for n, t in (("all the same", steps(64)), ("one card 10% slower", steps(64, lame=17, by=1.1)), ("one card at half speed (too hot)", steps(64, lame=17, by=2.))): s = t.max(1).mean(); print(f"{n:47} | {s:11.2f} s | ₹{s / steps(64).max(1).mean() * 720 * 64 * 359:,.0f}")
+    print("\nin the log it says only “step 2.0 s” for all 64. Time WITHOUT waiting, per card →", suspects(steps(64, lame=17, by=2.)), "| 10% slower →", suspects(steps(64, lame=17, by=1.1)), "| healthy →", suspects(steps(64)))
+    r = np.random.default_rng(1); g = r.normal(size=1000); G = [g + r.normal(0, 1e-6, 1000) for _ in range(8)]; G[5] = G[5].copy(); G[5][123] += 40; mean = np.mean(G, 0); print(f"\none card has a single wrong number: the average of all is off by {np.abs(mean - g).max():.1f} in one place, no error message; the vote among neighbours finds card {check(G)}")
+
+<span class="c"># Output:</span>
+<span class="c"># 64 cards, 1 second of work each                 | time per step | cost of the month at ₹359 per card and hour</span>
+<span class="c"># all the same                                    |        1.12 s | ₹16,542,720</span>
+<span class="c"># one card 10% slower                             |        1.13 s | ₹16,752,583</span>
+<span class="c"># one card at half speed (too hot)                |        2.00 s | ₹29,494,985</span>
+<span class="c"># </span>
+<span class="c"># in the log it says only “step 2.0 s” for all 64. Time WITHOUT waiting, per card → {17: '+100%'} | 10% slower → {17: '+10%'} | healthy → {}</span>
+<span class="c"># </span>
+<span class="c"># one card has a single wrong number: the average of all is off by 5.0 in one place, no error message; the vote among neighbours finds card [5]</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fe">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Feeding data fast enough</h2>
+  <p class="lede">A star cook at ₹359 an hour waits because nobody’s chopping the onions.</p>
+  <div class="scene" data-scene="fe"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Reading many small files and cutting them into tokens while training: the card works only <b>15%</b> of the time.</p>
+  <p style="max-width:78ch;color:var(--body)">Helpers that prepare in advance: 43% with four of them.</p>
+  <p style="max-width:78ch;color:var(--body)">Cut everything <b>once beforehand</b> and store it in one file: 97%, without helpers.</p>
+  <div class="scroll"><table><thead><tr><th>Source</th><th>Card works</th><th>Per step</th></tr></thead><tbody><tr><td>small files, one after the other</td><td>15%</td><td>132 ms</td></tr><tr><td>1 helper</td><td>27%</td><td>73 ms</td></tr><tr><td>4 helpers</td><td>43%</td><td>46 ms</td></tr><tr><td><b>one finished file</b></td><td><b>97%</b></td><td>21 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: is it the data or the model?</h3>
+  <ol class="oneline"><li>Give the card the same group again and again, without reading. Time per step?</li><li>20 instead of 132 ms: so 112 ms are the data.</li><li>First more helpers, then cut beforehand, then a faster drive.</li><li>Card busy again over 95%? Then stop. Only now is the model’s turn.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Look at the waiting share first.</li><li>Cut beforehand, 2 bytes per token.</li><li>num_workers up to the number of cores.</li><li>Each card its own part of the data.</li><li>Shuffle by jumping, not by moving.</li></ul></div>
+  <details class="code"><summary>Python: a card, four ways of feeding it</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_5.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_5.py</a></div><pre><code><span class="c"># Purpose: an expensive card waiting for a cheap disk. We feed a “card” that needs 20 ms per step from slow sources: one after the other, prepared in advance by helpers, and from a finished file of numbers. How much of the time does it work?</span>
+import os, queue, tempfile, threading, time, numpy as np
+from lab import DIR
+from tune import TOK
+from spec import corpus
+CARD, STEPS, B, T = .020, 40, 32, 128
+def text(i): import sysconfig, glob; f = FILES[i % len(FILES)]; time.sleep(.0012); return open(f, encoding="utf8", errors="ignore").read(3000)          <span class="c"># 1.2 ms: a small file from a network drive</span>
+def raw(s): ids = [TOK.encode(text(s * B + k)).ids[:T] for k in range(B)]; x = np.zeros((B, T), np.int32); [x.__setitem__((i, slice(0, len(r))), r) for i, r in enumerate(ids)]; return x
+def feed(get):          <span class="c"># returns the share of the time in which the card works</span>
+    t = time.time(); w = 0
+    for s in range(STEPS): get(s); time.sleep(CARD); w += CARD
+    return w / (time.time() - t), (time.time() - t) / STEPS
+def ahead(f, helpers, depth=8):
+    out, todo, lock = {}, iter(range(STEPS)), threading.Lock(); room, have = threading.Semaphore(depth), threading.Condition()
+    def work():
+        while True:
+            room.acquire()
+            with lock: s = next(todo, None)
+            if s is None: return
+            x = f(s)
+            with have: out[s] = x; have.notify_all()
+    [threading.Thread(target=work, daemon=True).start() for _ in range(helpers)]
+    def get(s):
+        with have: have.wait_for(lambda: s in out); x = out.pop(s)
+        room.release(); return x
+    return get
+if __name__ == "__main__":
+    import glob, sysconfig; FILES = sorted(glob.glob(sysconfig.get_paths()["stdlib"] + "/*.py"))[:160]; print("source of the data                              | card works | per step")
+    for n, g in (("small files, one after the other", raw), ("1 helper prepares in advance", ahead(raw, 1)), ("4 helpers", ahead(raw, 4))): u, p = feed(g); print(f"{n:47} | {u:10.0%} | {p * 1000:.0f} ms")
+    with tempfile.TemporaryDirectory() as d:
+        f = f"{d}/ids.bin"; corpus()[1].numpy().astype(np.uint16).tofile(f); M = np.memmap(f, np.uint16, "r"); r = np.random.default_rng(0); u, p = feed(lambda s: np.stack([M[j:j + T] for j in r.integers(0, len(M) - T, B)]).astype(np.int64)); print(f"{'one finished file of numbers (memory-mapped)':47} | {u:10.0%} | {p * 1000:.0f} ms   ({os.path.getsize(f) / 1e6:.1f} MB for {len(M):,} tokens, 2 bytes each)")
+    print(f"\nwhat waiting costs: 64 cards at ₹359 an hour, 30% waiting = ₹{.3 * 64 * 359 * 24:,.0f} a day")
+
+<span class="c"># Output:</span>
+<span class="c"># source of the data                              | card works | per step</span>
+<span class="c"># small files, one after the other                |        15% | 132 ms</span>
+<span class="c"># 1 helper prepares in advance                    |        27% | 73 ms</span>
+<span class="c"># 4 helpers                                       |        43% | 46 ms</span>
+<span class="c"># one finished file of numbers (memory-mapped)    |        97% | 21 ms   (2.7 MB for 1,357,181 tokens, 2 bytes each)</span>
+<span class="c"># </span>
+<span class="c"># what waiting costs: 64 cards at ₹359 an hour, 30% waiting = ₹165,427 a day</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Tracking runs</h2>
+  <p class="lede">The night nurse doesn’t look at every heartbeat. A device does, and it rings when something’s different from the last few minutes.</p>
+  <div class="scene" data-scene="tr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A guard compares each step with the last 50: loss, size of the gradient, speed, “not a number”.</p>
+  <p style="max-width:78ch;color:var(--body)">The <b>gradient</b> warns first: 363 steps before the run’s finally broken.</p>
+  <p style="max-width:78ch;color:var(--body)">A weekend without a guard: <b>₹1,424,512</b>. With one: ₹3,829.</p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>What the guard says</th></tr></thead><tbody><tr><td>healthy</td><td>quiet for 3,000 steps</td></tr><tr><td>one bad group</td><td>step 1,700: loss 4.62 instead of 2.10 → skip it</td></tr><tr><td><b>falls apart</b></td><td><b>step 1,281: gradient × 5</b> (loss visible at 1,323, NaN at 1,644)</td></tr><tr><td>lame card</td><td>step 2,100: 53% of the speed</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what do you write down for each run?</h3>
+  <ol class="oneline"><li>Code: the commit. Data: name and checksum. Settings: all of them, defaults too.</li><li>Dice, number of cards, versions of the libraries, list of servers.</li><li>At every step: loss, gradient, learning rate, tokens per second. Every hour: a small exam.</li><li>Goal: somebody else can repeat it in six months, without asking you.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Compare with just now, not with a fixed number.</li><li>Gradient before loss.</li><li>Alarm on the phone, not in the mail.</li><li>A small exam during the run.</li><li>What isn’t written down can’t be repeated.</li></ul></div>
+  <details class="code"><summary>Python: a guard, four runs</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_6.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_6.py</a></div><pre><code><span class="c"># Purpose: nobody can watch a run for three weeks. A guard reads the numbers of every step and reports: loss jumps up, turns into “not a number”, gradients explode, speed falls. Four runs with trouble built in; when does it ring, and what's the bill for a run nobody watched?</span>
+import math, numpy as np
+from collections import deque
+class Guard:
+    def __init__(s, n=50): s.loss, s.speed, s.grad, s.n = deque(maxlen=n), deque(maxlen=n), deque(maxlen=500), n
+    def look(s, step, loss, grad, tok):
+        out = None
+        if not math.isfinite(loss) or not math.isfinite(grad): out = "not a number: stop, back to the last good state"
+        elif len(s.loss) == s.n:
+            m, d = np.median(s.loss), np.median(np.abs(np.array(s.loss) - np.median(s.loss))) * 1.48 + 1e-6
+            if loss &gt; m + 12 * d and loss &gt; 1.15 * m: out = f"loss {loss:.2f} instead of {m:.2f}: skip this group, look at the data"
+            elif grad &gt; 5 * np.median(list(s.grad)[:200]): out = f"gradient {grad:.0f} times as large as usual: lower the learning rate, go back"
+            elif tok &lt; .7 * np.median(s.speed): out = f"only {tok / np.median(s.speed):.0%} of the speed: a card or the data"
+        if out is None: s.loss.append(loss); s.speed.append(tok); s.grad.append(grad)
+        return out
+def run(kind, n=3000, seed=0):
+    r = np.random.default_rng(seed)
+    for i in range(n):
+        l, g, t = 2 + 6 * math.exp(-i / 400) + r.normal(0, .04), abs(r.normal(1, .1)), 100 + r.normal(0, 2)
+        if kind == "bad data" and i == 1700: l *= 2.2
+        if kind == "falls apart" and i &gt;= 1200: g = 1.02 ** (i - 1200); l = l + .02 * 1.03 ** (i - 1200); l = l if l &lt; 1e4 else float("nan")
+        if kind == "lame card" and i &gt;= 2100: t *= .55
+        yield i, l, g, t
+if __name__ == "__main__":
+    for k in ("healthy", "bad data", "falls apart", "lame card"): G = Guard(); hits = [(i, m) for i, *x in run(k) if (m := G.look(i, *x))]; print(f"{k:12} → " + (f"step {hits[0][0]}: {hits[0][1]}" + (f" (and {len(hits) - 1} more times)" if len(hits) &gt; 1 else "") if hits else "quiet for 3,000 steps"))
+    nan = next(i for i, l, *_ in run("falls apart") if not math.isfinite(l)); up = next(i for i, l, *_ in run("falls apart") if i &gt; 1200 and l &gt; 3); print(f"   (in the third run the loss itself only stands out at step {up}, “not a number” comes at step {nan})")
+    h = 64 * 359; print(f"\n64 cards cost ₹{h:,} an hour. A run that falls apart on Friday at 19:00 and is noticed on Monday at 9:00: 62 hours = ₹{62 * h:,}; with the guard: 10 minutes = ₹{h // 6:,}")
+    print("written down for every run: version of the code, data (hash), settings, dice, machine list, loss, gradient, speed, exam results; without them you can't repeat it")
+
+<span class="c"># Output:</span>
+<span class="c"># healthy      → quiet for 3,000 steps</span>
+<span class="c"># bad data     → step 1700: loss 4.62 instead of 2.10: skip this group, look at the data</span>
+<span class="c"># falls apart  → step 1281: gradient 5 times as large as usual: lower the learning rate, go back (and 1718 more times)</span>
+<span class="c"># lame card    → step 2100: only 53% of the speed: a card or the data (and 899 more times)</span>
+<span class="c">#    (in the third run the loss itself only stands out at step 1323, “not a number” comes at step 1644)</span>
+<span class="c"># </span>
+<span class="c"># 64 cards cost ₹22,976 an hour. A run that falls apart on Friday at 19:00 and is noticed on Monday at 9:00: 62 hours = ₹1,424,512; with the guard: 10 minutes = ₹3,829</span>
+<span class="c"># written down for every run: version of the code, data (hash), settings, dice, machine list, loss, gradient, speed, exam results; without them you can't repeat it</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “the run keeps failing”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Survive</b><span>full, atomic checkpoints</span></div><div><b>2. Detect</b><span>per-rank time, grad norm</span></div><div><b>3. Recover</b><span>requeue, spares, fast start</span></div><div><b>4. Account</b><span>goodput in rupees</span></div></div>
+  <div class="say"><b>Say it in the interview</b>At that size failures are normal, so I design for them. If one card with its surroundings fails every twenty thousand hours, a thousand cards fail every twenty. So first I make sure we survive. A checkpoint contains weights, optimizer state, data position and random state, it’s written atomically, and I prove resume by killing a run and comparing the weights with an uninterrupted one. The interval comes from Young’s formula: square root of two times the save time times the mean time between failures. For a thousand cards and two minutes of saving that’s about an hour and eight percent overhead; asynchronous saving brings it down to three. Second, detection. Synchronous training runs at the speed of the slowest card, so I log compute time per rank without the waiting and compare it with the median. One throttled card made sixty-four twice as slow in my simulation. I alert on the gradient norm, because it warns hundreds of steps before the loss turns into not-a-number, and I occasionally recompute a batch on two ranks to catch silent corruption. Third, recovery without people: the job requeues itself, resumes with the same command, and there are two or three percent spare nodes. I also check the input pipeline, because low utilisation is usually data; pre-tokenised memory-mapped files took it from fifteen to ninety-seven percent. The number I report is goodput: useful training time divided by paid time.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What’s in a complete checkpoint?</li><li>Derive how often to save.</li><li>How do you find one slow GPU?</li><li>Why gang scheduling?</li><li>What’s silent data corruption?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Goodput as the goal</th><td>Useful time ÷ paid time. 90% is good with 1,000 cards. Loss through failures, saving, starting, stragglers, each on its own line.</td></tr><tr><th>The first week belongs to rehearsal</th><td>Pull a cable, kill a server, fill the disk. On purpose, by day, with everybody there.</td></tr><tr><th>Who gets the phone call?</th><td>A rota with a written page: this alarm, these three steps. The guard may stop by itself, but only a person changes the learning rate.</td></tr><tr><th>Budget for the failed run</th><td>Large runs rarely succeed the first time. Plan 1.5 to 2 times the cards’ hours, and say so beforehand.</td></tr><tr><th>Stop rule</th><td>Written down before the start: if the small exam isn’t at X after 20% of the time, we stop.</td></tr><tr><th>Buy or rent?</th><td>Reserved for the large run, spot for tries, if saving and restarting works well enough.</td></tr><tr><th>Keep the servers sorted</th><td>Test on arrival and after every repair, a list of the bad ones. The same 1% causes half of the trouble.</td></tr><tr><th>Numbers that matter</th><td>Goodput, failures per 1,000 card hours, minutes until running again, share of waiting for data, ₹ per million trained tokens.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write <code>failure_cost(…)</code>: what a single failure costs (half an interval, saving, starting, for all the cards).</p>
+  <p style="max-width:78ch;color:var(--body)">And <code>plan(cards, hours, save_h)</code>: failures to be expected, best interval, and what saving and failures cost together, as a share of the bill. Compare 8, 64 and 1,024 cards, and saving in the background.</p>
+  <details class="code"><summary>Solution: the price of failures</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/a136_7.py" style="font-size:12.5px;margin-left:10px">file: lab/a136_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: what does a failure cost, and which interval for saving is the cheapest?</span>
+import math
+def failure_cost(cards, every_h, save_h, restart_h, price=359): return cards * price * (every_h / 2 + save_h + restart_h)          <span class="c"># on average half an interval is lost</span>
+def plan(cards, hours, save_h, restart_h=.25, one=20000, price=359):
+    m = one / cards; every = math.sqrt(2 * save_h * m); fails = hours / m; saving = hours / every * save_h * cards * price; broken = fails * failure_cost(cards, every, save_h, restart_h, price)
+    return dict(failures=round(fails, 1), save_every_h=round(every, 2), saving=round(saving), failures_cost=round(broken), share=round((saving + broken) / (hours * cards * price), 3))
+if __name__ == "__main__":
+    for c in (8, 64, 1024): p = plan(c, 720, 2 / 60); print(f"{c:5} cards, 30 days: {p['failures']:5} failures, save every {p['save_every_h']:5} h; saving ₹{p['saving']:,} + failures ₹{p['failures_cost']:,} = {p['share']:.1%} of the bill")
+    a, b = plan(1024, 720, 2 / 60), plan(1024, 720, 5 / 3600); print(f"1,024 cards, saving in the background (5 s): {b['share']:.1%} instead of {a['share']:.1%}, ₹{(a['share'] - b['share']) * 720 * 1024 * 359:,.0f} saved")
+    assert a["failures"] == 36.9 and 1.1 &lt; a["save_every_h"] &lt; 1.2 and b["share"] &lt; a["share"]
+
+<span class="c"># Output:</span>
+<span class="c">#     8 cards, 30 days:   0.3 failures, save every 12.91 h; saving ₹5,339 + failures ₹5,573 = 0.5% of the bill</span>
+<span class="c">#    64 cards, 30 days:   2.3 failures, save every  4.56 h; saving ₹120,811 + failures ₹135,810 = 1.6% of the bill</span>
+<span class="c">#  1024 cards, 30 days:  36.9 failures, save every  1.14 h; saving ₹7,731,901 + failures ₹11,571,576 = 7.3% of the bill</span>
+<span class="c"># 1,024 cards, saving in the background (5 s): 2.5% instead of 7.3%, ₹12,704,809 saved</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How often should you save?</h2>
+  <p class="lede">Cards, duration of saving, starting → best interval and the bill.</p>
+  <div class="calc">
+   <div>
+    <label for="kC">Cards<input id="kC" type="number" inputmode="decimal" min="0" step="any" value="1024"></label>
+    <label for="kS">Saving takes (minutes)<input id="kS" type="number" inputmode="decimal" min="1" step="any" value="2"></label>
+    <label for="kR">Starting again (minutes)<input id="kR" type="number" inputmode="decimal" min="0" step="any" value="15"></label>
+    <label for="kF">One card fails every (hours)<input id="kF" type="number" inputmode="decimal" min="0" step="any" value="20000"></label>
+    <label for="kD">Days<input id="kD" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="kP">₹ per card and hour<input id="kP" type="number" inputmode="decimal" min="0" step="any" value="359"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1024|2|15|20000|30|359">1,024 cards</button><button class="chip" type="button" data-p="1024|0.1|5|20000|30|359">Saving in the background</button><button class="chip" type="button" data-p="8|2|15|20000|30|359">One server</button><button class="chip" type="button" data-p="16384|1|10|50000|54|250">Llama 3 size</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>89%</b><span>stuck if handed out one by one</span></div><div><b>14 → 5 h</b><span>waiting with slipping in</span></div><div><b>3 ×</b><span>the weights: a complete state</span></div><div><b>20 h</b><span>a failure, 1,024 cards</span></div><div><b>√(2·s·f)</b><span>the best interval</span></div><div><b>+42 / +8 / never</b><span>every 5 min / rule / 24 h</span></div><div><b>1 of 64</b><span>lame: all half as fast</span></div><div><b>15% → 97%</b><span>small files → one file</span></div><div><b>1,281 / 1,644</b><span>gradient warns / broken</span></div><div><b>₹14 lakh</b><span>a weekend nobody looks</span></div><div><b>2–3%</b><span>of the cards as a reserve</span></div><div><b>goodput</b><span>useful ÷ paid time</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic 136 in AI Engineer, Volume 3. Module 3.5 is finished. Next: topic 137, prompt injection and jailbreaks. How a sentence on a web page takes over an agent, and why there’s no complete remedy.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"64 cards in step, one is lame","objects":[{"id":"b0","type":"box","x":46,"y":116,"w":1.1,"d":1.1,"h":1,"t":"blue","name":""},{"id":"b1","type":"box","x":88,"y":116,"w":1.1,"d":1.1,"h":1,"t":"blue","name":""},{"id":"b2","type":"box","x":130,"y":116,"w":1.1,"d":1.1,"h":1,"t":"blue","name":""},{"id":"b3","type":"box","x":172,"y":116,"w":1.1,"d":1.1,"h":2,"t":"red","name":""},{"id":"b4","type":"box","x":214,"y":116,"w":1.1,"d":1.1,"h":1,"t":"blue","name":""},{"id":"b5","type":"box","x":256,"y":116,"w":1.1,"d":1.1,"h":1,"t":"blue","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Saved states, then a failure, then on again","objects":[{"id":"b0","type":"box","x":46,"y":116,"w":1.1,"d":1.1,"h":0.5,"t":"lime","name":""},{"id":"b1","type":"box","x":88,"y":116,"w":1.1,"d":1.1,"h":1,"t":"lime","name":""},{"id":"b2","type":"box","x":130,"y":116,"w":1.1,"d":1.1,"h":1.5,"t":"lime","name":""},{"id":"b3","type":"box","x":172,"y":116,"w":1.1,"d":1.1,"h":0.05,"t":"red","name":""},{"id":"b4","type":"box","x":214,"y":116,"w":1.1,"d":1.1,"h":1.5,"t":"lime","name":""},{"id":"b5","type":"box","x":256,"y":116,"w":1.1,"d":1.1,"h":2,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"sd":{"own":1,"vb":[420,236],"label":"16 cards, four jobs that need 8 each","mean":{"gray":"Free","amber":"Taken, but can’t start","lime":"Works","red":"Stuck"},"objects":[{"id":"g1","type":"box","x":112,"y":73.6,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g2","type":"box","x":92.1,"y":85.1,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g3","type":"box","x":72.3,"y":96.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g4","type":"box","x":52.4,"y":108,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g5","type":"box","x":131.9,"y":85.1,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g6","type":"box","x":112,"y":96.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g7","type":"box","x":92.1,"y":108,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g8","type":"box","x":72.3,"y":119.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g9","type":"box","x":151.7,"y":96.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g10","type":"box","x":131.9,"y":108,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g11","type":"box","x":112,"y":119.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g12","type":"box","x":92.1,"y":131,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g13","type":"box","x":171.6,"y":108,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g14","type":"box","x":151.7,"y":119.5,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g15","type":"box","x":131.9,"y":131,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"g16","type":"box","x":112,"y":142.4,"w":1.256,"d":1.256,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":122,"y":30,"name":"16 cards"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"waiting jobs","rows":["job A   needs 8 cards","job B   needs 8","job C, job D   8 each"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Handed out one by one: all stuck","m":[["Job A","has 2 of 8"],["Job B","4"],["Jobs C and D","5 each"],["Can start","!none of them"]],"o":{"g1":{"t":"amber","h":0.35},"g2":{"t":"amber","h":0.35},"g3":{"t":"amber","h":0.35},"g4":{"t":"amber","h":0.35},"g5":{"t":"amber","h":0.35},"g6":{"t":"amber","h":0.35},"g7":{"t":"amber","h":0.35},"g8":{"t":"amber","h":0.35},"g9":{"t":"amber","h":0.35},"g10":{"t":"amber","h":0.35},"g11":{"t":"amber","h":0.35},"g12":{"t":"amber","h":0.35},"g13":{"t":"amber","h":0.35},"g14":{"t":"amber","h":0.35},"g15":{"t":"amber","h":0.35},"g16":{"t":"amber","h":0.35},"k":{"t":"red","nm":"who has how many?","rows":["job A   2 of 8","job B   4 of 8","job C   5 of 8","job D   5 of 8"],"hl":{"0":"red","1":"red","2":"red","3":"red"}},"z":{"p":"=four cars at one crossing","pt":"red"}},"f":[],"what":"A scheduler for websites hands out places <b>one by one<\/b>, to whoever asks. Training needs all 8 cards at the same time. In the end each job has a few, none can start, and 16 cards stand idle.","say":"Partial allocation → deadlock. Training needs gang scheduling.","ask":["How often does that happen?","In our 1,000 tries: in 89% of the cases nobody could start."]},{"title":"All or nothing","m":[["Job A","gets 8, starts"],["Job B","gets 8, starts"],["C and D","wait, take nothing"],["Cards busy","16 of 16"]],"o":{"g1":{"t":"lime","h":0.8},"g2":{"t":"lime","h":0.8},"g3":{"t":"lime","h":0.8},"g4":{"t":"lime","h":0.8},"g5":{"t":"lime","h":0.8},"g6":{"t":"lime","h":0.8},"g7":{"t":"lime","h":0.8},"g8":{"t":"lime","h":0.8},"g9":{"t":"lime","h":0.8},"g10":{"t":"lime","h":0.8},"g11":{"t":"lime","h":0.8},"g12":{"t":"lime","h":0.8},"g13":{"t":"lime","h":0.8},"g14":{"t":"lime","h":0.8},"g15":{"t":"lime","h":0.8},"g16":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"gang scheduling","rows":["job A   8 of 8  works","job B   8 of 8  works","job C   0       waits","job D   0       waits"],"hl":{"0":"lime","1":"lime"}},"z":{"p":"=a table for eight, or none","pt":"lime"}},"f":[],"what":"The remedy: <b>all or nothing<\/b> (gang scheduling). A job gets all its cards at once or none. Slurm does that by itself, Kubernetes only with an extra: Kueue, Volcano or KAI.","say":"Gang scheduling: allocate atomically.","ask":["Slurm or Kubernetes?","Slurm: made for training, simple queues. Kubernetes: if you already have it, and run serving beside it."]},{"title":"Small ones may slip in","m":[["In order","14 hours’ waiting"],["With slipping in","5 hours"],["The large job","not a minute later"],["Finished","the same: hour 27"]],"o":{"g1":{"t":"lime","h":0.8},"g2":{"t":"lime","h":0.8},"g3":{"t":"lime","h":0.8},"g4":{"t":"lime","h":0.8},"g5":{"t":"lime","h":0.8},"g6":{"t":"lime","h":0.8},"g7":{"t":"lime","h":0.8},"g8":{"t":"lime","h":0.8},"g9":{"t":"lime","h":0.8},"g10":{"t":"lime","h":0.8},"g11":{"t":"lime","h":0.8},"g12":{"t":"lime","h":0.8},"g13":{"t":"lime","h":0.8},"g14":{"t":"lime","h":0.8},"g15":{"t":"lime","h":0.8},"g16":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"waiting on average","rows":["strictly in order 14 h","small ones slip in 5 h","","big job: unchanged"],"hl":{"1":"lime"}},"z":{"p":"=“only one item? Go ahead”","pt":"lime"}},"f":[],"what":"The next one in the queue needs 64 cards and has to wait 10 hours. Meanwhile a small eval may <b>slip in<\/b>, if it’s finished in time. Waiting falls from 14 to 5 hours, and the large job starts at the same moment.","say":"Backfill: raise utilisation without delaying the head of the queue.","ask":["What does it need for that?","An honest “it takes at most so long” for every job. Whoever writes 7 days everywhere never slips in."]},{"title":"What’s in a job’s text","m":[["Cards, servers","2 × 8"],["Time limit","24 hours"],["Killed?","starts again by itself"],["Continues","at the last saved state"]],"o":{"g1":{"t":"lime","h":0.8},"g2":{"t":"lime","h":0.8},"g3":{"t":"lime","h":0.8},"g4":{"t":"lime","h":0.8},"g5":{"t":"lime","h":0.8},"g6":{"t":"lime","h":0.8},"g7":{"t":"lime","h":0.8},"g8":{"t":"lime","h":0.8},"g9":{"t":"lime","h":0.8},"g10":{"t":"lime","h":0.8},"g11":{"t":"lime","h":0.8},"g12":{"t":"lime","h":0.8},"g13":{"t":"lime","h":0.8},"g14":{"t":"lime","h":0.8},"g15":{"t":"lime","h":0.8},"g16":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"job description","rows":["servers: 2, cards: 8","time: 24:00:00","requeue: yes","start: from last state"],"hl":{"2":"lime","3":"lime"}},"z":{"p":"=a note for the night shift","pt":"lime"}},"f":[],"what":"A good job description says: how many cards, how long at most, and <b>start again by yourself<\/b>, from the last saved state. Then a restart at 3 a.m. isn’t a phone call but a line in the log.","say":"Every job: resources, wall time, auto-requeue, resume.","ask":["And Ray?","Sits on top of it: hands out many small tasks (data, tries, RL) within the cards a job has got."]}]},"cp":{"own":1,"vb":[420,236],"label":"Killed at step 50. And then?","mean":{"lime":"Exactly the same","amber":"A bit different","red":"Clearly different","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"all","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"no Adam","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"no place","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"how different is the result?"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the trial","rows":["60 steps, saved at 20","and 40; hard kill","at step 50"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"What has to be saved?","m":[["Weights","8.8 MB"],["Adam’s averages","17.5 MB"],["Place in the data, dice","a few bytes"],["Together","26 MB = 3 × weights"]],"o":{"k":{"t":"amber","nm":"a saved state","rows":["weights         8.8 MB","Adam           17.5 MB","place in the data","state of the dice"],"hl":{"1":"amber"}},"z":{"p":"=not only the photo","pt":"amber"}},"f":[],"what":"Most people save only the weights. The state of a training run is <b>three times as large<\/b>: Adam’s averages belong to it, the place in the data and the state of the dice.","say":"Checkpoint = weights + optimizer + data position + RNG.","ask":["And for the server later?","Only the weights. The rest is only for going on training."]},{"title":"Everything restored: the same","m":[["Killed","at step 50, hard"],["Restarted","from step 40"],["Lost","10 steps"],["Result","the same, bit for bit"]],"o":{"x1":{"t":"lime","h":0.05,"p":"=0"},"k":{"t":"lime","nm":"after the restart","rows":["step 40 loaded","41 … 50 once more","51 … 60","→ same weights"],"hl":{"3":"lime"}},"z":{"p":"=as if nothing had happened","pt":"lime"}},"f":[],"what":"We kill the process really hard and start it again. It loads step 40, repeats ten steps, and at the end has <b>exactly the same weights<\/b> as a run without an interruption. You only have that if everything’s been saved.","say":"Bit-exact resume is testable. Test it.","ask":["Always bit for bit?","Only if the order of calculating is fixed. With two threads our run differs by 0.0014 even without a restart. That’s harmless, but you should know it."]},{"title":"Adam forgotten, place forgotten","m":[["Without Adam","0.021 off"],["Without the place","0.016 off"],["Error message","!none"],["You notice it","by a jump in the loss"]],"o":{"x1":{"t":"gray"},"x2":{"t":"red","h":2.9,"p":"=!"},"x3":{"t":"amber","h":2.2,"p":"=!"},"k":{"t":"red","nm":"largest deviation","rows":["everything       0.000","no Adam        0.021","no place       0.016","no error message"],"hl":{"1":"red","2":"amber"}},"z":{"p":"=lost the bookmark","pt":"red"}},"f":[],"what":"Adam’s averages forgotten: the first steps are far too large, the loss jumps. The place in the data forgotten: it reads the beginning <b>again<\/b>, and never sees the end. In both cases the program runs on without complaint.","say":"Silent resume bugs: loss spike, repeated data.","ask":["How do you test it?","Exactly like this: run through once, kill once, compare. An afternoon, before the large run."]},{"title":"Write first, then rename","m":[["Killed while saving?","half a file"],["So","write to “.part”"],["Finished?","rename, all at once"],["Keep","the last 3 and good ones"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x1":{"t":"lime"},"k":{"t":"lime","nm":"saving safely","rows":["1. write last.pt.part","2. flush to the disk","3. rename → last.pt","→ never half a file"],"hl":{"3":"lime"}},"z":{"p":"=ink dry, then file it","pt":"lime"}},"f":[],"what":"The most unpleasant moment to be killed is <b>while saving<\/b>: half a file under the right name. So write under another name, wait till it’s on the disk, then rename. Keep the last three, in another building.","say":"Atomic writes: temp file, fsync, rename.","ask":["Why three?","If the run went wrong two hours ago, the last state is already broken."]}]},"iv":{"own":1,"vb":[420,236],"label":"How often do you save?","mean":{"red":"Too much lost","amber":"All right","lime":"Best","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"5 min","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"rule","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"6 h","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"24 h","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"extra time, 1,024 cards"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a failure every","rows":["    8 cards  2,500 h","   64 cards    312 h","1,024 cards     20 h"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One card hardly ever breaks","m":[["One card","every 20,000 h"],["8 cards","every 2,500 h"],["1,024 cards","!every 20 h"],["Per month","37 failures"]],"o":{"k":{"t":"red","nm":"a failure every","rows":["    8 cards  2,500 h","   64 cards    312 h","1,024 cards     20 h","→ daily business"],"hl":{"2":"red"}},"z":{"p":"=1,000 light bulbs","pt":"red"}},"f":[],"what":"A single card with everything around it fails about every two years. With 1,024 cards that’s <b>one failure every 20 hours<\/b>, 37 a month. And because all of them calculate in step, every one stops the whole run.","say":"MTBF shrinks linearly with cluster size.","ask":["Is 20,000 hours realistic?","In that order of magnitude. Meta reported 419 interruptions in 54 days with 16,384 cards for Llama 3."]},{"title":"Every 5 minutes: too often","m":[["Saving takes","2 minutes"],["Every 5 minutes","!+42% time"],["Hardly anything","is lost"],["But","you only save"]],"o":{"x1":{"t":"red","h":2.1,"p":"=+42%"},"k":{"t":"red","nm":"every 5 minutes","rows":["5 min work","2 min save","5 min work","2 min save …"],"hl":{"1":"red","3":"red"}},"z":{"p":"=a photo at every step","pt":"red"}},"f":[],"what":"Saving takes 2 minutes here, and the cards wait meanwhile. Every 5 minutes costs <b>42% extra time<\/b>. Safe, but for that money you could rent 430 more cards.","say":"Checkpoint overhead dominates.","ask":["Why does it take so long?","A 70B state is 700 GB. That has to get onto a disk."]},{"title":"Every 24 hours: never finished","m":[["Every 6 hours","+20%"],["Every 24 hours","!never finishes"],["Because","a failure every 20 h"],["It always","starts from the beginning"]],"o":{"x1":{"t":"gray"},"x3":{"t":"amber","h":1,"p":"=+20%"},"x4":{"t":"red","h":3,"p":"=never"},"k":{"t":"red","nm":"every 24 hours","rows":["20 h work, broken","20 h work, broken","20 h work, broken","→ for ever"],"hl":{"3":"red"}},"z":{"p":"=Sisyphus","pt":"red"}},"f":[],"what":"If you save every 24 hours and something breaks every 20, you <b>never get to the first saved state<\/b>. The run goes on for ever and pays rent all the time.","say":"If interval > MTBF, you may never make progress.","ask":["Does something like that really happen?","Yes, when somebody takes the setting from the small run for the large one."]},{"title":"The rule: √(2 · save · failure)","m":[["1,024 cards","every 1.1 hours"],["Extra time","+8%"],["Saving in the background","every 14 min, +3%"],["64 cards","every 4.6 hours"]],"o":{"x3":{"t":"gray"},"x4":{"t":"gray"},"x2":{"t":"lime","h":0.4,"p":"=+8%"},"k":{"t":"lime","nm":"best interval","rows":["√(2 × save × failure)","√(2 × 0.033 × 19.5) h","= 1.1 h     → +8%","in background → +3%"],"hl":{"2":"lime","3":"lime"}},"z":{"p":"=root of two times …","pt":"lime"}},"f":[],"what":"The best interval: <b>√(2 × duration of saving × time between failures)<\/b>. For 1,024 cards 1.1 hours, +8%. Better still: save faster. First into ordinary memory (5 s), then onto the disk in the background: +3%.","say":"Young’s formula. Then attack the save time.","ask":["What does the 5% saved bring?","About ₹1.3 crore for 1,024 cards in a month."]}]},"st":{"own":1,"vb":[420,236],"label":"64 cards in step","mean":{"blue":"In step","red":"Lame","amber":"Has to wait","purple":"Calculates wrongly"},"objects":[{"id":"g1","type":"box","x":140,"y":63.6,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g2","type":"box","x":126,"y":71.7,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g3","type":"box","x":112,"y":79.8,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g4","type":"box","x":98,"y":87.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g5","type":"box","x":84,"y":95.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g6","type":"box","x":70,"y":104,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g7","type":"box","x":56.1,"y":112.1,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g8","type":"box","x":42.1,"y":120.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g9","type":"box","x":154,"y":71.7,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g10","type":"box","x":140,"y":79.8,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g11","type":"box","x":126,"y":87.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g12","type":"box","x":112,"y":95.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g13","type":"box","x":98,"y":104,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g14","type":"box","x":84,"y":112.1,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g15","type":"box","x":70,"y":120.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g16","type":"box","x":56.1,"y":128.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g17","type":"box","x":167.9,"y":79.8,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g18","type":"box","x":154,"y":87.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g19","type":"box","x":140,"y":95.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g20","type":"box","x":126,"y":104,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g21","type":"box","x":112,"y":112.1,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g22","type":"box","x":98,"y":120.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g23","type":"box","x":84,"y":128.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g24","type":"box","x":70,"y":136.3,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g25","type":"box","x":181.9,"y":87.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g26","type":"box","x":167.9,"y":95.9,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g27","type":"box","x":154,"y":104,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g28","type":"box","x":140,"y":112.1,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g29","type":"box","x":126,"y":120.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g30","type":"box","x":112,"y":128.2,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g31","type":"box","x":98,"y":136.3,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"g32","type":"box","x":84,"y":144.4,"w":0.884,"d":0.884,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":122,"y":30,"name":"32 of the 64 cards"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one step","rows":["everybody calculates","everybody waits for the","  slowest","then on together"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"The slowest one sets the pace","m":[["Work per card","1 second"],["Step","1.12 s"],["Why?","one’s always slow"],["Normal","so far so good"]],"o":{"g1":{"t":"blue","h":0.35},"g2":{"t":"blue","h":0.35},"g3":{"t":"blue","h":0.35},"g4":{"t":"blue","h":0.35},"g5":{"t":"blue","h":0.35},"g6":{"t":"blue","h":0.35},"g7":{"t":"blue","h":0.35},"g8":{"t":"blue","h":0.35},"g9":{"t":"blue","h":0.35},"g10":{"t":"blue","h":0.35},"g11":{"t":"blue","h":0.35},"g12":{"t":"blue","h":0.35},"g13":{"t":"blue","h":0.35},"g14":{"t":"blue","h":0.35},"g15":{"t":"blue","h":0.35},"g16":{"t":"blue","h":0.35},"g17":{"t":"blue","h":0.35},"g18":{"t":"blue","h":0.35},"g19":{"t":"blue","h":0.35},"g20":{"t":"blue","h":0.35},"g21":{"t":"blue","h":0.35},"g22":{"t":"blue","h":0.35},"g23":{"t":"blue","h":0.35},"g24":{"t":"blue","h":0.35},"g25":{"t":"blue","h":0.35},"g26":{"t":"blue","h":0.35},"g27":{"t":"blue","h":0.35},"g28":{"t":"blue","h":0.35},"g29":{"t":"blue","h":0.35},"g30":{"t":"blue","h":0.35},"g31":{"t":"blue","h":0.35},"g32":{"t":"blue","h":0.35},"k":{"t":"blue","nm":"a healthy step","rows":["on average   1.00 s","the slowest  1.12 s","→ all wait for it",""],"hl":{"1":"amber"}},"z":{"p":"=a rowing eight","pt":"blue"}},"f":[],"what":"All 64 calculate the same amount and then wait for each other. Even if they’re all healthy, one’s always a bit slower: 1.12 instead of 1.00 seconds. That’s the normal tax of moving in step.","say":"Synchronous training runs at the speed of the max, not the mean.","ask":["Why not let them run without waiting?","That exists (asynchronous). It learns worse, and hardly anybody does it any more."]},{"title":"One lame card: all half as fast","m":[["Card 17","overheated, half speed"],["Step","!2.00 s"],["A month","₹1.65 → 2.95 crore"],["The other 63","wait"]],"o":{"g1":{"t":"amber","h":0.35},"g2":{"t":"amber","h":0.35},"g3":{"t":"amber","h":0.35},"g4":{"t":"amber","h":0.35},"g5":{"t":"amber","h":0.35},"g6":{"t":"amber","h":0.35},"g7":{"t":"amber","h":0.35},"g8":{"t":"amber","h":0.35},"g9":{"t":"amber","h":0.35},"g10":{"t":"amber","h":0.35},"g11":{"t":"amber","h":0.35},"g12":{"t":"amber","h":0.35},"g13":{"t":"amber","h":0.35},"g14":{"t":"amber","h":0.35},"g15":{"t":"amber","h":0.35},"g16":{"t":"amber","h":0.35},"g17":{"t":"amber","h":0.35},"g18":{"t":"red","h":1},"g19":{"t":"amber","h":0.35},"g20":{"t":"amber","h":0.35},"g21":{"t":"amber","h":0.35},"g22":{"t":"amber","h":0.35},"g23":{"t":"amber","h":0.35},"g24":{"t":"amber","h":0.35},"g25":{"t":"amber","h":0.35},"g26":{"t":"amber","h":0.35},"g27":{"t":"amber","h":0.35},"g28":{"t":"amber","h":0.35},"g29":{"t":"amber","h":0.35},"g30":{"t":"amber","h":0.35},"g31":{"t":"amber","h":0.35},"g32":{"t":"amber","h":0.35},"k":{"t":"red","nm":"cost of a month","rows":["healthy  ₹16.5 million","card 17  ₹29.5 million","+₹13 million for","  one hot card"],"hl":{"1":"red"}},"z":{"p":"=one rower sleeps","pt":"red"}},"f":[],"what":"One card throttles because it’s too hot. <b>All 64<\/b> become half as fast. In a month that’s ₹1.3 crore for a dusty fan. A card that’s 10% slower hardly matters: one’s always slow anyway.","say":"One straggler taxes the whole job.","ask":["And you don’t see it?","The log says “step: 2.0 s”, for every card. They’re all waiting, after all."]},{"title":"Measure without the waiting","m":[["Time per card","without waiting"],["Compare","with the median"],["Card 17","+100%"],["Also finds","+10%"]],"o":{"g1":{"t":"gray","h":0.2},"g2":{"t":"gray","h":0.2},"g3":{"t":"gray","h":0.2},"g4":{"t":"gray","h":0.2},"g5":{"t":"gray","h":0.2},"g6":{"t":"gray","h":0.2},"g7":{"t":"gray","h":0.2},"g8":{"t":"gray","h":0.2},"g9":{"t":"gray","h":0.2},"g10":{"t":"gray","h":0.2},"g11":{"t":"gray","h":0.2},"g12":{"t":"gray","h":0.2},"g13":{"t":"gray","h":0.2},"g14":{"t":"gray","h":0.2},"g15":{"t":"gray","h":0.2},"g16":{"t":"gray","h":0.2},"g17":{"t":"gray","h":0.2},"g18":{"t":"red","h":1},"g19":{"t":"gray","h":0.2},"g20":{"t":"gray","h":0.2},"g21":{"t":"gray","h":0.2},"g22":{"t":"gray","h":0.2},"g23":{"t":"gray","h":0.2},"g24":{"t":"gray","h":0.2},"g25":{"t":"gray","h":0.2},"g26":{"t":"gray","h":0.2},"g27":{"t":"gray","h":0.2},"g28":{"t":"gray","h":0.2},"g29":{"t":"gray","h":0.2},"g30":{"t":"gray","h":0.2},"g31":{"t":"gray","h":0.2},"g32":{"t":"gray","h":0.2},"k":{"t":"lime","nm":"without waiting","rows":["card 16    1.00 s","card 17    2.00 s  ←","card 18    1.01 s","→ out, reserve in"],"hl":{"1":"red","3":"lime"}},"z":{"p":"=listen to each rower","pt":"lime"}},"f":[],"what":"Measure per card only the <b>calculating<\/b>, not the waiting, and compare with the median. Card 17 stands out at once. Take it out, put a reserve in, go on from the last saved state. Keep 2 to 3% as a reserve.","say":"Per-rank compute time, robust outlier test, hot spare.","ask":["What are the usual reasons?","Heat, a broken memory chip, a line that’s fallen back to half speed, another program on the server."]},{"title":"The worst: quietly wrong","m":[["One wrong number","in one card"],["Average","off in one place"],["Error message","!none"],["Found by","recalculating at a neighbour’s"]],"o":{"g1":{"t":"blue","h":0.35},"g2":{"t":"blue","h":0.35},"g3":{"t":"blue","h":0.35},"g4":{"t":"blue","h":0.35},"g5":{"t":"blue","h":0.35},"g6":{"t":"blue","h":0.35},"g7":{"t":"blue","h":0.35},"g8":{"t":"blue","h":0.35},"g9":{"t":"blue","h":0.35},"g10":{"t":"blue","h":0.35},"g11":{"t":"blue","h":0.35},"g12":{"t":"blue","h":0.35},"g13":{"t":"blue","h":0.35},"g14":{"t":"purple","h":0.35,"p":"?"},"g15":{"t":"blue","h":0.35},"g16":{"t":"blue","h":0.35},"g17":{"t":"blue","h":0.35},"g18":{"t":"blue","h":0.35},"g19":{"t":"blue","h":0.35},"g20":{"t":"blue","h":0.35},"g21":{"t":"blue","h":0.35},"g22":{"t":"blue","h":0.35},"g23":{"t":"blue","h":0.35},"g24":{"t":"blue","h":0.35},"g25":{"t":"blue","h":0.35},"g26":{"t":"blue","h":0.35},"g27":{"t":"blue","h":0.35},"g28":{"t":"blue","h":0.35},"g29":{"t":"blue","h":0.35},"g30":{"t":"blue","h":0.35},"g31":{"t":"blue","h":0.35},"g32":{"t":"blue","h":0.35},"k":{"t":"red","nm":"quietly wrong","rows":["7 cards say    0.31","card 5 says   40.31","average         5.31","→ goes into the model"],"hl":{"1":"red","2":"red"}},"z":{"p":"=2 + 2 = 5, without blushing","pt":"red"}},"f":[],"what":"Very rarely a card calculates <b>wrongly<\/b>, without an error. The wrong number goes into the average and so into all the copies. Remedy: now and then let two neighbours calculate the same example. Whoever’s outvoted goes to the workshop.","say":"Silent data corruption: cross-check ranks, watch gradient spikes.","ask":["How often?","Rare per card. With thousands of cards over weeks: several times. Google and Meta have both written about it."]}]},"fe":{"own":1,"vb":[420,236],"label":"The expensive card waits for the cheap disk","mean":{"lime":"Card works","red":"Card waits","blue":"Data","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"one","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1 help","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"4 help","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"file","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"card works, % of the time"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"per step","rows":["card:     20 ms","32 small files from","  a slow drive","+ cut into tokens"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One after the other: 15%","m":[["Card needs","20 ms"],["Data need","112 ms"],["Card works","!15%"],["You pay","100%"]],"o":{"x1":{"t":"red","h":0.45,"p":"=15"},"k":{"t":"red","nm":"one step: 132 ms","rows":["read 32 files  ▓▓▓▓▓","cut to tokens  ▓","calculate      ▓","read 32 files …"],"hl":{"0":"red"}},"z":{"p":"=the cook waits for salt","pt":"red"}},"f":[],"what":"The program reads 32 small files, cuts them into tokens, and only then does the card begin. It works <b>15%<\/b> of the time. In the display it says “GPU busy 15%”, and everybody looks for the fault in the model.","say":"Low GPU utilisation is usually the input pipeline.","ask":["How do I notice it quickly?","Train with one fixed group of data. Is it suddenly much faster? Then it’s the data."]},{"title":"Helpers prepare in advance","m":[["1 helper","27%"],["4 helpers","43%"],["They work","while the card calculates"],["Not enough?","more helpers, or …"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":0.81,"p":"=27"},"x3":{"t":"amber","h":1.29,"p":"=43"},"k":{"t":"amber","nm":"in advance","rows":["helpers fill a shelf","  with 8 groups","card takes from the","  shelf"],"hl":{"2":"lime"}},"z":{"p":"=kitchen hands","pt":"amber"}},"f":[],"what":"Helpers read and cut <b>while<\/b> the card’s calculating, and put finished groups on a shelf. With four of them it’s 43%. That’s the setting <code>num_workers<\/code> in PyTorch: the first thing you change.","say":"Prefetching: num_workers, prefetch_factor, pin_memory.","ask":["How many?","Until the card no longer waits, at most as many as processor cores. More only take each other’s places."]},{"title":"One finished file: 97%","m":[["Cut into tokens","once, beforehand"],["One large file","2 bytes per token"],["Reading","jump to the place"],["Card works","97%"]],"o":{"x2":{"t":"gray"},"x3":{"t":"gray"},"x4":{"t":"lime","h":2.9,"p":"=97"},"k":{"t":"lime","nm":"ids.bin","rows":["1,357,181 tokens","2.7 MB","read = jump + copy","no helpers needed"],"hl":{"2":"lime"}},"z":{"p":"=everything cut and ready","pt":"lime"}},"f":[],"what":"The real solution: cut everything into tokens <b>once<\/b> beforehand and store it in one file with 2 bytes per token. Reading is then only jumping to a place. <b>97%<\/b>, without a single helper.","say":"Pre-tokenise into a memory-mapped file.","ask":["Works for 10 trillion tokens too?","Yes: 20 TB in pieces of a few GB each. That’s exactly how it’s done."]},{"title":"What waiting costs","m":[["64 cards, 30% waiting","₹165,427 a day"],["A faster drive","₹2,000 a day"],["Watch","share of waiting"],["Goal","under 5%"]],"o":{"x1":{"t":"gray"},"x4":{"t":"lime"},"k":{"t":"red","nm":"30% waiting","rows":["64 cards × ₹359 × 24 h","× 30%","= ₹165,427 a day","fast drive: ₹2,000"],"hl":{"2":"red","3":"lime"}},"z":{"p":"=save on salt?","pt":"red"}},"f":[],"what":"64 cards that wait 30% of the time burn <b>₹165,427 a day<\/b>. The faster drive would cost a few thousand. Nearly always the data are the cheapest place to make training faster.","say":"Never let a cheap component starve an expensive one.","ask":["And for pictures and video?","Unpacking is the bottleneck there. Do it on the card, or store small finished pieces."]}]},"tr":{"own":1,"vb":[420,236],"label":"Friday, 19:00. Nobody’s looking.","mean":{"lime":"Quiet","red":"Alarm","amber":"Look at it","gray":"Not looked at"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"calm","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"bad","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"apart","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"lame","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"four runs, one guard"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"at every step","rows":["loss, size of gradient","tokens per second","“not a number”?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"A guard reads every step","m":[["Healthy run","quiet, 3,000 steps"],["Compares","with the last 50"],["Not","with a fixed limit"],["Rings","only when it matters"]],"o":{"x1":{"t":"lime","h":1},"k":{"t":"lime","nm":"the guard","rows":["loss  > normal × 1.15?","gradient > 5 × normal?","speed < 70%?","not a number?"],"hl":{}},"z":{"p":"=a night nurse","pt":"lime"}},"f":[],"what":"Nobody watches a curve for three weeks. A small program reads each step and compares with the <b>last 50<\/b>, because a loss of 4 is normal at the start and an alarm at the end. In the healthy run it stays quiet for 3,000 steps.","say":"Alert on deviation from the recent window.","ask":["Why not simply “loss over 3”?","At the start it’s 8, at the end 2. Any fixed limit rings too early or too late."]},{"title":"A bad group, a lame card","m":[["Bad data","step 1,700: 4.62"],["So","skip the group, look at it"],["Lame card","step 2,100: 53%"],["Seen after","one step"]],"o":{"x1":{"t":"gray"},"x2":{"t":"amber","h":1.7},"x4":{"t":"amber","h":1.7},"k":{"t":"amber","nm":"two alarms","rows":["1,700: loss 4.62","       instead of 2.10","2,100: 53% of speed","→ topic of subtopic 4"],"hl":{"0":"amber","2":"amber"}},"z":{"p":"=“doctor, bed 7”","pt":"amber"}},"f":[],"what":"One group consists of rubbish: the loss jumps from 2.1 to 4.6 for one step. Skip it, write down which one it was. And at step 2,100 the speed falls to 53%: a lame card. Both reported <b>after one step<\/b>.","say":"Loss spike → skip batch; throughput drop → suspect hardware.","ask":["Why skip?","A single huge gradient can ruin what 1,000 steps have built up."]},{"title":"It’s falling apart, slowly","m":[["Gradient × 5","step 1,281: alarm"],["Loss stands out","step 1,323"],["“Not a number”","step 1,644"],["After that","!only electricity"]],"o":{"x2":{"t":"gray"},"x4":{"t":"gray"},"x3":{"t":"red","h":2.6},"k":{"t":"red","nm":"the third run","rows":["1,281  gradient × 5","1,323  loss visible","1,644  NaN, for good","→ 363 steps earlier"],"hl":{"0":"lime","2":"red"}},"z":{"p":"=first it wobbles","pt":"red"}},"f":[],"what":"When a run falls apart, the <b>size of the gradient<\/b> shows it first: step 1,281. In the loss you only see it at 1,323, and at 1,644 it says “not a number” for good. Go back to the last good state, lower the learning rate.","say":"Gradient norm is the leading indicator.","ask":["What does “not a number” mean?","A calculation has overflowed. From then on every weight is broken. It never recovers."]},{"title":"The bill for a weekend","m":[["Friday 19:00 to Monday 9:00","62 hours"],["64 cards","!₹1,424,512"],["With the guard","₹3,829"],["Always write down","code, data, settings, dice"]],"o":{"x3":{"t":"red"},"x1":{"t":"lime"},"k":{"t":"red","nm":"falls apart on Friday","rows":["nobody looks: 62 h","  = ₹1,424,512","guard: 10 minutes","  = ₹3,829"],"hl":{"1":"red","3":"lime"}},"z":{"p":"=62 hours of hot air","pt":"red"}},"f":[],"what":"The run falls apart on Friday evening, on Monday somebody notices: <b>₹14 lakh for nothing<\/b>. With a guard: ten minutes. And write everything down: version of the code, data, settings, dice, machines. Otherwise you can’t repeat a good result either.","say":"Unattended failure is the most expensive line in the budget.","ask":["What do you use for that?","Weights & Biases, MLflow or simply a file, plus an alarm on the phone. Topic 149."]}]}};
+const QA=[{"g":"Schedulers","q":"Why don’t the usual schedulers for websites work?","a":"They hand out places one by one; training needs all of them at once, otherwise jobs block each other."},{"g":"Schedulers","q":"What’s backfill?","a":"Small jobs may go first if they don’t delay the first one in the queue."},{"g":"Schedulers","q":"Slurm or Kubernetes?","a":"Slurm for pure training, Kubernetes with Kueue or similar if serving runs beside it."},{"g":"Checkpoints","q":"What’s in a complete state?","a":"Weights, Adam’s averages, place in the data, state of the dice, step, learning rate."},{"g":"Checkpoints","q":"What happens without Adam’s averages?","a":"The first steps are far too large, the loss jumps; no error message."},{"g":"Checkpoints","q":"How do you save safely?","a":"Write under a temporary name, onto the disk, rename."},{"g":"How often to save","q":"The formula?","a":"√(2 × duration of saving × time between failures)."},{"g":"How often to save","q":"What happens if the interval’s longer than the time between failures?","a":"The run may never get to the next saved state."},{"g":"How often to save","q":"What brings more than a better interval?","a":"Saving faster: into memory first, onto the disk in the background."},{"g":"Slow and broken cards","q":"What does one card with half the speed cost?","a":"All of them become half as fast."},{"g":"Slow and broken cards","q":"How do you find it?","a":"Calculating time per card without waiting, compared with the median."},{"g":"Slow and broken cards","q":"What’s silent corruption?","a":"A card calculates wrongly without an error; you find it by recalculating on two cards."},{"g":"Feeding data","q":"The card’s 15% busy. What do you check first?","a":"Whether it’s waiting for data: train with one fixed group and compare."},{"g":"Feeding data","q":"The best remedy?","a":"Cut into tokens once beforehand, one memory-mapped file."},{"g":"Feeding data","q":"What do helpers do?","a":"Read and cut the next groups while the card’s calculating."},{"g":"Watching the run","q":"What warns first when a run falls apart?","a":"The size of the gradient, long before the loss."},{"g":"Watching the run","q":"Why compare with the last 50 steps?","a":"What’s normal changes during training; a fixed limit rings too early or too late."},{"g":"Watching the run","q":"What do you write down for each run?","a":"Commit, data with checksum, all settings, dice, versions, servers, curves, exam results."},{"g":"Leading","q":"After two weeks the loss jumps up for good. What do you do?","a":"Stop, go back to a state before the first jump of the gradient, look at the data and cards of those steps, go on with a smaller learning rate, write it down."},{"g":"Leading","q":"The boss asks why 1,024 cards only achieve 80% of the calculated speed.","a":"Show goodput split up: failures, saving, waiting for the slowest, for data. Then the largest item with its remedy and price."},{"g":"Leading","q":"Is a training run on spot cards sensible?","a":"If saving and starting are fast: yes for tries and medium runs. Calculate with failures every few hours."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["kC","kS","kR","kF","kD","kP"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(c,s,r,m,d,p,f)=>{const b=m/c,e=Math.sqrt(2*s/60*b),h=d*24,n=h/b,a=h/e*s/60,l=n*(e/2+s/60+r/60),t=(a+l)/h;return ['A failure every <b>'+(b<10?b.toFixed(1):f(Math.round(b)))+' hours</b>, '+n.toFixed(1)+' in '+d+' days','Best interval: √(2 × '+s+' min × '+(b<10?b.toFixed(1):f(Math.round(b)))+' h) = <b>'+(e<1?(e*60).toFixed(0)+' minutes':e.toFixed(1)+' hours')+'</b>','Lost: saving '+a.toFixed(0)+' h + failures '+l.toFixed(0)+' h = <b>'+(t*100).toFixed(1)+'%</b> of the time','That’s ₹'+f(Math.round((a+l)*c*p))]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
