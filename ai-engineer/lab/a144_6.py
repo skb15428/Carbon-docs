@@ -1,0 +1,6 @@
+# Purpose: a page that the whole team understands in ten seconds: is all well? If not, where? Seven lines, each with a limit, a trend and a name, and at the top one sentence.
+ROWS = [("solved without a person", "%", 71, 74, 70, "min", "Asha"), ("judge: answer right", "%", 88.1, 92.0, 90, "min", "Ravi"), ("first word, p95", "s", 1.1, 1.0, 1.5, "max", "Imran"), ("errors", "%", .7, .6, 1.5, "max", "Imran"), ("₹ per solved task", "₹", 4.9, 4.2, 5.5, "max", "Meera"), ("harmful answers (red team)", "", 0, 0, 0, "max", "Priya"), ("new kinds of question", "", 2, 0, 1, "max", "Asha")]
+def light(v, lim, way): bad = v < lim if way == "min" else v > lim; near = abs(v - lim) <= .05 * abs(lim); return "✗" if bad else "!" if near and lim else "✓"
+def head(R): bad = [r for r in R if light(r[2], r[4], r[5]) == "✗"]; return "All well." if not bad else f"{len(bad)} of {len(R)} over the limit: " + "; ".join(f"{r[0]} ({r[6]})" for r in bad)
+if __name__ == "__main__":
+    print(head(ROWS), "\n"); print(f"{'':31}| now    | week before | limit   | who"); [print(f"{light(v, l, w)} {n:29}| {v:g}{u:2} | {o:g}{u:8} | {'≥' if w == 'min' else '≤'} {l:g}{u:3} | {who}") for n, u, v, o, l, w, who in ROWS]; print("\nwhat isn't on it: number of tokens, GPU utilisation, 40 curves. Those are one click further down")

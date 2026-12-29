@@ -3560,9 +3560,16 @@
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
   "137": "pages/137-prompt-injection.html",
+  "138": "pages/138-guardrails.html",
   "139": "pages/139-securing-agents-and-tools.html",
   "140": "pages/140-privacy-and-data-protection.html",
+  "141": "pages/141-red-teaming-and-safety-testing.html",
   "142": "pages/142-responsible-ai-and-regulation.html",
-  "145": "pages/145-ci-cd-for-ai.html"
+  "143": "pages/143-tracing-llm-apps.html",
+  "144": "pages/144-monitoring-quality-in-production.html",
+  "145": "pages/145-ci-cd-for-ai.html",
+  "146": "pages/146-migrating-to-a-new-model.html",
+  "147": "pages/147-the-data-flywheel.html",
+  "148": "pages/148-ai-incidents.html"
  }
 };

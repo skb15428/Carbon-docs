@@ -1,0 +1,9 @@
+# Purpose: storing 200,000 traces a day costs money, and most of them are boring. Throwing away at random loses exactly the interesting ones. Decide at the end instead of at the beginning: what do you find again, for how much?
+import numpy as np
+def day(n=200_000, seed=0): r = np.random.default_rng(seed); return dict(error=r.random(n) < .004, slow=(ms := r.lognormal(7.4, .5, n)) > 6000, ms=ms, down=r.random(n) < .006, dear=(c := r.lognormal(-1.2, .9, n)) > 3, cost=c, new=r.random(n) < .001, steps=r.poisson(8, n) + 1)
+def head(D, p, seed=1): return np.random.default_rng(seed).random(len(D["error"])) < p          # thrown at the beginning, before anybody knows what comes of it
+def tail(D, p, seed=1): return D["error"] | D["slow"] | D["down"] | D["dear"] | D["new"] | head(D, p, seed)          # at the end: keep everything conspicuous, plus a few at random
+if __name__ == "__main__":
+    D = day(); gb = lambda k: D["steps"][k].sum() * 2.2e3 / 1e9; names = {"error": "errors", "down": "thumbs down", "slow": "slow (> 6 s)", "dear": "dear (> ₹3)", "new": "new prompt version"}; print("200,000 answers a day          | " + " | ".join(names.values()) + " | GB a day")
+    for n, k in (("keep everything", np.ones(200_000, bool)), ("5% at random, at the beginning", head(D, .05)), ("conspicuous + 2% at random", tail(D, .02))): print(f"{n:30} | " + " | ".join(f"{(k & D[c]).sum() / D[c].sum():>{len(v)}.0%}" for c, v in names.items()) + f" | {gb(k):.1f}")
+    k = tail(D, .02); w = np.where(D["error"] | D["slow"] | D["down"] | D["dear"] | D["new"], 1, 50); print(f"\nstill right averages? really {D['ms'].mean():,.0f} ms; simply averaged over the kept ones {D['ms'][k].mean():,.0f} ms; with weights (a random one counts 50 times) {np.average(D['ms'][k], weights=w[k]):,.0f} ms\nso: numbers from counters that count everything, traces only for looking")
