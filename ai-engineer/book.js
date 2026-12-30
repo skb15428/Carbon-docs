@@ -3607,6 +3607,8 @@
   "A16": "pages/a16-text-to-image-service.html",
   "A17": "pages/a17-llm-inference-service.html",
   "A18": "pages/a18-company-wide-llm-gateway.html",
-  "A19": "pages/a19-usage-metering-and-gpu-credits.html"
+  "A19": "pages/a19-usage-metering-and-gpu-credits.html",
+  "A20": "pages/a20-llm-playground.html",
+  "A21": "pages/a21-eval-and-monitoring-platform.html"
  }
 };
