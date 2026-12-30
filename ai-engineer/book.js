@@ -3601,6 +3601,8 @@
   "A9": "pages/a9-document-extraction-pipeline.html",
   "A10": "pages/a10-analytics-assistant.html",
   "A11": "pages/a11-deep-research-agent.html",
-  "A12": "pages/a12-personal-assistant-with-memory.html"
+  "A12": "pages/a12-personal-assistant-with-memory.html",
+  "A13": "pages/a13-meeting-notes-and-summaries.html",
+  "A14": "pages/a14-content-moderation-with-llms.html"
  }
 };

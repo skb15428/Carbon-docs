@@ -1,0 +1,6 @@
+# Purpose: what does the note-taker cost per hour of meeting, and what does a firm with 2,000 people pay? Listening, telling the voices apart, summing up, search. Prices December 2026, $1 = ₹90.
+def hour(live=True, people=5, tracks=False, words=8_500):
+    tok = int(words * 1.35); listen = 60 * (.0045 if not live else .0075) * 90 * (1 if not tracks else 1.35); voices = 0 if tracks else 60 * .0015 * 90; notes = (tok + 1_500) * 80e-6 + 1_100 * 400e-6; check = (tok * .3 + 1_100) * 80e-6 + 300 * 400e-6; return {"listen": listen, "tell voices apart": voices, "write notes": notes, "check, tasks": check, "search index": tok * .4e-6 + .02}
+if __name__ == "__main__":
+    print("one hour, 5 people                  | ₹ together | " + " | ".join(hour())); [print(f"{n:35} | {sum(h.values()):10.1f} | " + " | ".join(f"{v:{len(k)}.2f}" for k, v in h.items())) for n, h in {"live, one microphone": hour(), "afterwards, one microphone": hour(False), "afterwards, a track per person": hour(False, tracks=True)}.items()]
+    H = 2_000 * 11 / 4.2 * 4.3; print(f"\n2,000 people, 11 hours of meetings a week each, 4.2 per meeting → {H:,.0f} meeting hours a month: ₹{H * sum(hour(False, tracks=True).values()) / 1e5:.1f} lakh; for comparison: these hours cost ₹{H * 4.2 * 1500 / 1e7:.1f} crore in salaries")

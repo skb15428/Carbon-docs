@@ -1,0 +1,8 @@
+# Purpose: whoever's post has been removed may object. What do the objections tell us? Not the error rate: most don't bother, and those in the wrong object as well. We simulate a week and compare three ways to find out how often the machine's really wrong.
+import numpy as np
+def week(n=200_000, seed=0):
+    r = np.random.default_rng(seed); group = r.random(n) < .25; wrong = r.random(n) < np.where(group, .09, .04); appeal = r.random(n) < np.where(wrong, np.where(group, .12, .30), .06); return group, wrong, appeal          # group: posts in mixed language; there the machine errs more often, and people object more rarely
+if __name__ == "__main__":
+    g, w, a = week(); r = np.random.default_rng(1); print(f"200,000 removed posts, really wrong: {w.mean():.1%}\n\nobjections: {a.sum():,}, of these justified: {w[a].mean():.0%}; if one simply counts them: “{(w & a).sum() / len(w):.1%} mistakes”"); S = r.choice(len(w), 2000, replace=False); p = w[S].mean(); print(f"2,000 at random, looked at by people: {p:.1%} ± {1.96 * np.sqrt(p * (1 - p) / 2000):.1%}\n\n{'':22} | really wrong | by objections | in the random sample")
+    for n, m in (("English", ~g), ("mixed language", g)): print(f"{n:22} | {w[m].mean():12.1%} | {(w & a)[m].mean():13.1%} | {w[S][m[S]].mean():.1%}")
+    print(f"\nhow long until the answer? {a.sum():,} objections, a person manages 180 a day:"); [print(f"   {k:44} {d}") for k, d in (("everybody by people, 20 people", f"{a.sum() / 180 / 20:.1f} days"), ("second model with the reason first, 65% clear", f"{a.sum() * .35 / 180 / 20:.1f} days for the rest, the clear ones in minutes"))]
