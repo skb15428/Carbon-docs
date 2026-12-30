@@ -3618,6 +3618,7 @@
   "A26": "pages/a26-llm-training-cluster.html",
   "A27": "pages/a27-video-recommendations.html",
   "A28": "pages/a28-real-time-fraud-detection.html",
-  "A29": "pages/a29-ad-click-prediction.html"
+  "A29": "pages/a29-ad-click-prediction.html",
+  "A30": "pages/a30-e-commerce-search-ranking.html"
  }
 };
