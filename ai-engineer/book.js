@@ -3597,6 +3597,8 @@
   "A6": "pages/a6-autonomous-coding-agent.html",
   "A7": "pages/a7-real-time-voice-assistant.html",
   "A8": "pages/a8-insurance-claims-agent.html",
-  "A9": "pages/a9-document-extraction-pipeline.html"
+  "A9": "pages/a9-document-extraction-pipeline.html",
+  "A10": "pages/a10-analytics-assistant.html",
+  "A11": "pages/a11-deep-research-agent.html"
  }
 };
