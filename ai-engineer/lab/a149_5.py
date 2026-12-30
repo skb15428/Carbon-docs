@@ -1,0 +1,12 @@
+# Purpose: approval as a form that a program fills in. Better than the one that's live? In every group? Quick enough? Can it be built again? Only the last line is for a person. Three candidates, one gets through.
+import numpy as np
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from churn import people
+def exam(m, X, y): p = m.predict(X); g = X[:, 5] < 6; return dict(all=(p == y).mean(), new=(p == y)[g].mean(), old=(p == y)[~g].mean())
+def form(new, live, meta, n):
+    noise = 1.96 * np.sqrt(2 * .2 * .8 / n); L = [("better than the live one, beyond chance", new["all"] - live["all"] > noise, f"{new['all'] - live['all']:+.1%}, chance ±{noise:.1%}"), ("no group more than 1 point worse", min(new[g] - live[g] for g in ("new", "old")) > -.01, f"new customers {new['new'] - live['new']:+.1%}, old {new['old'] - live['old']:+.1%}"), ("under 20 ms", meta["ms"] < 20, f"{meta['ms']} ms"), ("can be built again (code, data, seed noted)", all(meta.get(k) for k in ("code", "data", "seed")), "complete" if all(meta.get(k) for k in ("code", "data", "seed")) else "missing: " + ", ".join(k for k in ("code", "data", "seed") if not meta.get(k))), ("two names, not the builder's", len(set(meta["names"]) - {meta["by"]}) >= 2, ", ".join(meta["names"]) or "nobody yet")]
+    return L, all(ok for _, ok, _ in L)
+if __name__ == "__main__":
+    n = 40_000; XT, yT = people(n, 99); X, y = people(9000, 1); few = X[:, 5] >= 6; live = exam(GradientBoostingClassifier(n_estimators=12, random_state=0).fit(X[:1500], y[:1500]), XT, yT); print(f"live: {live['all']:.1%} right, new customers {live['new']:.1%}, old {live['old']:.1%}")
+    K = {"A: more data, 120 trees": (GradientBoostingClassifier(n_estimators=120, random_state=0).fit(X, y), dict(ms=4, code="77be410", data="d-0930", seed="0", by="Asha", names=["Meera", "Ravi"])), "B: only learnt from old customers": (GradientBoostingClassifier(n_estimators=120, random_state=0).fit(X[few], y[few]), dict(ms=4, code="77be410", data="d-0930", seed="0", by="Asha", names=["Meera", "Ravi"])), "C: large forest from a notebook": (RandomForestClassifier(400, min_samples_leaf=20, random_state=0, n_jobs=2).fit(X, y), dict(ms=61, code="", data="d-0930", seed="", by="Imran", names=["Imran", "Ravi"]))}
+    for k, (m, meta) in K.items(): L, ok = form(exam(m, XT, yT), live, meta, n); print(f"\n{k} → {'APPROVED' if ok else 'stopped'}"); [print(f"   {'✓' if o else '✗'} {t:44} {w}") for t, o, w in L]

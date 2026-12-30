@@ -3570,6 +3570,12 @@
   "145": "pages/145-ci-cd-for-ai.html",
   "146": "pages/146-migrating-to-a-new-model.html",
   "147": "pages/147-the-data-flywheel.html",
-  "148": "pages/148-ai-incidents.html"
+  "148": "pages/148-ai-incidents.html",
+  "149": "pages/149-experiment-tracking-and-model-registry.html",
+  "150": "pages/150-feature-stores.html",
+  "151": "pages/151-drift-and-retraining.html",
+  "152": "pages/152-deploying-classic-models.html",
+  "153": "pages/153-data-pipelines.html",
+  "154": "pages/154-recommendation-systems.html"
  }
 };
