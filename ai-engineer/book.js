@@ -3609,6 +3609,8 @@
   "A18": "pages/a18-company-wide-llm-gateway.html",
   "A19": "pages/a19-usage-metering-and-gpu-credits.html",
   "A20": "pages/a20-llm-playground.html",
-  "A21": "pages/a21-eval-and-monitoring-platform.html"
+  "A21": "pages/a21-eval-and-monitoring-platform.html",
+  "A22": "pages/a22-agent-platform-for-many-customers.html",
+  "A23": "pages/a23-guardrail-and-pii-proxy.html"
  }
 };
