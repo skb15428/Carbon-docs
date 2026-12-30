@@ -3603,6 +3603,8 @@
   "A11": "pages/a11-deep-research-agent.html",
   "A12": "pages/a12-personal-assistant-with-memory.html",
   "A13": "pages/a13-meeting-notes-and-summaries.html",
-  "A14": "pages/a14-content-moderation-with-llms.html"
+  "A14": "pages/a14-content-moderation-with-llms.html",
+  "A16": "pages/a16-text-to-image-service.html",
+  "A17": "pages/a17-llm-inference-service.html"
  }
 };
