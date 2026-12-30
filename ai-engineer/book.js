@@ -3559,6 +3559,7 @@
   "128": "pages/128-datasets-for-fine-tuning.html",
   "129": "pages/129-lora.html",
   "130": "pages/130-qlora-and-its-cousins.html",
+  "131": "pages/131-running-a-fine-tune.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
@@ -3591,6 +3592,9 @@
   "A2": "pages/a2-enterprise-search-50m-private-pdfs.html",
   "A3": "pages/a3-customer-support-agent.html",
   "A4": "pages/a4-ai-search-engine-with-citations.html",
-  "A5": "pages/a5-code-autocomplete.html"
+  "A5": "pages/a5-code-autocomplete.html",
+  "A6": "pages/a6-autonomous-coding-agent.html",
+  "A7": "pages/a7-real-time-voice-assistant.html",
+  "A8": "pages/a8-insurance-claims-agent.html"
  }
 };
