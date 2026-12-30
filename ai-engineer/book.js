@@ -3561,6 +3561,7 @@
   "130": "pages/130-qlora-and-its-cousins.html",
   "131": "pages/131-running-a-fine-tune.html",
   "132": "pages/132-dpo-and-rl-fine-tuning-in-practice.html",
+  "133": "pages/133-fine-tuning-embeddings-and-rerankers.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
@@ -3599,6 +3600,7 @@
   "A8": "pages/a8-insurance-claims-agent.html",
   "A9": "pages/a9-document-extraction-pipeline.html",
   "A10": "pages/a10-analytics-assistant.html",
-  "A11": "pages/a11-deep-research-agent.html"
+  "A11": "pages/a11-deep-research-agent.html",
+  "A12": "pages/a12-personal-assistant-with-memory.html"
  }
 };
