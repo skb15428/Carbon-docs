@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamic batching server</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b16">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B16</p>
+  <h1>Dynamic batching server</h1>
+  <p class="sub">A server that collects requests for a few milliseconds and lets the model do them together: a queue with two numbers, one worker that owns the model, answers that go back to the right caller, one bad request that mustn’t ruin the others, and an honest measurement of when it pays and when it only adds waiting.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>8.4 → 4.6 ms</h3><p>Per text, 64 together.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>941 → 144 ms</h3><p>99% wait at 180 a second.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured with the small bge embedding model on a processor, where batching gains 1.8 times; on a graphics card the gain is much larger, and the shape of the server is the same. Batching for language models, where it changes at every word, is topic 106.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#qu">1 The queue</a><a href="#wk">2 One worker</a><a href="#rs">3 The right answer</a><a href="#bd">4 A bad request</a><a href="#gn">5 The gain</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to write</th><th>What I measured</th></tr></thead><tbody><tr><th>Queue</th><td>first one, wait ≤ 10 ms, ≤ 16</td><td>at 100/s: batches of 1 to 8</td></tr><tr><th>Worker</th><td>one, model in its own thread</td><td>on the loop: heartbeat 222 ms late</td></tr><tr><th>Answers</th><td>futures, put back by id</td><td>not put back: 139 of 160 wrong</td></tr><tr><th>Bad request</th><td>check first, split on failure</td><td>16 errors → 1</td></tr><tr><th>Gain</th><td>load test, busiest hour</td><td>180/s: 941 → 144 ms; quiet: worse</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Two numbers: the largest batch, the longest wait.</li><li>Calculation goes in its own thread, never on the event loop.</li><li>Reorder freely, but hand back by id.</li><li>A bad request must fail alone.</li><li>Batching pays when busy and costs when quiet.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Our GPU is idle at 15% but requests queue. Design a batching layer.”</h3>
+  <div class="frame"><div><b>1. Queue</b><span>max size, max wait</span></div><div><b>2. Worker</b><span>one per device, off-loop</span></div><div><b>3. Correctness</b><span>ids, isolation</span></div><div><b>4. Measure</b><span>latency vs load</span></div></div>
+  <p class="trap"><b>Common trap:</b> Saying batching is always faster. At 60 requests a second it made the median 11 → 52 ms with long waits; at 180 it was the only thing that kept up. Say when.</p>
+ </div>
+</section>
+
+<section class="band topic" id="qu">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>A queue with a maximum size and a maximum wait</h2>
+  <p class="lede">A minibus leaves when it’s full or when ten minutes have passed, whichever comes first. At rush hour it’s always full; at night it leaves with one passenger, who only waited ten minutes.</p>
+  <div class="scene" data-scene="qu"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The model: one text 8.4 ms, 64 together 4.6 ms each. On a processor 1.8 times, on a graphics card much more.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Take the first request, wait at most 10 ms for more, at most 16, then one model call for all.</b></p>
+  <p style="max-width:78ch;color:var(--body)">At 100 a second the batches were 1 to 8, mostly 1 to 4: they grow by themselves when it’s busy.</p>
+  <div class="scroll"><table><thead><tr><th>Batch size</th><th>Times formed (400 requests at 100/s)</th></tr></thead><tbody><tr><td>1</td><td>39</td></tr><tr><td>2</td><td>40</td></tr><tr><td>3</td><td>33</td></tr><tr><td>4</td><td>19</td></tr><tr><td>5</td><td>11</td></tr><tr><td>6–8</td><td>8</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one batch, step by step</h3>
+  <ol class="oneline"><li>0 ms: a request arrives; the worker takes it and starts its clock.</li><li>3 ms and 7 ms: two more arrive and join.</li><li>10 ms: time’s up. Three texts go to the model in one call: about 15 ms.</li><li>25 ms: three futures get their answers; the next batch has been filling meanwhile.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Two numbers, both measured: largest batch, longest wait.</li><li>asyncio.Queue for the requests, a future per caller.</li><li>The worker never sleeps a fixed time: it waits on the queue with a deadline.</li><li>Watch batch sizes: always at the maximum means you’re at capacity.</li><li>A batch may also be limited by total length (tokens), not only by count.</li></ul></div>
+  <details class="code"><summary>Python: a batcher in 25 lines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_1.py</a></div><pre><code><span class="c"># Purpose: step 1: the batcher. Requests wait in a queue; the worker takes the first, then waits a little (at most 10 ms) for more, at most 16; then the model does them all at once. Here with the small embedding model on the processor.</span>
+import asyncio, concurrent.futures, random, time, numpy as np
+import lab
+def embed_batch(texts):          <span class="c"># the model: one call for many texts (no disk cache here: we want the real time)</span>
+    s, t, names = lab._onnx("bge"); e = t.encode_batch(list(texts)); f = {"input_ids": [x.ids for x in e], "attention_mask": [x.attention_mask for x in e], "token_type_ids": [x.type_ids for x in e]}; L = max(len(x) for x in f["input_ids"])
+    f = {k: np.array([r + [0] * (L - len(r)) for r in v], dtype=np.int64) for k, v in f.items() if k in names}; h = s.run(None, f)[0][:, 0]; return h / np.linalg.norm(h, axis=1, keepdims=True)
+class Batcher:
+    def __init__(s, fn, size=16, wait=.010):
+        s.fn, s.size, s.wait, s.q, s.sizes = fn, size, wait, asyncio.Queue(), []; s.gpu = concurrent.futures.ThreadPoolExecutor(1)          <span class="c"># one worker owns the model, like one GPU</span>
+    async def submit(s, x): f = asyncio.get_running_loop().create_future(); await s.q.put((x, f)); return await f
+    async def run(s):
+        loop = asyncio.get_running_loop()
+        while True:
+            batch = [await s.q.get()]; end = loop.time() + s.wait
+            while len(batch) &lt; s.size and (left := end - loop.time()) &gt; 0:
+                try: batch.append(await asyncio.wait_for(s.q.get(), left))
+                except asyncio.TimeoutError: break
+            s.sizes.append(len(batch)); out = await loop.run_in_executor(s.gpu, s.fn, [x for x, _ in batch])          <span class="c"># the event loop stays free while the model works</span>
+            for (_, f), y in zip(batch, out): f.set_result(y)
+TEXTS = [f"How long can I return a {random.Random(i).choice(['mixer', 'kettle', 'frying pan', 'air fryer', 'toaster'])} bought on day {i}?" for i in range(400)]
+async def load(b, rate, n=400, seed=0):          <span class="c"># requests arrive at random, on average `rate` per second</span>
+    r = random.Random(seed); lat = []; w = asyncio.create_task(b.run())
+    async def one(x): t = time.perf_counter(); await b.submit(x); lat.append(time.perf_counter() - t)
+    t0 = time.perf_counter(); tasks = []
+    for x in TEXTS[:n]: tasks.append(asyncio.create_task(one(x))); await asyncio.sleep(r.expovariate(rate))
+    await asyncio.gather(*tasks); w.cancel(); return n / (time.perf_counter() - t0), lat
+if __name__ == "__main__":
+    embed_batch(TEXTS[:8]); t = time.perf_counter(); [embed_batch([x]) for x in TEXTS[:64]]; one = (time.perf_counter() - t) / 64; t = time.perf_counter(); embed_batch(TEXTS[:64]); many = (time.perf_counter() - t) / 64; print(f"the model alone: one text at a time {one * 1000:.1f} ms each, 64 together {many * 1000:.1f} ms each ({one / many:.1f} × as fast)")
+    async def main():
+        b = Batcher(embed_batch); thr, lat = await load(b, 100); c = np.bincount(b.sizes); print(f"\n400 requests arriving at about 100 a second, batches of at most 16, waiting at most 10 ms:\n   batches formed: {len(b.sizes)}, sizes {', '.join(f'{k}: {v}×' for k, v in enumerate(c) if v)}")
+    asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># the model alone: one text at a time 8.4 ms each, 64 together 4.6 ms each (1.8 × as fast)</span>
+<span class="c"># </span>
+<span class="c"># 400 requests arriving at about 100 a second, batches of at most 16, waiting at most 10 ms:</span>
+<span class="c">#    batches formed: 150, sizes 1: 39×, 2: 40×, 3: 33×, 4: 19×, 5: 11×, 6: 6×, 7: 1×, 8: 1×</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wk">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>One worker for the GPU</h2>
+  <p class="lede">A kitchen has one stove. A second cook doesn’t make the stove bigger; he only takes pans off it. What helps is a fast waiter who takes orders while the cook cooks.</p>
+  <div class="scene" data-scene="wk"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">1, 2 or 4 workers taking batches: 164, 168, 171 texts a second, the same. The model already uses all cores.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>The model called on the event loop: a heartbeat every 10 ms came up to 222 ms late</b>: nothing else could happen.</p>
+  <p style="max-width:78ch;color:var(--body)">In its own thread (run_in_executor): at most 5 ms late. One queue, one worker per device, the model in one thread.</p>
+  <div class="scroll"><table><thead><tr><th>Setup</th><th>Result</th></tr></thead><tbody><tr><td>1 / 2 / 4 workers</td><td>164 / 168 / 171 texts a second</td></tr><tr><td><b>model on the event loop</b></td><td>heartbeat up to <b>222 ms</b> late (average 74)</td></tr><tr><td>model in its own thread</td><td>heartbeat up to 5 ms late (average 0.6)</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what the event loop does meanwhile</h3>
+  <ol class="oneline"><li>The worker hands batch 7 to the model thread and awaits the result.</li><li>Meanwhile the loop accepts 3 new requests and puts them in the queue.</li><li>It answers a health check, and sends out answers of batch 6.</li><li>Batch 7 returns; the futures are set; batch 8 is already waiting.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Async is for waiting; calculation goes in a thread or a process.</li><li>One executor thread per model on one device.</li><li>Pure-Python pre-processing heavy? A process pool, or do it in the caller.</li><li>Several devices: one worker each, a balancer in front.</li><li>Measure the heartbeat or the loop’s lag in production too.</li></ul></div>
+  <details class="code"><summary>Python: workers, and the event loop</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_2.py</a></div><pre><code><span class="c"># Purpose: step 2: one worker for the model. Why not four threads that each run batches? And why the model must not run on the event loop itself: a heartbeat every 10 ms shows how long everything else is blocked.</span>
+import asyncio, concurrent.futures, time, numpy as np
+from b16_1 import TEXTS, Batcher, embed_batch
+async def heartbeat(stop, gaps):
+    last = time.perf_counter()
+    while not stop.is_set(): await asyncio.sleep(.01); now = time.perf_counter(); gaps.append(now - last - .01); last = now
+async def workers(n):          <span class="c"># n workers, each with its own thread, taking batches from one queue</span>
+    b = Batcher(embed_batch); b.gpu = concurrent.futures.ThreadPoolExecutor(n); ws = [asyncio.create_task(b.run()) for _ in range(n)]
+    t = time.perf_counter(); await asyncio.gather(*(b.submit(x) for x in TEXTS[:320])); t = time.perf_counter() - t; [w.cancel() for w in ws]; return 320 / t
+async def on_loop(blocking):
+    stop, gaps = asyncio.Event(), []; h = asyncio.create_task(heartbeat(stop, gaps)); await asyncio.sleep(.05)
+    for i in range(0, 160, 16):
+        if blocking: embed_batch(TEXTS[i:i + 16])          <span class="c"># the model right on the event loop</span>
+        else: await asyncio.get_running_loop().run_in_executor(None, embed_batch, TEXTS[i:i + 16])
+        await asyncio.sleep(0)
+    stop.set(); await h; return max(gaps) * 1000, np.mean(gaps) * 1000
+async def main():
+    for n in (1, 2, 4): print(f"{n} worker{'s' if n &gt; 1 else ' '} taking batches from one queue: {await workers(n):5.0f} texts a second")
+    for blocking in (True, False): m, a = await on_loop(blocking); print(f"\nmodel {'on the event loop  ' if blocking else 'in its own thread  '}: a heartbeat every 10 ms arrives up to {m:5.0f} ms late (on average {a:.1f} ms)")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 1 worker  taking batches from one queue:   164 texts a second</span>
+<span class="c"># 2 workers taking batches from one queue:   168 texts a second</span>
+<span class="c"># 4 workers taking batches from one queue:   171 texts a second</span>
+<span class="c"># </span>
+<span class="c"># model on the event loop  : a heartbeat every 10 ms arrives up to   222 ms late (on average 73.9 ms)</span>
+<span class="c"># </span>
+<span class="c"># model in its own thread  : a heartbeat every 10 ms arrives up to     5 ms late (on average 0.6 ms)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rs">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Giving each caller the right result</h2>
+  <p class="lede">A coat check gives you a numbered ticket. The attendant may hang the coats in any order, by size or by colour, as long as the number comes back with your coat.</p>
+  <div class="scene" data-scene="rs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Each caller waits on his own future; result i goes to future i. Tested: 160 of 160 answers equal the text embedded alone.</p>
+  <p style="max-width:78ch;color:var(--body)">Grouping texts by length cuts padding: 39,040 → 15,584 pieces of work.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Reordered and not put back: 139 of 160 callers get someone else’s answer</b>, with no error. Carry the id, and keep the test.</p>
+  <div class="scroll"><table><thead><tr><th>Hand-out</th><th>Someone else’s answer</th></tr></thead><tbody><tr><td>plain batches</td><td>0 of 160</td></tr><tr><td>sorted by length, put back by id</td><td>0 of 160</td></tr><tr><td><b>sorted, not put back</b></td><td><b>139 of 160</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: putting answers back</h3>
+  <ol class="oneline"><li>Batch: texts A (40 words), B (3), C (120).</li><li>Sorted for padding: B, A, C; the model returns answers b, a, c.</li><li>Wrong: hand out b, a, c to A, B, C in arrival order: A gets b.</li><li>Right: remember the order [1, 0, 2] and put each answer back at its own place.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Never rely on positions surviving the model call.</li><li>Test with different texts of different lengths; identical ones hide the bug.</li><li>The test: answer from the batch = answer alone, within rounding.</li><li>Group by length in the queue, before batches form.</li><li>16 bits and batching can change the last digits: compare with a tolerance.</li></ul></div>
+  <details class="code"><summary>Python: sorted, put back, and not</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_3.py</a></div><pre><code><span class="c"># Purpose: step 3: every caller must get his own answer. Sorting a batch by length saves padding, but then the answers must be put back in the right order. The test: each answer is the same as the text embedded alone.</span>
+import asyncio, random, numpy as np
+from b16_1 import Batcher, embed_batch
+import lab
+def tokens(texts): return [len(e.ids) for e in lab._onnx("bge")[1].encode_batch(texts)]
+def sorted_fn(fn, wrong=False):
+    def run(texts):
+        o = sorted(range(len(texts)), key=lambda i: tokens([texts[i]])[0]); out = fn([texts[i] for i in o])          <span class="c"># short ones together: less padding</span>
+        if wrong: return out          <span class="c"># the bug: the answers come back in the sorted order</span>
+        back = [None] * len(texts); [back.__setitem__(i, y) for i, y in zip(o, out)]; return back
+    return run
+r = random.Random(1); TEXTS = [" ".join(["refund"] * r.choice([3, 5, 8, 40, 120])) + f" question {i}" for i in range(160)]
+async def check(fn):
+    b = Batcher(fn, size=16, wait=.02); w = asyncio.create_task(b.run()); got = await asyncio.gather(*(b.submit(x) for x in TEXTS)); w.cancel()
+    alone = np.concatenate([embed_batch([x]) for x in TEXTS]); return sum(float(g @ a) &lt; .999 for g, a in zip(got, alone))
+async def main():
+    for name, f in (("plain batches", embed_batch), ("sorted, put back", sorted_fn(embed_batch)), ("sorted, NOT put back", sorted_fn(embed_batch, True))): print(f"{name:22} callers with someone else's answer: {await check(f):3} of {len(TEXTS)}")
+    n = tokens(TEXTS); pad = lambda g: sum(max(n[i] for i in g) * len(g) for g in g_)
+    groups = [list(range(i, i + 16)) for i in range(0, 160, 16)]; plain = sum(max(n[i] for i in g) * len(g) for g in groups); s = sorted(range(160), key=n.__getitem__); srt = sum(max(n[i] for i in s[k:k + 16]) * 16 for k in range(0, 160, 16))
+    print(f"\npieces the model works on (with padding): batches as they come {plain:,}, the same texts sorted by length {srt:,}; real pieces {sum(n):,}")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># plain batches          callers with someone else's answer:   0 of 160</span>
+<span class="c"># sorted, put back       callers with someone else's answer:   0 of 160</span>
+<span class="c"># sorted, NOT put back   callers with someone else's answer: 139 of 160</span>
+<span class="c"># </span>
+<span class="c"># pieces the model works on (with padding): batches as they come 39,040, the same texts sorted by length 15,584; real pieces 13,912</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bd">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>One bad request in a batch</h2>
+  <p class="lede">One rotten apple in a box. You don’t throw away the box, and you don’t send every customer a refund: you find the apple.</p>
+  <div class="scene" data-scene="bd"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One empty text among 160, and the model refuses its whole batch: <b>16 callers get an error, 15 of them innocent</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">On failure, split the batch and try the halves, down to the bad one: 1 error, 18 model calls instead of 10.</p>
+  <p style="max-width:78ch;color:var(--body)">Best: check before queueing (empty, too long). Then nobody else ever meets the bad one.</p>
+  <div class="scroll"><table><thead><tr><th>Way</th><th>Callers with an error</th><th>Model calls</th></tr></thead><tbody><tr><td>the whole batch fails</td><td><b>16</b> of 160</td><td>10</td></tr><tr><td><b>split and try the halves</b></td><td><b>1</b> of 160</td><td>18</td></tr><tr><td>checked before queueing</td><td>1 (refused at once)</td><td>10</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: finding the bad one by halving</h3>
+  <ol class="oneline"><li>Batch of 16 fails. Try 1–8: works. Try 9–16: fails.</li><li>Split 9–16: 9–12 fails, 13–16 works.</li><li>9–10 works, 11–12 fails; 11 works, 12 fails.</li><li>Only caller 12 gets the error: 7 extra calls, only when something went wrong.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Validate at the door: type, length, emptiness.</li><li>Split on failure; give each caller only his own error.</li><li>Log the bad input (shortened) and who sent it.</li><li>Limit callers whose requests often fail.</li><li>Timeouts per batch too: one huge input mustn’t hold everyone.</li></ul></div>
+  <details class="code"><summary>Python: one bad text, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_4.py</a></div><pre><code><span class="c"># Purpose: step 4: one bad request in a batch. A text the model can't take makes the whole batch fail, and fifteen innocent callers get an error. Remedy: check before queueing, and if a batch fails anyway, split it and try the halves.</span>
+import asyncio, numpy as np
+from b16_1 import Batcher, TEXTS, embed_batch
+CALLS = []
+def picky(texts):          <span class="c"># a model that fails on one kind of input (here: an empty text)</span>
+    CALLS.append(len(texts))
+    if any(not t.strip() for t in texts): raise ValueError("empty text in the batch")
+    return embed_batch(texts)
+class Safe(Batcher):
+    async def run(s):
+        loop = asyncio.get_running_loop()
+        while True:
+            batch = [await s.q.get()]; end = loop.time() + s.wait
+            while len(batch) &lt; s.size and (left := end - loop.time()) &gt; 0:
+                try: batch.append(await asyncio.wait_for(s.q.get(), left))
+                except asyncio.TimeoutError: break
+            await s.do(batch)
+    async def do(s, batch):
+        try: out = await asyncio.get_running_loop().run_in_executor(s.gpu, s.fn, [x for x, _ in batch])
+        except Exception as e:
+            if len(batch) == 1: batch[0][1].set_exception(e); return          <span class="c"># only the bad one fails</span>
+            h = len(batch) // 2; await s.do(batch[:h]); await s.do(batch[h:]); return
+        for (_, f), y in zip(batch, out): f.set_result(y)
+async def run(cls, texts):
+    CALLS.clear(); b = cls(picky, size=16, wait=.02); w = asyncio.create_task(b.run()); r = await asyncio.gather(*(b.submit(x) for x in texts), return_exceptions=True); w.cancel(); return sum(isinstance(x, Exception) for x in r), len(CALLS)
+class Plain(Safe):
+    async def do(s, batch):
+        try: out = await asyncio.get_running_loop().run_in_executor(s.gpu, s.fn, [x for x, _ in batch])
+        except Exception as e: [f.set_exception(e) for _, f in batch]; return          <span class="c"># everyone in the batch gets the error</span>
+        for (_, f), y in zip(batch, out): f.set_result(y)
+async def main():
+    T = TEXTS[:160]; T[37] = "   "          <span class="c"># one bad request among 160</span>
+    for name, cls in (("whole batch fails", Plain), ("split and try the halves", Safe)): e, c = await run(cls, T); print(f"{name:26} callers with an error: {e:3} of 160   model calls: {c}")
+    ok = [t for t in T if t.strip()]; print(f"checked before queueing: the empty one is refused at once; the other {len(ok)} never meet it")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># whole batch fails          callers with an error:  16 of 160   model calls: 10</span>
+<span class="c"># split and try the halves   callers with an error:   1 of 160   model calls: 18</span>
+<span class="c"># checked before queueing: the empty one is refused at once; the other 159 never meet it</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="gn">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Measuring the gain</h2>
+  <p class="lede">A ferry that waits for cars makes the first driver wait. At rush hour it’s the only way to get everyone across; at night it just makes one driver late.</p>
+  <div class="scene" data-scene="gn"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Quiet (60/s): batching only adds waiting: median 11 → 28 → 52 ms.</p>
+  <p style="max-width:78ch;color:var(--body)">Busy (140/s): one at a time nears its limit (99%: 268 ms); batches of 16: 102 ms.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Overloaded (180/s): one at a time does 119 a second and the slowest wait 941 ms; batched 154 a second, 99% under 144 ms.</b></p>
+  <div class="scroll"><table><thead><tr><th>Arriving / s</th><th>One at a time: done/s, median, 99%</th><th>Up to 16, 10 ms</th><th>Up to 64, 30 ms</th></tr></thead><tbody><tr><td>60</td><td>57, <b>11</b>, 35 ms</td><td>57, 28, 53 ms</td><td>57, 52, 94 ms</td></tr><tr><td>100</td><td>92, 22, 72 ms</td><td>90, 37, 75 ms</td><td>90, 70, 138 ms</td></tr><tr><td>140</td><td>118, 67, <b>268</b> ms</td><td>121, 51, <b>102</b> ms</td><td>123, 110, 177 ms</td></tr><tr><td><b>180</b></td><td><b>119, 512, 941 ms</b></td><td><b>154, 64, 144 ms</b></td><td>153, 149, 256 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why one at a time breaks at 180</h3>
+  <ol class="oneline"><li>One text takes 8.4 ms: at most 1,000 / 8.4 = 119 a second.</li><li>180 arrive: 61 a second more than it can do.</li><li>The queue grows by 61 a second; after 2 s, 122 are waiting: about a second of work.</li><li>Batched: about 5 ms each, so up to 200 a second. It keeps up, with room to spare.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Load test with random arrivals, not evenly spaced ones.</li><li>Report median and 99%, at several rates.</li><li>Choose the maximum where the gain per text stops growing.</li><li>A short wait limit makes batching harmless when quiet.</li><li>On a GPU the gain is bigger and the same table applies.</li></ul></div>
+  <details class="code"><summary>Python: four rates, three settings</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_5.py</a></div><pre><code><span class="c"># Purpose: step 5: what it gains. Requests arrive at random, 60 to 180 a second. Without batching, with batches of at most 16 (waiting at most 10 ms), and with at most 64 (waiting 30 ms): how many are done a second, and how long the callers wait.</span>
+import asyncio, numpy as np
+from b16_1 import Batcher, embed_batch, load
+def p(x, q): return np.percentile(x, q) * 1000
+async def main():
+    embed_batch(["warm up"] * 8); print(f"{'arriving':&gt;9} | {'one at a time':^24} | {'up to 16, 10 ms':^24} | {'up to 64, 30 ms':^24}\n{'per s':&gt;9} | {'done/s   median   99%':^24} | {'done/s   median   99%':^24} | {'done/s   median   99%':^24}")
+    for rate in (60, 100, 140, 180):
+        row = []
+        for size, wait in ((1, 0), (16, .010), (64, .030)): thr, lat = await load(Batcher(embed_batch, size, wait), rate, n=400, seed=rate); row.append(f"{thr:6.0f} {p(lat, 50):6.0f} ms {p(lat, 99):5.0f} ms")
+        print(f"{rate:9} | " + " | ".join(row))
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c">#  arriving |      one at a time       |     up to 16, 10 ms      |     up to 64, 30 ms     </span>
+<span class="c">#     per s |  done/s   median   99%   |  done/s   median   99%   |  done/s   median   99%  </span>
+<span class="c">#        60 |     57     11 ms    35 ms |     57     28 ms    53 ms |     57     52 ms    94 ms</span>
+<span class="c">#       100 |     92     22 ms    72 ms |     90     37 ms    75 ms |     90     70 ms   138 ms</span>
+<span class="c">#       140 |    118     67 ms   268 ms |    121     51 ms   102 ms |    123    110 ms   177 ms</span>
+<span class="c">#       180 |    119    512 ms   941 ms |    154     64 ms   144 ms |    153    149 ms   256 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design a dynamic batching layer”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Queue</b><span>max batch, max wait</span></div><div><b>2. Worker</b><span>one per device, off-loop</span></div><div><b>3. Correctness</b><span>futures, ids, isolation</span></div><div><b>4. Tune</b><span>load test, busiest hour</span></div></div>
+  <div class="say"><b>Say it in the interview</b>Requests go into one queue and each caller gets a future. One worker per device takes the first request and waits at most a few milliseconds for more, up to a maximum batch, then runs the model once in its own thread, so the event loop keeps accepting requests; calling the model on the loop made my heartbeat 222 milliseconds late. Results go back to the futures by id, never by position: when I sorted batches by length to save padding, a version that didn’t map back gave 139 of 160 callers someone else’s embedding, with no error. I validate inputs before queueing and, if a batch still fails, split it and retry the halves, so one bad request fails alone instead of taking fifteen others with it. Then I measure latency at several arrival rates: when quiet, batching only adds the wait; at 180 requests a second, one at a time saturated at 119 with a 99th percentile of 941 ms, while batches of sixteen did 154 a second under 144 ms. I’d pick the maximum where the per-item gain flattens and the wait from the latency budget, and watch queue length and batch sizes in production.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you batch requests of very different lengths?</li><li>How is this different for a language model generating text?</li><li>How do you give paying customers priority?</li><li>What do you do when the queue keeps growing?</li><li>How do you batch across two GPUs?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>When</th><td>Only when a device sits idle while requests queue; otherwise it’s latency for nothing.</td></tr><tr><th>Numbers</th><td>Both from measurements on the real device at the busiest hour.</td></tr><tr><th>Priority</th><td>Two lanes, or a priority queue: people before bulk jobs (exercise).</td></tr><tr><th>Back-pressure</th><td>A maximum queue length; beyond it, refuse with 429 and a Retry-After.</td></tr><tr><th>Isolation</th><td>Validate, split on failure, account failures per caller.</td></tr><tr><th>Correctness</th><td>A test that every answer equals the answer alone, in CI.</td></tr><tr><th>Metrics</th><td>Queue length, batch size, wait time, model time, per lane.</td></tr><tr><th>Buy</th><td>For language models use a serving engine (vLLM, TGI); write your own for embeddings or classic models.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a batcher with two lanes: questions from people (wait at most 2 ms) and a bulk job (fills the rest of each batch). People’s requests always go first into a batch.</p>
+  <p style="max-width:78ch;color:var(--body)">Test while 2,000 bulk texts are being embedded: what do people’s questions wait, with one queue and with two lanes?</p>
+  <details class="code"><summary>Solution: two lanes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b16_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b16_6.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: two lanes. Questions from people (wait at most 2 ms) and a bulk job of 2,000 texts (wait up to 50 ms, batches of 64). People's questions go first into every batch, so they never wait behind a full bulk batch for long.</span>
+import asyncio, random, time, numpy as np
+from b16_1 import Batcher, TEXTS, embed_batch
+class Lanes(Batcher):
+    def __init__(s, fn, size=32): super().__init__(fn, size, 0); s.fast, s.bulk = asyncio.Queue(), asyncio.Queue()
+    async def submit(s, x, fast=True): f = asyncio.get_running_loop().create_future(); await (s.fast if fast else s.bulk).put((x, f)); return await f
+    async def run(s):
+        loop = asyncio.get_running_loop()
+        while True:
+            if s.fast.empty() and s.bulk.empty(): await asyncio.sleep(.001); continue
+            if not s.fast.empty(): await asyncio.sleep(.002)          <span class="c"># a person: wait at most 2 ms for company</span>
+            batch = []
+            while len(batch) &lt; s.size and not s.fast.empty(): batch.append(s.fast.get_nowait())
+            while len(batch) &lt; s.size and not s.bulk.empty(): batch.append(s.bulk.get_nowait())          <span class="c"># fill the rest with bulk</span>
+            out = await loop.run_in_executor(s.gpu, s.fn, [x for x, _ in batch])
+            for (_, f), y in zip(batch, out): f.set_result(y)
+async def scenario(b, two_lanes):
+    w = asyncio.create_task(b.run()); bulk = [asyncio.create_task(b.submit(f"bulk text {i}", False) if two_lanes else b.submit(f"bulk text {i}")) for i in range(2000)]; await asyncio.sleep(.05); lat = []; r = random.Random(0)
+    for x in TEXTS[:60]: t = time.perf_counter(); await b.submit(x); lat.append(time.perf_counter() - t); await asyncio.sleep(r.expovariate(20))
+    await asyncio.gather(*bulk); w.cancel(); return np.percentile(lat, 50) * 1000, np.percentile(lat, 99) * 1000
+async def main():
+    a = await scenario(Batcher(embed_batch, 32, .02), False); b = await scenario(Lanes(embed_batch, 32), True)
+    print(f"people's questions while 2,000 bulk texts are being embedded:\n   one queue:  median {a[0]:5.0f} ms, 99% {a[1]:5.0f} ms\n   two lanes:  median {b[0]:5.0f} ms, 99% {b[1]:5.0f} ms"); assert b[1] &lt; a[1] / 5; print("everything right")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># people's questions while 2,000 bulk texts are being embedded:</span>
+<span class="c">#    one queue:  median    31 ms, 99%  1664 ms</span>
+<span class="c">#    two lanes:  median    13 ms, 99%   222 ms</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Does batching save you?</h2>
+  <p class="lede">Arrivals and model speed → whether one at a time keeps up.</p>
+  <div class="calc">
+   <div>
+    <label for="rD">Requests a second at the busiest hour<input id="rD" type="number" inputmode="decimal" min="0" step="any" value="180"></label>
+    <label for="oD">Model, one at a time, ms<input id="oD" type="number" inputmode="decimal" min="0" step="any" value="8.4"></label>
+    <label for="bD">Model, batched, ms per item<input id="bD" type="number" inputmode="decimal" min="0" step="any" value="4.8"></label>
+    <label for="wD">Longest wait for company, ms<input id="wD" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="180|8.4|4.8|10">our embedding model</button><button class="chip" type="button" data-p="60|8.4|4.8|10">a quiet hour</button><button class="chip" type="button" data-p="500|20|1.5|5">a GPU model</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>8.4 / 4.6 ms</b><span>alone / 64 together</span></div><div><b>10 ms, 16</b><span>wait, largest batch</span></div><div><b>1–8</b><span>batch sizes at 100/s</span></div><div><b>164–171/s</b><span>1, 2, 4 workers</span></div><div><b>222 ms</b><span>loop blocked by the model</span></div><div><b>139 of 160</b><span>answers not put back</span></div><div><b>39,040 → 15,584</b><span>padding, by length</span></div><div><b>16 → 1</b><span>errors, split and retry</span></div><div><b>11 → 52 ms</b><span>quiet: batching waits</span></div><div><b>941 → 144 ms</b><span>180/s: 99% wait</span></div><div><b>119 vs 154/s</b><span>done, one vs batched</span></div><div><b>1,664 → 222 ms</b><span>two lanes, 99%</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B16 in AI Engineer, Volume 5. That was B16. Next: B17, an eval harness with an LLM judge: a dataset file, cached runs, code checks and a judge, a confidence interval, two versions compared, and a build that fails.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Requests gathered into one batch","objects":[{"id":"q0","type":"box","x":40,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"q1","type":"box","x":64,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"q2","type":"box","x":88,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"q3","type":"box","x":112,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"q4","type":"box","x":136,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"q5","type":"box","x":160,"y":96,"w":0.7,"d":0.7,"h":0.4,"t":"amber","name":""},{"id":"w","type":"server","x":230,"y":90,"w":1.2,"d":1.2,"h":1.4,"t":"purple","name":""}],"steps":[{"o":{},"f":[{"p":["q0","w"],"t":"amber","r":4}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"941 against 144 milliseconds","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.6,"t":"red","name":"941 ms"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.45,"t":"lime","name":"144 ms"}],"steps":[{"o":{},"f":[]}]},"qu":{"own":1,"vb":[420,266],"label":"Wait a little, take many","mean":{"blue":"Waiting request","purple":"Worker","amber":"Batch","lime":"Answered"},"objects":[{"id":"u","type":"crowd","x":40,"y":96,"size":1.5,"n":6,"name":"callers"},{"id":"q0","type":"box","x":40,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q1","type":"box","x":62,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q2","type":"box","x":84,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q3","type":"box","x":106,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q4","type":"box","x":128,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q5","type":"box","x":150,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q6","type":"box","x":172,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"q7","type":"box","x":194,"y":150,"w":0.7,"d":0.7,"h":0.4,"t":"blue","name":""},{"id":"w","type":"server","x":260,"y":140,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"a","type":"box","x":350,"y":190,"w":1.2,"d":1.2,"h":0.6,"t":"lime","name":"answers","pb":1,"g":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the rule","rows":["take the first,","then wait ≤ 10 ms","for at most 16","then run them all"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":250,"name":""}],"steps":[{"title":"One text at a time: 8.4 ms each","m":[["One text","8.4 ms"],["64 together","4.6 ms each"],["Gain","1.8 × (here, on a processor)"],["On a GPU","often 10 × and more"]],"o":{"a":{"g":1},"z":{"p":"=one passenger per bus","pt":"gray"}},"f":[{"p":["u","q0","w"],"t":"blue","r":3}],"what":"The model does a text in 8.4 ms; 64 texts together in 4.6 ms each. A model does many at once for little more than one, because most of the work is <b>loading its weights, not using them<\/b>. On my processor that’s 1.8 times; on a graphics card it’s much more (topic 106).","say":"Batching amortises weight loads.","ask":["Why is the gain so small here?","A processor has few cores, already used by one text. A GPU has thousands that one text leaves idle."]},{"title":"Take the first, wait for more","m":[["First request","start a clock"],["Wait","at most 10 ms"],["Take","at most 16"],["Then","one call for all"]],"o":{"q0":{"t":"amber"},"q1":{"t":"amber"},"q2":{"t":"amber"},"q3":{"t":"amber"},"q4":{"t":"amber"},"q5":{"t":"amber"},"k":{"t":"amber","nm":"one batch","rows":["first: start the clock","more arrive: add them","16 or 10 ms: go","one model call"],"hl":{"2":"amber"}},"z":{"p":"=the bus leaves when full or on time","pt":"amber"}},"f":[{"p":["u","q0"],"t":"blue","r":5}],"what":"The worker takes the first request and starts a clock. It adds whatever arrives in the next 10 ms, at most 16, and then <b>sends them all to the model in one call<\/b>. Two numbers decide everything: the largest batch, and the longest anyone waits for company.","say":"Dynamic batching: max batch size, max wait.","ask":["Why not wait until 16 are there?","At night only one comes a minute: he’d wait a minute. The wait limit protects him."]},{"title":"100 a second: mostly 1 to 4","m":[["Batches","150 for 400 requests"],["Size 1","39 ×"],["Size 2–4","92 ×"],["Size 5–8","19 ×"]],"o":{"q0":{"t":"amber"},"q1":{"t":"amber"},"q2":{"t":"amber"},"w":{"t":"purple"},"a":{"g":0},"k":{"t":"amber","nm":"batch sizes, 100/s","rows":["1: 39×   2: 40×","3: 33×   4: 19×","5: 11×   6: 6×","7: 1×    8: 1×"],"hl":{"1":"amber"}},"z":{"p":"=small buses at quiet times","pt":"amber"}},"f":[{"p":["u","q0","w","a"],"t":"lime","r":4}],"what":"At 100 requests a second, about one arrives every 10 ms: the batches are <b>small, mostly 1 to 4<\/b>, never 16. That’s right: batches grow by themselves when it gets busy, and stay small when it’s quiet. Nobody has to choose a size for the time of day.","say":"Batch size adapts to load.","ask":["Then why have a maximum of 16?","For the busy moments: a batch of 500 would make everyone wait for the slowest text, and might not fit in memory."]},{"title":"The two numbers are a trade","m":[["Larger maximum","more gain when busy"],["Longer wait","more company, slower answers"],["Quiet","batching only adds the wait"],["Part 5","measures it"]],"o":{"q0":{"t":"amber"},"q1":{"t":"amber"},"q2":{"t":"amber"},"q3":{"t":"amber"},"q4":{"t":"amber"},"q5":{"t":"amber"},"q6":{"t":"amber"},"q7":{"t":"amber"},"w":{"t":"purple"},"a":{"g":0},"z":{"p":"=full buses or short waits","pt":"amber"}},"f":[{"p":["u","q0","w","a"],"t":"lime","r":6}],"what":"Both numbers buy throughput with waiting. When it’s quiet, batching gives nothing and every caller waits up to 10 ms for company that doesn’t come. When it’s busy, it’s the only thing that keeps the queue short. <b>Part 5 measures where the line lies.<\/b>","say":"Latency–throughput trade-off.","ask":["Can the wait adapt too?","Yes: wait longer only when the queue is long. Large servers do that and more (topic 107)."]}]},"wk":{"own":1,"vb":[420,222],"label":"One worker owns the model","mean":{"purple":"Worker","amber":"Event loop","red":"Blocked","lime":"Free"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"1","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"4","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"workers: texts a second"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the worker","rows":["one thread runs the","model; the event loop","only queues and","hands out answers"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"1, 2 or 4 workers: 164 to 171","m":[["1 worker","164 texts/s"],["2 workers","168"],["4 workers","171"],["More threads","no more cores"]],"o":{"x1":{"t":"purple","h":2.3,"p":"=164"},"x2":{"t":"purple","h":2.35,"p":"=168"},"x3":{"t":"purple","h":2.4,"p":"=171"},"z":{"p":"=more cooks, same stove","pt":"purple"}},"f":[],"what":"Why not four workers, each running its own batches? On my processor: <b>164, 168, 171 texts a second<\/b>, practically the same. The model already uses all the cores. On a GPU, two workers fight for its memory and its time; one worker with bigger batches is what servers do.","say":"One model executor per device.","ask":["When are several workers right?","Several GPUs or machines: one worker each, and something in front that spreads the requests (topic 115)."]},{"title":"The model on the event loop: 222 ms","m":[["Heartbeat","every 10 ms"],["Model on the loop","!up to 222 ms late"],["Meanwhile","no new requests, no answers"],["Health check","!fails"]],"o":{"n":{"p":"=heartbeat late, ms (worst)"},"x1":{"t":"red","h":2.6,"p":"=222"},"x2":{"off":1,"g":1,"p":"="},"x3":{"off":1,"g":1,"p":"="},"k":{"t":"red","nm":"on the event loop","rows":["heartbeat late","  at worst   222 ms","  on average  74 ms","nothing else runs"],"hl":{"1":"red"}},"z":{"p":"=the cook also answers the door","pt":"red"}},"f":[],"what":"If the model is called straight from the async code, the event loop does nothing else while it calculates. A heartbeat that should come every 10 ms comes <b>up to 222 ms late<\/b>: no new requests are queued, no answers handed out, and a health check would think the server is dead.","say":"Never block the event loop with compute.","ask":["Isn’t async supposed to make it fast?","Async helps waiting, not calculating. Calculation needs its own thread or process."]},{"title":"In its own thread: 5 ms","m":[["run_in_executor","one thread"],["Heartbeat","up to 5 ms late"],["Loop","free to queue and answer"],["Rule","compute off the loop"]],"o":{"n":{"p":"=heartbeat late, ms (worst)"},"x1":{"t":"red","h":2.6,"p":"=222"},"x2":{"t":"lime","h":0.1,"p":"=5"},"x3":{"off":1,"g":1,"p":"="},"k":{"t":"lime","nm":"own thread","rows":["heartbeat late","  at worst     5 ms","  on average 0.6 ms",""],"hl":{"1":"lime"}},"z":{"p":"=a cook in the kitchen","pt":"lime"}},"f":[],"what":"With the model in one thread of its own (run_in_executor), the heartbeat is at most 5 ms late. <b>The event loop stays free<\/b> to take new requests, put them into the next batch, and hand out answers, while the model works on the current batch.","say":"Executor offload keeps the loop responsive.","ask":["A thread, with the GIL?","The model’s library releases it while calculating. For pure Python work you’d need a process."]},{"title":"So: one queue, one worker, one thread","m":[["Queue","asyncio, many callers"],["Worker","one, takes batches"],["Model","in one thread"],["More devices","one worker each"]],"o":{"x1":{"t":"purple","h":2.3,"p":"=164"},"x2":{"t":"lime","h":0.1,"p":"=5"},"x3":{"off":1,"g":1,"p":"="},"n":{"p":"=the design"},"k":{"t":"lime","nm":"the shape","rows":["callers → queue","queue → one worker","worker → model thread","futures → callers"],"hl":{}},"z":{"p":"=one stove, one cook, a fast waiter","pt":"lime"}},"f":[],"what":"The shape of every batching server: callers put requests into one queue; <b>one worker per device<\/b> takes batches; the model runs in its own thread; each caller waits on its own future. Simple enough to fit on a page, and the next two parts are about doing it right.","say":"Producer–consumer with futures.","ask":["Where does vLLM fit in?","It’s this shape, plus batches that change at every word (topic 107)."]}]},"rs":{"own":1,"vb":[420,254],"label":"Sixteen callers, sixteen answers","mean":{"blue":"Caller","lime":"His own answer","red":"Someone else’s","amber":"Sorted"},"objects":[{"id":"c0","type":"box","x":40,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"c1","type":"box","x":78,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"c2","type":"box","x":116,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"c3","type":"box","x":154,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"c4","type":"box","x":192,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"c5","type":"box","x":230,"y":110,"w":0.9,"d":0.9,"h":0.5,"t":"blue","name":""},{"id":"r0","type":"box","x":40,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"r1","type":"box","x":78,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"r2","type":"box","x":116,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"r3","type":"box","x":154,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"r4","type":"box","x":192,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"r5","type":"box","x":230,"y":190,"w":0.9,"d":0.9,"h":0.5,"t":"gray","name":""},{"id":"n","type":"tag","x":122,"y":30,"name":"callers (top), answers (below)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"mixed lengths","rows":["3 to 120 words","batches as they come","or grouped by length",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Futures: each waits for his own","m":[["Submit","returns a future"],["Worker","sets the result on it"],["Order","by position in the batch"],["Check","160 of 160 right"]],"o":{"r0":{"t":"lime"},"r1":{"t":"lime"},"r2":{"t":"lime"},"r3":{"t":"lime"},"r4":{"t":"lime"},"r5":{"t":"lime"},"k":{"t":"lime","nm":"plain batches","rows":["someone else’s","answer:   0 of 160","",""],"hl":{"0":"lime"}},"z":{"p":"=a numbered coat check","pt":"lime"}},"f":[],"what":"Each caller gets a future when he submits, like a ticket at a coat check. The worker runs the batch and puts result i on future i. <b>Tested: each of 160 answers is the same as the text embedded alone.<\/b> Simple, as long as nobody changes the order in between.","say":"Futures map results to callers.","ask":["How do you test “the same”?","Embed each text alone and compare: cosine above 0.999. Different answers are far below."]},{"title":"Grouped by length: 2.5 × less work","m":[["Batches as they come","39,040 pieces worked on"],["Grouped by length","15,584"],["Real pieces","13,912"],["The rest","padding"]],"o":{"c0":{"t":"amber"},"c1":{"t":"amber"},"c2":{"t":"amber"},"c3":{"t":"amber"},"c4":{"t":"amber"},"c5":{"t":"amber"},"k":{"t":"amber","nm":"pieces, with padding","rows":["as they come   39,040","by length      15,584","real           13,912",""],"hl":{"1":"lime"}},"z":{"p":"=don’t seat a giant with children","pt":"amber"}},"f":[],"what":"A batch is as long as its longest text; the short ones are filled up with padding. Mixed lengths (3 to 120 words) cost <b>39,040 pieces of work for 13,912 real ones<\/b>. Grouping texts of similar length into batches: 15,584. But grouping reorders the requests.","say":"Length bucketing reduces padding.","ask":["Isn’t padding free on a GPU?","It costs time and memory just like real pieces. Only removing it (packing) makes it free."]},{"title":"Reordered and not put back: 139 wrong","m":[["Sorted","inside the batch"],["Answers","in sorted order"],["Futures","in arrival order"],["Wrong","!139 of 160"]],"o":{"r0":{"t":"red"},"r1":{"t":"red"},"r2":{"t":"lime"},"r3":{"t":"red"},"r4":{"t":"red"},"r5":{"t":"red"},"k":{"t":"red","nm":"not put back","rows":["someone else’s","answer: 139 of 160","no error,","right shape"],"hl":{"1":"red"}},"z":{"p":"=coats handed out in size order","pt":"red"}},"f":[],"what":"The bug: the batch is sorted for less padding, and the answers are handed out in the sorted order. <b>139 of 160 callers get someone else’s answer<\/b>, with the right shape and no error. For an embedding service that means wrong search results for weeks before anyone notices.","say":"Permutation bugs are silent.","ask":["How likely is that in real code?","Very: sorting is added later, “for speed”, by someone who didn’t write the hand-out."]},{"title":"Carry the id, test it every time","m":[["Each item","carries its future"],["Sorted","map back by id"],["Test","answer = alone"],["Runs","on every change"]],"o":{"r0":{"t":"lime"},"r1":{"t":"lime"},"r2":{"t":"lime"},"r3":{"t":"lime"},"r4":{"t":"lime"},"r5":{"t":"lime"},"c0":{"t":"blue"},"c1":{"t":"blue"},"c2":{"t":"blue"},"c3":{"t":"blue"},"c4":{"t":"blue"},"c5":{"t":"blue"},"k":{"t":"lime","nm":"sorted, put back","rows":["someone else’s","answer:   0 of 160","",""],"hl":{"0":"lime"}},"z":{"p":"=the ticket travels with the coat","pt":"lime"}},"f":[],"what":"The fix: <b>remember where each one came from<\/b>, and put the answers back by that, not by position. And keep the test that compares each answer with the text alone: it’s the only one that catches this, and it runs in a second.","say":"Keep identity through reordering; property test.","ask":["Would a test with identical texts catch it?","No! All answers would be the same. Use texts that are all different, and of different lengths."]}]},"bd":{"own":1,"vb":[420,252],"label":"One bad text among 160","mean":{"lime":"Answered","red":"Error","amber":"Split and tried again","gray":"Not yet"},"objects":[{"id":"b1","type":"box","x":35.8,"y":96,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b2","type":"box","x":52.7,"y":105.8,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b3","type":"box","x":69.7,"y":115.6,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b4","type":"box","x":86.6,"y":125.3,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b5","type":"box","x":103.5,"y":135.1,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b6","type":"box","x":120.5,"y":144.9,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b7","type":"box","x":137.4,"y":154.7,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b8","type":"box","x":154.3,"y":164.4,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b9","type":"box","x":171.3,"y":174.2,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"b10","type":"box","x":188.2,"y":184,"w":1.07,"d":1.07,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":130,"y":36,"name":"one batch of 16 texts"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the bad one","rows":["an empty text: the","model fails on the","whole batch",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":236,"name":""}],"steps":[{"title":"The whole batch fails: 16 errors","m":[["Bad requests","1"],["Errors","!16"],["Innocent","!15"],["Model calls","10"]],"o":{"b1":{"t":"red","h":0.8},"b2":{"t":"red","h":0.8},"b3":{"t":"red","h":0.8},"b4":{"t":"red","h":0.8},"b5":{"t":"red","h":0.8},"b6":{"t":"red","h":0.8},"b7":{"t":"red","h":0.8},"b8":{"t":"red","h":0.8},"b9":{"t":"red","h":0.8},"b10":{"t":"red","h":0.8},"k":{"t":"red","nm":"whole batch fails","rows":["bad requests       1","callers with error 16","innocent          15",""],"hl":{"2":"red"}},"z":{"p":"=one bad apple, the box thrown away","pt":"red"}},"f":[],"what":"One request in 160 is an empty text, and the model refuses the whole batch it’s in. If the worker gives the error to everyone in the batch, <b>15 innocent callers get an error<\/b> because of a stranger. With bigger batches it gets worse: one bad text in 64 takes 63 others with it.","say":"Batch-level failures spread to co-batched requests.","ask":["Is that realistic?","Very: too long, an odd character, a broken image. And one user can then break other users’ requests."]},{"title":"Split and try the halves: 1 error","m":[["Batch fails","split in two"],["Each half","tried again"],["Down to","the one bad text"],["Errors","1, calls 18 instead of 10"]],"o":{"b1":{"t":"amber","h":0.8},"b2":{"t":"amber","h":0.8},"b3":{"t":"amber","h":0.8},"b4":{"t":"red","h":0.8},"b5":{"t":"amber","h":0.8},"b6":{"t":"lime","h":0.8},"b7":{"t":"lime","h":0.8},"b8":{"t":"lime","h":0.8},"b9":{"t":"lime","h":0.8},"b10":{"t":"lime","h":0.8},"k":{"t":"amber","nm":"split and retry","rows":["callers with error  1","model calls        18","extra calls: about","log₂ 16 = 4 per bad"],"hl":{"0":"lime"}},"z":{"p":"=find the bad apple by halving","pt":"amber"}},"f":[],"what":"If a batch fails, split it in half and try each half; the half that fails is split again. After a few steps only the bad text is left, and <b>only its caller gets the error<\/b>. It costs some extra model calls (18 instead of 10), only when something fails.","say":"Bisection isolates poison inputs.","ask":["Why not try them one by one?","Sixteen calls instead of about eight. Halving finds one bad one in log₂ steps."]},{"title":"Checked before queueing: 0 meet it","m":[["Check","not empty, not too long"],["Bad one","refused at once"],["Others","never meet it"],["Model calls","10"]],"o":{"b1":{"t":"lime","h":0.8},"b2":{"t":"lime","h":0.8},"b3":{"t":"lime","h":0.8},"b4":{"t":"lime","h":0.8},"b5":{"t":"lime","h":0.8},"b6":{"t":"lime","h":0.8},"b7":{"t":"lime","h":0.8},"b8":{"t":"lime","h":0.8},"b9":{"t":"lime","h":0.8},"b10":{"t":"lime","h":0.8},"k":{"t":"lime","nm":"checked first","rows":["refused at the door 1","innocent with error 0","",""],"hl":{"1":"lime"}},"z":{"p":"=check tickets at the door","pt":"lime"}},"f":[],"what":"Better still: check what can be checked <b>before<\/b> the queue: empty, too long, wrong type. The bad one is refused at once with a clear message, and never sits in a batch with others. Splitting remains for what nobody thought of.","say":"Validate at the edge; isolate the rest.","ask":["What can’t be checked beforehand?","Inputs that crash the model for reasons nobody knows yet. That’s what splitting is for."]},{"title":"And: who sent it?","m":[["Log","the bad input, the caller"],["Many from one","a broken client, or an attack"],["Limit","per caller"],["Alert","on rising failures"]],"o":{"b1":{"t":"lime","h":0.8},"b2":{"t":"lime","h":0.8},"b3":{"t":"lime","h":0.8},"b4":{"t":"red","h":0.8},"b5":{"t":"lime","h":0.8},"b6":{"t":"lime","h":0.8},"b7":{"t":"lime","h":0.8},"b8":{"t":"lime","h":0.8},"b9":{"t":"lime","h":0.8},"b10":{"t":"lime","h":0.8},"k":{"t":"gray","nm":"after the fix","rows":["log the bad input","count per caller","limit a caller who","sends many"],"hl":{}},"z":{"p":"=find the bad apple’s tree","pt":"gray"}},"f":[],"what":"A text that breaks the model is worth a log line: which caller, what input (shortened). <b>Many from one caller<\/b> means a broken client, or someone trying to break the service for others. Then a limit for that caller, so his bad requests cost only him.","say":"Per-tenant failure accounting.","ask":["Is splitting itself an attack surface?","Yes: one bad text costs extra calls. Rate-limit callers whose requests often fail."]}]},"gn":{"own":1,"vb":[420,222],"label":"60 to 180 requests a second","mean":{"gray":"One at a time","amber":"Up to 64, 30 ms","lime":"Up to 16, 10 ms","red":"Overloaded"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"one","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"16","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"64","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"99% of callers wait at most … ms"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"random arrivals","rows":["400 requests each","one at a time: 8.4 ms","16 together: ~5 ms","each"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Quiet (60/s): batching only waits","m":[["One at a time","median 11 ms"],["16, 10 ms","28 ms"],["64, 30 ms","52 ms"],["Done per s","57 for all three"]],"o":{"n":{"p":"=60/s, median ms: 1, 16, 64"},"x1":{"t":"lime","h":0.3,"p":"=11"},"x2":{"t":"amber","h":0.75,"p":"=28"},"x3":{"t":"red","h":1.4,"p":"=52"},"z":{"p":"=waiting for passengers who don’t come","pt":"amber"}},"f":[],"what":"When it’s quiet, batching gains nothing: every request is done long before the next arrives. It only <b>adds the wait for company<\/b>: median 11 ms alone, 28 ms with batches of 16, 52 ms with 64. All three finish 57 a second, because only 57 arrive.","say":"Batching hurts latency at low load.","ask":["So switch it off at night?","The wait limit does that by itself if it’s short. A long wait limit is what hurts."]},{"title":"Busy (140/s): batching starts to pay","m":[["One at a time","99%: 268 ms"],["16, 10 ms","102 ms"],["64, 30 ms","177 ms"],["Done per s","118, 121, 123"]],"o":{"n":{"p":"=140/s, 99% ms: 1, 16, 64"},"x1":{"t":"red","h":2.2,"p":"=268"},"x2":{"t":"lime","h":0.85,"p":"=102"},"x3":{"t":"amber","h":1.45,"p":"=177"},"z":{"p":"=the queue starts to grow","pt":"red"}},"f":[],"what":"At 140 a second one at a time is near its limit (8.4 ms each: at most 119 a second). A queue forms, and the slowest 1% wait <b>268 ms<\/b>. With batches of 16 they wait 102 ms: the model now does several per call and keeps up.","say":"Throughput headroom from batching.","ask":["Why is 64 worse than 16 here?","On a processor a batch of 64 is hardly faster per text than 16, but the wait is three times as long."]},{"title":"Overloaded (180/s): 941 against 144 ms","m":[["One at a time","119 done/s, 99% 941 ms"],["16, 10 ms","154/s, 144 ms"],["64, 30 ms","153/s, 256 ms"],["Without batching","!can’t keep up"]],"o":{"n":{"p":"=180/s, 99% ms: 1, 16, 64"},"x1":{"t":"red","h":2.6,"p":"=941"},"x2":{"t":"lime","h":0.5,"p":"=144"},"x3":{"t":"amber","h":0.9,"p":"=256"},"k":{"t":"red","nm":"180 a second","rows":["one   119/s  941 ms","16    154/s  144 ms","64    153/s  256 ms",""],"hl":{"0":"red","1":"lime"}},"z":{"p":"=a queue that never ends","pt":"red"}},"f":[],"what":"At 180 a second one at a time can do only 119: the queue grows without end, half the callers wait over half a second, the slowest 941 ms. Batched, <b>154 a second are done<\/b> and 99% wait under 144 ms. On this processor batching is worth 30% more capacity; on a GPU many times that.","say":"Batching raises the saturation point.","ask":["And beyond 180?","Even batched it will fill up. Then: more machines, or refuse early with 429 (B15)."]},{"title":"Choose from the busiest hour","m":[["Maximum","where gain flattens: 16 here"],["Wait","what callers can spare: 10 ms"],["Measure","your own model and device"],["Watch","queue length, batch sizes"]],"o":{"n":{"p":"=180/s, 99% ms: 1, 16, 64"},"x1":{"t":"red","h":2.6,"p":"=941"},"x2":{"t":"lime","h":0.5,"p":"=144"},"x3":{"t":"amber","h":0.9,"p":"=256"},"k":{"t":"lime","nm":"how to choose","rows":["max: gain flattens","wait: a few ms","measure busiest hour","watch the queue"],"hl":{}},"z":{"p":"=size the bus for rush hour","pt":"lime"}},"f":[],"what":"Choose the maximum where the gain per text flattens (here 16: 64 was no faster), and the wait from what callers can spare (a few ms). Then measure at your <b>busiest hour<\/b>, on your device, and watch queue length and batch sizes: batches always at the maximum mean you need more machines.","say":"Tune from load tests and live metrics.","ask":["What do language models do differently?","Each answer is many steps; batches change at every word. That’s continuous batching (topic 106)."]}]}};
+const QA=[{"g":"The queue","q":"What are the two numbers of a batcher?","a":"The largest batch and the longest wait for company."},{"g":"The queue","q":"Why a wait limit?","a":"Otherwise a lone request waits for others that don’t come."},{"g":"The queue","q":"Why does batching help at all?","a":"The model does many at once for little more than one: 8.4 ms alone, 4.6 ms each for 64."},{"g":"The queue","q":"How large were the batches at 100/s?","a":"Mostly 1 to 4: they grow with load by themselves."},{"g":"One worker","q":"Why one worker per device?","a":"More workers didn’t help (164–171/s) and fight for the device."},{"g":"One worker","q":"Why not call the model in async code?","a":"It blocks the loop: a heartbeat was 222 ms late."},{"g":"One worker","q":"How do you keep the loop free?","a":"The model in its own thread with run_in_executor."},{"g":"The right answer","q":"How does each caller get his answer?","a":"A future per request; results set by id."},{"g":"The right answer","q":"What goes wrong with sorting?","a":"Answers handed out by position: 139 of 160 wrong."},{"g":"The right answer","q":"How do you test it?","a":"Each answer must equal the text embedded alone."},{"g":"The right answer","q":"Why group by length?","a":"Less padding: 39,040 → 15,584 pieces of work."},{"g":"A bad request","q":"What does one bad text do?","a":"Fails the whole batch: 15 innocent errors."},{"g":"A bad request","q":"How do you isolate it?","a":"Split the failed batch and retry the halves."},{"g":"A bad request","q":"What’s even better?","a":"Check inputs before they’re queued."},{"g":"The gain","q":"When does batching hurt?","a":"When quiet: median 11 → 52 ms with a long wait."},{"g":"The gain","q":"When does it pay?","a":"When busy: at 180/s, 941 → 144 ms for the slowest 1%."},{"g":"The gain","q":"How do you choose the maximum?","a":"Where the gain per item flattens: here 16."},{"g":"The gain","q":"What signals you need more machines?","a":"Batches always at the maximum and a growing queue."},{"g":"Leading","q":"The GPU is at 15% and requests queue. What do you do?","a":"Batch: measure the gain, choose the two numbers, load-test at the busiest hour."},{"g":"Leading","q":"A team wants to batch a latency-critical endpoint. What do you ask?","a":"The arrival rate: if it’s low, batching only adds the wait."},{"g":"Leading","q":"How do you protect people from bulk jobs?","a":"Two lanes or priorities, and a limit on the bulk lane."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["rD","oD","bD","wD"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(r,o,b,w,f)=>{const c1=1000/o,c2=1000/b,u1=r/c1,u2=r/c2;return ['One at a time can do <b>'+f(c1,0)+'</b> a second: '+(u1<1?'busy '+f(u1*100,0)+'% of the time':'<b>it can’t keep up</b>, the queue grows by '+Math.round(r-c1)+' a second'),'Batched it can do '+f(c2,0)+' a second: busy '+f(Math.min(u2,9.99)*100,0)+'%','Extra wait for company: up to '+f(w,0)+' ms per request','Verdict: '+(u1>=1?'batching is needed':u1>.7?'batching helps at peaks':'batching only adds waiting')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
