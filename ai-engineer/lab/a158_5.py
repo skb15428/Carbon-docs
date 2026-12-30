@@ -1,0 +1,7 @@
+# Purpose: on call for an AI system. 41 alarms in a week, and by Friday nobody looks any more. Sorted: which ones needed a person at night, which ones could wait, which ones nobody ever needed? And how large must the group be?
+ALARMS = [("answers wrong over 2% (judge, 45 min)", 1, "night"), ("cost per hour × 5", 1, "night"), ("provider down, plan B is running", 3, "morning"), ("p95 over 3 s for 5 minutes", 14, "nobody"), ("one tool failed, repeated, fine", 12, "nobody"), ("index older than 24 h", 2, "morning"), ("judge disagrees with yesterday by 1%", 7, "nobody"), ("card number in the log", 1, "night")]          # name, how often a week, who really needed it
+def per_person(people, nights): return nights / people
+if __name__ == "__main__":
+    n = sum(k for _, k, _ in ALARMS); print(f"{n} alarms a week\nalarm                                  | a week | better"); [print(f"{a:38} | {k:6} | {'wake somebody up' if w == 'night' else 'a ticket for 9 o’clock' if w == 'morning' else 'delete it, or only a curve'}") for a, k, w in ALARMS]
+    wake = sum(k for _, k, w in ALARMS if w == "night"); print(f"\n→ {wake} instead of {n} that ring. Afterwards somebody believes them again\n\ngroup size | on call every … weeks | rings per person and month"); [print(f"{p:10} | {p:21} | {wake * 4.3 / p:.1f}") for p in (2, 4, 6)]
+    print("\nwhat lies next to every alarm: what does it mean, first move, whom to ring, link to five examples. Whoever's on call may switch off without asking (topic 148)")

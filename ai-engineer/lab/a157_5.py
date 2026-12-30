@@ -1,0 +1,8 @@
+# Purpose: three weeks at 78%, and the boss asks whether anybody's working. The average stands still, but below it a lot is moving: mistakes sorted by cause, week by week. And what can be reported honestly.
+CASES = 400
+WEEKS = {5: {"wrong passage": 31, "old terms": 18, "number wrong": 14, "question unclear": 13, "tone": 12}, 6: {"wrong passage": 30, "old terms": 2, "number wrong": 15, "question unclear": 13, "tone": 11, "new: two orders": 17}, 7: {"wrong passage": 12, "old terms": 1, "number wrong": 14, "question unclear": 12, "tone": 11, "new: two orders": 18, "new: Hindi": 20}, 8: {"wrong passage": 11, "old terms": 1, "number wrong": 5, "question unclear": 11, "tone": 10, "new: two orders": 4, "new: Hindi": 19}}
+score = lambda w, only=None: 1 - sum(v for k, v in WEEKS[w].items() if only is None or k in only) / CASES
+if __name__ == "__main__":
+    ks = list(dict.fromkeys(k for w in WEEKS.values() for k in w)); print("mistakes of 400     | " + " | ".join(f"week {w}" for w in WEEKS)); [print(f"{k:19} | " + " | ".join(f"{WEEKS[w].get(k, '–')!s:>6}" for w in WEEKS)) for k in ks]; print(f"{'score':19} | " + " | ".join(f"{score(w):6.1%}" for w in WEEKS))
+    old = [k for k in ks if not k.startswith("new")]; print(f"{'the same questions':19} | " + " | ".join(f"{score(w, old):6.1%}" for w in WEEKS)); print("\nwhy did it stand still? The exam got harder: in week 6 and 7 new kinds of question came in from real life. On the old questions it rose from", f"{score(5, old):.1%} to {score(8, old):.1%}")
+    print("\nthe report: 1. what we know now that we didn't know last week  2. which cause is gone  3. what we'll try next, until when  4. what we need from you")

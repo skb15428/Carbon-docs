@@ -1,0 +1,8 @@
+# Purpose: the pilot was brilliant: 80% solved. Three months later, for everybody, it's 63. Nothing was changed. Who took part in the pilot, which questions did they ask, and how do you get an honest forecast out of a pilot?
+import numpy as np
+SOLVE = {"easy": .90, "normal": .68, "hard": .22}; WHO = {"volunteers": (.62, .33, .05), "everybody": (.30, .45, .25)}          # shares of easy, normal, hard questions
+def run(who, n, seed=0): r = np.random.default_rng(seed); k = r.choice(3, n, p=WHO[who]); return k, r.random(n) < np.array(list(SOLVE.values()))[k]
+if __name__ == "__main__":
+    k, ok = run("volunteers", 400); K, OK = run("everybody", 40_000, 1); print("kind of question | in the pilot | for everybody | solved, pilot | solved, everybody"); [print(f"{n:16} | {(k == i).mean():12.0%} | {(K == i).mean():13.0%} | {ok[k == i].mean():13.0%} | {OK[K == i].mean():.0%}") for i, n in enumerate(SOLVE)]
+    share = np.array([(run("everybody", 1000, 5)[0] == i).mean() for i in range(3)]); w = sum(share[i] * ok[k == i].mean() for i in range(3)); print(f"\npilot: {ok.mean():.0%}. For everybody: {OK.mean():.0%}. Forecast from the pilot, weighted with the kinds in 1,000 old tickets: {w:.0%}")
+    print("the assistant didn't get worse, the questions got harder. So: draw the pilot users at random, or weight; and before going live:"); [print("  ", x) for x in ("[ ] exam from real tickets, by kind      [ ] owner and somebody on call", "[ ] limits for cost and requests        [ ] monitoring, a way back", "[ ] service desk trained                [ ] the number from the first page, measured")]

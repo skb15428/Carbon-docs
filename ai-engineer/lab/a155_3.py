@@ -1,0 +1,7 @@
+# Purpose: three teams, the same chatbot, three different success numbers. “60% of the chats without a person!” Simulated: who was really helped, who gave up, who rings up the next day? Whoever chooses the number afterwards always wins.
+import numpy as np
+def month(n=20_000, seed=0, good=.55):
+    r = np.random.default_rng(seed); solved = r.random(n) < good; way = r.random(n); handed = ~solved & (way < .55); gave_up = ~solved & ~handed; back = gave_up & (r.random(n) < .6); thumb = np.where(r.random(n) < .04, np.where(solved, 1, -1), 0); return solved, handed, gave_up, back, thumb
+if __name__ == "__main__":
+    s, h, g, b, t = month(); print("the same month, measured in different ways"); [print(f"   {n:52} {v:.0%}") for n, v in (("“without a person” (as sold by the vendor)", (~h).mean()), ("“satisfied” (thumbs up of the thumbs given)", (t == 1).sum() / (t != 0).sum()), ("no second contact within 7 days", (~h & ~b).mean()), ("really solved (100 read by hand)", s.mean()))]
+    print(f"\ngave up without help: {g.mean():.0%} of the people; of those {b[g].mean():.0%} ring up the next day, annoyed\n\nagreed on BEFORE building, on one page:"); [print("  ", x) for x in ("goal:      no second contact within 7 days, from 41% (today, FAQ page) to 60%", "guardrail: gave up under 10%, wrong information under 1%", "read by:   Meera, 100 chats every Friday, always drawn at random", "stop:      if it's under 50% after 6 weeks")]

@@ -1,0 +1,9 @@
+# Purpose: 23 comments under a design doc. If you answer them from top to bottom, you're discussing names for three days. Sort first: what stops the project, what's a question, what's taste, what belongs in another doc?
+from collections import Counter
+KIND = {"stops it": ("answer today, change the doc", 60), "gap": ("add it to the doc", 30), "question": ("answer in one sentence, put the sentence in the doc", 10), "other option": ("a line in the options table: why not", 15), "taste": ("“you're right / I'll leave it”, no debate", 2), "another project": ("write it down, thank them, not here", 3)}
+C = ["stops it", "gap", "taste", "question", "taste", "question", "other option", "taste", "gap", "question", "another project", "taste", "stops it", "question", "gap", "taste", "other option", "question", "taste", "another project", "question", "gap", "taste"]
+SAY = {"stops it": "“Customers' addresses go to a provider outside. Is there a contract?”", "gap": "“What happens if the search finds nothing?”", "question": "“Why 300 cases and not 100?”", "other option": "“Why not buy it?”", "taste": "“I'd call it helper instead of assistant.”", "another project": "“While you're at it: complaints as well!”"}
+if __name__ == "__main__":
+    N = Counter(C); t = 0; print("kind             | how many | what to do                                          | an example")
+    for k, (do, m) in KIND.items(): t += N[k] * m; print(f"{k:16} | {N[k]:8} | {do:51} | {SAY[k]}")
+    print(f"\n{len(C)} comments, {t / 60:.1f} hours if sorted. First the {N['stops it']} that stop it. Order in which they came in: the first of them was no. 1, the second no. {[i for i, k in enumerate(C) if k == 'stops it'][1] + 1}\nwhoever asked a question found a gap in the text: the answer belongs in the doc, not only under the comment")

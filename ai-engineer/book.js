@@ -3556,6 +3556,7 @@
   "125": "pages/125-ai-on-aws-azure-and-google-cloud.html",
   "126": "pages/126-infrastructure-as-code.html",
   "127": "pages/127-when-to-fine-tune.html",
+  "128": "pages/128-datasets-for-fine-tuning.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
@@ -3576,6 +3577,11 @@
   "151": "pages/151-drift-and-retraining.html",
   "152": "pages/152-deploying-classic-models.html",
   "153": "pages/153-data-pipelines.html",
-  "154": "pages/154-recommendation-systems.html"
+  "154": "pages/154-recommendation-systems.html",
+  "155": "pages/155-from-a-vague-request-to-an-ai-feature.html",
+  "156": "pages/156-design-docs-for-ai-systems.html",
+  "157": "pages/157-planning-work-that-might-fail.html",
+  "158": "pages/158-leading-ai-work.html",
+  "159": "pages/159-customer-facing-work.html"
  }
 };
