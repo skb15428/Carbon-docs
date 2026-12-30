@@ -3612,6 +3612,8 @@
   "A20": "pages/a20-llm-playground.html",
   "A21": "pages/a21-eval-and-monitoring-platform.html",
   "A22": "pages/a22-agent-platform-for-many-customers.html",
-  "A23": "pages/a23-guardrail-and-pii-proxy.html"
+  "A23": "pages/a23-guardrail-and-pii-proxy.html",
+  "A25": "pages/a25-vector-database.html",
+  "A26": "pages/a26-llm-training-cluster.html"
  }
 };

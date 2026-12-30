@@ -1,0 +1,10 @@
+# Purpose: 50,000 customers, most of them with 200 passages, a few with a million. One large index for all with a filter? One for each? Measured: up to how many vectors is simply comparing all of them fast enough? And what does it mean for the memory?
+import random, time, numpy as np
+def brute(n, d=384, reps=30): X = np.random.default_rng(0).normal(size=(n, d)).astype("float32"); q = X[0]; T = []; [(t := time.perf_counter(), np.argpartition(-(X @ q), 9)[:10], T.append(time.perf_counter() - t)) for _ in range(reps)]; return sorted(T)[reps // 2] * 1000
+def customers(k=50_000, seed=0): r = random.Random(seed); return [min(2_000_000, int(60 * r.paretovariate(.95))) for _ in range(k)]
+if __name__ == "__main__":
+    print("comparing all of them, 384 numbers each:", ", ".join(f"{n:,}: {brute(n):.2f} ms" for n in (200, 2_000, 20_000, 100_000)))
+    C = sorted(customers()); r = random.Random(1); tot = sum(C); print(f"\n50,000 customers, {tot / 1e6:.0f} million passages: the middle one has {C[25_000]}, the largest {C[-1]:,}; {sum(c < 20_000 for c in C) / len(C):.1%} have under 20,000, the top 100 hold {sum(C[-100:]) / tot:.0%}")
+    day = [r.random() < min(.95, .02 + c / 40_000) for c in C]; act = sum(day); per = 384 * 4 / 1e9; link = 32 * 4 / 1e9; W = {"one graph for all, with a filter": (tot * (per + link), 1, "large ones slow down small ones"), "a graph for each": (tot * (per + link) + len(C) * .004, len(C), "50,000 small files, open all the time"), "small ones: no index, only loaded when asked": (sum(c * per for c, a in zip(C, day) if a and c < 20_000) * .1 + sum(c * (per / 32 + link) for c in C if c >= 20_000), sum(c >= 20_000 for c in C), "first question after a pause: 40 ms")}
+    print(f"active on a day: {act:,}\n\nway                                          | GB in memory | graphs to look after | what's annoying"); [print(f"{n:45}| {g:12,.0f} | {k:20,} | {t}") for n, (g, k, t) in W.items()]
+    small = [c for c in C if c < 2000][:20]; print(f"\nfilter in the large graph: a customer with 200 of {tot / 1e6:.0f} million = {200 / tot:.6%} let through → the graph hardly ever meets one of them")
