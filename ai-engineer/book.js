@@ -3617,6 +3617,7 @@
   "A25": "pages/a25-vector-database.html",
   "A26": "pages/a26-llm-training-cluster.html",
   "A27": "pages/a27-video-recommendations.html",
-  "A28": "pages/a28-real-time-fraud-detection.html"
+  "A28": "pages/a28-real-time-fraud-detection.html",
+  "A29": "pages/a29-ad-click-prediction.html"
  }
 };
