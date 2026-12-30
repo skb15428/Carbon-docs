@@ -3605,6 +3605,7 @@
   "A12": "pages/a12-personal-assistant-with-memory.html",
   "A13": "pages/a13-meeting-notes-and-summaries.html",
   "A14": "pages/a14-content-moderation-with-llms.html",
+  "A15": "pages/a15-multi-agent-collaboration-system.html",
   "A16": "pages/a16-text-to-image-service.html",
   "A17": "pages/a17-llm-inference-service.html",
   "A18": "pages/a18-company-wide-llm-gateway.html",
