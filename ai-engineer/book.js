@@ -3605,6 +3605,8 @@
   "A13": "pages/a13-meeting-notes-and-summaries.html",
   "A14": "pages/a14-content-moderation-with-llms.html",
   "A16": "pages/a16-text-to-image-service.html",
-  "A17": "pages/a17-llm-inference-service.html"
+  "A17": "pages/a17-llm-inference-service.html",
+  "A18": "pages/a18-company-wide-llm-gateway.html",
+  "A19": "pages/a19-usage-metering-and-gpu-credits.html"
  }
 };
