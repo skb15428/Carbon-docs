@@ -3623,6 +3623,10 @@
   "A30": "pages/a30-e-commerce-search-ranking.html",
   "A31": "pages/a31-visual-search.html",
   "A32": "pages/a32-self-driving-data-pipeline.html",
-  "A33": "pages/a33-finale-live-threat-detection.html"
+  "A33": "pages/a33-finale-live-threat-detection.html",
+  "B1": "pages/b1-autograd-engine.html",
+  "B2": "pages/b2-classic-ml-in-numpy.html",
+  "B3": "pages/b3-bpe-tokenizer.html",
+  "B4": "pages/b4-multi-head-attention.html"
  }
 };
