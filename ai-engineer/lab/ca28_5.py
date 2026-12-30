@@ -1,0 +1,14 @@
+# Purpose: whether something was fraud you only find out when the customer complains: after days, weeks, sometimes months. Whoever trains with yesterday's data learns that yesterday there was no fraud. And what's been stopped never gets an answer at all.
+import numpy as np
+from pay import load, caught
+from sklearn.ensemble import HistGradientBoostingClassifier as Trees
+X, F = load(seed=7, thieves=(1., .2, .7)); y = X[:, 6] > 0; day = X[:, 0] / 86400; r = np.random.default_rng(0); delay = r.lognormal(np.log(18), .8, len(X)); NOW = 45.; known = y & (day + delay < NOW); past = day < NOW; te = day >= NOW; age = NOW - day
+def fit(use, lab, w=None): return Trees(max_iter=150, learning_rate=.08, max_leaf_nodes=15, random_state=0).fit(F[use], lab[use], sample_weight=None if w is None else w[use]).predict_proba(F[te])[:, 1]
+if __name__ == "__main__":
+    print("fraud known today, by how long ago the payment was:", " | ".join(f"{a}–{b} days {known[past & y & (age >= a) & (age < b)].sum() / (past & y & (age >= a) & (age < b)).sum():.0%}" for a, b in ((0, 7), (7, 14), (14, 28), (28, 45))))
+    arrived = lambda a: np.clip(np.interp(a, *(lambda s: (s, np.arange(1, len(s) + 1) / len(s)))(np.sort(r.lognormal(np.log(18), .8, 20_000)))), .05, 1); w = np.where(known, 1 / arrived(age), 1.)          # a complaint that comes quickly stands for all those that are still on their way
+    rows = {"everything up to yesterday, silence = honest": fit(past, known), "leave out the last 28 days": fit(past & (age > 28), known), "everything, early complaints count more": fit(past, known, w)}; team = known | (past & y & (r.random(len(X)) < .35)); rows["+ reviewers: 35% clear after a day"] = fit(past, team, np.where(known & ~(team & ~known), 1 / arrived(age), 1.)); rows["(if everything were known at once)"] = fit(past, y)
+    print("\ntrained on day 45 with                        | caught in the next 15 days | guessed / real share of fraud"); [print(f"{n:46}| {caught(y[te], p):26.0%} | {p.mean() / y[te].mean():.2f}") for n, p in rows.items()]
+    m0 = Trees(max_iter=150, learning_rate=.08, max_leaf_nodes=15, random_state=0).fit(F[day < 20], y[day < 20]); s0 = m0.predict_proba(F)[:, 1]; stop = s0 > np.quantile(s0[~y], .998); mid = (day >= 20) & past; free = r.random(len(X)) < .05          # from day 20 on a model's been stopping things: what it stops never gets a label
+    a = fit(mid & ~stop, y); b = fit(mid & (~stop | free), y, np.where(stop & free, 20., 1.)); c = fit(mid, y); print("\nthe new model only learns from what the old one let through | caught"); [print(f"{n:60}| {caught(y[te], p):.0%}") for n, p in (("only what was let through", a), ("+ 5% of the stopped ones let through, counted 20 times", b), ("(if everything had been let through)", c))]
+    cost = X[mid & stop & free & y, 3].sum(); print(f"\nprice of the 5%: ₹{cost:,.0f} of fraud in 25 days, of ₹{X[mid & y, 3].sum():,.0f}")

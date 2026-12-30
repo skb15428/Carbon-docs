@@ -3614,6 +3614,8 @@
   "A22": "pages/a22-agent-platform-for-many-customers.html",
   "A23": "pages/a23-guardrail-and-pii-proxy.html",
   "A25": "pages/a25-vector-database.html",
-  "A26": "pages/a26-llm-training-cluster.html"
+  "A26": "pages/a26-llm-training-cluster.html",
+  "A27": "pages/a27-video-recommendations.html",
+  "A28": "pages/a28-real-time-fraud-detection.html"
  }
 };
