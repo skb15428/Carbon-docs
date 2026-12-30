@@ -3627,6 +3627,10 @@
   "B1": "pages/b1-autograd-engine.html",
   "B2": "pages/b2-classic-ml-in-numpy.html",
   "B3": "pages/b3-bpe-tokenizer.html",
-  "B4": "pages/b4-multi-head-attention.html"
+  "B4": "pages/b4-multi-head-attention.html",
+  "B5": "pages/b5-gqa-with-a-kv-cache.html",
+  "B10": "pages/b10-bm25-and-hybrid-search.html",
+  "B11": "pages/b11-mini-vector-index.html",
+  "B12": "pages/b12-rag-with-no-framework.html"
  }
 };

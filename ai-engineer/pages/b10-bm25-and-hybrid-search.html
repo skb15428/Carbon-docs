@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BM25 and hybrid search</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b10">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B10</p>
+  <h1>BM25 and hybrid search</h1>
+  <p class="sub">Search built from scratch: an index that turns “text → words” round into “word → texts”, the BM25 formula in six lines, search by meaning with one matrix product, two lists merged by their places, and an honest measurement on 51 questions, including the result I didn’t expect.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>930 → 0.1 ms</h3><p>With an inverted index.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>98, 88, 75%</h3><p>Vectors, hybrid, BM25.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Measured on the shop’s handbook (101 texts, 51 questions, used since topic 59) with the small bge model, and for speed on 92,016 descriptions from Python’s program files. Search by meaning is explained in topic 56, hybrid search in topic 62.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ix">1 Inverted index</a><a href="#bm">2 BM25</a><a href="#co">3 Vectors in NumPy</a><a href="#rr">4 Fusion</a><a href="#rk">5 Recall@k</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to write</th><th>What it brings</th></tr></thead><tbody><tr><th>Index</th><td>word → (texts, counts), two arrays</td><td>930 → 0.1 ms per question</td></tr><tr><th>BM25</th><td>idf × saturated tf × length</td><td>6 lines, 2 ms for 100,000</td></tr><tr><th>Vectors</th><td>length 1, V @ q, argpartition</td><td>98% here; 37% if not length 1</td></tr><tr><th>Fusion</th><td>RRF: 1 / (60 + place)</td><td>part numbers 90 → 99%</td></tr><tr><th>Measuring</th><td>recall@k, MRR, drawing again</td><td>−10%, really: −18 to −2%</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Turn it round once, then only look things up.</li><li>Rare words count, repetitions get flat, long texts are pulled down.</li><li>Length 1, and the instruction in front of the question.</li><li>Merge places, not scores.</li><li>With 51 questions, always give the range.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Build a hybrid retriever.”</h3>
+  <div class="frame"><div><b>1. Lexical</b><span>inverted index, BM25</span></div><div><b>2. Dense</b><span>normalised, top-k</span></div><div><b>3. Fuse</b><span>RRF, weights</span></div><div><b>4. Measure</b><span>recall@k, bootstrap</span></div></div>
+  <p class="trap"><b>Common trap:</b> “Hybrid is always better.” Here it wasn’t: on everyday questions the vectors alone were ten points ahead. Hybrid insures against codes and names; whether you need the insurance, your real questions say.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ix">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Inverted index</h2>
+  <p class="lede">At the back of a cookbook there’s a list: “garlic: pages 12, 48, 103”. Nobody reads the whole book to find recipes with garlic.</p>
+  <div class="scene" data-scene="ix"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Without an index every question reads every text: 930 ms for 92,016 texts.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Go through everything once and note for every word: which texts, how often.</b> 64,298 words, 2.96 million entries, 24 MB, 2 seconds.</p>
+  <p style="max-width:78ch;color:var(--body)">A question only touches the lists of its words: 0.1 ms for rare words. Common words (“the” in 74%) have huge lists.</p>
+  <div class="scroll"><table><thead><tr><th>Question</th><th>Texts with one of the words</th><th>Index</th><th>Reading everything</th></tr></thead><tbody><tr><td>timezone offset</td><td>1,017</td><td><b>0.1 ms</b></td><td>925 ms</td></tr><tr><td>parse a url</td><td>57,412</td><td>3.1 ms</td><td>931 ms</td></tr><tr><td>raise ValueError if the socket is closed</td><td>72,885</td><td>0.7 ms</td><td>936 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: building it for three texts</h3>
+  <ol class="oneline"><li>1: “refund to card”. 2: “refund in cash”. 3: “card lost”.</li><li>refund → (1, 2), card → (1, 3), cash → (2), lost → (3), to → (1), in → (2).</li><li>Question “card refund”: lists (1, 3) and (1, 2), together 1, 2, 3.</li><li>Text 1 is in both lists: it’ll get the highest score in the next part.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Split the same way for texts and questions: lower case, and keep “MX-410” together.</li><li>Shortening words (returns → return) helps some questions and hurts others: measure.</li><li>New texts into a small second index, merged at night: that’s how large ones do it.</li><li>Deleting: mark it as gone, clean up later.</li><li>Store the lists sorted: then they can be intersected and compressed.</li></ul></div>
+  <details class="code"><summary>Python: an index over 92,016 texts</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_1.py</a></div><pre><code><span class="c"># Purpose: step 1: an inverted index. For every word, the list of documents it's in and how often. Built over 100,000 texts, then compared with going through all the texts for every question.</span>
+import re, time, numpy as np
+from collections import Counter, defaultdict
+WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")          <span class="c"># "MX-410" and "P-4410" stay one word</span>
+def words(text, stem=False): w = WORD.findall(text.lower()); return [re.sub(r"(?&lt;=[a-z]{3})(es|s|ing|ed)$", "", x) for x in w] if stem else w
+class Index:
+    def __init__(s, texts, stem=False):
+        s.stem, s.N, post = stem, len(texts), defaultdict(list); s.len = np.zeros(len(texts), np.int32)
+        for i, t in enumerate(texts):
+            c = Counter(words(t, stem)); s.len[i] = sum(c.values())
+            for w, n in c.items(): post[w].append((i, n))
+        s.post = {w: (np.array([d for d, _ in p], np.int32), np.array([n for _, n in p], np.int32)) for w, p in post.items()}; s.avg = s.len.mean()          <span class="c"># two arrays per word: which documents, how often</span>
+    def having(s, query): q = [w for w in dict.fromkeys(words(query, s.stem)) if w in s.post]; return np.unique(np.concatenate([s.post[w][0] for w in q])) if q else np.array([], np.int32)
+def docstrings(n):
+    import ast, glob, os, warnings; warnings.simplefilter("ignore"); out = []
+    for f in sorted(glob.glob(os.path.dirname(os.__file__) + "/**/*.py", recursive=True)):
+        try: T = ast.parse(open(f, encoding="utf8").read())
+        except Exception: continue
+        out += [d for x in ast.walk(T) if isinstance(x, (ast.FunctionDef, ast.ClassDef)) and (d := ast.get_docstring(x)) and len(d) &gt; 40]
+        if len(out) &gt; n: break
+    return list(dict.fromkeys(out))[:n]
+if __name__ == "__main__":
+    D = docstrings(100_000); t = time.perf_counter(); ix = Index(D); t = time.perf_counter() - t; n = sum(len(p[0]) for p in ix.post.values()); print(f"{len(D):,} texts, {ix.len.sum():,} words, {len(ix.post):,} different ones; built in {t:.0f} s; {n:,} entries = {n * 8 / 1e6:.0f} MB as two arrays")
+    for q in ("parse a url", "timezone offset", "raise ValueError if the socket is closed"):
+        t = time.perf_counter(); a = ix.having(q); t1 = time.perf_counter() - t; W = set(words(q)); t = time.perf_counter(); b = [i for i, x in enumerate(D) if W &amp; set(words(x))]; t2 = time.perf_counter() - t; assert list(a) == b; print(f"{q!r:44} {len(a):6,} texts have one of the words: index {t1 * 1000:5.1f} ms, going through everything {t2 * 1000:6.0f} ms")
+    df = sorted(((len(p[0]), w) for w, p in ix.post.items()), reverse=True); print("\nin the most texts:", ", ".join(f"{w} ({k / len(D):.0%})" for k, w in df[:6]), "| only in one text:", sum(k == 1 for k, _ in df), "words")
+
+<span class="c"># Output:</span>
+<span class="c"># 92,016 texts, 5,228,837 words, 64,298 different ones; built in 2 s; 2,961,098 entries = 24 MB as two arrays</span>
+<span class="c"># 'parse a url'                                57,412 texts have one of the words: index   3.1 ms, going through everything    931 ms</span>
+<span class="c"># 'timezone offset'                             1,017 texts have one of the words: index   0.1 ms, going through everything    925 ms</span>
+<span class="c"># 'raise ValueError if the socket is closed'   72,885 texts have one of the words: index   0.7 ms, going through everything    936 ms</span>
+<span class="c"># </span>
+<span class="c"># in the most texts: the (74%), a (62%), to (45%), of (44%), for (38%), is (34%) | only in one text: 29479 words</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bm">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>BM25 scoring</h2>
+  <p class="lede">A tip from someone who rarely says anything counts more. Hearing the same tip twenty times doesn’t make it twenty times truer. And a tip hidden in a 300-page report counts less than one on a postcard.</p>
+  <div class="scene" data-scene="bm"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">idf: the rarer the word, the more it counts. “the” 0.36, “written” 4.92.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Repetitions get flat</b>: once 1.00, twenty times 2.33, never more than 2.5. Long texts are pulled down: the same mention counts 1.51 in 10 words, 0.43 in 160.</p>
+  <p style="max-width:78ch;color:var(--body)">From the lists: 2 ms per question for 100,000 texts, the same as the formula worked out text by text.</p>
+  <div class="scroll"><table><thead><tr><th>Part</th><th>What it asks</th><th>Example</th></tr></thead><tbody><tr><td>idf</td><td>how rare is the word?</td><td>the 0.36, file 2.41, bytes 3.27, written 4.92</td></tr><tr><td>tf part (k1 = 1.5)</td><td>how often in the text?</td><td>1 × 1.00, 2 × 1.43, 5 × 1.92, 20 × 2.33</td></tr><tr><td>length (b = 0.75)</td><td>how long is the text?</td><td>10 words 1.51, 40 words 1.00, 160 words 0.43</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one word, one text</h3>
+  <ol class="oneline"><li>“bytes” is in 114 of the 3,000 texts. idf = ln(1 + (3,000 − 114 + 0.5)/(114 + 0.5)) = 3.27.</li><li>In the text it occurs twice; the text has 30 words, the average is 40.</li><li>tf part: 2 × 2.5 / (2 + 1.5 × (0.25 + 0.75 × 30/40)) = 5 / 3.22 = 1.55.</li><li>3.27 × 1.55 = 5.07. Add up the same for each word of the question.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>k1 = 1.2 to 2, b = 0.75: good start; tune them on your questions.</li><li>The question’s words are often counted once each, even if they repeat.</li><li>Fields: title words can count more (BM25F).</li><li>Numbers with 32 bits are enough; the differences are in the sixth digit.</li><li>BM25 knows no synonyms: “refund” doesn’t find “money back”. That’s what the vectors are for.</li></ul></div>
+  <details class="code"><summary>Python: BM25 from the lists, checked by hand</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_2.py</a></div><pre><code><span class="c"># Purpose: step 2: BM25 from the lists. Rare words count more, a word repeated ten times isn't worth ten times as much, and long texts are pulled down. Checked against the formula worked out text by text.</span>
+import math, time, numpy as np
+from collections import Counter
+from b10_1 import Index, docstrings, words
+def bm25(ix, query, k1=1.5, b=.75):
+    s = np.zeros(ix.N, np.float32)
+    for w in words(query, ix.stem):
+        if w not in ix.post: continue
+        d, f = ix.post[w]; idf = math.log(1 + (ix.N - len(d) + .5) / (len(d) + .5)); s[d] += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * ix.len[d] / ix.avg))          <span class="c"># only the texts in the list are touched</span>
+    return s
+def by_hand(texts, query, k1=1.5, b=.75):          <span class="c"># the same formula, text by text, as it's written in the books</span>
+    C = [Counter(words(t)) for t in texts]; N = len(C); L = [sum(c.values()) for c in C]; A = sum(L) / N; out = []
+    for c, l in zip(C, L): out.append(sum(math.log(1 + (N - sum(w in x for x in C) + .5) / (sum(w in x for x in C) + .5)) * c[w] * (k1 + 1) / (c[w] + k1 * (1 - b + b * l / A)) for w in words(query) if c[w]))
+    return np.array(out)
+if __name__ == "__main__":
+    D = docstrings(3000); ix = Index(D); q = "Return the number of bytes written to the file"; a, h = bm25(ix, q), by_hand(D, q); print(f"3,000 texts: largest difference to the formula by hand {np.abs(a - h).max():.0e}; best text: {D[a.argmax()][:70]!r}")
+    print("\nhow much is a word worth? idf for:", ", ".join(f"{w} {math.log(1 + (ix.N - len(ix.post[w][0]) + .5) / (len(ix.post[w][0]) + .5)):.2f}" for w in ("the", "file", "bytes", "written") if w in ix.post))
+    one = lambda f, l, k1=1.5, b=.75, A=40: f * (k1 + 1) / (f + k1 * (1 - b + b * l / A)); print("\nthe same word 1, 2, 5, 20 times in a text of normal length:", " ".join(f"{one(f, 40):.2f}" for f in (1, 2, 5, 20)), f"(never more than k1 + 1 = 2.5)\nonce, in a text of 10, 40, 160 words: {one(1, 10):.2f} {one(1, 40):.2f} {one(1, 160):.2f}")
+    big = Index(docstrings(100_000)); t = time.perf_counter(); [bm25(big, x) for x in ("parse a url", "timezone offset", "raise ValueError if the socket is closed")]; print(f"\n100,000 texts: {(time.perf_counter() - t) / 3 * 1000:.0f} ms per question")
+
+<span class="c"># Output:</span>
+<span class="c"># 3,000 texts: largest difference to the formula by hand 1e-06; best text: 'Write bytes b to file, return number written.\n\nOnly makes one system c'</span>
+<span class="c"># </span>
+<span class="c"># how much is a word worth? idf for: the 0.36, file 2.41, bytes 3.27, written 4.92</span>
+<span class="c"># </span>
+<span class="c"># the same word 1, 2, 5, 20 times in a text of normal length: 1.00 1.43 1.92 2.33 (never more than k1 + 1 = 2.5)</span>
+<span class="c"># once, in a text of 10, 40, 160 words: 1.51 1.00 0.43</span>
+<span class="c"># </span>
+<span class="c"># 100,000 texts: 2 ms per question</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Cosine search in NumPy</h2>
+  <p class="lede">Two arrows on a map point in the same direction: it doesn’t matter how long they are, they mean the same way. Comparing directions is what this search does.</p>
+  <div class="scene" data-scene="co"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Vectors of length 1, one matrix product, the five largest with argpartition: 98% on the shop’s questions.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Without the instruction in front of questions: 94%. With vectors that aren’t length 1: 37%.</b> Neither gives an error message.</p>
+  <p style="max-width:78ch;color:var(--body)">A million × 384: 1.54 GB, 155 ms per question. 16 bits: half the memory, but six times slower on a processor.</p>
+  <div class="scroll"><table><thead><tr><th>Setting</th><th>Right among the first 5</th></tr></thead><tbody><tr><td><b>length 1, instruction in front of questions</b></td><td><b>98%</b></td></tr><tr><td>without the instruction</td><td>94%</td></tr><tr><td>vectors of length 0.5 to 2</td><td><b>37%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: cosine by hand, three numbers</h3>
+  <ol class="oneline"><li>Question q = (0.6, 0.8, 0). Text a = (0.8, 0.6, 0), text b = (0, 0.6, 0.8).</li><li>All have length 1 (0.36 + 0.64 = 1).</li><li>q · a = 0.48 + 0.48 = 0.96. q · b = 0.48.</li><li>a is nearer. If b were stored twice as long, b would get 0.96 too: that’s the trap.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Check when storing: every length 1.000.</li><li>Questions together: 64 at once, 13 ms each instead of 155.</li><li>Filters (only public texts): set their score to −∞ before choosing.</li><li>Store the model name with the vectors: never mix two models (case A31).</li><li>From a few million on, an index: build 11 and topic 57.</li></ul></div>
+  <details class="code"><summary>Python: vector search, two traps, a million</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_3.py</a></div><pre><code><span class="c"># Purpose: step 3: search by meaning, with NumPy only. Vectors of length 1, one matrix product, the k best without sorting everything. And two traps: the short instruction in front of the question, and a million texts in memory.</span>
+import time, numpy as np
+from lab import embed
+from rag import KNOWN, P, TEXTS
+def top(V, q, k): s = V @ q; i = np.argpartition(-s, k)[:k]; return i[np.argsort(-s[i])]
+def recall(V, Q, k=5): return np.mean([any(P[i][0] in want for i in top(V, q, k)) for q, (_, _, want, _) in zip(Q, KNOWN)])
+if __name__ == "__main__":
+    V = embed(TEXTS); Qq = embed([x[0] for x in KNOWN], kind="query"); Qp = embed([x[0] for x in KNOWN], kind="passage"); print(f"{len(TEXTS)} texts of the shop handbook, {len(KNOWN)} questions, vectors of {V.shape[1]} numbers, length {np.linalg.norm(V, axis=1).mean():.3f}")
+    print(f"right text among the first 5: with the instruction for questions {recall(V, Qq):.0%}, without it {recall(V, Qp):.0%}"); W = V * np.random.default_rng(0).uniform(.5, 2, (len(V), 1)); print(f"if the vectors weren't of length 1 (some 2 × longer): {recall(W, Qq):.0%}")
+    r = np.random.default_rng(0); X = r.normal(size=(1_000_000, 384)).astype(np.float32); X /= np.linalg.norm(X, axis=1, keepdims=True); q = X[123] + .1 * r.normal(size=384).astype(np.float32)
+    for name, A in (("32 bits", X), ("16 bits", X.astype(np.float16))): t = time.perf_counter(); i = top(A, q.astype(A.dtype), 10); t = time.perf_counter() - t; print(f"1 million × 384, {name}: {A.nbytes / 1e9:.2f} GB, {t * 1000:.0f} ms per question, found itself first: {i[0] == 123}")
+    t = time.perf_counter(); Q = X[:64] + .1; S = Q @ X.T; t = time.perf_counter() - t; print(f"64 questions at once: {t * 1000:.0f} ms, {t / 64 * 1000:.0f} ms each")
+
+<span class="c"># Output:</span>
+<span class="c"># 101 texts of the shop handbook, 51 questions, vectors of 384 numbers, length 1.000</span>
+<span class="c"># right text among the first 5: with the instruction for questions 98%, without it 94%</span>
+<span class="c"># if the vectors weren't of length 1 (some 2 × longer): 37%</span>
+<span class="c"># 1 million × 384, 32 bits: 1.54 GB, 155 ms per question, found itself first: True</span>
+<span class="c"># 1 million × 384, 16 bits: 0.77 GB, 910 ms per question, found itself first: True</span>
+<span class="c"># 64 questions at once: 802 ms, 13 ms each</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rr">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Reciprocal rank fusion</h2>
+  <p class="lede">Two judges give marks on different scales, one out of 10, one out of 100. Adding the marks means only the second one decides. Comparing their rankings is fair.</p>
+  <div class="scene" data-scene="rr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">BM25 goes up to 14, vectors differ by 0.3: added, it’s simply BM25 (75%).</p>
+  <p style="max-width:78ch;color:var(--body)"><b>RRF only uses the places: 1 / (60 + place) from each list, added.</b> Here 88%, the vectors alone 98%: BM25 drags them down on tables.</p>
+  <p style="max-width:78ch;color:var(--body)">But with part numbers BM25 finds 100%, the vectors 90%, RRF 99%. Hybrid is insurance.</p>
+  <div class="scroll"><table><thead><tr><th>Way</th><th>All 51</th><th>Codes (9)</th><th>Ordinary (32)</th><th>Tables (8)</th><th>Part numbers (200)</th></tr></thead><tbody><tr><td>BM25</td><td>75%</td><td>89%</td><td>81%</td><td>25%</td><td><b>100%</b></td></tr><tr><td>vectors</td><td><b>98%</b></td><td>100%</td><td>97%</td><td>100%</td><td>90%</td></tr><tr><td>scores added</td><td>75%</td><td>89%</td><td>81%</td><td>25%</td><td></td></tr><tr><td>scaled to 0..1, added</td><td>88%</td><td>100%</td><td>88%</td><td>75%</td><td></td></tr><tr><td>RRF</td><td>88%</td><td>100%</td><td>88%</td><td>75%</td><td>99%</td></tr><tr><td>RRF, vectors count 3 ×</td><td><b>94%</b></td><td>100%</td><td>97%</td><td>75%</td><td><b>99%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: RRF for one text</h3>
+  <ol class="oneline"><li>BM25 has the text on place 3, the vectors on place 1.</li><li>1/(60 + 3) = 0.0159, 1/(60 + 1) = 0.0164. Sum 0.0323.</li><li>Another text: place 1 in BM25, not among the first 100 in vectors: 0.0164 + about 0.006.</li><li>The first wins: good in both beats excellent in one.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Weights per list: vectors × 3 gave 94 instead of 88% here.</li><li>A text missing from one list gets nothing from it: take enough candidates from each (100).</li><li>Scaled scores work too, but only for that one question; RRF needs nothing to tune.</li><li>After fusion: a reranker on the first 20 (topic 63).</li><li>Measure fusion per kind of question, not only overall.</li></ul></div>
+  <details class="code"><summary>Python: four ways of merging, honestly measured</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_4.py</a></div><pre><code><span class="c"># Purpose: step 4: putting both lists together. Adding the scores fails because they're on different scales; reciprocal rank fusion only uses the places. Measured on the shop's questions and on 200 part numbers.</span>
+import numpy as np
+from b10_1 import Index
+from b10_2 import bm25
+from lab import embed
+from rag import KNOWN, P, TEXTS
+def places(s): r = np.empty(len(s), int); r[np.argsort(-s, kind="stable")] = np.arange(1, len(s) + 1); return r
+def rrf(*S, k=60, w=None): return sum((1 if w is None else w[j]) / (k + places(s)) for j, s in enumerate(S))
+def scaled(s): return (s - s.min()) / (s.max() - s.min() + 1e-9)
+def hit(s, want, k=5): return any(P[i][0] in want for i in np.argsort(-s)[:k])
+if __name__ == "__main__":
+    ix = Index(TEXTS); V = embed(TEXTS); Q = [x[0] for x in KNOWN]; E = embed(Q, kind="query"); B = [bm25(ix, q) for q in Q]; C = [V @ e for e in E]; print(f"scores for one question: BM25 from 0 to {B[0].max():.1f}, vectors from {C[0].min():.2f} to {C[0].max():.2f}")
+    ways = {"BM25": lambda b, c: b, "vectors": lambda b, c: c, "scores added": lambda b, c: b + c, "scaled to 0..1, added": lambda b, c: scaled(b) + scaled(c), "RRF, k = 60": lambda b, c: rrf(b, c), "RRF, vectors count 3 ×": lambda b, c: rrf(b, c, w=(1, 3))}
+    kinds = sorted(set(x[3] for x in KNOWN)); print(f"\nright text among the first 5, {len(Q)} questions:   " + "   ".join(f"{k} ({sum(x[3] == k for x in KNOWN)})" for k in kinds))
+    for n, f in ways.items(): h = [hit(f(b, c), x[2]) for b, c, x in zip(B, C, KNOWN)]; print(f"   {n:24} {np.mean(h):4.0%}   " + "   ".join(f"{np.mean([y for y, x in zip(h, KNOWN) if x[3] == k]):&gt;{len(k) + 4}.0%}" for k in kinds))
+    r = np.random.default_rng(0); kinds = ["steel bolt", "rubber seal", "copper coil", "plastic cap", "glass lid", "bearing ring", "carbon brush", "fuse holder"]; codes = r.choice(9000, 200, replace=False) + 1000; parts = [f"Part P-{c}: {kinds[i % 8]} for the housing, in stock." for i, c in enumerate(codes)]; jx, W = Index(parts), embed(parts); F = embed([f"Is P-{c} in stock?" for c in codes], kind="query")
+    print("\n200 part numbers, the right one first:", "   ".join(f"{n} {np.mean([np.argmax(f(bm25(jx, f'Is P-{c} in stock?'), W @ F[i])) == i for i, c in enumerate(codes)]):.0%}" for n, f in (("BM25", ways["BM25"]), ("vectors", ways["vectors"]), ("RRF", ways["RRF, k = 60"]), ("RRF 3 ×", ways["RRF, vectors count 3 ×"]))))
+
+<span class="c"># Output:</span>
+<span class="c"># scores for one question: BM25 from 0 to 14.3, vectors from 0.42 to 0.74</span>
+<span class="c"># </span>
+<span class="c"># right text among the first 5, 51 questions:   code (9)   plain (32)   table (8)   two sources (2)</span>
+<span class="c">#    BM25                      75%        89%         81%         25%              100%</span>
+<span class="c">#    vectors                   98%       100%         97%        100%              100%</span>
+<span class="c">#    scores added              75%        89%         81%         25%              100%</span>
+<span class="c">#    scaled to 0..1, added     88%       100%         88%         75%              100%</span>
+<span class="c">#    RRF, k = 60               88%       100%         88%         75%              100%</span>
+<span class="c">#    RRF, vectors count 3 ×    94%       100%         97%         75%              100%</span>
+<span class="c"># </span>
+<span class="c"># 200 part numbers, the right one first: BM25 100%   vectors 90%   RRF 99%   RRF 3 × 99%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rk">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Recall@k on a small set</h2>
+  <p class="lede">One football match says little about which team is better. If you replay the season with the same teams, drawn again a thousand times, you see how often each wins.</p>
+  <div class="scene" data-scene="rk"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Recall@k: is a right text among the first k? @5 here: BM25 75%, vectors 98%, RRF 88%. MRR says how far up: 0.66, 0.87, 0.81.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>51 questions are few. Drawn again 10,000 times: RRF minus vectors lies between −18% and −2%.</b> So the difference is real.</p>
+  <p style="max-width:78ch;color:var(--body)">Look at which questions differ: the 5 only the vectors find are all about tables.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>@1</th><th>@3</th><th>@5</th><th>@10</th><th>MRR</th></tr></thead><tbody><tr><td>BM25</td><td>57%</td><td>69%</td><td>75%</td><td>86%</td><td>0.66</td></tr><tr><td><b>vectors</b></td><td><b>80%</b></td><td>88%</td><td><b>98%</b></td><td>98%</td><td><b>0.87</b></td></tr><tr><td>RRF</td><td>73%</td><td>88%</td><td>88%</td><td>98%</td><td>0.81</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: drawing again, once</h3>
+  <ol class="oneline"><li>51 questions; draw 51 of them at random, some twice, some not at all.</li><li>Count @5 for RRF and vectors on exactly these: 86% and 96%, difference −10%.</li><li>Do it 10,000 times: 10,000 differences.</li><li>Sort them: the 250th and the 9,750th are the range, −18% and −2%.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>k = what really goes to the model.</li><li>Paired: the same questions for both methods, otherwise the range is far too wide.</li><li>Always count “only A finds / only B finds”: two numbers that explain more than one.</li><li>Questions written by people who know the texts are too easy.</li><li>Keep the set fixed and versioned: otherwise numbers from March and May can’t be compared.</li></ul></div>
+  <details class="code"><summary>Python: recall@k, MRR and the range</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_5.py</a></div><pre><code><span class="c"># Purpose: step 5: recall@k on a small set, honestly. 51 questions: how sure is a difference of a few questions? Recall at 1, 3, 5, 10, the mean reciprocal rank, and a range by drawing the questions again 10,000 times.</span>
+import numpy as np
+from b10_1 import Index
+from b10_2 import bm25
+from b10_4 import rrf
+from lab import embed
+from rag import KNOWN, P, TEXTS
+def first(s, want): o = np.argsort(-s); return next(k + 1 for k, i in enumerate(o) if P[i][0] in want)
+if __name__ == "__main__":
+    ix = Index(TEXTS); V = embed(TEXTS); Q = [x[0] for x in KNOWN]; E = embed(Q, kind="query"); R = {}
+    for n, f in (("BM25", lambda q, e: bm25(ix, q)), ("vectors", lambda q, e: V @ e), ("RRF", lambda q, e: rrf(bm25(ix, q), V @ e))): R[n] = np.array([first(f(q, e), x[2]) for q, e, x in zip(Q, E, KNOWN)])
+    print(f"{'':10}" + "".join(f"{'@' + str(k):&gt;7}" for k in (1, 3, 5, 10)) + f"{'MRR':&gt;7}")
+    for n, r in R.items(): print(f"{n:10}" + "".join(f"{np.mean(r &lt;= k):7.0%}" for k in (1, 3, 5, 10)) + f"{np.mean(1 / r):7.2f}")
+    g = np.random.default_rng(0); I = g.integers(0, len(Q), (10_000, len(Q)))
+    for a, b in (("RRF", "vectors"), ("RRF", "BM25"), ("vectors", "BM25")):
+        x, y = (R[a] &lt;= 5), (R[b] &lt;= 5); d = (x[I].mean(1) - y[I].mean(1)); print(f"\n{a} minus {b}, @5: {x.mean() - y.mean():+.0%}, 95% of the redrawn sets between {np.percentile(d, 2.5):+.0%} and {np.percentile(d, 97.5):+.0%}; questions only {a} finds: {int((x &amp; ~y).sum())}, only {b}: {int((y &amp; ~x).sum())}")
+
+<span class="c"># Output:</span>
+<span class="c">#                @1     @3     @5    @10    MRR</span>
+<span class="c"># BM25          57%    69%    75%    86%   0.66</span>
+<span class="c"># vectors       80%    88%    98%    98%   0.87</span>
+<span class="c"># RRF           73%    88%    88%    98%   0.81</span>
+<span class="c"># </span>
+<span class="c"># RRF minus vectors, @5: -10%, 95% of the redrawn sets between -18% and -2%; questions only RRF finds: 0, only vectors: 5</span>
+<span class="c"># </span>
+<span class="c"># RRF minus BM25, @5: +14%, 95% of the redrawn sets between +6% and +24%; questions only RRF finds: 7, only BM25: 0</span>
+<span class="c"># </span>
+<span class="c"># vectors minus BM25, @5: +24%, 95% of the redrawn sets between +12% and +35%; questions only vectors finds: 12, only BM25: 0</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “build a hybrid retriever”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Lexical</b><span>postings, BM25</span></div><div><b>2. Dense</b><span>unit vectors, top-k</span></div><div><b>3. Fuse</b><span>RRF, weights, filters</span></div><div><b>4. Measure</b><span>recall@k, paired bootstrap</span></div></div>
+  <div class="say"><b>Say it in the interview</b>For the lexical side I build an inverted index, word to document ids and counts as two arrays, and score with BM25: idf so rare words count more, saturating term frequency with k1, length normalisation with b. That took two milliseconds for a hundred thousand documents. For the dense side I normalise every vector, then one matrix product and argpartition; I check the vector lengths and use the model’s query instruction, because forgetting either fails silently. To combine them I use reciprocal rank fusion, since BM25 scores are unbounded and would dominate a sum. Then I measure recall at the k I actually pass to the model, per kind of question, with a paired bootstrap. On my small set the dense retriever alone was better than the fusion, ninety-eight against eighty-eight per cent, because BM25 is weak on tables; but on part numbers BM25 found all and dense ninety per cent. So I’d keep the hybrid as insurance and weight the dense side more, and I’d decide with real user questions.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you update the index while it’s being searched?</li><li>How do you add a filter by customer without losing recall?</li><li>What changes at 100 million documents?</li><li>How do you tune k1 and b?</li><li>How do you evaluate without labelled questions?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>First measure</th><td>A set of real questions before any choice of method. Without it every discussion is opinion.</td></tr><tr><th>Codes and names</th><td>Count them in real questions: that decides how much BM25 you need.</td></tr><tr><th>Freshness</th><td>New texts must be findable in minutes: a small second index, merged later.</td></tr><tr><th>Rights</th><td>Filter before choosing, not afterwards: otherwise a customer gets four instead of five texts, or the wrong ones.</td></tr><tr><th>Deleting</th><td>Mark at once, really delete within days. Test that a deleted text is never found again (topic 70).</td></tr><tr><th>Costs</th><td>Vectors: memory and a model per text. BM25: nearly nothing. Both together are cheap for millions.</td></tr><tr><th>Languages</th><td>BM25 needs splitting per language; vectors need a model that knows them (e5).</td></tr><tr><th>Not alone</th><td>Fusion, then a reranker, then the model: measure each stage separately.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a class <code>Search</code>: <code>add(texts, tags)</code>, <code>delete(i)</code>, <code>find(question, k, only=tag)</code>. BM25 and vectors, merged with RRF.</p>
+  <p style="max-width:78ch;color:var(--body)">Rules: a deleted text is never returned, even before rebuilding; <code>only</code> filters before choosing, so that there are still k results; a newer text with the same content wins.</p>
+  <details class="code"><summary>Solution: search with adding, deleting and a filter</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b10_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b10_6.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: one Search class with adding, deleting and a filter, hybrid with RRF. Deleted texts are never found again, even before the index is rebuilt.</span>
+import numpy as np
+from collections import Counter, defaultdict
+from b10_1 import words
+from b10_4 import rrf
+from lab import embed
+class Search:
+    def __init__(s): s.texts, s.tags, s.V, s.post, s.len, s.gone = [], [], np.zeros((0, 384), np.float32), defaultdict(dict), [], set()
+    def add(s, texts, tags):
+        V = embed(texts); s.V = np.vstack([s.V, V])
+        for t, g in zip(texts, tags):
+            i = len(s.texts); s.texts.append(t); s.tags.append(g); c = Counter(words(t)); s.len.append(sum(c.values()))
+            for w, n in c.items(): s.post[w][i] = n
+        return list(range(len(s.texts) - len(texts), len(s.texts)))
+    def delete(s, i): s.gone.add(i)          <span class="c"># a tombstone: cheap now, cleaned up later</span>
+    def bm25(s, q, k1=1.5, b=.75):
+        N, L = len(s.texts), np.array(s.len); A = L.mean(); out = np.zeros(N)
+        for w in words(q):
+            p = s.post.get(w, {}); d = np.array(list(p), int); f = np.array(list(p.values()))
+            if len(d): out[d] += np.log(1 + (N - len(d) + .5) / (len(d) + .5)) * f * (k1 + 1) / (f + k1 * (1 - b + b * L[d] / A))
+        return out
+    def find(s, q, k=5, only=None):
+        ok = np.array([i not in s.gone and (only is None or s.tags[i] == only) for i in range(len(s.texts))]); f = rrf(s.bm25(q), s.V @ embed([q], kind="query")[0]); f[~ok] = -np.inf; return [int(i) for i in np.argsort(-f)[:k] if ok[i]]
+if __name__ == "__main__":
+    S = Search(); a = S.add(["Refunds reach your card within 7 days.", "Gift cards are valid for 12 months.", "Staff only: approve refunds over ₹20,000."], ["all", "all", "staff"]); print(S.find("how long does a refund take?"))
+    assert S.find("approve refund", only="all")[0] == 0 and 2 not in S.find("approve big refunds", only="all"); S.delete(0); assert 0 not in S.find("refund card days"); b = S.add(["Refunds reach your card within 5 working days."], ["all"]); assert S.find("refund card days")[0] == b[0]; print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># [0, 1, 2]</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How large does your search get?</h2>
+  <p class="lede">Texts, words, vectors → memory and time without an index.</p>
+  <div class="calc">
+   <div>
+    <label for="nX">Texts, thousand<input id="nX" type="number" inputmode="decimal" min="0" step="any" value="1000"></label>
+    <label for="wX">Words per text<input id="wX" type="number" inputmode="decimal" min="0" step="any" value="60"></label>
+    <label for="dX">Numbers per vector<input id="dX" type="number" inputmode="decimal" min="0" step="any" value="384"></label>
+    <label for="yX">Bytes per number<input id="yX" type="number" inputmode="decimal" min="0" step="any" value="4"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="92|57|384|4">the Python descriptions</button><button class="chip" type="button" data-p="1000|60|384|4">a million short texts</button><button class="chip" type="button" data-p="50000|300|1024|2">50 million long ones</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>930 → 0.1 ms</b><span>with an index</span></div><div><b>24 MB</b><span>92,016 texts</span></div><div><b>74%</b><span>of texts have “the”</span></div><div><b>0.36 / 4.92</b><span>idf of the / written</span></div><div><b>2.5</b><span>most a repeated word gives</span></div><div><b>1.51 / 0.43</b><span>short / long text</span></div><div><b>2 ms</b><span>BM25, 100,000 texts</span></div><div><b>98 → 37%</b><span>vectors not length 1</span></div><div><b>155 ms</b><span>a million vectors</span></div><div><b>1 / (60 + place)</b><span>RRF</span></div><div><b>100 / 90%</b><span>part numbers: BM25 / vectors</span></div><div><b>−18 to −2%</b><span>RRF − vectors, the range</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B10 in AI Engineer, Volume 5. That was B10. Next: B11, a mini vector index: drawers with k-means, a small HNSW, and what speed costs in hits.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Word lists pointing into texts","objects":[{"id":"w","type":"box","x":50,"y":90,"w":1.5,"d":1.5,"h":0.6,"t":"blue","name":""},{"id":"p0","type":"box","x":110,"y":90,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":""},{"id":"p1","type":"box","x":140,"y":100,"w":0.8,"d":0.8,"h":0.4,"t":"amber","name":""},{"id":"p2","type":"box","x":170,"y":90,"w":0.8,"d":0.8,"h":0.4,"t":"amber","name":""},{"id":"p3","type":"box","x":200,"y":100,"w":0.8,"d":0.8,"h":0.4,"t":"lime","name":""},{"id":"p4","type":"box","x":230,"y":90,"w":0.8,"d":0.8,"h":0.4,"t":"amber","name":""},{"id":"p5","type":"box","x":260,"y":100,"w":0.8,"d":0.8,"h":0.4,"t":"amber","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"930 against 0.1 milliseconds","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.6,"t":"red","name":"930 ms"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.05,"t":"lime","name":"0.1 ms"}],"steps":[{"o":{},"f":[]}]},"ix":{"own":1,"vb":[420,252],"label":"92,016 texts, one question","mean":{"gray":"Text","amber":"List of a word","lime":"Found","red":"Read everything"},"objects":[{"id":"w1","type":"box","x":40,"y":82,"w":1.4,"d":1.4,"h":0.5,"t":"blue","name":"timezone","pb":1},{"id":"w2","type":"box","x":40,"y":142,"w":1.4,"d":1.4,"h":0.5,"t":"blue","name":"offset","pb":1},{"id":"w3","type":"box","x":40,"y":202,"w":1.4,"d":1.4,"h":0.5,"t":"blue","name":"the","pb":1},{"id":"a0","type":"box","x":110,"y":82,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"a1","type":"box","x":134,"y":82,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"a2","type":"box","x":158,"y":82,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b0","type":"box","x":110,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b1","type":"box","x":134,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b2","type":"box","x":158,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b3","type":"box","x":182,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"b4","type":"box","x":206,"y":142,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c0","type":"box","x":110,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c1","type":"box","x":134,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c2","type":"box","x":158,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c3","type":"box","x":182,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c4","type":"box","x":206,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c5","type":"box","x":230,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c6","type":"box","x":254,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c7","type":"box","x":278,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c8","type":"box","x":302,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c9","type":"box","x":326,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c10","type":"box","x":350,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"c11","type":"box","x":374,"y":202,"w":0.7,"d":0.7,"h":0.35,"t":"gray","name":""},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"word → texts","rows":["timezone  →  4, 91, 803","offset    →  4, 17, …","the       →  68,000 …","(two arrays per word)"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":238,"name":""}],"steps":[{"title":"Read all 92,016: 930 ms","m":[["Texts","92,016"],["Words","5.2 million"],["Question","“timezone offset”"],["Going through all","!930 ms"]],"o":{"a0":{"t":"red"},"a1":{"t":"red"},"a2":{"t":"red"},"b0":{"t":"red"},"b1":{"t":"red"},"b2":{"t":"red"},"b3":{"t":"red"},"b4":{"t":"red"},"c0":{"t":"red"},"c1":{"t":"red"},"c2":{"t":"red"},"c3":{"t":"red"},"c4":{"t":"red"},"c5":{"t":"red"},"c6":{"t":"red"},"c7":{"t":"red"},"c8":{"t":"red"},"c9":{"t":"red"},"c10":{"t":"red"},"c11":{"t":"red"},"z":{"p":"=read the whole library","pt":"red"}},"f":[],"what":"Without an index every question has to look into every text: “does timezone appear here?”. With 92,016 descriptions from Python’s program files that takes <b>930 ms, for every single question<\/b>. With a million texts it’s ten seconds.","say":"Linear scan: O(total words) per query.","ask":["Wouldn’t a faster computer help?","Ten times faster, yes. The index is ten thousand times faster."]},{"title":"Turn it round: word → texts","m":[["Built once","2 s"],["Different words","64,298"],["Entries","2.96 million"],["Memory","24 MB"]],"o":{"a0":{"t":"amber"},"a1":{"t":"amber"},"a2":{"t":"amber"},"b0":{"t":"amber"},"b1":{"t":"amber"},"b2":{"t":"amber"},"b3":{"t":"amber"},"b4":{"t":"amber"},"c0":{"t":"amber"},"c1":{"t":"amber"},"c2":{"t":"amber"},"c3":{"t":"amber"},"c4":{"t":"amber"},"c5":{"t":"amber"},"c6":{"t":"amber"},"c7":{"t":"amber"},"c8":{"t":"amber"},"c9":{"t":"amber"},"c10":{"t":"amber"},"c11":{"t":"amber"},"z":{"p":"=the index at the back of a book","pt":"amber"}},"f":[],"what":"Go through everything <b>once<\/b> and note for every word: in which texts, how often. That’s the index at the back of a book. Here: 64,298 different words, 2.96 million entries, 24 MB as two plain arrays per word, built in 2 seconds.","say":"Inverted index: term → postings (doc id, term frequency).","ask":["Why two arrays and not a list of pairs?","Arrays of numbers are small and NumPy can add them up in one go. A list of Python pairs takes ten times the memory."]},{"title":"“timezone offset”: 0.1 ms","m":[["timezone","short list"],["offset","short list"],["Together","1,017 texts"],["Time","0.1 ms instead of 930"]],"o":{"a0":{"t":"lime"},"a1":{"t":"lime"},"a2":{"t":"lime"},"b0":{"t":"lime"},"b1":{"t":"lime"},"b2":{"t":"lime"},"b3":{"t":"lime"},"b4":{"t":"lime"},"c0":{"t":"gray"},"c1":{"t":"gray"},"c2":{"t":"gray"},"c3":{"t":"gray"},"c4":{"t":"gray"},"c5":{"t":"gray"},"c6":{"t":"gray"},"c7":{"t":"gray"},"c8":{"t":"gray"},"c9":{"t":"gray"},"c10":{"t":"gray"},"c11":{"t":"gray"},"w1":{"t":"lime"},"w2":{"t":"lime"},"k":{"t":"lime","nm":"question → texts","rows":["timezone offset","  1,017 texts  0.1 ms","parse a url","  57,412 texts 3.1 ms"],"hl":{"0":"lime"}},"z":{"p":"=look it up, don’t read","pt":"lime"}},"f":[],"what":"A question only touches the lists of its own words. Rare words have short lists: <b>0.1 ms instead of 930<\/b>, the same texts. And the same result as going through everything, checked text by text.","say":"Query cost ∝ postings of query terms.","ask":["And if a word is in every text?","Then its list is long. That’s the next picture."]},{"title":"“the” is in 74% of the texts","m":[["the","74%"],["a","62%"],["to, of","45%, 44%"],["Only once","29,479 words"]],"o":{"a0":{"t":"gray"},"a1":{"t":"gray"},"a2":{"t":"gray"},"b0":{"t":"gray"},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"b4":{"t":"gray"},"c0":{"t":"red"},"c1":{"t":"red"},"c2":{"t":"red"},"c3":{"t":"red"},"c4":{"t":"red"},"c5":{"t":"red"},"c6":{"t":"red"},"c7":{"t":"red"},"c8":{"t":"red"},"c9":{"t":"red"},"c10":{"t":"red"},"c11":{"t":"red"},"w3":{"t":"red"},"k":{"t":"red","nm":"in how many texts?","rows":["the     74%","a       62%","to      45%","of      44%"],"hl":{"0":"red"}},"z":{"p":"=everyone’s called “the”","pt":"red"}},"f":[],"what":"Common words have enormous lists and say nothing: whoever asks “raise ValueError if the socket is closed” touches 72,885 texts because of “the” and “if”. <b>BM25 gives such words nearly no weight<\/b>, and large indexes skip their lists cleverly. Half the words occur only once: typos, names, numbers.","say":"Zipf’s law: few terms dominate postings.","ask":["Throw away common words?","Rather not: “to be or not to be” consists only of them. Let the weighting do it."]}]},"bm":{"own":1,"vb":[420,222],"label":"How much is one word worth?","mean":{"blue":"idf: how rare","amber":"how often in the text","purple":"how long is the text","lime":"Score"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1 ×","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"2 ×","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"5 ×","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"20 ×","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"the same word, so many times"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"BM25, one word","rows":["idf × f·(k1+1) /","(f + k1·(1 − b +","b · length / avg))","k1 = 1.5, b = 0.75"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Rare words count more","m":[["the","0.36"],["file","2.41"],["bytes","3.27"],["written","4.92"]],"o":{"n":{"p":"=idf of: the, file, bytes, written"},"x1":{"t":"blue","h":0.18,"p":"=0.36"},"x2":{"t":"blue","h":1.2,"p":"=2.41"},"x3":{"t":"blue","h":1.6,"p":"=3.27"},"x4":{"t":"blue","h":2.4,"p":"=4.92"},"z":{"p":"=a rare name is worth more","pt":"blue"}},"f":[],"what":"The first part: <b>how rare is the word?<\/b> In how many of the N texts does it occur; the fewer, the more it says. “the” gets 0.36, “written” 4.92. That’s idf, the logarithm of “how many don’t have it, against how many do”.","say":"idf = ln(1 + (N − df + 0.5)/(df + 0.5)).","ask":["Can idf become negative?","In the old version without the 1 + yes, for words in over half the texts. That’s why Lucene adds the 1."]},{"title":"Twenty times isn’t 20 × as good","m":[["Once","1.00"],["Twice","1.43"],["Five times","1.92"],["Twenty times","2.33, never above 2.5"]],"o":{"n":{"p":"=the same word, so many times"},"x1":{"t":"amber","h":1,"p":"=1.00"},"x2":{"t":"amber","h":1.43,"p":"=1.43"},"x3":{"t":"amber","h":1.92,"p":"=1.92"},"x4":{"t":"amber","h":2.33,"p":"=2.33"},"z":{"p":"=the tenth “refund” adds little","pt":"amber"}},"f":[],"what":"The second part: how often is the word in the text? Twice is better than once, but <b>it quickly gets flat<\/b>: twenty times gives 2.33, and never more than k1 + 1 = 2.5. So a text that repeats “refund” fifty times can’t push itself to the top.","say":"Term-frequency saturation, controlled by k1.","ask":["What happens with k1 = 0?","Then it only counts whether the word is there at all. With a large k1 nearly every repetition counts."]},{"title":"Long texts are pulled down","m":[["Once in 10 words","1.51"],["In 40 (the average)","1.00"],["In 160","0.43"],["b = 0.75","how strongly"]],"o":{"n":{"p":"=once, in 10, 40, 160 words"},"x1":{"t":"purple","h":1.51,"p":"=1.51"},"x2":{"t":"purple","h":1,"p":"=1.00"},"x3":{"t":"purple","h":0.43,"p":"=0.43"},"x4":{"off":1,"g":1,"p":"="},"z":{"p":"=a word in a tweet vs a book","pt":"purple"}},"f":[],"what":"The third part: in a long text a word turns up by chance. So the same single mention counts <b>1.51 in a short text and 0.43 in a long one<\/b>, compared with the average length. With b = 0 length plays no part, with b = 1 a lot.","say":"Length normalisation: b · |d| / avgdl.","ask":["Is that always right?","Not for texts that are long because they’re thorough. For a handbook b = 0.5 can be better: measure it."]},{"title":"From the lists: 2 ms, same as by hand","m":[["Only texts in the lists","are touched"],["100,000 texts","2 ms per question"],["Against the formula","1 · 10⁻⁶ difference"],["Code","6 lines"]],"o":{"n":{"p":"=score of the best text"},"x1":{"t":"lime","h":2.4,"p":"=ok"},"x2":{"off":1,"g":1,"p":"="},"x3":{"off":1,"g":1,"p":"="},"x4":{"off":1,"g":1,"p":"="},"k":{"t":"lime","nm":"checked","rows":["by the lists    2 ms","text by text   much","               slower","difference    1e-06"],"hl":{"3":"lime"}},"z":{"p":"=same sum, fewer additions","pt":"lime"}},"f":[],"what":"For each word of the question: take its list, add idf × tf part to exactly these texts. <b>Six lines, 2 ms for 100,000 texts.<\/b> And compared with the formula as it’s written in books, worked out text by text: the same to the sixth digit (32 bits).","say":"Term-at-a-time scoring with NumPy scatter-add.","ask":["Why not a library?","In products, sure (Lucene, Tantivy, Elasticsearch). Here you’ve seen what they do, and why k1 and b exist."]}]},"co":{"own":1,"vb":[420,222],"label":"Search by meaning, with one product","mean":{"teal":"Text vectors","blue":"Question","lime":"Found","red":"Wrong"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"with","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"without","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"long","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"16 bit","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"right text among the first 5, %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the whole search","rows":["V: 101 × 384, length 1","q: 384, length 1","s = V @ q","argpartition(−s, 5)"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Length 1, then one product","m":[["Texts","101 × 384 numbers"],["Each vector","length 1.000"],["Score","V @ q = cosine"],["Top 5","argpartition"]],"o":{"x1":{"t":"lime","h":2.45,"p":"=98"},"z":{"p":"=angle, not size","pt":"teal"}},"f":[],"what":"Every text becomes 384 numbers, the question too. If all have length 1, <b>the dot product is exactly the cosine<\/b>, and one matrix product gives all the scores. Then the five largest without sorting everything. With the shop’s handbook: the right text among the first five in 98%.","say":"Normalised embeddings: cosine = dot product.","ask":["Why does the length have to be 1?","Then only the direction counts, i.e. the meaning. Otherwise a long vector wins because it’s long."]},{"title":"Forgot the instruction: 98 → 94%","m":[["bge wants","an instruction in front of questions"],["With it","98%"],["Without","94%"],["Texts","without it"]],"o":{"x2":{"t":"amber","h":2.35,"p":"=94"},"k":{"t":"amber","nm":"before the question","rows":["“Represent this","sentence for searching","relevant passages: ”","texts: nothing"],"hl":{"0":"amber"}},"z":{"p":"=read the model’s manual","pt":"amber"}},"f":[],"what":"Many models for search were trained with a short instruction in front of questions, and not in front of texts. Forget it, and <b>2 of the 51 questions are lost<\/b> without an error message. Other models want “query: ” and “passage: ”. It says so on the model’s page, nowhere else.","say":"Asymmetric query/passage prompts.","ask":["Why do they do that?","Questions and answers look different. With the instruction the model knows which side it’s writing for."]},{"title":"Not length 1: 37%","m":[["Some vectors","up to twice as long"],["Dot product","long ones win"],["Found","!37%"],["Remedy","divide by the length once"]],"o":{"x3":{"t":"red","h":0.9,"p":"=37"},"k":{"t":"red","nm":"right among 5","rows":["length 1          98%","lengths 0.5 to 2  37%","","one line missing"],"hl":{"1":"red"}},"z":{"p":"=the loudest, not the best","pt":"red"}},"f":[],"what":"If somebody stores the vectors without dividing by their length, or adds them up from pieces, <b>the long ones win, whatever they mean<\/b>. From 98 to 37%. Make it a check when storing: the length of every vector has to be 1.000.","say":"Unnormalised vectors: dot product ≠ cosine.","ask":["Does every model return length 1?","No! Some do, some don’t. Check it, once, with three texts."]},{"title":"A million: 155 ms; 16 bits slower","m":[["1 million × 384","1.54 GB"],["One question","155 ms"],["16 bits","0.77 GB, but 910 ms"],["64 at once","13 ms each"]],"o":{"x4":{"t":"amber","h":0.6,"p":"=910 ms"},"x3":{"off":1,"g":1,"p":"="},"x2":{"off":1,"g":1,"p":"="},"x1":{"t":"lime","h":0.15,"p":"=155 ms"},"n":{"p":"=1 million vectors, one question"},"k":{"t":"amber","nm":"1 million × 384","rows":["32 bits 1.54 GB 155 ms","16 bits 0.77 GB 910 ms","64 questions","  at once   13 ms each"],"hl":{"1":"red","3":"lime"}},"z":{"p":"=half the memory, 6 × slower","pt":"amber"}},"f":[],"what":"Up to a million texts, the simple search is enough: 155 ms. A surprise: with 16 bits it takes half the memory, but <b>on my processor it’s six times slower<\/b>, because the processor can’t calculate in 16 bits and converts every number. On a graphics card it’s the other way round. And 64 questions at once: 13 ms each.","say":"Batch queries; fp16 needs hardware support.","ask":["When do I need an index?","From a few million, or when 100 ms is too slow: build 11."]}]},"rr":{"own":1,"vb":[420,222],"label":"Two lists, one order","mean":{"amber":"BM25","teal":"Vectors","lime":"Together","red":"One shouts the other down"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"BM25","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"vect.","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"sum","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"0..1","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"RRF","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"right among the first 5, %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one question","rows":["BM25     0 to 14.3","vectors  0.42 to 0.74","","different scales"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Add the scores: 75%","m":[["BM25","0 to 14.3"],["Vectors","0.42 to 0.74"],["Added","!= BM25 alone"],["Found","!75%, vectors alone 98%"]],"o":{"x1":{"t":"amber","h":1.9,"p":"=75"},"x2":{"t":"teal","h":2.45,"p":"=98"},"x3":{"t":"red","h":1.9,"p":"=75"},"z":{"p":"=adding rupees to dollars","pt":"red"}},"f":[],"what":"The obvious idea: add both scores. But BM25 goes up to 14, the vectors differ by 0.3 at most. <b>The sum is simply BM25<\/b>, and the result is exactly as bad as BM25 alone: 75% instead of 98%.","say":"Raw score fusion is dominated by the larger scale.","ask":["And if you divide BM25 by 10?","Then it fits for this question and not for the next: BM25 has no fixed upper limit."]},{"title":"Only the places: RRF","m":[["Score","1 / (60 + place)"],["Place 1","0.0164"],["Place 10","0.0143"],["Both lists","added"]],"o":{"x4":{"t":"amber","h":2.2,"p":"=88"},"x5":{"t":"lime","h":2.2,"p":"=88"},"k":{"t":"lime","nm":"1 / (60 + place)","rows":["place  1     0.0164","place  2     0.0161","place 10     0.0143","place 50     0.0091"],"hl":{"0":"lime"}},"z":{"p":"=count medals, not seconds","pt":"lime"}},"f":[],"what":"Reciprocal rank fusion forgets the scores and keeps <b>only the places<\/b>: each list gives 1 / (60 + place), and these are added. Whoever’s near the top in both lists wins. Scaled scores give the same here (88%). RRF needs no data to tune and no guess about the scales.","say":"RRF: Σ 1/(k + rank), k = 60.","ask":["Why 60?","From the paper that introduced it; it makes the first places count, but not overwhelmingly. 20 to 100 all work."]},{"title":"Honestly: here worse than vectors","m":[["Vectors alone","98%"],["RRF","!88%"],["Because","BM25 is bad at tables (25%)"],["Count vectors 3 ×","94%"]],"o":{"x2":{"t":"teal","h":2.45,"p":"=98"},"x5":{"t":"amber","h":2.35,"p":"=94"},"k":{"t":"amber","nm":"right among first 5","rows":["BM25            75%","vectors         98%","RRF             88%","RRF, vectors 3× 94%"],"hl":{"1":"lime","2":"red"}},"z":{"p":"=a weak partner drags down","pt":"amber"}},"f":[],"what":"I expected RRF to win, and it didn’t: on everyday questions the vectors alone are better (98 against 88%). <b>BM25 finds only 25% of the questions about tables<\/b>, and drags the vectors down there. Counting the vectors three times: 94%. Merging isn’t automatically better.","say":"Fusion can hurt when one retriever is much weaker.","ask":["So leave BM25 out?","Not if there are part numbers. That’s the next picture."]},{"title":"Part numbers: BM25 100%, vectors 90%","m":[["“Is P-4410 in stock?”","200 parts"],["BM25","100%"],["Vectors","90%"],["RRF","99%"]],"o":{"n":{"p":"=part numbers, first place, %"},"x1":{"t":"lime","h":2.5,"p":"=100"},"x2":{"t":"red","h":2.25,"p":"=90"},"x3":{"off":1,"g":1,"p":"="},"x4":{"off":1,"g":1,"p":"="},"x5":{"t":"lime","h":2.48,"p":"=99"},"k":{"t":"lime","nm":"the right one first","rows":["BM25           100%","vectors         90%","RRF             99%","RRF, vectors 3× 99%"],"hl":{"0":"lime","2":"lime"}},"z":{"p":"=insurance for exact words","pt":"lime"}},"f":[],"what":"With part numbers the tables turn: “P-4410” and “P-4401” look nearly the same to a vector, <b>to BM25 they’re different words<\/b>. 100 against 90%. RRF keeps 99%. That’s the real reason for hybrid search: it insures you against the questions the vectors can’t do.","say":"Lexical match wins on IDs, codes, names.","ask":["How do I know which questions my users ask?","Look at a thousand real ones and count the codes, names and numbers in them."]}]},"rk":{"own":1,"vb":[420,222],"label":"51 questions: how sure is a difference?","mean":{"teal":"Vectors","amber":"BM25","lime":"Sure","red":"Not sure"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"BM25","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"vect.","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"RRF","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"right among the first 5, %"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"51 questions","rows":["32 ordinary, 9 codes,","8 tables, 2 that need","two texts",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Recall@k: among the first k?","m":[["@1","BM25 57, vectors 80%"],["@5","75, 98%"],["@10","86, 98%"],["RRF @5","88%"]],"o":{"x1":{"t":"amber","h":1.9,"p":"=75"},"x2":{"t":"teal","h":2.45,"p":"=98"},"x3":{"t":"lime","h":2.2,"p":"=88"},"k":{"t":"gray","nm":"@1  @3  @5  @10","rows":["BM25    57 69 75 86","vectors 80 88 98 98","RRF     73 88 88 98",""],"hl":{"1":"lime"}},"z":{"p":"=in the top k or not","pt":"gray"}},"f":[],"what":"For every question: is a right text among the first k? The share of questions where it is: that’s <b>recall@k<\/b>. k should be what you really pass on: if the model gets five texts, measure @5. Here the vectors are ahead everywhere.","say":"Recall@k with a gold passage per question.","ask":["What if a question has two right texts?","Then decide: one is enough (here) or both are needed. Say which."]},{"title":"MRR: how far up?","m":[["First place","1"],["Second","½"],["Fifth","⅕"],["Average","BM25 0.66, vectors 0.87"]],"o":{"x1":{"t":"amber","h":1.65,"p":"=0.66"},"x2":{"t":"teal","h":2.18,"p":"=0.87"},"x3":{"t":"lime","h":2,"p":"=0.81"},"n":{"p":"=mean reciprocal rank"},"k":{"t":"gray","nm":"mean reciprocal rank","rows":["BM25           0.66","vectors        0.87","RRF            0.81",""],"hl":{"1":"lime"}},"z":{"p":"=gold, silver, bronze","pt":"gray"}},"f":[],"what":"Recall says “somewhere among the first five”. The mean reciprocal rank says <b>how far up<\/b>: place 1 counts 1, place 2 half, place 5 a fifth. Useful when only the first text is really read, as with a reranker or a short context.","say":"MRR = mean(1 / rank of first relevant).","ask":["And nDCG?","For several right texts of different value. With one right one it’s nearly the same as MRR."]},{"title":"Draw again: −18% to −2%","m":[["RRF minus vectors","−10%"],["Drawn again 10,000 ×","−18 to −2%"],["Only RRF finds","0 questions"],["Only vectors","5 questions"]],"o":{"n":{"p":"=right among the first 5, %"},"x1":{"t":"amber","h":1.9,"p":"=75"},"x2":{"t":"lime","h":2.45,"p":"=98"},"x3":{"t":"red","h":2.2,"p":"=88"},"k":{"t":"lime","nm":"RRF − vectors, @5","rows":["difference      −10%","95% between −18, −2%","only RRF finds     0","only vectors       5"],"hl":{"1":"lime"}},"z":{"p":"=the same 51, shuffled","pt":"lime"}},"f":[],"what":"51 questions are few. Are 10 points a real difference? Draw 51 questions from the 51 with replacement, 10,000 times, and look at the differences: <b>95% lie between −18% and −2%<\/b>. So the vectors are really better here. And look at the questions: the 5 that only the vectors find are all about tables.","say":"Paired bootstrap over queries.","ask":["And 2 questions out of 51?","About 4 points: that’s within the range of chance with such a small set."]},{"title":"Then: questions from real life","m":[["51 made by me","quick, but my words"],["Real questions","other words, typos"],["At least","200, with codes and tables"],["Each change","the same table again"]],"o":{"x1":{"t":"amber","h":1.9,"p":"=75"},"x2":{"t":"teal","h":2.45,"p":"=98"},"x3":{"t":"lime","h":2.2,"p":"=88"},"k":{"t":"amber","nm":"next","rows":["200 real questions","marked by two people","the table again","after every change"],"hl":{"0":"amber"}},"z":{"p":"=exam questions from customers","pt":"amber"}},"f":[],"what":"My 51 questions were written by someone who knows the handbook, in its words. <b>Real customers write differently<\/b>: shorter, with typos, with codes. So collect 200 real ones, let two people mark the right text, and run this table after every change to the search (topic 93).","say":"Build eval sets from real traffic.","ask":["Can a language model write the questions?","For a start, yes. But it writes like the handbook again. Mix in real ones as soon as you have them."]}]}};
+const QA=[{"g":"Inverted index","q":"What’s an inverted index?","a":"For every word the list of texts it’s in, and how often."},{"g":"Inverted index","q":"What does it save?","a":"A question only touches the lists of its words: 0.1 instead of 930 ms."},{"g":"Inverted index","q":"What do you do with common words?","a":"Keep them; BM25 gives them nearly no weight."},{"g":"BM25","q":"What are the three parts?","a":"How rare the word is, how often it’s in the text (saturated), how long the text is."},{"g":"BM25","q":"What does k1 do?","a":"How quickly repetitions stop counting; never more than k1 + 1."},{"g":"BM25","q":"What does b do?","a":"How strongly long texts are pulled down."},{"g":"BM25","q":"How do you check your BM25?","a":"Against the formula worked out text by text: the same to the sixth digit."},{"g":"Vectors in NumPy","q":"Why length 1?","a":"Then the dot product is the cosine; otherwise long vectors win (37% instead of 98%)."},{"g":"Vectors in NumPy","q":"What instruction?","a":"Some models want a short sentence in front of questions: 98 instead of 94%."},{"g":"Vectors in NumPy","q":"How far does it go without an index?","a":"About a million: 155 ms per question."},{"g":"Vectors in NumPy","q":"Why were 16 bits slower?","a":"The processor converts each number; a graphics card calculates them directly."},{"g":"Fusion","q":"Why not add the scores?","a":"Different scales: the sum is simply BM25."},{"g":"Fusion","q":"What’s RRF?","a":"Each list gives 1 / (60 + place); these are added."},{"g":"Fusion","q":"Is hybrid always better?","a":"No: here the vectors alone were better on everyday questions, BM25 better on part numbers."},{"g":"Recall@k","q":"What’s recall@5?","a":"The share of questions with a right text among the first five."},{"g":"Recall@k","q":"What does MRR add?","a":"How far up: 1 / place of the first right one."},{"g":"Recall@k","q":"How sure is a difference with 51 questions?","a":"Draw again: here −18% to −2%, so real."},{"g":"Recall@k","q":"What should you look at besides the numbers?","a":"Which questions only A or only B finds."},{"g":"Leading","q":"A team wants to switch to hybrid search. What do you ask for?","a":"The table per kind of question, the range, and how often codes and names occur in real questions."},{"g":"Leading","q":"Recall is 98%, but customers complain. Why?","a":"The questions are too easy, or the answer step fails: look at real questions and at the whole chain."},{"g":"Leading","q":"Build or buy?","a":"Buy the engine (Lucene, a vector database); build the evaluation, it’s yours alone."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nX","wX","dX","yX"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,w,d,y,f)=>{const N=n*1000,e=N*w*.57,v=N*d*y,t=N*d*4.04e-10;const g=b=>b<1e9?f(b/1e6,0)+' MB':f(b/1e9,1)+' GB';return ['Index entries: about '+f(e/1e6,1)+' million = <b>'+g(e*8)+'</b>','Vectors: <b>'+g(v)+'</b>','Every vector compared, one question: about '+(t<1?f(t*1000,0)+' ms':f(t,1)+' s')+' on a processor','Reading all the texts without an index: about '+f(N*w/5.6e6,1)+' s per question']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
