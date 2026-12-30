@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent loop with no framework</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b13">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B13</p>
+  <h1>Agent loop with no framework</h1>
+  <p class="sub">An agent written by hand: a while loop, tools that know their own arguments and check every call, errors that go back to the model, limits on steps and money, a state that survives a restart without paying twice, and a trace that shows what really happened. Tested on the shop’s 24 tasks with a small model.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>10 → 14</h3><p>Of 24, with typed tools.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>1071 twice</h3><p>Without an idempotency key.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The service desk with its 24 checked tasks and the 0.6-billion model are the same as in topics 73 to 88; there the ideas are explained, here the harness is written by hand and measured. The small model makes the mistakes large ones make more rarely, which is useful for testing.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#wl">1 The loop</a><a href="#rg">2 Typed tools</a><a href="#er">3 Errors back</a><a href="#li">4 Limits</a><a href="#sv">5 Resume</a><a href="#tr">6 Trace</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to write</th><th>What I measured</th></tr></thead><tbody><tr><th>Loop</th><td>ask, run, add result, until answer</td><td>small model: 10 of 24</td></tr><tr><th>Registry</th><td>schema from type hints, check every call</td><td>14 of 24; 19 calls stopped</td></tr><tr><th>Errors</th><td>send them back as results</td><td>stop: 9, back: 14, hint: 13</td></tr><tr><th>Limits</th><td>steps, money, the same call 3 ×</td><td>limit 4 enough; 746 → 1,180 pieces</td></tr><tr><th>Resume</th><td>save after each step, keys for actions</td><td>without a key: paid twice</td></tr><tr><th>Trace</th><td>a span per call</td><td>refund never called; model = all the time</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>The model writes a wish; the program decides.</li><li>Make the schema from the function, check anyway.</li><li>An error is a message for the model: write it well.</li><li>Every step reads everything again.</li><li>Every action with money carries a key.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Build an agent without a framework.”</h3>
+  <div class="frame"><div><b>1. Loop</b><span>messages, tools, stop</span></div><div><b>2. Tools</b><span>schemas, validation</span></div><div><b>3. Safety</b><span>errors, limits, approval</span></div><div><b>4. Ops</b><span>checkpoint, idempotency, trace</span></div></div>
+  <p class="trap"><b>Common trap:</b> Saying the agent works because the answers sound right. “Your order has been cancelled” came from a task where the refund was never made. Check the database, read the trace.</p>
+ </div>
+</section>
+
+<section class="band topic" id="wl">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>The while loop</h2>
+  <p class="lede">A new waiter takes your order, goes to the kitchen, comes back with what the kitchen said (“no fish today”), asks you again, and goes again. He doesn’t cook; he carries messages until you’re served.</p>
+  <div class="scene" data-scene="wl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The model gets the conversation and the tools and replies with JSON: which tool, with what. The program runs it and adds the result.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Repeat until the model says “answer”, or a limit is reached.</b> Ten lines.</p>
+  <p style="max-width:78ch;color:var(--body)">Played from a list it works perfectly; with the small real model 10 of 24 tasks are done, once the JSON was cut off.</p>
+  <div class="scroll"><table><thead><tr><th>Model</th><th>Tasks done (24)</th><th>Tool calls each</th><th>JSON cut off</th></tr></thead><tbody><tr><td>played from a list (one task)</td><td>1 of 1</td><td>2</td><td>0</td></tr><tr><td>0.6 billion, free-text tools</td><td><b>10</b></td><td>2.9</td><td>1</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one task through the loop</h3>
+  <ol class="oneline"><li>Messages: rules with 7 tools, “Cancel order 1060 and give me my money back.”</li><li>Model: {"tool": "cancel", "input": "1060"}. Program: cancel(1060) → “order 1060 cancelled”.</li><li>Model: {"tool": "refund", "input": "1060"} → “2999 rupees refunded”.</li><li>Model: {"tool": "answer", …}. Loop ends; the check looks at the database: done.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>The model never runs anything: your program reads the wish and decides.</li><li>Catch broken JSON: answer with the text, or ask again, but never crash.</li><li>Unknown tool name: an error message, not an exception.</li><li>A model played from a list tests the loop without cost or chance.</li><li>Check the task by its effect (database), not by the words of the answer.</li></ul></div>
+  <details class="code"><summary>Python: the loop, played and real</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_1.py</a></div><pre><code><span class="c"># Purpose: step 1: the agent is a while loop. Ask the model, carry out the tool it names, show it the result, again, until it answers. Here with the shop's service desk (24 tasks with a check), first with a model played from a list, then with the small real one.</span>
+import json
+import desk
+from lab import chat
+def loop(task, decide, tools, limit=6, db=None):
+    db = db or desk.world(); m = [{"role": "system", "content": desk.rules(tools)}, {"role": "user", "content": task}]; steps = []
+    while len(steps) &lt; limit:
+        a = decide(m, tools); m.append({"role": "assistant", "content": json.dumps(a)})
+        if a["tool"] == "answer": return a["input"], steps, db
+        out = desk.TOOLS[a["tool"]][0](db, a["input"]) if a["tool"] in desk.TOOLS else f"error: there is no tool {a['tool']}"
+        steps.append((a["tool"], a["input"], out)); m.append({"role": "user", "content": f"Result of {a['tool']}: {out}"})
+    return "", steps, db          <span class="c"># limit reached: no answer</span>
+BROKEN = []
+def model(m, tools):          <span class="c"># the small model, its answer forced into the JSON shape</span>
+    t = chat(m, max_tokens=120, response_format=desk.schema(tools))
+    try: return json.loads(t)
+    except ValueError: BROKEN.append(t); return {"tool": "answer", "input": t[:80]}          <span class="c"># cut off at 120 pieces: half a JSON. The grammar can't prevent that</span>
+def played(*decisions): it = iter(decisions); return lambda m, tools: next(it)          <span class="c"># a model from a list: for testing the loop without any model</span>
+if __name__ == "__main__":
+    a, s, db = loop("Cancel order 1060 and give me my money back.", played({"tool": "cancel", "input": "1060"}, {"tool": "refund", "input": "1060"}, {"tool": "answer", "input": "Done: cancelled and refunded."}), tuple(desk.TOOLS))
+    print("played from a list:"); [print(f"   {t}({i!r}) → {o}") for t, i, o in s]; print(f"   answer: {a}  | task done: {bool(desk.TASKS[15][2](db, a))}")
+    R = [(lambda a, s, db: (bool(c(db, a)), len(s)))(*loop(t, model, tuple(desk.TOOLS))) for t, n, c in desk.TASKS]; print(f"\nthe small real model, 24 tasks: {sum(r for r, _ in R)} done, on average {sum(n for _, n in R) / 24:.1f} tool calls; answers cut off in the middle of the JSON: {len(BROKEN)}")
+
+<span class="c"># Output:</span>
+<span class="c"># played from a list:</span>
+<span class="c">#    cancel('1060') → order 1060 cancelled</span>
+<span class="c">#    refund('1060') → 2999 rupees refunded for order 1060</span>
+<span class="c">#    answer: Done: cancelled and refunded.  | task done: True</span>
+<span class="c"># </span>
+<span class="c"># the small real model, 24 tasks: 10 done, on average 2.9 tool calls; answers cut off in the middle of the JSON: 1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rg">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Tool registry and schema checks</h2>
+  <p class="lede">A form at the bank has a box with four squares for the PIN. Nobody can write “my usual one” into it. And the clerk still checks that the four digits are right.</p>
+  <div class="scene" data-scene="rg"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A decorator reads name, type hints and docstring of each tool and makes the schema.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>The grammar forces the shape; the program checks the rest</b>: 4-digit numbers, known product codes, required and unknown arguments. 19 calls stopped.</p>
+  <p style="max-width:78ch;color:var(--body)">Same model, same tasks: 10 → 14 done.</p>
+  <div class="scroll"><table><thead><tr><th>Tools</th><th>Tasks done</th><th>Tool calls</th><th>Stopped by the check</th></tr></thead><tbody><tr><td>free text</td><td>10</td><td>–</td><td>–</td></tr><tr><td><b>typed and checked</b></td><td><b>14</b></td><td>46</td><td>19</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: three calls, three messages</h3>
+  <ol class="oneline"><li>cancel(order: 51) → “order must be a 4-digit order number, got 51”.</li><li>stock(product: "MX410") → “product must be one of MX-210, MX-410, …”.</li><li>refund() → “refund needs order”.</li><li>find_order(order: 1051) → “find_order takes only query, not order”. Each says exactly what to change.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Generate the schema from the code: one source of truth.</li><li>A grammar can be too large: 8 branches with length limits crashed the runtime here.</li><li>Check after the grammar anyway: it doesn’t know ranges.</li><li>Reject unknown arguments: silently ignoring them hides the model’s mistake.</li><li>Return the error, don’t raise it: part 3.</li></ul></div>
+  <details class="code"><summary>Python: a registry from type hints, and the check</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_2.py</a></div><pre><code><span class="c"># Purpose: step 2: tools with typed arguments. A small decorator reads the type hints and makes the schema; the program checks every call before it runs. Measured: free text against typed arguments on the 24 tasks, and what the checks catch.</span>
+import inspect, json, re, typing
+import desk
+from lab import chat
+CODES = tuple(desk.STOCK)
+REG = {}
+def tool(f):          <span class="c"># name, description and argument types come from the function itself</span>
+    T = typing.get_type_hints(f); args = {k: ({"type": "integer"} if v is int else {"type": "string", "enum": list(typing.get_args(v))} if typing.get_origin(v) is typing.Literal else {"type": "string"}) for k, v in T.items() if k != "return"}
+    REG[f.__name__] = {"run": f, "doc": f.__doc__, "args": args}; return f
+@tool
+def find_order(query: str):
+    "look up orders by order number, phone number or name"
+    return desk.find_order(DB, query)
+@tool
+def track(order: int):
+    "where is the parcel of a shipped order"
+    return desk.track(DB, order)
+@tool
+def stock(product: typing.Literal[CODES]):
+    "how many pieces of a product are left"
+    return desk.stock(DB, product)
+@tool
+def handbook(question: str):
+    "search the shop's rules and manuals"
+    return desk.handbook(DB, question)
+@tool
+def cancel(order: int):
+    "cancel an order that is still processing"
+    return desk.cancel(DB, order)
+@tool
+def refund(order: int):
+    "pay the money back for a cancelled order"
+    return desk.refund(DB, order)
+@tool
+def note(text: str):
+    "leave a note for a human colleague"
+    return desk.note(DB, text)
+def schema():          <span class="c"># one shape for all: the tool's name from a fixed list, and every argument any tool knows. Which ones a tool needs is checked afterwards</span>
+    args = {k: v for r in REG.values() for k, v in r["args"].items()} | {"text": {"type": "string"}}
+    return {"type": "json_object", "schema": {"type": "object", "properties": {"tool": {"type": "string", "enum": [*REG, "answer"]}, "args": {"type": "object", "properties": args}}, "required": ["tool", "args"]}}
+def rules(): return "You are the service agent of the shop Kaveri Home. Tools:\n" + "\n".join(f"- {n}({', '.join(f'{k}: {v.get('type')}' for k, v in r['args'].items())}): {r['doc']}" for n, r in REG.items()) + "\n- answer(text): reply to the customer and finish\nReply with JSON: {\"tool\": name, \"args\": {...}}. You know nothing about orders yourself, so look them up first. When the job is done, use answer with one short sentence."
+def check(call):          <span class="c"># what the grammar can't promise: ranges, known names, required arguments</span>
+    n, a = call.get("tool"), call.get("args", {})
+    if n == "answer": return None
+    if n not in REG: return f"there is no tool {n!r}; tools are {', '.join(REG)}"
+    if extra := set(a) - set(REG[n]["args"]): return f"{n} takes only {', '.join(REG[n]['args'])}, not {', '.join(sorted(extra))}"
+    for k, s in REG[n]["args"].items():
+        if k not in a: return f"{n} needs {k}"
+        if s["type"] == "integer" and not (isinstance(a[k], int) and 1000 &lt;= a[k] &lt;= 9999): return f"{k} must be a 4-digit order number, got {a[k]!r}"
+        if "enum" in s and a[k] not in s["enum"]: return f"{k} must be one of {', '.join(s['enum'])}"
+    return None
+DB = None
+def model(m):
+    t = chat(m, max_tokens=120, response_format=schema())
+    try: return json.loads(t)
+    except ValueError: return {"tool": "answer", "args": {"text": t[:80]}}
+def run(task, decide=model, limit=6, send_errors=True, hints=False):
+    global DB; DB = desk.world(); desk.HINTS = hints; m = [{"role": "system", "content": rules()}, {"role": "user", "content": task}]; steps = []
+    while len(steps) &lt; limit:
+        c = decide(m); m.append({"role": "assistant", "content": json.dumps(c)})
+        if c["tool"] == "answer": return c["args"].get("text", ""), steps, DB, m
+        bad = check(c); out = f"error: {bad}" if bad else REG[c["tool"]]["run"](**c["args"])
+        if out.startswith("error") and not send_errors: steps.append((c, out)); return "", steps, DB, m          <span class="c"># stop at the first error</span>
+        steps.append((c, out)); m.append({"role": "user", "content": f"Result of {c['tool']}: {out}"})
+    return "", steps, DB, m
+if __name__ == "__main__":
+    print(rules()[:420], "…\n"); print("check:", check({"tool": "cancel", "args": {"order": 51}}), "|", check({"tool": "stock", "args": {"product": "MX410"}}), "|", check({"tool": "refund", "args": {}}))
+    R = [run(t) for t, n, c in desk.TASKS]; ok = [bool(c(db, a)) for (t, n, c), (a, s, db, m) in zip(desk.TASKS, R)]; caught = sum(o.startswith("error: ") and ("must be" in o or "needs" in o or "takes only" in o or "there is no tool" in o) for a, s, db, m in R for _, o in s)
+    print(f"\ntyped arguments, 24 tasks: {sum(ok)} done; calls stopped by the check before running: {caught}; tool calls in all: {sum(len(s) for a, s, db, m in R)}")
+    import b13_1; print(f"free text (step 1), the same 24: {sum((lambda a, s, db: bool(c(db, a)))(*b13_1.loop(t, b13_1.model, tuple(desk.TOOLS))) for t, n, c in desk.TASKS)} done")
+
+<span class="c"># Output:</span>
+<span class="c"># You are the service agent of the shop Kaveri Home. Tools:</span>
+<span class="c"># - find_order(query: string): look up orders by order number, phone number or name</span>
+<span class="c"># - track(order: integer): where is the parcel of a shipped order</span>
+<span class="c"># - stock(product: string): how many pieces of a product are left</span>
+<span class="c"># - handbook(question: string): search the shop's rules and manuals</span>
+<span class="c"># - cancel(order: integer): cancel an order that is still processing</span>
+<span class="c"># - refund(order: int …</span>
+<span class="c"># </span>
+<span class="c"># check: order must be a 4-digit order number, got 51 | product must be one of MX-210, MX-410, KT-17, AF-30, WP-9, IC-80, RC-18, TS-2 | refund needs order</span>
+<span class="c"># </span>
+<span class="c"># typed arguments, 24 tasks: 14 done; calls stopped by the check before running: 19; tool calls in all: 46</span>
+<span class="c"># free text (step 1), the same 24: 10 done</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="er">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Errors sent back to the model</h2>
+  <p class="lede">When the kitchen says “no fish today”, a good waiter doesn’t leave the restaurant. He tells you, and you order something else.</p>
+  <div class="scene" data-scene="er"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Stop at the first error: 9 of 24 done.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Send the error back as a result, and the model tries again: 14.</b> With an added hint: 13, no better, because the errors already say what’s wrong.</p>
+  <p style="max-width:78ch;color:var(--body)">What errors can’t repair: a wrong plan. Asked to cancel Kabir Rao’s order, the model invented an order number.</p>
+  <div class="scroll"><table><thead><tr><th>When a tool says no</th><th>Done (24)</th><th>Errors met</th><th>Tool calls</th></tr></thead><tbody><tr><td>stop at the first error</td><td>9</td><td>11</td><td>31</td></tr><tr><td><b>send the error back</b></td><td><b>14</b></td><td>26</td><td>46</td></tr><tr><td>send it back with a hint</td><td>13</td><td>28</td><td>51</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: an error repaired</h3>
+  <ol class="oneline"><li>find_order(order: 1051) → error: find_order takes only query, not order.</li><li>The model reads it: find_order(query: "1051") → the order with status “processing”.</li><li>cancel(order: 1051) → cancelled.</li><li>Without sending the error back, the task would have ended at the first line.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>An error message is a prompt: what was wrong, what was expected.</li><li>Errors about money and rights: stop and hand to a person, don’t retry.</li><li>Count errors per tool: a tool with many errors has a bad description.</li><li>Long error texts cost pieces at every following step.</li><li>Hints help where the error doesn’t point the way: measure, as here.</li></ul></div>
+  <details class="code"><summary>Python: stop, send back, send back with a hint</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_3.py</a></div><pre><code><span class="c"># Purpose: step 3: what happens when a tool says no? Three ways: stop at the first error, send the error back to the model, send it back with a hint of what to do instead. The same 24 tasks.</span>
+import desk
+from b13_2 import run
+if __name__ == "__main__":
+    for name, kw in (("stop at the first error", dict(send_errors=False)), ("send the error back", {}), ("send it back with a hint", dict(hints=True))):
+        R = [run(t, **kw) for t, n, c in desk.TASKS]; ok = [bool(c(db, a)) for (t, n, c), (a, s, db, m) in zip(desk.TASKS, R)]; e = sum(o.startswith("error") for a, s, db, m in R for _, o in s); print(f"{name:26} {sum(ok):2} of 24 done   errors met: {e:2}   tool calls: {sum(len(s) for a, s, db, m in R)}")
+    a, s, db, m = run("I'm Kabir Rao. Cancel my order.", hints=True); print("\nwith a hint, one task:"); [print(f"   {c['tool']}({c['args']}) → {o[:90]}") for c, o in s]; print(f"   answer: {a}")
+
+<span class="c"># Output:</span>
+<span class="c"># stop at the first error     9 of 24 done   errors met: 11   tool calls: 31</span>
+<span class="c"># send the error back        14 of 24 done   errors met: 26   tool calls: 46</span>
+<span class="c"># send it back with a hint   13 of 24 done   errors met: 28   tool calls: 51</span>
+<span class="c"># </span>
+<span class="c"># with a hint, one task:</span>
+<span class="c">#    cancel({'order': 1234567890}) → error: order must be a 4-digit order number, got 1234567890</span>
+<span class="c">#    answer: The order number 1234567890 is not a valid 4-digit order number. Please check the order number and try again.</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="li">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Step and cost limits</h2>
+  <p class="lede">A child is allowed to ask “why?” five times before dinner. After that, dinner. Not because the sixth question is bad, but because some questions never end.</p>
+  <div class="scene" data-scene="li"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Limit 1: nothing ends with an answer. Limit 2: 10 done. From 4 on: 13, and no more.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Every step sends the whole conversation again</b>: per task 746 pieces with limit 4, 1,180 with limit 10, for the same 13 done.</p>
+  <p style="max-width:78ch;color:var(--body)">3 tasks repeated the same call three times or more; one ten times. Stop on repetition, not only on the count.</p>
+  <div class="scroll"><table><thead><tr><th>At most … calls</th><th>Done (24)</th><th>Without an answer</th><th>Pieces read per task</th></tr></thead><tbody><tr><td>1</td><td>1</td><td>24</td><td>444</td></tr><tr><td>2</td><td>10</td><td>11</td><td>589</td></tr><tr><td>3</td><td>12</td><td>7</td><td>697</td></tr><tr><td><b>4</b></td><td><b>13</b></td><td>3</td><td><b>746</b></td></tr><tr><td>6</td><td>13</td><td>3</td><td>865</td></tr><tr><td>10</td><td>13</td><td>3</td><td><b>1,180</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what a stuck task costs</h3>
+  <ol class="oneline"><li>Divya Nair: track without a number, error, track again … ten times.</li><li>Step 1 sends 190 pieces, each further step about 30 more: 190, 220, 250 … 460.</li><li>Ten steps: about 3,250 pieces for nothing, against 400 for a task done in two.</li><li>At ₹80 per million: tiny for one, but a stuck loop across a million chats is a bill.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Limit = longest right path + a margin for one error.</li><li>A money limit as well as a step limit (exercise).</li><li>Stop on the same call three times, with what’s done so far.</li><li>Shorten tool results before they go back.</li><li>Stopping is an answer too: say what’s done and who takes over.</li></ul></div>
+  <details class="code"><summary>Python: limits, pieces, and loops</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_4.py</a></div><pre><code><span class="c"># Purpose: step 4: limits. How many steps does a task need, how much is read in all (every step sends everything again), and what a limit does to the result. Plus: the same call three times is a loop, not progress.</span>
+import desk
+from b13_2 import run
+from lab import llm
+def pieces(m): return sum(len(llm().tokenize(x["content"].encode(), add_bos=False)) for x in m)
+if __name__ == "__main__":
+    for limit in (1, 2, 3, 4, 6, 10):
+        R = [run(t, limit=limit, hints=True) for t, n, c in desk.TASKS]; ok = sum(bool(c(db, a)) for (t, n, c), (a, s, db, m) in zip(desk.TASKS, R)); read = [sum(pieces(m[:i]) for i in range(2, len(m) + 1, 2)) for a, s, db, m in R]; print(f"at most {limit:2} tool calls: {ok:2} of 24 done, {sum(not a for a, s, db, m in R):2} without an answer, pieces read per task {sum(read) / 24:5.0f}")
+    a, s, db, m = run("Cancel order 1060 and give me my money back.", hints=True, limit=10); reads = [pieces(m[:i]) for i in range(2, len(m) + 1, 2)]; print("\none task, pieces sent to the model at each step:", reads, "→ in all", sum(reads))
+    R = [run(t, limit=10, hints=True) for t, n, c in desk.TASKS]; rep = [(t, [x["tool"] for x, _ in s]) for (t, n, c), (a, s, db, m) in zip(desk.TASKS, R) if any(s[i][0] == s[i + 1][0] == s[i + 2][0] for i in range(len(s) - 2))]; print(f"tasks where the same call came three times in a row: {len(rep)}" + (f", e.g. {rep[0][0]!r}: {rep[0][1]}" if rep else ""))
+
+<span class="c"># Output:</span>
+<span class="c"># at most  1 tool calls:  1 of 24 done, 24 without an answer, pieces read per task   444</span>
+<span class="c"># at most  2 tool calls: 10 of 24 done, 11 without an answer, pieces read per task   589</span>
+<span class="c"># at most  3 tool calls: 12 of 24 done,  7 without an answer, pieces read per task   697</span>
+<span class="c"># at most  4 tool calls: 13 of 24 done,  3 without an answer, pieces read per task   746</span>
+<span class="c"># at most  6 tool calls: 13 of 24 done,  3 without an answer, pieces read per task   865</span>
+<span class="c"># at most 10 tool calls: 13 of 24 done,  3 without an answer, pieces read per task  1180</span>
+<span class="c"># </span>
+<span class="c"># one task, pieces sent to the model at each step: [187, 216] → in all 403</span>
+<span class="c"># tasks where the same call came three times in a row: 3, e.g. "Where is Divya Nair's parcel?": ['track', 'track', 'track', 'track', 'track', 'track', 'track', 'track', 'track', 'track']</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sv">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Saving and resuming</h2>
+  <p class="lede">Someone hands over a cheque and the post office loses power before the receipt is printed. If he simply hands over another cheque, he pays twice. The cheque number is what protects him.</p>
+  <div class="scene" data-scene="sv"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">After every step the state is written: new file, then rename, so it’s never half a file.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>If the machine dies after a payment but before saving, the resumed task pays again</b>: order 1071 twice.</p>
+  <p style="max-width:78ch;color:var(--body)">With an idempotency key per action (task and step), the payment service answers “already paid”: once.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Payments really made</th></tr></thead><tbody><tr><td>no key</td><td>1060, 1071, <b>1071</b></td></tr><tr><td><b>key per action</b></td><td><b>1060, 1071</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the key</h3>
+  <ol class="oneline"><li>Key = “refund-” + order + “-” + step: refund-1071-1.</li><li>First time: the service stores the key and pays.</li><li>The machine dies; the agent resumes step 1 and sends the same key.</li><li>The service finds the key and answers “already paid”, without paying.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Save the whole conversation too: resuming needs what the model saw.</li><li>Every tool that changes something takes a key; reading tools don’t need one.</li><li>The key has to be the same on the second try: made from task and step, never random.</li><li>Durable workflow engines do this for you (topic 83).</li><li>Test it: kill the process on purpose between tool and save.</li></ul></div>
+  <details class="code"><summary>Python: a crash at the worst moment</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_5.py</a></div><pre><code><span class="c"># Purpose: step 5: saving and resuming. The state is written after every step; the machine dies after a tool has run but before the state was saved. Without an idempotency key the customer gets the money twice.</span>
+import json, os
+PAID = []
+def pay(order, key=None, seen=set()):          <span class="c"># a payment service: with a key it remembers what it already did</span>
+    if key and key in seen: return f"already paid ({key})"
+    seen.add(key) if key else None; PAID.append(order); return f"paid for order {order}"
+def run(plan, f, crash_after=None, keys=False):
+    s = json.load(open(f)) if os.path.exists(f) else {"step": 0, "done": []}
+    while s["step"] &lt; len(plan):
+        order = plan[s["step"]]; out = pay(order, key=f"refund-{order}-{s['step']}" if keys else None)
+        if crash_after == s["step"]: raise SystemExit("the machine dies before saving")
+        s["done"].append(out); s["step"] += 1; json.dump(s, open(f + ".tmp", "w")); os.replace(f + ".tmp", f)          <span class="c"># write, then rename: never half a file</span>
+    return s
+if __name__ == "__main__":
+    for keys in (False, True):
+        PAID.clear(); f = f"/tmp/state{keys}.json"; os.path.exists(f) and os.remove(f); pay.__defaults__[1].clear()
+        try: run([1060, 1071], f, crash_after=1, keys=keys)
+        except SystemExit as e: print(f"{'with keys' if keys else 'no keys':9}: {e}; saved: step {json.load(open(f))['step']}")
+        s = run([1060, 1071], f, keys=keys); print(f"           resumed, finished at step {s['step']}; payments really made: {PAID}  ← order 1071 {'once' if PAID.count(1071) == 1 else 'TWICE'}")
+
+<span class="c"># Output:</span>
+<span class="c"># no keys  : the machine dies before saving; saved: step 1</span>
+<span class="c">#            resumed, finished at step 2; payments really made: [1060, 1071, 1071]  ← order 1071 TWICE</span>
+<span class="c"># with keys: the machine dies before saving; saved: step 1</span>
+<span class="c">#            resumed, finished at step 2; payments really made: [1060, 1071]  ← order 1071 once</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>A trace</h2>
+  <p class="lede">A plane’s black box doesn’t make flying safer by itself. It makes the next flight safer, because after something goes wrong everyone can see exactly what happened.</p>
+  <div class="scene" data-scene="tr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Every model call and tool call becomes a span: kind, time, pieces, what went in, what came out.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>“Cancel 1060 and give me my money back”: the trace shows cancel, then answer, and no refund.</b> The answer sounded complete.</p>
+  <p style="max-width:78ch;color:var(--body)">12 tasks: the model took 72.8 s, the tools 0.00 s. A failed trace becomes a test case.</p>
+  <div class="scroll"><table><thead><tr><th>Span</th><th>Time</th><th>Pieces in</th><th>Out</th></tr></thead><tbody><tr><td>model</td><td>2,822 ms</td><td>187</td><td>cancel(order: 1060)</td></tr><tr><td>tool cancel</td><td>0 ms</td><td></td><td>order 1060 cancelled</td></tr><tr><td>model</td><td>2,934 ms</td><td>216</td><td>answer: “Your order 1060 has been cancelled …”</td></tr><tr><td colspan="4"><b>refund: never called</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where the 73 seconds went</h3>
+  <ol class="oneline"><li>45 spans for 12 tasks: 33 model calls, 12 tool calls.</li><li>Model calls: about 2.2 s each, 72.8 s in all.</li><li>Tools: a small database, microseconds.</li><li>So: fewer steps and shorter prompts make it faster, not faster tools.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One trace ID per task, carried into every span.</li><li>Store inputs and outputs, shortened, and without personal data (topic 140).</li><li>Count spans per task kind: “refund requests take 4 calls” is a number to watch.</li><li>Look at three traces of failures every week.</li><li>Every failure that matters becomes a test (topic 147).</li></ul></div>
+  <details class="code"><summary>Python: spans for every call</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_6.py</a></div><pre><code><span class="c"># Purpose: step 6: a trace. Every model call and every tool call becomes a span with start, end, size and content; one task as a tree, then where the time goes across all 24.</span>
+import json, time
+import b13_2, desk
+from lab import llm
+SPANS = []
+def span(kind, name, f, *a, **k):
+    t = time.perf_counter(); out = f(*a, **k); SPANS.append({"kind": kind, "name": name, "ms": (time.perf_counter() - t) * 1000, "in": str(a or k)[:60], "out": str(out)[:60]}); return out
+def traced_model(m):
+    import lab; key = len(lab._c); t = time.perf_counter(); out = b13_2.model(m); ms = (time.perf_counter() - t) * 1000
+    n = sum(len(llm().tokenize(x["content"].encode(), add_bos=False)) for x in m); SPANS.append({"kind": "model", "name": out["tool"], "ms": ms, "pieces": n, "in": m[-1]["content"][:50], "out": json.dumps(out)[:60]}); return out
+if __name__ == "__main__":
+    import lab, os; old = lab.chat
+    def fresh(*a, **k):          <span class="c"># measure the real time: switch off the answers stored on disk for this run</span>
+        lab_dir = lab.DIR; r = lab.llm().create_chat_completion([dict(x, content=x["content"] + (" /no_think" if x is a[0][-1] and x["role"] == "user" else "")) for x in a[0]], max_tokens=k.get("max_tokens", 120), temperature=0, seed=0, response_format=k.get("response_format"))["choices"][0]["message"]["content"]; return r.split("&lt;/think&gt;")[-1].strip()
+    b13_2.chat = fresh; orig = dict(b13_2.REG)
+    for n, r in orig.items(): b13_2.REG[n] = dict(r, run=(lambda n, f: lambda **a: span("tool", n, f, **a))(n, r["run"]))
+    a, s, db, m = b13_2.run("Cancel order 1060 and give me my money back.", decide=traced_model, hints=True); print("task: Cancel order 1060 and give me my money back.")
+    for x in SPANS: print(f"   {'model' if x['kind'] == 'model' else '  tool'} {x['name']:11} {x['ms']:7.0f} ms  {('%d pieces in' % x['pieces']) if 'pieces' in x else '':15} → {x['out']}")
+    SPANS.clear(); [b13_2.run(t, decide=traced_model, hints=True) for t, n, c in desk.TASKS[:12]]; M = sum(x["ms"] for x in SPANS if x["kind"] == "model"); T = sum(x["ms"] for x in SPANS if x["kind"] == "tool"); open("/tmp/trace.jsonl", "w").write("\n".join(map(json.dumps, SPANS)))
+    print(f"\n12 tasks: {len(SPANS)} spans, model {M / 1000:.1f} s, tools {T / 1000:.2f} s = {T / (M + T):.1%} of the time; the trace file is {os.path.getsize('/tmp/trace.jsonl') / 1024:.0f} KB")
+
+<span class="c"># Output:</span>
+<span class="c"># task: Cancel order 1060 and give me my money back.</span>
+<span class="c">#    model cancel         2822 ms  187 pieces in   → {"tool": "cancel", "args": {"order": 1060}}</span>
+<span class="c">#      tool cancel            0 ms                  → order 1060 cancelled</span>
+<span class="c">#    model answer         2934 ms  216 pieces in   → {"tool": "answer", "args": {"text": "Your order 1060 has bee</span>
+<span class="c"># </span>
+<span class="c"># 12 tasks: 45 spans, model 72.8 s, tools 0.00 s = 0.0% of the time; the trace file is 8 KB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “build an agent without a framework”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Loop</b><span>model → tool → result</span></div><div><b>2. Tools</b><span>schemas, validation</span></div><div><b>3. Control</b><span>errors, limits, loops</span></div><div><b>4. Ops</b><span>checkpoint, keys, traces</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The core is a while loop: the model gets the conversation and tool schemas, returns a structured call, my code validates and executes it and appends the result, until it returns an answer or hits a limit. I generate schemas from the tool functions’ type hints, use constrained decoding for the shape, and still validate ranges, enums and unknown arguments, because the grammar can’t express everything. Errors go back to the model as observations; on the shop’s twenty-four tasks that took a small model from nine done to fourteen, compared with stopping at the first error. Limits: a step limit just above the longest correct path, a budget, and detection of the same call three times, returning what’s been done. Every step is checkpointed with an atomic write, and every side-effecting call carries an idempotency key, because a crash between the action and the checkpoint would otherwise repeat it; in my test that paid one refund twice. And every model and tool call is a span in a trace: that’s how I found a task where the answer said done but the refund was never called, which then became a test.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you add human approval for refunds over ₹5,000?</li><li>Two tools at once: when and how?</li><li>How would you test this agent in CI?</li><li>How do you stop prompt injection from tool results?</li><li>When would you move to a framework or a workflow engine?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Deterministic where possible</th><td>If a task always needs the same steps, write a workflow (topic 74). The loop is for the rest.</td></tr><tr><th>Tool design</th><td>Most gains came from tools and messages, not the model. Review tool descriptions like an API.</td></tr><tr><th>Rights</th><td>The model asks; a policy decides. Money and data changes need limits per customer, and approval above them (topic 84).</td></tr><tr><th>Idempotency</th><td>Required for every side-effecting tool, tested by killing the process.</td></tr><tr><th>Budgets</th><td>Per task and per customer per day; alerts when they’re hit.</td></tr><tr><th>Observability</th><td>Traces from day one; three failure traces read every week.</td></tr><tr><th>Evals</th><td>The 24 tasks are the contract: every change runs them; failures from production are added.</td></tr><tr><th>Exit</th><td>Know what a framework would give you (durable state, tracing, retries) and adopt it when writing those yourself costs more.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Extend the loop with two stops: a budget in rupees (estimate the pieces of each call before making it; stop if it would go over), and loop detection (the same call with the same arguments three times in a row).</p>
+  <p style="max-width:78ch;color:var(--body)">In both cases the customer gets a message with what’s been done so far, never silence. Test with models played from a list.</p>
+  <details class="code"><summary>Solution: a budget and loop detection</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b13_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b13_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: the loop with a budget in rupees and loop detection. When either stops it, the customer gets what's been done so far instead of silence. Tested with models played from a list.</span>
+import json
+def run(task, decide, tools, max_steps=8, max_rupees=.05, price=80e-6, count=lambda m: sum(len(x["content"]) // 4 for x in m)):
+    m = [{"role": "user", "content": task}]; done, spent, last = [], 0., []
+    for _ in range(max_steps):
+        cost = count(m) * price
+        if spent + cost &gt; max_rupees: return f"I stopped to stay within the budget. Done so far: {'; '.join(done) or 'nothing'}.", spent
+        spent += cost; c = decide(m); key = json.dumps(c, sort_keys=True); last = (last + [key])[-3:]
+        if c["tool"] == "answer": return c["text"], spent
+        if len(last) == 3 and len(set(last)) == 1: return f"I seem to be going round in circles, so a colleague will look at it. Done so far: {'; '.join(done) or 'nothing'}.", spent
+        out = tools[c["tool"]](c.get("arg")); done.append(f"{c['tool']}: {out}"); m += [{"role": "assistant", "content": key}, {"role": "user", "content": out}]
+    return f"I ran out of steps. Done so far: {'; '.join(done)}.", spent
+if __name__ == "__main__":
+    tools = {"track": lambda x: "Mumbai hub", "cancel": lambda x: f"order {x} cancelled"}
+    same = lambda m: {"tool": "track", "arg": 1070}; print(run("Where is 1070?", same, tools)[0]); assert "circles" in run("Where is 1070?", same, tools)[0]
+    it = iter([{"tool": "cancel", "arg": 1060}] + [{"tool": "track", "arg": i} for i in range(20)]); r, s = run("x" * 2000, lambda m: next(it), tools); print(r[:90], f"(₹{s:.3f})"); assert "budget" in r and "cancelled" in r
+    ok = iter([{"tool": "cancel", "arg": 1060}, {"tool": "answer", "text": "Cancelled."}]); assert run("Cancel 1060", lambda m: next(ok), tools)[0] == "Cancelled."; print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># I seem to be going round in circles, so a colleague will look at it. Done so far: track: Mumbai hub; track: Mumbai hub.</span>
+<span class="c"># I stopped to stay within the budget. Done so far: cancel: order 1060 cancelled. (₹0.040)</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does an agent task cost?</h2>
+  <p class="lede">Steps and sizes → pieces read and rupees.</p>
+  <div class="calc">
+   <div>
+    <label for="sA">Steps (model calls)<input id="sA" type="number" inputmode="decimal" min="0" step="any" value="3"></label>
+    <label for="fA">Pieces at the first step<input id="fA" type="number" inputmode="decimal" min="0" step="any" value="190"></label>
+    <label for="gA">Pieces added per step<input id="gA" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="oA">Pieces written per step<input id="oA" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="qA">Tasks a day, thousand<input id="qA" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="3|190|30|30|20">our desk</button><button class="chip" type="button" data-p="10|190|30|30|20">a stuck task</button><button class="chip" type="button" data-p="8|3000|800|200|20">a coding agent</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>10 lines</b><span>the loop</span></div><div><b>10 → 14</b><span>free text → typed</span></div><div><b>19</b><span>calls stopped by the check</span></div><div><b>9 / 14 / 13</b><span>stop / back / hint</span></div><div><b>1234567890</b><span>an invented order number</span></div><div><b>4</b><span>the step limit that’s enough</span></div><div><b>746 → 1,180</b><span>pieces, limit 4 → 10</span></div><div><b>track × 10</b><span>a loop</span></div><div><b>1071 twice</b><span>no idempotency key</span></div><div><b>refund?</b><span>never called</span></div><div><b>72.8 s / 0 s</b><span>model / tools</span></div><div><b>8 KB</b><span>trace of 12 tasks</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B13 in AI Engineer, Volume 5. That was B13. Next: B14, an MCP server and an agent skill: two tools and a resource, locally and over HTTP, with a login and tests.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"A loop: model, tool, result, again","objects":[{"id":"m","type":"server","x":90,"y":96,"w":1.2,"d":1.2,"h":1.4,"t":"purple","name":""},{"id":"t","type":"box","x":190,"y":110,"w":1.2,"d":1.2,"h":0.6,"t":"amber","name":""},{"id":"a","type":"box","x":250,"y":70,"w":1,"d":1,"h":0.5,"t":"lime","name":""}],"steps":[{"o":{},"f":[{"p":["m","t","m"],"t":"amber","r":3}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"10 against 14 tasks done","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.2,"t":"gray","name":"10"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":1.7,"t":"lime","name":"14"}],"steps":[{"o":{},"f":[]}]},"wl":{"own":1,"vb":[420,266],"label":"Ask, run, show, again","mean":{"purple":"Model","blue":"Request","amber":"Tool","lime":"Answer","red":"Wrong"},"objects":[{"id":"u","type":"crowd","x":40,"y":110,"size":1.5,"n":1,"name":"customer","who":1},{"id":"m","type":"server","x":150,"y":110,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"t0","type":"box","x":36,"y":188,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"find","pb":1},{"id":"t1","type":"box","x":98,"y":188,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"track","pb":1},{"id":"t2","type":"box","x":160,"y":188,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"stock","pb":1},{"id":"t3","type":"box","x":222,"y":188,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"book","pb":1},{"id":"t4","type":"box","x":36,"y":232,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"cancel","pb":1},{"id":"t5","type":"box","x":98,"y":232,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"refund","pb":1},{"id":"t6","type":"box","x":160,"y":232,"w":0.9,"d":0.9,"h":0.45,"t":"gray","name":"note","pb":1},{"id":"a","type":"box","x":300,"y":120,"w":1.3,"d":1.3,"h":0.6,"t":"lime","name":"answer","pb":1,"g":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the loop","rows":["while steps < limit:","  call = model(messages)","  if answer: stop","  run tool, add result"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":250,"name":""}],"steps":[{"title":"The model decides, the program does","m":[["Model says","{\"tool\": \"cancel\", …}"],["Program","runs cancel(1060)"],["Result","goes back as a message"],["Loop","until “answer”"]],"o":{"a":{"g":1},"z":{"p":"=a while loop, nothing more","pt":"purple"}},"f":[{"p":["u","m"],"t":"ink","r":3}],"what":"An agent is less mysterious than it sounds: <b>a while loop<\/b>. The model gets the conversation and the list of tools, and replies with JSON: which tool, with what. The program runs it and adds the result to the conversation. Repeat until the model says “answer”.","say":"Agent = LLM in a loop with tools (topic 73).","ask":["Who runs the tool, the model?","Never. The model only writes a wish. Your program decides whether and how it’s carried out."]},{"title":"Played from a list: the loop works","m":[["Model","three decisions from a list"],["cancel(1060)","cancelled"],["refund(1060)","₹2,999 back"],["Check","task done"]],"o":{"t4":{"t":"amber"},"t5":{"t":"amber"},"a":{"g":0},"k":{"t":"lime","nm":"played from a list","rows":["cancel   → cancelled","refund   → ₹2,999","answer   → done","check: task done ✓"],"hl":{"3":"lime"}},"z":{"p":"=test the loop without a model","pt":"lime"}},"f":[{"p":["m","t4"],"t":"amber","r":3},{"p":["m","t5"],"t":"amber","r":3}],"what":"Before any model: a fake one that plays its decisions from a list. With it the loop can be tested in milliseconds: <b>the right tool runs, the result arrives, the loop stops at “answer”<\/b>, and the shop’s database says the task is done. Every later change is tested like this first.","say":"Scripted model for deterministic loop tests.","ask":["Isn’t that cheating?","It’s the opposite: it separates bugs in your loop from mistakes of the model."]},{"title":"The real small model: 10 of 24","m":[["Tasks","24, with a check each"],["Done","10"],["Tool calls","2.9 on average"],["Cut off in the JSON","1"]],"o":{"m":{"t":"red"},"a":{"g":0,"t":"red"},"k":{"t":"red","nm":"0.6B, free text","rows":["done          10 / 24","calls each       2.9","JSON cut off       1",""],"hl":{"0":"red"}},"z":{"p":"=fine loop, small brain","pt":"red"}},"f":[{"p":["u","m","t0","m","t4"],"t":"blue","r":4}],"what":"The same loop with the small 0.6-billion model and the shop’s 24 tasks (topic 73): <b>10 done<\/b>. Once the answer was cut off at 120 pieces in the middle of the JSON: a grammar forces the shape, but can’t make the answer short enough. The loop must survive that too.","say":"Robust parsing: truncated output still breaks JSON.","ask":["Why so few?","A small model, and tools that take free text. The next two parts change only the program, and get to 14."]},{"title":"Everything else is detail","m":[["Typed tools","part 2"],["Errors back","part 3"],["Limits","part 4"],["Saving, tracing","parts 5, 6"]],"o":{"a":{"g":0,"t":"lime"},"m":{"t":"purple"},"k":{"t":"lime","nm":"what follows","rows":["2 typed tools","3 errors back","4 limits","5 resume, 6 trace"],"hl":{}},"z":{"p":"=the loop stays 10 lines","pt":"lime"}},"f":[{"p":["u","m","a"],"t":"lime","r":3}],"what":"The loop stays ten lines. What makes it work in practice is around it: <b>tools that check their arguments, errors that go back, limits, saving, and a trace<\/b>. Frameworks (topic 78) are mostly these five things, written for you.","say":"The loop is trivial; the harness is the work.","ask":["Then why not a framework?","Fine, once you know these five. Then you can judge whether it does them the way you need."]}]},"rg":{"own":1,"vb":[420,256],"label":"Tools that know their own arguments","mean":{"gray":"Free text","purple":"Schema","amber":"Checked","lime":"Runs","red":"Stopped"},"objects":[{"id":"f","type":"box","x":70,"y":100,"w":1.5,"d":1.5,"h":0.6,"t":"gray","name":"cancel(order: int)","pb":1},{"id":"s","type":"box","x":150,"y":176,"w":1.5,"d":1.5,"h":0.6,"t":"purple","name":"schema","pb":1,"g":1},{"id":"c","type":"box","x":236,"y":120,"w":1.4,"d":1.4,"h":0.6,"t":"amber","name":"check","pb":1,"g":1},{"id":"r","type":"box","x":330,"y":180,"w":1.3,"d":1.3,"h":0.7,"t":"lime","name":"cancel","pb":1,"g":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"a call","rows":["{\"tool\": \"cancel\","," \"args\": {\"order\":","          1060}}",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Free text: “input”: anything","m":[["Before","{\"tool\", \"input\": text}"],["The model wrote","“order 1060 please”"],["The tool","has to dig the number out"],["Done","10 of 24"]],"o":{"f":{"t":"gray","p":"=“input”: text"},"s":{"g":1},"c":{"g":1},"r":{"g":1},"k":{"t":"gray","nm":"free text","rows":["{\"tool\": \"cancel\","," \"input\": \"order","  1060 please\"}",""],"hl":{}},"z":{"p":"=a note scribbled on paper","pt":"gray"}},"f":[],"what":"In part 1 every tool took one free text. Every tool then has to <b>dig out what it needs<\/b>: the number from “order 1060 please”, the product from “the 410 mixer”. Some do it well, some not. The model can’t know what each one expects.","say":"Untyped tool inputs push parsing into every tool.","ask":["Isn’t free text more flexible?","For the model, yes. For your program it’s a guessing game in seven places."]},{"title":"The function says what it needs","m":[["Type hints","order: int"],["Decorator","reads them"],["Schema","{\"order\": integer}"],["Description","from the docstring"]],"o":{"f":{"p":"=cancel(order: int)"},"s":{"g":0},"k":{"t":"purple","nm":"from the function","rows":["cancel(order: integer)","“cancel an order that","is still processing”",""],"hl":{"0":"purple"}},"z":{"p":"=the label is on the box","pt":"purple"}},"f":[{"p":["f","s"],"t":"purple","r":3}],"what":"A small decorator reads the function: its name, its <b>type hints<\/b> and its docstring, and makes the schema from them. Products become a list of allowed codes. Nobody writes the schema by hand, so it can’t drift away from the function.","say":"Generate JSON schema from signatures.","ask":["Is that what the libraries do?","Yes: Pydantic, the SDKs and MCP (build 14) do exactly this."]},{"title":"Grammar: the shape, not the range","m":[["Grammar","only valid JSON with these keys"],["But","order: 1234567890 is an integer"],["Our check","4 digits, known codes, no extra keys"],["Stopped","19 calls"]],"o":{"s":{"g":0},"c":{"g":0,"t":"amber"},"k":{"t":"red","nm":"stopped by the check","rows":["order must be 4 digits","product: a known code","refund needs order","find takes only query"],"hl":{"0":"red"}},"z":{"p":"=the form, then the bouncer","pt":"amber"}},"f":[{"p":["f","s","c"],"t":"amber","r":4}],"what":"The small model can only write JSON that fits the shape (constrained decoding, topic 37). But the grammar doesn’t know <b>“4 digits”<\/b>, and the runtime even crashed with too many nested length limits. So the program checks every call: range, known codes, required and unknown arguments. 19 calls were stopped before running.","say":"Validate semantically after constrained decoding.","ask":["Why not put the range into the schema?","Put it in, and check anyway. The schema is a wish to the model, the check is the law."]},{"title":"Typed and checked: 14 of 24","m":[["Free text","10 of 24"],["Typed and checked","14 of 24"],["Changed","only the program"],["Same model","0.6 billion"]],"o":{"s":{"g":0},"c":{"g":0},"r":{"g":0},"k":{"t":"lime","nm":"24 tasks","rows":["free text        10","typed, checked   14","","same model"],"hl":{"1":"lime"}},"z":{"p":"=better tools, same brain","pt":"lime"}},"f":[{"p":["f","s","c","r"],"t":"lime","r":4}],"what":"Same model, same tasks: <b>10 → 14 done<\/b>, only because the tools now say exactly what they need and the program says exactly what was wrong. That’s cheaper than any larger model, and it helps the larger ones too.","say":"Interface design matters as much as model size.","ask":["Which was the most common mistake?","find_order with “order” instead of “query”: the check says so, and the next try is right."]}]},"er":{"own":1,"vb":[420,222],"label":"When a tool says no","mean":{"red":"Stopped","amber":"Error sent back","lime":"Done","gray":"Not run"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"stop","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"back","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"hint","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"tasks done of 24"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"an error","rows":["cancel(1042):","error: order is already","shipped, it can’t be","cancelled"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Stop at the first error: 9","m":[["First error","end of the task"],["Done","9 of 24"],["Errors met","11"],["Tool calls","31"]],"o":{"x1":{"t":"red","h":0.94,"p":"=9"},"z":{"p":"=one wrong turn, give up","pt":"red"}},"f":[],"what":"The obvious way to program it: an error means stop, tell the customer something went wrong. <b>9 of 24<\/b>. Many of these errors are harmless: the wrong argument name, an order looked up by number instead of by name. The model could have repaired them itself.","say":"Fail-fast loses recoverable errors.","ask":["When is stopping right?","When the error is about money or rights: “not allowed”, “limit exceeded”. Then a person, not a retry."]},{"title":"Send the error back: 14","m":[["Error","becomes a message"],["Model","reads it, tries again"],["Done","14 of 24"],["Errors met","26: more tries"]],"o":{"x2":{"t":"amber","h":1.46,"p":"=14"},"k":{"t":"amber","nm":"error as a message","rows":["Result of cancel:","error: order must be","a 4-digit order","number, got 51"],"hl":{"1":"amber"}},"z":{"p":"=let it read the error","pt":"amber"}},"f":[],"what":"Instead, the error goes back like any result: “Result of cancel: error: order must be a 4-digit order number, got 51”. The model reads it and tries again. <b>14 of 24<\/b>, with 26 errors met along the way. An error message is a prompt: write it for the model.","say":"Errors as observations enable self-correction.","ask":["Doesn’t it loop for ever?","It can: part 4 sets a limit and spots the same call three times."]},{"title":"With a hint: 13, no better","m":[["Hint","“use find_order first”"],["Done","13 of 24"],["Errors met","28"],["Here","our checks already say it"]],"o":{"x3":{"t":"amber","h":1.35,"p":"=13"},"k":{"t":"gray","nm":"24 tasks","rows":["stop at first      9","send back         14","with a hint       13",""],"hl":{"1":"lime"}},"z":{"p":"=more words, no more help","pt":"gray"}},"f":[],"what":"In topic 75 hints in the errors helped a lot. Here they don’t: <b>13 instead of 14<\/b>, within chance. Our typed checks already say what’s wrong and what’s expected. A hint helps when the error alone doesn’t point the way; it doesn’t replace a clear message.","say":"Hints help only when errors are uninformative.","ask":["Should I leave them out then?","Keep them short and only where the way isn’t obvious. Measure, as here."]},{"title":"What it can’t repair: inventing","m":[["Task","“I’m Kabir Rao. Cancel my order.”"],["Model","cancel(1234567890)"],["Check","not 4 digits"],["Then","gave up, asked the customer"]],"o":{"x1":{"t":"red","h":0.94,"p":"=9"},"x2":{"t":"amber","h":1.46,"p":"=14"},"x3":{"t":"amber","h":1.35,"p":"=13"},"k":{"t":"red","nm":"one task","rows":["cancel(1234567890)","→ must be 4 digits","answer: “please check","the order number”"],"hl":{"0":"red"}},"z":{"p":"=made up a number","pt":"red"}},"f":[],"what":"One task shows the limit: the model <b>made up an order number<\/b> instead of looking up Kabir Rao by name. The check stopped it, and the model gave up politely. Errors can repair a wrong call; they can’t teach the plan “first look up, then act”. That needs examples or a larger model (topic 80).","say":"Validation stops harm, not planning errors.","ask":["Is giving up good here?","Much better than cancelling the wrong order. It’s the second-best outcome."]}]},"li":{"own":1,"vb":[420,222],"label":"How many steps, and at what price?","mean":{"lime":"Done","red":"No answer","amber":"Read again","gray":"Unused"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"3","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"4","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"10","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"calls allowed: tasks done"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"every step sends","rows":["the rules","the question","every call so far","every result so far"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Limit 1: hardly anything done","m":[["At most 1 call","1 of 24 done"],["Without an answer","24"],["Limit 2","10 done"],["Most need","2 to 3 steps"]],"o":{"x1":{"t":"red","h":0.1,"p":"=1"},"x2":{"t":"amber","h":1.04,"p":"=10"},"z":{"p":"=too short a leash","pt":"red"}},"f":[],"what":"A limit says: after so many tool calls, stop. With one call <b>nothing ends with an answer<\/b>: every task needs at least a look-up and the answer. With two, 10 are done. The limit has to fit the tasks: count the steps the right path needs.","say":"Step limit vs task depth.","ask":["Then why a limit at all?","Because without one a model that’s stuck burns money for ever."]},{"title":"From 4 on: 13, and more costs more","m":[["Limit 3","12"],["Limit 4","13"],["Limit 10","13"],["Pieces per task","746 → 1,180"]],"o":{"x3":{"t":"lime","h":1.25,"p":"=12"},"x4":{"t":"lime","h":1.35,"p":"=13"},"x5":{"t":"lime","h":1.35,"p":"=13"},"k":{"t":"amber","nm":"limit | done | pieces","rows":["  2     10     589","  4     13     746","  6     13     865"," 10     13   1,180"],"hl":{"1":"lime","3":"red"}},"z":{"p":"=more rope, same result","pt":"amber"}},"f":[],"what":"From 4 calls on, nothing more gets done, but <b>the pieces read grow from 746 to 1,180<\/b> per task: the stuck tasks use their whole allowance. The best limit is just above what the longest right path needs, here 4.","say":"Set limits from the step distribution.","ask":["How do I find that number?","Look at the done tasks in a trace: the longest took 3 calls. Limit 4, plus a margin for one error."]},{"title":"Every step reads everything again","m":[["Step 1","187 pieces"],["Step 2","216 pieces"],["10 steps","a growing sum"],["So","cost grows faster than steps"]],"o":{"x1":{"t":"amber","h":0.5,"p":"=187"},"x2":{"t":"amber","h":0.58,"p":"=216"},"n":{"p":"=pieces sent per step, one task"},"x3":{"off":1,"g":1,"p":"="},"x4":{"off":1,"g":1,"p":"="},"x5":{"off":1,"g":1,"p":"="},"k":{"t":"amber","nm":"one task","rows":["step 1     187 pieces","step 2     216 pieces","in all     403",""],"hl":{"2":"amber"}},"z":{"p":"=reread the whole file each time","pt":"amber"}},"f":[],"what":"The model remembers nothing between calls: <b>every step sends the whole conversation again<\/b>, rules, question, every call and every result. Step 1: 187 pieces, step 2: 216, and so on. Ten steps cost far more than ten times one. A cache for the unchanged beginning helps (topic 108).","say":"Context grows per step; cost is superlinear.","ask":["And with long tool results?","Then it grows fast. Shorten results before they go back: the model rarely needs 50 rows."]},{"title":"The same call three times: a loop","m":[["Tasks","3 of 24"],["Divya Nair","track × 10"],["Rule","same call 3 times → stop"],["Then","hand over to a person"]],"o":{"x1":{"t":"red","h":0.1,"p":"=1"},"x2":{"t":"amber","h":1.04,"p":"=10"},"x3":{"t":"lime","h":1.25,"p":"=12"},"x4":{"t":"lime","h":1.35,"p":"=13"},"x5":{"t":"lime","h":1.35,"p":"=13"},"k":{"t":"red","nm":"Divya Nair’s parcel","rows":["track, track, track,","track, track, track,","track, track, track,","track  (10 ×)"],"hl":{"3":"red"}},"z":{"p":"=knocking on the same door","pt":"red"}},"f":[],"what":"In 3 tasks the model called the same tool with the same argument three times in a row; for Divya Nair <b>ten times<\/b>: track without an order number, error, track again. A step limit stops that late. Better: notice the repetition and stop at once, with what’s been done so far (the exercise).","say":"Loop detection on repeated identical calls.","ask":["Isn’t the error message telling it?","Yes, and it ignores it. Small models do that; large ones less often, but they do."]}]},"sv":{"own":1,"vb":[420,254],"label":"The machine dies at the worst moment","mean":{"lime":"Saved","amber":"Running","red":"Done twice","gray":"Not yet"},"objects":[{"id":"p1","type":"box","x":40,"y":140,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"pay 1060","pb":1},{"id":"p2","type":"box","x":120,"y":140,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"pay 1071","pb":1},{"id":"st","type":"cyl","x":210,"y":120,"r":1.1,"h":0.9,"t":"lime","name":"state file","pb":1},{"id":"pg","type":"box","x":300,"y":170,"w":1.4,"d":1.4,"h":0.7,"t":"gray","name":"payments","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"state.json","rows":["{\"step\": 1,"," \"done\": [\"paid","  1060\"]}",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"After every step: save","m":[["State","step, what’s done"],["Written","after each tool"],["How","new file, then rename"],["Never","half a file"]],"o":{"p1":{"t":"lime"},"st":{"t":"lime"},"pg":{"g":1},"z":{"p":"=a bookmark after each page","pt":"lime"}},"f":[{"p":["p1","st"],"t":"lime","r":3}],"what":"A task with several steps can take minutes, and machines restart. So after every step the state is written: which step, what’s been done, the conversation. <b>Write to a new file, then rename it<\/b>: if the machine dies while writing, the old file is still whole.","say":"Checkpoint state after every step; atomic rename.","ask":["Why not a database?","For a real service, yes (topic 83). The rule’s the same: one complete state per step."]},{"title":"It dies after paying, before saving","m":[["Step 2","pay 1071: done"],["Then","the machine dies"],["State file","still says step 1"],["Money","already gone"]],"o":{"p2":{"t":"amber"},"pg":{"g":0,"t":"amber","p":"=paid 1060, 1071"},"st":{"t":"red","p":"=says: step 1"},"k":{"t":"red","nm":"the worst moment","rows":["pay 1071 → done","save → never happened","file says: step 1",""],"hl":{"1":"red"}},"z":{"p":"=paid, but no receipt","pt":"red"}},"f":[{"p":["p2","pg"],"t":"amber","r":4}],"what":"The worst moment exists: the tool has done its work, the money has gone, and the machine dies <b>before the state is saved<\/b>. The file still says “step 1 done”. There’s no way to save first and pay afterwards: one of the two always comes first.","say":"The gap between side effect and checkpoint.","ask":["How often does that happen?","Rarely. Multiply by a million tasks, and it’s every day."]},{"title":"Resumed: 1071 paid twice","m":[["Resume","from step 1"],["Step 2 again","pay 1071"],["Payments","1060, 1071, 1071"],["Customer","happy, the shop not"]],"o":{"pg":{"t":"red","p":"=1060, 1071, 1071"},"p2":{"t":"red"},"st":{"t":"lime","p":"=step 2"},"k":{"t":"red","nm":"without a key","rows":["payments made:","1060, 1071, 1071","","1071 TWICE"],"hl":{"3":"red"}},"z":{"p":"=paid twice","pt":"red"}},"f":[{"p":["st","p2","pg"],"t":"red","r":4}],"what":"The program resumes from the file: step 2 isn’t done, so it runs again, and <b>order 1071 is paid twice<\/b>. Nothing in the loop is wrong. The tool simply can’t know that it’s the same request.","say":"At-least-once execution duplicates side effects.","ask":["Can’t the model notice?","It never knew about the first payment. Only the payment service can know."]},{"title":"With a key: paid once","m":[["Key","refund-1071-step1"],["Service","“I know this one”"],["Payments","1060, 1071"],["Rule","every action with a key"]],"o":{"pg":{"t":"lime","p":"=1060, 1071"},"p2":{"t":"lime"},"st":{"t":"lime","p":"=step 2"},"k":{"t":"lime","nm":"idempotency key","rows":["pay 1071, k1 → paid","(dies, resumes)","pay 1071, k1 →","  “already paid”"],"hl":{"3":"lime"}},"z":{"p":"=the same ticket number twice","pt":"lime"}},"f":[{"p":["st","p2","pg"],"t":"lime","r":3}],"what":"The remedy is old and boring: every action gets a key made of task and step, the <b>idempotency key<\/b>. The payment service remembers keys it has seen; the second request with the same key is answered with “already paid”. Paid once, however often the agent restarts.","say":"Idempotency keys make retries safe.","ask":["Do real payment services do that?","The large ones take such a key with every request. Use it, from day one."]}]},"tr":{"own":1,"vb":[420,270],"label":"What happened, step by step","mean":{"purple":"Model call","amber":"Tool call","red":"What’s missing","lime":"Becomes a test"},"objects":[{"id":"m1","type":"box","x":44,"y":100,"w":1.4,"d":1.4,"h":0.6,"t":"purple","name":"model 2.8 s","pb":1},{"id":"t1","type":"box","x":120,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"amber","name":"cancel 0 ms","pb":1},{"id":"m2","type":"box","x":196,"y":100,"w":1.4,"d":1.4,"h":0.6,"t":"purple","name":"model 2.9 s","pb":1},{"id":"t2","type":"box","x":272,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"red","name":"refund?","pb":1,"g":1},{"id":"ev","type":"box","x":340,"y":150,"w":1.3,"d":1.3,"h":0.6,"t":"lime","name":"test","pb":1,"g":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one span","rows":["kind: model","2,822 ms, 187 in","out: {\"tool\":","\"cancel\", …}"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":254,"name":""}],"steps":[{"title":"Every call is a span","m":[["Span","kind, name, time, size"],["Model call","2,822 ms, 187 pieces"],["Tool call","cancel: 0 ms"],["Written","one line of JSON each"]],"o":{"t2":{"g":1},"ev":{"g":1},"z":{"p":"=a flight recorder","pt":"purple"}},"f":[{"p":["m1","t1","m2"],"t":"purple","r":3}],"what":"A trace writes down every model call and every tool call as a <b>span<\/b>: what kind, how long, how many pieces, what went in, what came out. One line of JSON each, 8 KB for 12 tasks. Without it, the only thing you know about a failed task is “it failed”.","say":"Structured spans per model and tool call (topic 143).","ask":["Isn’t logging the same?","Logs are sentences. Spans have fields, belong to one task, and can be counted and searched."]},{"title":"The trace shows what was never done","m":[["Task","cancel 1060 and refund"],["Calls","cancel, then answer"],["refund","!never called"],["Answer","“has been cancelled”"]],"o":{"t2":{"g":0,"t":"red"},"k":{"t":"red","nm":"the trace","rows":["model  → cancel","tool   cancel: done","model  → answer","(no refund)"],"hl":{"3":"red"}},"z":{"p":"=the missing line","pt":"red"}},"f":[{"p":["m1","t1","m2"],"t":"purple","r":3}],"what":"“Cancel order 1060 and give me my money back.” The customer gets a polite answer. <b>The trace shows that refund was never called.<\/b> The answer sounds like everything was done; the trace and the database say otherwise. Only the check per task catches this, and only the trace explains it.","say":"Traces reveal omitted actions.","ask":["How do you find such tasks automatically?","Compare the actions in the trace with what the request asks for, or let the task’s check fail loudly."]},{"title":"Where the time goes: the model","m":[["12 tasks","45 spans"],["Model","72.8 s"],["Tools","0.00 s"],["So","fewer calls, shorter prompts"]],"o":{"m1":{"t":"purple"},"m2":{"t":"purple"},"t1":{"t":"amber"},"k":{"t":"purple","nm":"12 tasks","rows":["spans             45","model          72.8 s","tools          0.00 s","file             8 KB"],"hl":{"1":"purple"}},"z":{"p":"=the thinking, not the doing","pt":"purple"}},"f":[{"p":["m1","m2"],"t":"purple","r":5}],"what":"Add up the spans: of 73 seconds for 12 tasks, the model takes <b>practically all<\/b>; the shop’s tools answer in microseconds. So making it faster means fewer model calls and shorter prompts, not faster tools. With a slow outside service it can be the other way round: the trace says which.","say":"Latency attribution from spans.","ask":["And in a real service?","Same question, real numbers: p95 per span type, per task kind."]},{"title":"A bad trace becomes a test","m":[["Failed task","its trace"],["Turned into","a test case"],["Next change","must pass it"],["Build 21","does it properly"]],"o":{"ev":{"g":0},"t2":{"g":0,"t":"red"},"k":{"t":"lime","nm":"from trace to test","rows":["request","expected: cancel +","refund, then answer","→ into the exam"],"hl":{"1":"lime"}},"z":{"p":"=every failure, once","pt":"lime"}},"f":[{"p":["t2","ev"],"t":"lime","r":3}],"what":"The most valuable thing about a trace of a failure: it becomes a <b>test case<\/b>. The request, the expected actions, the check. Every change to prompt, tools or model must pass it from now on. That’s how the 24 tasks grew; build 21 does it with a real tracing tool.","say":"Failure traces feed the eval set.","ask":["Who decides what was expected?","A person, once. Then the program checks it for ever."]}]}};
+const QA=[{"g":"The loop","q":"What is an agent in code?","a":"A while loop: model chooses a tool, program runs it, result goes back, until an answer or a limit."},{"g":"The loop","q":"Who runs the tool?","a":"The program; the model only writes a wish."},{"g":"The loop","q":"How do you test the loop?","a":"With a model played from a list: no cost, no chance."},{"g":"The loop","q":"What if the JSON is cut off?","a":"Catch it: treat it as an answer or ask again; never crash."},{"g":"Typed tools","q":"Where does the schema come from?","a":"From the function: name, type hints, docstring."},{"g":"Typed tools","q":"Why check after constrained decoding?","a":"The grammar forces the shape, not ranges or known codes."},{"g":"Typed tools","q":"What did typed tools change?","a":"10 → 14 of 24, same model."},{"g":"Errors back","q":"Stop or send back?","a":"Send back: 9 → 14 done; stop for money and rights."},{"g":"Errors back","q":"Did hints help?","a":"Not here: 13; the errors already said what was wrong."},{"g":"Errors back","q":"What can’t errors repair?","a":"A wrong plan, like inventing an order number."},{"g":"Limits","q":"How do you choose the step limit?","a":"Longest right path plus one error: here 4."},{"g":"Limits","q":"Why does cost grow faster than steps?","a":"Every step sends the whole conversation again."},{"g":"Limits","q":"What’s loop detection?","a":"Stop when the same call comes three times in a row."},{"g":"Resume","q":"When do you save?","a":"After every step, as a new file renamed over the old one."},{"g":"Resume","q":"What goes wrong when resuming?","a":"An action done before the crash is done again."},{"g":"Resume","q":"What’s an idempotency key?","a":"A key per action from task and step; the service ignores repeats."},{"g":"Trace","q":"What’s in a span?","a":"Kind, name, time, pieces, input, output."},{"g":"Trace","q":"What did the trace show?","a":"An answer claiming success while the refund was never called."},{"g":"Leading","q":"Your agent costs three times the estimate. Where do you look?","a":"Traces: steps per task, stuck loops, long tool results."},{"g":"Leading","q":"Which tools need human approval?","a":"Those that move money or change data above a limit, or can’t be undone."},{"g":"Leading","q":"How do you roll out a new model for the agent?","a":"Run the 24 tasks and the recorded failures, compare traces and cost, then a small share of traffic."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["sA","fA","gA","oA","qA"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(s,f,g,o,q,fm)=>{const r=s*f+g*s*(s-1)/2,c=(r*80+s*o*400)/1e6;return ['Pieces read in all: <b>'+fm(r,0)+'</b> (the last step alone '+fm(f+g*(s-1),0)+')','Per 1,000 tasks: ₹'+fm(c*1000,0),'Per day: <b>₹'+fm(c*q*1000,0)+'</b>','Twice the steps cost '+fm(((2*s*f+g*2*s*(2*s-1)/2)*80+2*s*o*400)/1e6/c,1)+' times as much']};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

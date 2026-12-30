@@ -3631,6 +3631,7 @@
   "B5": "pages/b5-gqa-with-a-kv-cache.html",
   "B10": "pages/b10-bm25-and-hybrid-search.html",
   "B11": "pages/b11-mini-vector-index.html",
-  "B12": "pages/b12-rag-with-no-framework.html"
+  "B12": "pages/b12-rag-with-no-framework.html",
+  "B13": "pages/b13-agent-loop-with-no-framework.html"
  }
 };
