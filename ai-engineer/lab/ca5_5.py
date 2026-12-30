@@ -1,0 +1,6 @@
+# Purpose: “our acceptance rate is 38%!” Four versions, and four ways of counting. Whoever only shows a suggestion when he's quite sure gets a fine rate and helps nobody; whoever counts the click doesn't see what's deleted a minute later.
+V = {"A shows always": (1000, .22, 34, .55), "B only if sure": (180, .46, 21, .82), "C shows if ≥ 25% likely": (620, .34, 38, .78), "D long blocks": (400, .27, 160, .41)}          # shown per 1,000 chances; accepted; characters; of these still there after 30 seconds
+def net(shown, acc, chars, keep, read=.45, typing=.22, repair=.30): good = shown * acc * chars * keep; bad = shown * acc * chars * (1 - keep); return (good * typing - bad * repair - shown * read) / 60          # minutes per 1,000 chances: typing saved, wrong things put right, time spent reading every suggestion
+if __name__ == "__main__":
+    print("version                 | accepted | characters kept per 1,000 | still there | minutes saved per 1,000"); [print(f"{n:23} | {a:8.0%} | {s * a * c * k:25,.0f} | {k:11.0%} | {net(s, a, c, k):+.1f}") for n, (s, a, c, k) in V.items()]
+    print("\nbest by rate:", max(V, key=lambda n: V[n][1]), "| by characters kept:", max(V, key=lambda n: V[n][0] * V[n][1] * V[n][2] * V[n][3]), "| by minutes:", max(V, key=lambda n: net(*V[n])))

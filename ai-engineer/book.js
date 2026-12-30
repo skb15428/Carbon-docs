@@ -3557,6 +3557,8 @@
   "126": "pages/126-infrastructure-as-code.html",
   "127": "pages/127-when-to-fine-tune.html",
   "128": "pages/128-datasets-for-fine-tuning.html",
+  "129": "pages/129-lora.html",
+  "130": "pages/130-qlora-and-its-cousins.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
@@ -3586,6 +3588,9 @@
   "160": "pages/160-ai-system-design-interview.html",
   "161": "pages/161-trade-offs.html",
   "A1": "pages/a1-chatgpt-style-assistant.html",
-  "A2": "pages/a2-enterprise-search-50m-private-pdfs.html"
+  "A2": "pages/a2-enterprise-search-50m-private-pdfs.html",
+  "A3": "pages/a3-customer-support-agent.html",
+  "A4": "pages/a4-ai-search-engine-with-citations.html",
+  "A5": "pages/a5-code-autocomplete.html"
  }
 };
