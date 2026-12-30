@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async LLM client</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b15">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B15</p>
+  <h1>Async LLM client</h1>
+  <p class="sub">The client every LLM app needs and few write well: how many requests at once, how long to wait, when and how to try again, how to read an answer piece by piece, how to stop when nobody’s listening, and how to test all of it in ten milliseconds. Measured against a pretend service that can be slow, full, broken and down.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>16 at once</h3><p>200 answered, 0 refused.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>62.7 → 3.2 s</h3><p>Backoff with jitter.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The pretend service runs on this machine and behaves like a real one under stress: 16 seats, 429 when full, answers that hang, outages, streams that break. The retry comparison is a simulation, because a Python web server would itself be the bottleneck. Streaming and speed are explained in topic 104, rate limits in topic 118.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#cc">1 How many at once</a><a href="#to">2 Timeouts</a><a href="#rt">3 Retries</a><a href="#st">4 Streaming</a><a href="#cn">5 Cancelling</a><a href="#ts">6 Tests</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to write</th><th>What I measured</th></tr></thead><tbody><tr><th>Limit</th><td>a semaphore at the service’s number</td><td>none: 184 refused; 16: all in 7.9 s</td></tr><tr><th>Timeouts</th><td>per try and a deadline</td><td>without: waits for ever</td></tr><tr><th>Retries</th><td>doubling + jitter + cap, Retry-After</td><td>no jitter: 62.7 s; jitter: 3.2 s</td></tr><tr><th>Streaming</th><td>read lines, check [DONE]</td><td>first word 4.27 → 0.20 s</td></tr><tr><th>Cancelling</th><td>cancel the task, close the line</td><td>forgotten: 200 pieces for nobody</td></tr><tr><th>Tests</th><td>pretend service and clock</td><td>9 tests in 10 ms</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Set the limit from the other side’s seats.</li><li>No call without a timeout, no task without a deadline.</li><li>Wait a random time, and retry only what’s worth it.</li><li>No [DONE], no answer.</li><li>Whoever starts a task, ends it.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Write a client that calls an LLM API 10,000 times.”</h3>
+  <div class="frame"><div><b>1. Bound</b><span>semaphore, timeouts</span></div><div><b>2. Recover</b><span>retries, jitter, Retry-After</span></div><div><b>3. Stream</b><span>SSE, partials, cancel</span></div><div><b>4. Prove</b><span>fake transport, fake clock</span></div></div>
+  <p class="trap"><b>Common trap:</b> “I added retries with exponential backoff.” Without jitter they made the worst result here, 62.7 s, and retrying a 400 just repeats a wrong request. Say what you retry, how long you wait, and how you test it.</p>
+ </div>
+</section>
+
+<section class="band topic" id="cc">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Concurrency limit</h2>
+  <p class="lede">A restaurant with 16 tables. If 200 guests rush in at once, 184 are turned away. If a host lets in one guest whenever a table is free, all 200 eat, and faster than the crowd that was turned away.</p>
+  <div class="scene" data-scene="cc"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">All 200 at once: 16 answered, 184 refused with 429.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>A semaphore of 16, the service’s number: all 200 answered in 7.9 s, none refused.</b> 64 is still four times too many (168 refused).</p>
+  <p style="max-width:78ch;color:var(--body)">Too few is slow for nothing: 4 at once 30.6 s, 1 at once 121 s.</p>
+  <div class="scroll"><table><thead><tr><th>At once</th><th>Time</th><th>Answered</th><th>Refused (429)</th></tr></thead><tbody><tr><td>no limit</td><td>1.0 s</td><td>16</td><td><b>184</b></td></tr><tr><td>64</td><td>1.5 s</td><td>32</td><td>168</td></tr><tr><td><b>16</b></td><td><b>7.9 s</b></td><td><b>200</b></td><td><b>0</b></td></tr><tr><td>4</td><td>30.6 s</td><td>200</td><td>0</td></tr><tr><td>1</td><td>121.2 s</td><td>200</td><td>0</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how long it must take</h3>
+  <ol class="oneline"><li>One request: 0.2 s waiting, then 20 pieces × 20 ms: about 0.6 s.</li><li>200 requests × 0.6 s = 120 s of work.</li><li>On 16 seats: 120 / 16 = 7.5 s. Measured: 7.9 s.</li><li>On 4 seats: 30 s; on 1: 120 s. The limit decides, not the code.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One semaphore per key and model, shared by everything that uses it.</li><li>Set it slightly below the provider’s limit if others share the key.</li><li>Lower it when 429s arrive, raise it slowly when none do.</li><li>Requests per minute and tokens per minute are separate limits: watch both.</li><li>A semaphore limits at once; a rate limiter limits per second. You may need both.</li></ul></div>
+  <details class="code"><summary>Python: 200 requests, five limits</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_1.py</a></div><pre><code><span class="c"># Purpose: step 1: how many at once? 200 requests to a service that takes 16 at a time and answers the rest with 429. All at once, or with a semaphore of 1, 4, 16, 64.</span>
+import asyncio, time, httpx
+import llmfake as F
+async def run(limit, n=200):
+    F.reset(); url = F.start(8799) if not hasattr(run, "url") else run.url; run.url = url; gate = asyncio.Semaphore(limit) if limit else None; codes = []
+    async with httpx.AsyncClient(timeout=30, limits=httpx.Limits(max_connections=None)) as c:
+        async def one(i):
+            if gate:
+                async with gate: r = await c.post(url, json={"prompt": f"q{i}", "max_tokens": 20})
+            else: r = await c.post(url, json={"prompt": f"q{i}", "max_tokens": 20})
+            codes.append(r.status_code)
+        t = time.perf_counter(); await asyncio.gather(*(one(i) for i in range(n))); t = time.perf_counter() - t
+    return t, codes.count(200), codes.count(429), F.STATS["most"]
+async def main():
+    print(f"{'at once':10}{'time':&gt;8}{'answered':&gt;10}{'refused (429)':&gt;15}{'most the service saw':&gt;23}")
+    for limit in (None, 64, 16, 4, 1): t, ok, no, most = await run(limit); print(f"{str(limit or 'no limit'):10}{t:7.1f}s{ok:10}{no:15}{most:23}")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># at once       time  answered  refused (429)   most the service saw</span>
+<span class="c"># no limit      1.0s        16            184                     16</span>
+<span class="c"># 64            1.5s        32            168                     16</span>
+<span class="c"># 16            7.9s       200              0                     16</span>
+<span class="c"># 4            30.6s       200              0                      4</span>
+<span class="c"># 1           121.2s       200              0                      1</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="to">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Timeouts</h2>
+  <p class="lede">You order a taxi and it doesn’t come. You don’t wait until tomorrow: after ten minutes you call another. And you leave for the station at the latest at nine, whatever happens.</p>
+  <div class="scene" data-scene="to"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">2% of requests never answer. Without a timeout the whole batch waits for ever.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>With a 5-second timeout it finishes, but 71 are refused: the service still holds the seats of the requests the client gave up on.</b></p>
+  <p style="max-width:78ch;color:var(--body)">A timeout per try and a deadline for the whole call: 3 tries, given up at exactly 2.5 s.</p>
+  <div class="scroll"><table><thead><tr><th>Timeout</th><th>The batch</th><th>Answered</th><th>Timed out</th><th>Refused (429)</th></tr></thead><tbody><tr><td>none</td><td><b>still waiting after 30 s</b></td><td>196</td><td>0</td><td>0</td></tr><tr><td>5 s</td><td>finished in 9.2 s</td><td>126</td><td>3</td><td><b>71</b></td></tr><tr><td>1 s</td><td>finished in 1.9 s</td><td>35</td><td>1</td><td><b>164</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why timeouts caused refusals</h3>
+  <ol class="oneline"><li>A request hangs. After 5 s the client gives up and sends the next.</li><li>The service didn’t notice: the hanging one still holds one of its 16 seats.</li><li>After 3 hangs: 13 free seats, but the client still sends 16 at once.</li><li>So 3 of every 16 are refused. Remedy: retries for 429, and a timeout in the service too.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Connect timeout short (a few seconds), read timeout from the answers you expect.</li><li>A deadline per task; every try gets at most what’s left.</li><li>Streaming: one timeout until the first piece, one between pieces.</li><li>On timeout tell the user, don’t show a spinner for ever.</li><li>Count timeouts per provider: the first sign of trouble.</li></ul></div>
+  <details class="code"><summary>Python: no timeout, two timeouts, and a deadline</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_2.py</a></div><pre><code><span class="c"># Purpose: step 2: timeouts. 2% of the requests never get an answer. Without a timeout the whole batch waits for ever; with one, those few fail fast and the rest is fine. And why a deadline for the whole call is different from a timeout per try.</span>
+import asyncio, time, httpx
+import llmfake as F
+async def batch(url, timeout, n=200, gate=16):
+    g = asyncio.Semaphore(gate); out = []
+    async with httpx.AsyncClient(timeout=timeout) as c:
+        async def one(i):
+            async with g:
+                t = time.perf_counter()
+                try: r = await c.post(url, json={"max_tokens": 20}); out.append(("ok" if r.status_code == 200 else str(r.status_code), time.perf_counter() - t))
+                except httpx.TimeoutException: out.append(("timeout", time.perf_counter() - t))
+        try: await asyncio.wait_for(asyncio.gather(*(one(i) for i in range(n))), 30)
+        except asyncio.TimeoutError: return None, out
+    return True, out
+async def main():
+    url = F.start(8798)
+    for name, to in (("no timeout", None), ("timeout 5 s", 5.), ("timeout 1 s", 1.)):
+        F.reset(hang=.02); t = time.perf_counter(); done, out = await batch(url, to); t = time.perf_counter() - t; ok = sorted(d for k, d in out if k == "ok")
+        print(f"{name:12} {'finished' if done else 'STILL WAITING after 30 s':26} {t:5.1f} s   answered {len(ok):3}   timed out {sum(k == 'timeout' for k, _ in out):2}   refused (429) {sum(k == '429' for k, _ in out):2}   slowest answered {ok[-1]:.2f} s")
+    F.reset(ms=1500); start = time.perf_counter(); deadline = start + 2.5; tries = 0
+    async with httpx.AsyncClient() as c:
+        while (left := deadline - time.perf_counter()) &gt; 0:
+            tries += 1
+            try: await c.post(url, json={"max_tokens": 5}, timeout=min(1., left)); break
+            except httpx.TimeoutException: pass
+    print(f"\na service that now takes 1.5 s; 1 s per try, but 2.5 s for the whole call: {tries} tries, gave up after {time.perf_counter() - start:.1f} s (without the deadline: 3 tries, then waiting between them, more than 3 s)")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># no timeout   STILL WAITING after 30 s    30.0 s   answered 196   timed out  0   refused (429)  0   slowest answered 0.81 s</span>
+<span class="c"># timeout 5 s  finished                     9.2 s   answered 126   timed out  3   refused (429) 71   slowest answered 0.80 s</span>
+<span class="c"># timeout 1 s  finished                     1.9 s   answered  35   timed out  1   refused (429) 164   slowest answered 0.80 s</span>
+<span class="c"># </span>
+<span class="c"># a service that now takes 1.5 s; 1 s per try, but 2.5 s for the whole call: 3 tries, gave up after 2.5 s (without the deadline: 3 tries, then waiting between them, more than 3 s)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rt">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Retries with backoff and jitter</h2>
+  <p class="lede">A shop opens at nine. If everyone comes at nine on the dot, there’s a queue at the door until noon. If everyone comes sometime in the morning, there’s never a queue.</p>
+  <div class="scene" data-scene="rt"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Trying again at once used up all tries in 15 ms: nobody served.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Fixed waits and doubling without chance bring everyone back together, in waves</b>: 9.0 s, and 62.7 s with doubling.</p>
+  <p style="max-width:78ch;color:var(--body)">A random wait spreads them out: every second ± chance 3.2 s, doubling with chance and a cap of 1 s 3.3 s; the best possible was 2.8 s.</p>
+  <div class="scroll"><table><thead><tr><th>Wait between tries (average of 20 runs)</th><th>Requests sent</th><th>Last one served</th></tr></thead><tbody><tr><td>at once</td><td>4,500</td><td><b>nobody</b> (all gave up)</td></tr><tr><td>every second</td><td>1,880</td><td>9.0 s</td></tr><tr><td><b>every second ± chance</b></td><td>1,740</td><td><b>3.2 s</b></td></tr><tr><td>doubling</td><td>2,780</td><td><b>62.7 s</b></td></tr><tr><td>doubling + chance</td><td>2,084</td><td>10.1 s</td></tr><tr><td><b>doubling + chance, at most 1 s</b></td><td>2,489</td><td><b>3.3 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one wait with full jitter</h3>
+  <ol class="oneline"><li>Try 1 failed. Limit: 0.25 s × 2⁰ = 0.25 s. Wait a random 0 to 0.25 s: 0.17 s.</li><li>Try 2 failed. Limit 0.5 s: wait 0.41 s.</li><li>Try 3 failed with 429 and “Retry-After: 3”: wait at least 3 s.</li><li>Try 4: limit 2 s, capped at 4 s. If the deadline leaves only 1 s, wait at most 1 s.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Retry 429, 408, 500, 502, 503, 504 and timeouts; never 400, 401, 403, 404.</li><li>Honour Retry-After: it’s the service telling you when.</li><li>A cap on the wait and on the number of tries.</li><li>A retry budget per service: if more than 10% are retries, stop retrying and fail fast.</li><li>Retries of actions with side effects need idempotency keys (B13).</li></ul></div>
+  <details class="code"><summary>Python: six ways to retry, simulated</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_3.py</a></div><pre><code><span class="c"># Purpose: step 3: retries, simulated millisecond by millisecond: 300 clients, a service that is down for 2 seconds and afterwards takes 40 requests per 100 ms. Try again at once, every second, with doubling waits, or with doubling waits and jitter. (A simulation: an HTTP server in Python would be the bottleneck itself.)</span>
+import heapq, random
+def simulate(way, n=300, down=2000, cap=40, tries=15, seed=0):
+    r = random.Random(seed); q = [(0, i, 0) for i in range(n)]; heapq.heapify(q); used = {}; total = 0; done = {}; gave_up = 0
+    while q:
+        t, i, k = heapq.heappop(q); total += 1; w = t // 100
+        if t &gt;= down and used.get(w, 0) &lt; cap: used[w] = used.get(w, 0) + 1; done[i] = t; continue          <span class="c"># served</span>
+        if k + 1 == tries: gave_up += 1; continue
+        base = 100 * 2 ** k; wait = {"at once": 1, "every second": 1000, "every second ± jitter": r.uniform(0, 1000), "doubling": base, "doubling + jitter": r.uniform(0, base), "doubling + jitter, ≤ 1 s": r.uniform(0, min(base, 1000))}[way]; heapq.heappush(q, (t + max(1, int(min(wait, 10_000))), i, k + 1))
+    busy = {}; return total, max(done.values()) / 1000 if done else None, gave_up
+if __name__ == "__main__":
+    print(f"average of 20 runs\n{'':26}{'requests sent':&gt;14}{'last one served':&gt;17}{'gave up after 15':&gt;18}")
+    for way in ("at once", "every second", "every second ± jitter", "doubling", "doubling + jitter", "doubling + jitter, ≤ 1 s"):
+        runs = [simulate(way, seed=s) for s in range(20)]; t = sum(x[0] for x in runs) / 20; g = sum(x[2] for x in runs) / 20; last = None if any(x[1] is None for x in runs) else sum(x[1] for x in runs) / 20; print(f"{way:26}{t:14,.0f}" + (f"{last:15.1f} s" if last else f"{'nobody':&gt;17}") + f"{g:18.0f}")
+    print("\n(the service could have answered all 300 in 0.8 s after it came back, at 2.8 s)")
+
+<span class="c"># Output:</span>
+<span class="c"># average of 20 runs</span>
+<span class="c">#                            requests sent  last one served  gave up after 15</span>
+<span class="c"># at once                            4,500           nobody               300</span>
+<span class="c"># every second                       1,880            9.0 s                 0</span>
+<span class="c"># every second ± jitter              1,740            3.2 s                 0</span>
+<span class="c"># doubling                           2,780           62.7 s                 0</span>
+<span class="c"># doubling + jitter                  2,084           10.1 s                 0</span>
+<span class="c"># doubling + jitter, ≤ 1 s           2,489            3.3 s                 0</span>
+<span class="c"># </span>
+<span class="c"># (the service could have answered all 300 in 0.8 s after it came back, at 2.8 s)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Streaming</h2>
+  <p class="lede">A friend tells you a story on the phone. You don’t want to wait until they’ve written it all down and posted it to you. And if the line goes dead in the middle, you know the story isn’t over.</p>
+  <div class="scene" data-scene="st"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One answer: nothing for 4.27 s, then all of it.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Streamed: the first word after 0.20 s</b>, all after 4.35 s. Each piece is a line “data: …”; the end is “data: [DONE]”.</p>
+  <p style="max-width:78ch;color:var(--body)">A line that breaks after 120 pieces ends the loop normally: only the missing [DONE] shows it’s incomplete.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>First word</th><th>All of it</th><th>Ended with [DONE]</th></tr></thead><tbody><tr><td>one answer</td><td><b>4.27 s</b></td><td>4.27 s</td><td></td></tr><tr><td><b>streamed</b></td><td><b>0.20 s</b></td><td>4.35 s</td><td>yes</td></tr><tr><td>streamed, line broken after 120</td><td>0.20 s</td><td>(120 pieces)</td><td><b>no</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reading a stream</h3>
+  <ol class="oneline"><li>Open the response as a stream; read it line by line.</li><li>“data: {…}”: take the piece, add it to the text, show it.</li><li>“data: [DONE]”: mark the answer complete and stop.</li><li>The line ends without [DONE]: mark it incomplete, tell the user, don’t store it as the answer.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Show pieces as they come; store the answer only when it’s complete.</li><li>Join bytes before decoding (B3): a piece can end in the middle of a letter.</li><li>Tool calls arrive in pieces too: assemble the JSON before parsing it.</li><li>Count time to first piece per provider: it’s what users feel.</li><li>A proxy that buffers kills streaming: check every hop.</li></ul></div>
+  <details class="code"><summary>Python: one answer, streamed, and broken</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_4.py</a></div><pre><code><span class="c"># Purpose: step 4: streaming. The same 200 pieces, once in one answer and once piece by piece (server-sent events). When the first word appears, when the last, and how to notice an answer that broke off in the middle.</span>
+import asyncio, json, time, httpx
+import llmfake as F
+async def whole(c, url, n): t = time.perf_counter(); r = await c.post(url, json={"max_tokens": n}); return time.perf_counter() - t, time.perf_counter() - t
+async def stream(c, url, n):
+    t = time.perf_counter(); first = None; text = []; done = False
+    async with c.stream("POST", url, json={"max_tokens": n, "stream": True}) as r:
+        async for line in r.aiter_lines():
+            if not line.startswith("data: "): continue
+            if line == "data: [DONE]": done = True; break
+            text.append(json.loads(line[6:])["t"]); first = first or time.perf_counter() - t
+    return first, time.perf_counter() - t, len(text), done
+async def main():
+    url = F.start(8796)
+    async with httpx.AsyncClient(timeout=30) as c:
+        F.reset(ms=200, token_ms=20); a, b = await whole(c, url, 200); print(f"one answer:      first word after {a:4.2f} s, all of it after {b:4.2f} s")
+        F.reset(ms=200, token_ms=20); f, b, n, d = await stream(c, url, 200); print(f"piece by piece:  first word after {f:4.2f} s, all of it after {b:4.2f} s, {n} pieces, ended with [DONE]: {d}")
+        F.reset(ms=200, token_ms=20, cut=120); f, b, n, d = await stream(c, url, 200); print(f"\nthe line breaks after 120 pieces: got {n} pieces, ended with [DONE]: {d} → {'mark it as incomplete, do not show it as the answer' if not d else ''}")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># one answer:      first word after 4.27 s, all of it after 4.27 s</span>
+<span class="c"># piece by piece:  first word after 0.20 s, all of it after 4.35 s, 200 pieces, ended with [DONE]: True</span>
+<span class="c"># </span>
+<span class="c"># the line breaks after 120 pieces: got 120 pieces, ended with [DONE]: False → mark it as incomplete, do not show it as the answer</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cn">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Cancelling</h2>
+  <p class="lede">When you hang up the phone, the call ends. If instead you put the receiver down and walk away, the other side keeps talking, and the call costs money until they notice.</p>
+  <div class="scene" data-scene="cn"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The customer leaves after 1 s. Task cancelled: the line closes, the service stops: 38 of 200 pieces.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Task forgotten: it reads on, the service writes all 200, and 162 pieces are paid for nobody.</b></p>
+  <p style="max-width:78ch;color:var(--body)">Two providers, first one wins: with plain answers the loser is finished anyway (200 pieces); streamed, closing stops it (162).</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Pieces the service wrote</th></tr></thead><tbody><tr><td><b>task cancelled after 1 s</b></td><td><b>38</b> of 200</td></tr><tr><td>task forgotten</td><td><b>200</b> of 200</td></tr><tr><td>race, plain answers (100 each)</td><td>200: the loser is finished anyway</td></tr><tr><td>race, streamed</td><td>162: the loser stops when its line closes</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what cancel() does</h3>
+  <ol class="oneline"><li>task.cancel() raises CancelledError at the task’s next await.</li><li>The “async with c.stream(…)” is left: the response is closed, the line too.</li><li>The service checks “still there?” before the next piece, and stops.</li><li>Code in “finally” runs: close files, undo half-done work.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>TaskGroup per request: its tasks end with it.</li><li>Never swallow CancelledError: clean up and let it go on.</li><li>Cancelling a plain answer often doesn’t stop the service: stream if cost matters.</li><li>Racing doubles requests: only for the slow tail, and cancel the loser.</li><li>Count running tasks between requests: should be zero.</li></ul></div>
+  <details class="code"><summary>Python: cancelled, forgotten, and a race</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_5.py</a></div><pre><code><span class="c"># Purpose: step 5: cancelling. The customer closes the window after one second. If the task that reads the stream is cancelled, the line closes and the service stops writing; if it's forgotten, it reads to the end, and someone pays. Then: two at once, take the first, cancel the other.</span>
+import asyncio, json, time, httpx
+import llmfake as F
+async def read_all(c, url, n=200, stream=True, slow=False):
+    h = {"x-slow": "1"} if slow else {}          <span class="c"># the second provider happens to be slow today</span>
+    if not stream: return (await c.post(url, json={"max_tokens": n}, headers=h)).status_code
+    async with c.stream("POST", url, json={"max_tokens": n, "stream": True}, headers=h) as r:
+        async for line in r.aiter_lines(): pass
+async def customer_leaves(c, url, cancel):
+    task = asyncio.create_task(read_all(c, url)); await asyncio.sleep(1.0)          <span class="c"># the page shows the first second, then the customer goes</span>
+    if cancel: task.cancel()          <span class="c"># leaving "async with" on the way out closes the line</span>
+    await asyncio.sleep(4.5); return F.STATS["tokens"]
+async def race(c, url, stream):
+    a, b = asyncio.create_task(read_all(c, url, 100, stream)), asyncio.create_task(read_all(c, url, 100, stream, slow=True)); done, rest = await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED)
+    for t in rest: t.cancel()
+    await asyncio.sleep(3); return F.STATS["tokens"]
+async def main():
+    url = F.start(8795)
+    async with httpx.AsyncClient(timeout=30) as c:
+        F.reset(ms=200, token_ms=20); n = await customer_leaves(c, url, True); print(f"task cancelled after 1 s:     the service wrote {n:3} of 200 pieces")
+        F.reset(ms=200, token_ms=20); n = await customer_leaves(c, url, False); print(f"task forgotten after 1 s:     the service wrote {n:3} of 200 pieces")
+        F.reset(ms=100, token_ms=10); n = await race(c, url, False); print(f"\ntwo at once, first wins, one answer of 100 pieces at a time: {n} pieces written (the cancelled one is finished by the service anyway)")
+        F.reset(ms=100, token_ms=10); n = await race(c, url, True); print(f"the same, streamed:                                          {n} pieces written (a closed line stops it)")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># task cancelled after 1 s:     the service wrote  38 of 200 pieces</span>
+<span class="c"># task forgotten after 1 s:     the service wrote 200 of 200 pieces</span>
+<span class="c"># </span>
+<span class="c"># two at once, first wins, one answer of 100 pieces at a time: 200 pieces written (the cancelled one is finished by the service anyway)</span>
+<span class="c"># the same, streamed:                                          162 pieces written (a closed line stops it)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ts">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Tests with a fake server</h2>
+  <p class="lede">A fire drill isn’t a fire. It’s a script: the alarm at 10:00, the stairs blocked at 10:02. Everyone learns what to do, in ten minutes, without burning anything.</p>
+  <div class="scene" data-scene="ts"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The whole client in one class: limit, timeout per try, deadline, retries with doubling, jitter and a cap, Retry-After, and a list of what’s worth retrying.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Tests use a pretend service (answers from a list) and a pretend clock (sleeping only moves the hands)</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Nine tests in 10 ms; with real waiting the retry tests alone would take more than 45 s. Once a night, a few real calls check that the fake still fits.</p>
+  <div class="scroll"><table><thead><tr><th>Test</th><th>The service plays</th><th>Expected</th></tr></thead><tbody><tr><td>ok the first time</td><td>200</td><td>no waiting</td></tr><tr><td>503 then ok</td><td>503, 503, 200</td><td>two waits</td></tr><tr><td>honours Retry-After</td><td>429 “3”, 200</td><td>waits ≥ 3 s</td></tr><tr><td><b>400 is not retried</b></td><td>400</td><td>one try, an error</td></tr><tr><td>gives up</td><td>503 × 5</td><td>five tries, an error</td></tr><tr><td>timeout is retried</td><td>timeout, 200</td><td>two tries</td></tr><tr><td>waits double and vary</td><td>503 × 5</td><td>each ≤ cap, all different</td></tr><tr><td>deadline</td><td>429 “20” × 5</td><td>stops by 30 s</td></tr><tr><td>limit holds</td><td>50 × 200</td><td>never more than 4 at once</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the Retry-After test, step by step</h3>
+  <ol class="oneline"><li>The pretend service plays: 429 with “Retry-After: 3”, then 200.</li><li>The client tries: 429. It computes its own wait (say 0.18 s), sees the header, waits max(0.18, 3) = 3 s.</li><li>The pretend clock moves from 0 to 3; nothing really waits.</li><li>Try 2: 200. The test checks: the first wait was at least 3 s. Microseconds in all.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Inject sleep and clock: the real ones as defaults.</li><li>Test the rules (what to retry), not only the happy path.</li><li>Test that waits are different: that’s the jitter.</li><li>Record real answers and replay them (B30).</li><li>Run against the real service on a schedule, with a few calls.</li></ul></div>
+  <details class="code"><summary>Python: the whole client, and nine tests</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_6.py</a></div><pre><code><span class="c"># Purpose: step 6: the whole client in one class (limit, timeout per try, deadline, retries with jitter that honour Retry-After, only for errors worth retrying), and tests with a fake transport: no server, no waiting, the clock is ours. Nine tests in milliseconds.</span>
+import asyncio, random, time, unittest, httpx
+RETRY = {408, 429, 500, 502, 503, 504}
+class LLM:
+    def __init__(s, url, limit=16, timeout=10., deadline=30., tries=5, base=.25, cap=4., transport=None, sleep=asyncio.sleep, clock=time.monotonic, seed=None):
+        s.url, s.gate, s.timeout, s.deadline, s.tries, s.base, s.cap, s.sleep, s.clock = url, asyncio.Semaphore(limit), timeout, deadline, tries, base, cap, sleep, clock; s.http = httpx.AsyncClient(transport=transport, timeout=timeout); s.r = random.Random(seed); s.log = []
+    async def ask(s, body):
+        end = s.clock() + s.deadline
+        for k in range(s.tries):
+            left = end - s.clock()
+            if left &lt;= 0: raise TimeoutError(f"gave up after {s.deadline} s and {k} tries")
+            try:
+                async with s.gate: r = await s.http.post(s.url, json=body, timeout=min(s.timeout, left))
+            except httpx.TimeoutException: r = None
+            code = r.status_code if r is not None else "timeout"; s.log.append(code)
+            if r is not None and r.status_code == 200: return r.json()
+            if r is not None and r.status_code not in RETRY: raise ValueError(f"{r.status_code}: {r.text[:80]} (not retried)")          <span class="c"># a wrong request stays wrong</span>
+            wait = s.r.uniform(0, min(s.cap, s.base * 2 ** k))          <span class="c"># doubling, with jitter, capped</span>
+            if r is not None and "retry-after" in r.headers: wait = max(wait, float(r.headers["retry-after"]))
+            await s.sleep(min(wait, max(0, end - s.clock())))
+        raise RuntimeError(f"no answer after {s.tries} tries: {s.log[-s.tries:]}")
+class Clock:          <span class="c"># a pretend clock: sleeping only moves the hands</span>
+    def __init__(s): s.t = 0.; s.slept = []
+    def now(s): return s.t
+    async def sleep(s, d): s.t += d; s.slept.append(round(d, 3))
+def played(*answers, seen=None):          <span class="c"># a pretend service: answers from a list, and it counts how many are in at once</span>
+    it = iter(answers); state = {"now": 0, "most": 0}
+    async def handle(req):
+        state["now"] += 1; state["most"] = max(state["most"], state["now"]); a = next(it); await asyncio.sleep(0)
+        state["now"] -= 1
+        if isinstance(a, Exception): raise a
+        code, body, headers = a if len(a) == 3 else (*a, {}); return httpx.Response(code, json=body, headers=headers)
+    return httpx.MockTransport(handle), state
+def run(c): return asyncio.run(c)
+class Client(unittest.TestCase):
+    def make(s, *answers, **k): t, st = played(*answers); clk = Clock(); return LLM("http://fake/v1/chat", transport=t, sleep=clk.sleep, clock=clk.now, seed=1, **k), clk, st
+    def test_ok_first_time(s): c, k, _ = s.make((200, {"text": "hi"})); s.assertEqual(run(c.ask({}))["text"], "hi"); s.assertEqual(k.slept, [])
+    def test_503_then_ok(s): c, k, _ = s.make((503, {}), (503, {}), (200, {"text": "hi"})); run(c.ask({})); s.assertEqual(c.log, [503, 503, 200]); s.assertEqual(len(k.slept), 2)
+    def test_honours_retry_after(s): c, k, _ = s.make((429, {}, {"retry-after": "3"}), (200, {})); run(c.ask({})); s.assertGreaterEqual(k.slept[0], 3)
+    def test_400_is_not_retried(s): c, k, _ = s.make((400, {"error": "bad"})); s.assertRaises(ValueError, run, c.ask({})); s.assertEqual(c.log, [400])
+    def test_gives_up_after_tries(s): c, k, _ = s.make(*[(503, {})] * 5); s.assertRaises(RuntimeError, run, c.ask({})); s.assertEqual(len(c.log), 5)
+    def test_timeout_is_retried(s): c, k, _ = s.make(httpx.ReadTimeout("slow"), (200, {})); run(c.ask({})); s.assertEqual(c.log, ["timeout", 200])
+    def test_waits_double_and_jitter(s): c, k, _ = s.make(*[(503, {})] * 5); s.assertRaises(RuntimeError, run, c.ask({})); s.assertTrue(all(w &lt;= min(4, .25 * 2 ** i) for i, w in enumerate(k.slept))); s.assertEqual(len(set(k.slept)), len(k.slept))
+    def test_deadline_stops_early(s): c, k, _ = s.make(*[(429, {}, {"retry-after": "20"})] * 5, deadline=30.); s.assertRaises((TimeoutError, RuntimeError), run, c.ask({})); s.assertLessEqual(k.t, 30.001)
+    def test_limit_holds(s):
+        c, k, st = s.make(*[(200, {})] * 50, limit=4)
+        async def many(): await asyncio.gather(*(c.ask({}) for _ in range(50)))
+        run(many()); s.assertLessEqual(st["most"], 4)
+if __name__ == "__main__":
+    t = time.perf_counter(); r = unittest.TextTestRunner(verbosity=2, stream=__import__("sys").stdout).run(unittest.defaultTestLoader.loadTestsFromTestCase(Client)); print(f"\n{r.testsRun} tests in {(time.perf_counter() - t) * 1000:.0f} ms; with a real service and real waiting the retry tests alone would take more than {3 + 4 + 0.25 + 0.5 + 1 + 2 + 4 + 30:.0f} s")
+
+<span class="c"># Output:</span>
+<span class="c"># test_400_is_not_retried (__main__.Client.test_400_is_not_retried) ... ok</span>
+<span class="c"># test_503_then_ok (__main__.Client.test_503_then_ok) ... ok</span>
+<span class="c"># test_deadline_stops_early (__main__.Client.test_deadline_stops_early) ... ok</span>
+<span class="c"># test_gives_up_after_tries (__main__.Client.test_gives_up_after_tries) ... ok</span>
+<span class="c"># test_honours_retry_after (__main__.Client.test_honours_retry_after) ... ok</span>
+<span class="c"># test_limit_holds (__main__.Client.test_limit_holds) ... ok</span>
+<span class="c"># test_ok_first_time (__main__.Client.test_ok_first_time) ... ok</span>
+<span class="c"># test_timeout_is_retried (__main__.Client.test_timeout_is_retried) ... ok</span>
+<span class="c"># test_waits_double_and_jitter (__main__.Client.test_waits_double_and_jitter) ... ok</span>
+<span class="c"># </span>
+<span class="c"># ----------------------------------------------------------------------</span>
+<span class="c"># Ran 9 tests in 0.010s</span>
+<span class="c"># </span>
+<span class="c"># OK</span>
+<span class="c"># </span>
+<span class="c"># 9 tests in 10 ms; with a real service and real waiting the retry tests alone would take more than 45 s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “call an LLM API 10,000 times, reliably”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Bound</b><span>semaphore, timeouts</span></div><div><b>2. Recover</b><span>jitter, Retry-After, budget</span></div><div><b>3. Stream</b><span>first token, [DONE], cancel</span></div><div><b>4. Test</b><span>fake transport and clock</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d bound concurrency with a semaphore set from the provider’s limit; with no limit, my test service refused a hundred and eighty-four of two hundred requests, with the right limit all two hundred went through in the minimum time. Every call gets a timeout per attempt and the task an overall deadline; timeouts alone surprised me, because the server still held the seats of abandoned requests, so the client needs retries for 429 too. Retries only for 429, 5xx and timeouts, never for 4xx; waits doubling with full jitter and a cap, honouring Retry-After. In a simulated outage, doubling without jitter took sixty-three seconds to recover, with jitter about three. For user-facing calls I stream, so the first word comes in a fifth of a second instead of four, and I only accept an answer that ends with the done event. When the user leaves I cancel the task, which closes the connection and stops generation; a forgotten task kept paying for text nobody read. All of this is tested with a mock transport and an injected clock: nine tests in ten milliseconds, plus a few real calls nightly.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you share one rate limit across 20 processes?</li><li>What’s a circuit breaker and when would you add one?</li><li>How do you hedge without doubling cost?</li><li>How do you handle a 429 that says “tokens per minute”?</li><li>How do you make retries safe for tool calls that change data?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Budgets</th><td>A retry budget (say 10%) per provider: beyond it, fail fast instead of piling on.</td></tr><tr><th>Breakers</th><td>After many failures in a row, stop calling for a while and fall back (topic 123).</td></tr><tr><th>Shared limits</th><td>One limiter for all workers that share a key: a small service or a counter in Redis.</td></tr><tr><th>Two limits</th><td>Requests per minute and tokens per minute; long prompts hit the second first.</td></tr><tr><th>Fallback</th><td>A second provider or a smaller model when the first is down: decided by the gateway (topic 117).</td></tr><tr><th>Observability</th><td>Per provider: 429s, timeouts, retries, time to first piece. Alerts on trends, not single failures.</td></tr><tr><th>Cost of cancelling</th><td>Know which providers stop on disconnect and which bill anyway.</td></tr><tr><th>Tests</th><td>Fakes for every change, real calls nightly, and a game day where the provider is “down”.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a hedged request: if no answer has come by the time 95% normally have, send the same request a second time, take whichever answers first, and cancel the other.</p>
+  <p style="max-width:78ch;color:var(--body)">Measure on a service where 5% of answers take five times as long: the median, the 99th percentile, and how many extra requests it costs.</p>
+  <details class="code"><summary>Solution: a hedged request</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b15_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b15_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: a hedged request. If no answer has come by the time 95% normally have, send the same request again and take whichever answers first; cancel the other. Measured on a service where 5% of the answers take five times as long.</span>
+import asyncio, statistics, time, httpx
+import llmfake as F
+async def once(c, url): t = time.perf_counter(); await c.post(url, json={"max_tokens": 1}); return time.perf_counter() - t
+async def hedged(c, url, after):
+    t = time.perf_counter(); a = asyncio.create_task(c.post(url, json={"max_tokens": 1})); done, _ = await asyncio.wait({a}, timeout=after); extra = 0
+    if not done: b = asyncio.create_task(c.post(url, json={"max_tokens": 1})); extra = 1; done, rest = await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED); [x.cancel() for x in rest]
+    return time.perf_counter() - t, extra
+def pct(x, p): x = sorted(x); return x[int(p / 100 * (len(x) - 1))]
+async def main():
+    url = F.start(8794)
+    async with httpx.AsyncClient(timeout=30, limits=httpx.Limits(max_connections=200)) as c:
+        F.reset(ms=200, token_ms=0, slow=.05, capacity=1000, seed=0); g = asyncio.Semaphore(20); A = []
+        async def a():
+            async with g: A.append(await once(c, url))
+        await asyncio.gather(*(a() for _ in range(600))); cut = pct(A, 95)
+        F.reset(ms=200, token_ms=0, slow=.05, capacity=1000, seed=0); B = []
+        async def b():
+            async with g: B.append(await hedged(c, url, cut))
+        await asyncio.gather(*(b() for _ in range(600)))
+    print(f"600 requests, 5% of them five times as slow. Hedge after {cut * 1000:.0f} ms (the 95th percentile)")
+    print(f"   one request:  median {pct(A, 50) * 1000:4.0f} ms, 99th percentile {pct(A, 99) * 1000:5.0f} ms")
+    print(f"   hedged:       median {pct([x for x, _ in B], 50) * 1000:4.0f} ms, 99th percentile {pct([x for x, _ in B], 99) * 1000:5.0f} ms, extra requests {sum(e for _, e in B) / len(B):.1%}")
+    assert pct([x for x, _ in B], 99) &lt; pct(A, 99); print("everything right")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 600 requests, 5% of them five times as slow. Hedge after 693 ms (the 95th percentile)</span>
+<span class="c">#    one request:  median  208 ms, 99th percentile  1283 ms</span>
+<span class="c">#    hedged:       median  209 ms, 99th percentile   917 ms, extra requests 4.8%</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How long will your batch take?</h2>
+  <p class="lede">Requests, limit and speed → time, and what the limit allows.</p>
+  <div class="calc">
+   <div>
+    <label for="nB">Requests<input id="nB" type="number" inputmode="decimal" min="0" step="any" value="10000"></label>
+    <label for="cB">The provider allows at once<input id="cB" type="number" inputmode="decimal" min="0" step="any" value="16"></label>
+    <label for="lB">Seconds per request<input id="lB" type="number" inputmode="decimal" min="0" step="any" value="0.6"></label>
+    <label for="rB">Requests per minute allowed<input id="rB" type="number" inputmode="decimal" min="0" step="any" value="3000"></label>
+    <label for="fB">Failing and retried, %<input id="fB" type="number" inputmode="decimal" min="0" step="any" value="3"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200|16|0.6|100000|0">our test</button><button class="chip" type="button" data-p="10000|16|0.6|3000|3">10,000 with a per-minute limit</button><button class="chip" type="button" data-p="10000|64|4|600|10">long answers, a busy provider</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>184 of 200</b><span>refused without a limit</span></div><div><b>16 → 7.9 s</b><span>limit = the service’s</span></div><div><b>∞</b><span>no timeout</span></div><div><b>71</b><span>429s from abandoned seats</span></div><div><b>2.5 s</b><span>deadline: 3 tries</span></div><div><b>never</b><span>retry at once</span></div><div><b>62.7 s</b><span>doubling, no jitter</span></div><div><b>3.2 s</b><span>with jitter</span></div><div><b>4.27 → 0.20 s</b><span>first word, streamed</span></div><div><b>no [DONE]</b><span>a broken answer</span></div><div><b>38 / 200</b><span>cancelled / forgotten</span></div><div><b>9 in 10 ms</b><span>tests with a fake clock</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B15 in AI Engineer, Volume 5. That was B15. Next: B16, a dynamic batching server: a queue with a maximum size and wait, one worker for the model, and what it gains.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Requests through a gate to sixteen seats","objects":[{"id":"u","type":"crowd","x":50,"y":90,"size":1.5,"n":6,"name":""},{"id":"g","type":"lb","x":130,"y":90,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"","pb":1},{"id":"s1","type":"box","x":230,"y":65.6,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s2","type":"box","x":218.2,"y":72.4,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s3","type":"box","x":206.4,"y":79.2,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s4","type":"box","x":194.7,"y":86,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s5","type":"box","x":241.8,"y":72.4,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s6","type":"box","x":230,"y":79.2,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s7","type":"box","x":218.2,"y":86,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s8","type":"box","x":206.4,"y":92.8,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s9","type":"box","x":253.6,"y":79.2,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s10","type":"box","x":241.8,"y":86,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s11","type":"box","x":230,"y":92.8,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s12","type":"box","x":218.2,"y":99.6,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s13","type":"box","x":265.3,"y":86,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s14","type":"box","x":253.6,"y":92.8,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s15","type":"box","x":241.8,"y":99.6,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"},{"id":"s16","type":"box","x":230,"y":106.4,"w":0.7440000000000001,"d":0.7440000000000001,"h":0.1,"t":"gray"}],"steps":[{"o":{"s1":{"t":"lime","h":0.5},"s2":{"t":"lime","h":0.5},"s3":{"t":"lime","h":0.5},"s4":{"t":"lime","h":0.5},"s5":{"t":"lime","h":0.5},"s6":{"t":"lime","h":0.5},"s7":{"t":"lime","h":0.5},"s8":{"t":"lime","h":0.5},"s9":{"t":"lime","h":0.5},"s10":{"t":"lime","h":0.5},"s11":{"t":"lime","h":0.5},"s12":{"t":"lime","h":0.5},"s13":{"t":"lime","h":0.5},"s14":{"t":"lime","h":0.5},"s15":{"t":"lime","h":0.5},"s16":{"t":"lime","h":0.5}},"f":[{"p":["u","g","s1"],"t":"blue","r":5}]}]},"heroB":{"bare":1,"vb":[300,150],"label":"62.7 seconds without jitter, 3.2 with","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.6,"t":"red","name":"62.7 s"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.6,"t":"lime","name":"3.2 s"}],"steps":[{"o":{},"f":[]}]},"cc":{"own":1,"vb":[420,270],"label":"200 requests, 16 seats","mean":{"blue":"Request","purple":"The client’s gate","lime":"Seat taken","red":"Refused (429)"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":8,"name":"200 requests"},{"id":"g","type":"lb","x":140,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"gate","pb":1},{"id":"s1","type":"box","x":290,"y":127.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s2","type":"box","x":276.8,"y":134.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s3","type":"box","x":263.5,"y":142.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s4","type":"box","x":250.3,"y":150,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s5","type":"box","x":303.2,"y":134.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s6","type":"box","x":290,"y":142.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s7","type":"box","x":276.8,"y":150,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s8","type":"box","x":263.5,"y":157.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s9","type":"box","x":316.5,"y":142.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s10","type":"box","x":303.2,"y":150,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s11","type":"box","x":290,"y":157.6,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s12","type":"box","x":276.8,"y":165.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s13","type":"box","x":329.7,"y":150,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s14","type":"box","x":316.5,"y":157.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s15","type":"box","x":303.2,"y":165.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"s16","type":"box","x":290,"y":173,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":140,"y":36,"name":"the service: 16 seats"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one request","rows":["wait 0.2 s, then","20 pieces × 20 ms","= about 0.6 s","429 if all seats taken"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":254,"name":""}],"steps":[{"title":"All at once: 184 refused","m":[["Sent at once","200"],["Seats","16"],["Answered","16"],["Refused","!184 (429)"]],"o":{"s1":{"t":"lime","h":0.6},"s2":{"t":"lime","h":0.6},"s3":{"t":"lime","h":0.6},"s4":{"t":"lime","h":0.6},"s5":{"t":"lime","h":0.6},"s6":{"t":"lime","h":0.6},"s7":{"t":"lime","h":0.6},"s8":{"t":"lime","h":0.6},"s9":{"t":"lime","h":0.6},"s10":{"t":"lime","h":0.6},"s11":{"t":"lime","h":0.6},"s12":{"t":"lime","h":0.6},"s13":{"t":"lime","h":0.6},"s14":{"t":"lime","h":0.6},"s15":{"t":"lime","h":0.6},"s16":{"t":"lime","h":0.6},"g":{"off":1},"k":{"t":"red","nm":"no limit","rows":["answered        16","refused (429)  184","time          1.0 s",""],"hl":{"1":"red"}},"z":{"p":"=everyone through the door","pt":"red"}},"f":[{"p":["u","s1"],"t":"red","r":12,"x":0.9}],"what":"asyncio makes it easy to send 200 requests at once: gather them all. The service has <b>16 seats<\/b>; the other 184 get “429, too many”. Without retries they’re simply lost. Real providers have such limits per key, per minute and per model.","say":"Unbounded concurrency vs server capacity.","ask":["Doesn’t the provider queue them?","Some do briefly; most answer 429 and expect you to slow down."]},{"title":"A gate of 64: still 168 refused","m":[["At once","64"],["Answered","32"],["Refused","!168"],["Time","1.5 s"]],"o":{"s1":{"t":"lime","h":0.6},"s2":{"t":"lime","h":0.6},"s3":{"t":"lime","h":0.6},"s4":{"t":"lime","h":0.6},"s5":{"t":"lime","h":0.6},"s6":{"t":"lime","h":0.6},"s7":{"t":"lime","h":0.6},"s8":{"t":"lime","h":0.6},"s9":{"t":"lime","h":0.6},"s10":{"t":"lime","h":0.6},"s11":{"t":"lime","h":0.6},"s12":{"t":"lime","h":0.6},"s13":{"t":"lime","h":0.6},"s14":{"t":"lime","h":0.6},"s15":{"t":"lime","h":0.6},"s16":{"t":"lime","h":0.6},"g":{"t":"purple"},"k":{"t":"red","nm":"limit 64","rows":["answered        32","refused        168","time          1.5 s",""],"hl":{"1":"red"}},"z":{"p":"=a gate wider than the door","pt":"red"}},"f":[{"p":["u","g","s1"],"t":"red","r":9,"x":0.7}],"what":"A semaphore lets only so many requests out at once. 64 is still <b>four times what the service takes<\/b>: 168 refused. The gate only helps when it’s set from what the other side can do, not from what feels like a lot.","say":"asyncio.Semaphore sized to the provider’s limit.","ask":["Where do I find the limit?","In the provider’s documentation, and in the headers of its answers (remaining requests, reset time)."]},{"title":"A gate of 16: all 200, 7.9 s","m":[["At once","16"],["Answered","200"],["Refused","0"],["Time","7.9 s"]],"o":{"s1":{"t":"lime","h":0.6},"s2":{"t":"lime","h":0.6},"s3":{"t":"lime","h":0.6},"s4":{"t":"lime","h":0.6},"s5":{"t":"lime","h":0.6},"s6":{"t":"lime","h":0.6},"s7":{"t":"lime","h":0.6},"s8":{"t":"lime","h":0.6},"s9":{"t":"lime","h":0.6},"s10":{"t":"lime","h":0.6},"s11":{"t":"lime","h":0.6},"s12":{"t":"lime","h":0.6},"s13":{"t":"lime","h":0.6},"s14":{"t":"lime","h":0.6},"s15":{"t":"lime","h":0.6},"s16":{"t":"lime","h":0.6},"g":{"t":"purple"},"k":{"t":"lime","nm":"limit 16","rows":["answered       200","refused          0","time          7.9 s","(200 × 0.6 s / 16)"],"hl":{"0":"lime"}},"z":{"p":"=as many as there are seats","pt":"lime"}},"f":[{"p":["u","g","s1"],"t":"lime","r":6}],"what":"With 16 at once nothing is refused, and <b>all 200 are answered in 7.9 s<\/b>: 200 requests of 0.6 s on 16 seats is 7.5 s of work. That’s as fast as it can be, and it was faster in total than “all at once”, which answered only 16.","say":"Throughput = concurrency / latency.","ask":["And if other programs use the same key?","Then the 16 are shared: take a fixed share each, or one gate for all in a shared service."]},{"title":"4 or 1: slow for nothing","m":[["Limit 4","30.6 s"],["Limit 1","121.2 s"],["Seats used","4 of 16, 1 of 16"],["Rule","limit = what the other side takes"]],"o":{"s1":{"t":"lime","h":0.6},"s2":{"t":"lime","h":0.6},"s3":{"t":"lime","h":0.6},"s4":{"t":"lime","h":0.6},"s5":{"t":"gray","h":0.12},"s6":{"t":"gray","h":0.12},"s7":{"t":"gray","h":0.12},"s8":{"t":"gray","h":0.12},"s9":{"t":"gray","h":0.12},"s10":{"t":"gray","h":0.12},"s11":{"t":"gray","h":0.12},"s12":{"t":"gray","h":0.12},"s13":{"t":"gray","h":0.12},"s14":{"t":"gray","h":0.12},"s15":{"t":"gray","h":0.12},"s16":{"t":"gray","h":0.12},"g":{"t":"purple"},"k":{"t":"amber","nm":"limit | time","rows":["none     1.0 s (16 ok)","16       7.9 s","4       30.6 s","1      121.2 s"],"hl":{"1":"lime","3":"red"}},"z":{"p":"=one at a time at a big counter","pt":"amber"}},"f":[{"p":["u","g","s1"],"t":"blue","r":2}],"what":"Too careful is expensive too: with 4 at once it takes 30.6 s, with 1 two minutes, while <b>12 seats stand empty<\/b>. The right limit is the other side’s, slightly below it when others share the key.","say":"Under-utilisation from conservative limits.","ask":["Can the client find the right number by itself?","Yes: lower it when 429s come, raise it slowly when none do (like TCP). Libraries call it adaptive concurrency."]}]},"to":{"own":1,"vb":[420,222],"label":"2% never answer","mean":{"lime":"Answered","red":"Hangs, or refused","gray":"Waiting","amber":"Timed out"},"objects":[{"id":"x1","type":"box","x":46,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"none","pb":1},{"id":"x2","type":"box","x":124,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"5 s","pb":1},{"id":"x3","type":"box","x":202,"y":148,"w":1.7,"d":1.7,"h":0.4,"t":"gray","name":"1 s","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"finished after … seconds"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"200 requests","rows":["16 at once","4 of them never","get an answer",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"No timeout: waits for ever","m":[["Hanging","4 of 200"],["Answered","196"],["The batch","!still waiting after 30 s"],["Default","httpx: 5 s, others: none"]],"o":{"x1":{"t":"red","h":2.6,"p":"=∞"},"z":{"p":"=waiting for a letter that never comes","pt":"red"}},"f":[],"what":"Two in a hundred requests never get an answer: a stuck server, a lost connection. Without a timeout, <b>the whole batch waits for ever<\/b>, because gather waits for the slowest. 196 answers are there and nobody gets them. Some libraries have no timeout unless you set one.","say":"Missing timeouts make tails infinite.","ask":["Why would a request hang at all?","A server that crashed half-way, a proxy that keeps the line open, a network that dropped the answer."]},{"title":"Timeouts: finished, but 71 refused","m":[["5 s","finished in 9.2 s"],["Timed out","3"],["But refused","!71"],["Why","the service still holds the seat"]],"o":{"x2":{"t":"amber","h":1.6,"p":"=9.2"},"k":{"t":"red","nm":"timeout 5 s","rows":["answered       126","timed out        3","refused (429)   71","finished     9.2 s"],"hl":{"2":"red"}},"z":{"p":"=you left, your coat holds the seat","pt":"amber"}},"f":[],"what":"With a 5-second timeout the batch finishes. But a surprise: <b>71 requests refused<\/b>. The client gave up on the hanging ones; the service didn’t notice and still holds their seats. So the client’s 16 at once meet a service with 13 free seats. With 1 s: 164 refused.","say":"Client timeouts don’t free server resources.","ask":["What helps?","A limit a little below the service’s, retries for 429 (next part), and a timeout on the service side too."]},{"title":"Per try, and for the whole call","m":[["Per try","1 s"],["Whole call","2.5 s"],["Slow service","1.5 s an answer"],["Result","3 tries, gave up at 2.5 s"]],"o":{"x3":{"t":"lime","h":0.4,"p":"=1.9"},"k":{"t":"amber","nm":"two kinds of time","rows":["per try   1 s","deadline  2.5 s","3 tries, then stop","at 2.5 s exactly"],"hl":{"1":"lime"}},"z":{"p":"=a stopwatch for the whole race","pt":"lime"}},"f":[],"what":"A timeout per try isn’t enough: with retries, “5 s” can become 30. So there are two: one per try, and a <b>deadline for the whole call<\/b>, after which nobody waits any more. The last try gets only what’s left. Here: three tries, given up at exactly 2.5 s.","say":"Per-attempt timeout + overall deadline.","ask":["How do I choose them?","From the user: how long will they wait? Then per try a bit above the 99th percentile of a normal answer."]},{"title":"So: always both, and say so","m":[["Every call","a timeout"],["Every task","a deadline"],["On timeout","an answer that says so"],["Log","how often, per provider"]],"o":{"x1":{"t":"red","h":2.6,"p":"=∞"},"x2":{"t":"amber","h":1.6,"p":"=9.2"},"x3":{"t":"lime","h":0.4,"p":"=1.9"},"k":{"t":"lime","nm":"the rule","rows":["no call without","a timeout, no task","without a deadline",""],"hl":{"0":"lime"}},"z":{"p":"=nobody waits for ever","pt":"lime"}},"f":[],"what":"The rule fits in one line: <b>no call without a timeout, no task without a deadline<\/b>. And when time runs out, the user gets an answer that says so (“this is taking too long, try again”), not a spinner. Count timeouts per provider: a rising count is the first sign of trouble.","say":"Fail fast and visibly.","ask":["And for streaming?","A timeout until the first piece, and one between pieces. Part 4."]}]},"rt":{"own":1,"vb":[420,222],"label":"300 clients, the service down for 2 s","mean":{"red":"Never served","amber":"Slow","lime":"Fast","gray":"Not shown yet"},"objects":[{"id":"x1","type":"box","x":26,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"now","pb":1},{"id":"x2","type":"box","x":76,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"1s","pb":1},{"id":"x3","type":"box","x":126,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"1s±","pb":1},{"id":"x4","type":"box","x":176,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"×2","pb":1},{"id":"x5","type":"box","x":226,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"×2±","pb":1},{"id":"x6","type":"box","x":276,"y":150,"w":1,"d":1,"h":0.4,"t":"gray","name":"cap","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"the last one served after … s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the simulation","rows":["300 clients, down","for 2 s, then 40","per 100 ms","(best: done at 2.8 s)"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Try again at once: all give up","m":[["Waits","1 ms"],["15 tries","used up in 15 ms"],["Served","!nobody"],["Requests","4,500 for nothing"]],"o":{"x1":{"t":"red","h":2.6,"p":"=∞"},"z":{"p":"=knocking without a pause","pt":"red"}},"f":[],"what":"The service is down for 2 seconds. Clients that try again at once use up all 15 tries in 15 milliseconds, <b>long before the service is back<\/b>: 4,500 requests, nobody served. In real life these requests also make the outage worse.","say":"Immediate retries: retry storms.","ask":["Why not try without a limit?","Then they hammer the service for the whole 2 s, and every client is waiting in a busy loop."]},{"title":"Every second: 9.0 s, in waves","m":[["Waits","1 s, every time"],["Waves","all 300 together"],["Each wave","only 40 served"],["Last one","9.0 s"]],"o":{"x1":{"t":"red","h":2.6,"p":"=∞"},"x2":{"t":"amber","h":1.95,"p":"=9.0"},"k":{"t":"amber","nm":"every second","rows":["requests       1,880","last served    9.0 s","in waves of 300,","40 served each"],"hl":{"1":"amber"}},"z":{"p":"=everyone at the door at 9:00","pt":"amber"}},"f":[],"what":"Waiting a second is better, but everyone waits the <b>same<\/b> second. So they come back together, 300 at once; 40 are served, 260 wait another second, and come back together again. Eight waves: the last one at 9 s, although the service could do it all in 0.8 s.","say":"Synchronised retries form thundering herds.","ask":["Would 2 seconds be better?","The waves would be further apart. Same problem, slower."]},{"title":"Doubling without jitter: 62.7 s","m":[["Waits","0.1, 0.2, 0.4 … s"],["Still","all together"],["Gaps","grow and grow"],["Last one","!62.7 s"]],"o":{"x4":{"t":"red","h":2.6,"p":"=62.7"},"x3":{"off":1,"g":1,"p":"="},"k":{"t":"red","nm":"doubling","rows":["requests       2,780","last served   62.7 s","waves at 0.1, 0.3,","0.7, 1.5, 3.1 … s"],"hl":{"1":"red"}},"z":{"p":"=same herd, longer gaps","pt":"red"}},"f":[],"what":"The textbook answer is “exponential backoff”. Without randomness it’s <b>the worst here<\/b>: the waves still come together, and the gaps double each time. 62.7 s until the last one. Doubling is right; doubling alone isn’t enough.","say":"Exponential backoff without jitter keeps synchrony.","ask":["Why do people still do it?","It’s what most first attempts look like. The test in part 6 checks the jitter."]},{"title":"Jitter: 3.2 s, and a cap","m":[["Every second ± chance","3.2 s"],["Doubling + chance","10.1 s"],["Doubling + chance, ≤ 1 s","3.3 s"],["Best possible","2.8 s"]],"o":{"x3":{"t":"lime","h":0.7,"p":"=3.2"},"x4":{"t":"red","h":2.6,"p":"=62.7"},"x5":{"t":"amber","h":2.2,"p":"=10.1"},"x6":{"t":"lime","h":0.72,"p":"=3.3"},"k":{"t":"lime","nm":"with jitter","rows":["1 s ± chance   3.2 s","×2 + chance   10.1 s","×2 + chance,","  at most 1 s  3.3 s"],"hl":{"0":"lime","3":"lime"}},"z":{"p":"=everyone arrives at a different minute","pt":"lime"}},"f":[],"what":"Choose the wait <b>at random<\/b> between 0 and the limit, and the clients spread out: 3.2 s, close to the best possible 2.8 s. Doubling with jitter is good for long outages; with a cap of 1 s it’s good here too (3.3 s). Plus: retry only 429, 5xx and timeouts, and honour Retry-After.","say":"Full jitter + cap; retry only retryable errors.","ask":["Why not always the cap?","For a long outage, doubling lowers the load on a struggling service. The cap stops it from growing absurd."]}]},"st":{"own":1,"vb":[420,270],"label":"200 pieces, all at once or one by one","mean":{"gray":"Not yet","blue":"Arrived","lime":"Complete","red":"Broken off"},"objects":[{"id":"p1","type":"box","x":80.3,"y":94.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p2","type":"box","x":67,"y":101.8,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p3","type":"box","x":53.8,"y":109.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p4","type":"box","x":40.5,"y":117.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p5","type":"box","x":93.5,"y":101.8,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p6","type":"box","x":80.3,"y":109.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p7","type":"box","x":67,"y":117.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p8","type":"box","x":53.8,"y":124.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p9","type":"box","x":106.8,"y":109.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p10","type":"box","x":93.5,"y":117.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p11","type":"box","x":80.3,"y":124.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p12","type":"box","x":67,"y":132.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p13","type":"box","x":120,"y":117.1,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p14","type":"box","x":106.8,"y":124.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p15","type":"box","x":93.5,"y":132.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p16","type":"box","x":80.3,"y":140,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p17","type":"box","x":133.2,"y":124.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p18","type":"box","x":120,"y":132.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p19","type":"box","x":106.8,"y":140,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p20","type":"box","x":93.5,"y":147.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p21","type":"box","x":146.5,"y":132.4,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p22","type":"box","x":133.2,"y":140,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p23","type":"box","x":120,"y":147.6,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p24","type":"box","x":106.8,"y":155.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p25","type":"box","x":159.7,"y":140,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p26","type":"box","x":146.5,"y":147.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p27","type":"box","x":133.2,"y":155.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p28","type":"box","x":120,"y":163,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p29","type":"box","x":173,"y":147.7,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p30","type":"box","x":159.7,"y":155.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p31","type":"box","x":146.5,"y":163,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p32","type":"box","x":133.2,"y":170.6,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p33","type":"box","x":186.2,"y":155.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p34","type":"box","x":173,"y":163,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p35","type":"box","x":159.7,"y":170.6,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p36","type":"box","x":146.5,"y":178.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p37","type":"box","x":199.5,"y":163,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p38","type":"box","x":186.2,"y":170.6,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p39","type":"box","x":173,"y":178.3,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"p40","type":"box","x":159.7,"y":185.9,"w":0.8370000000000001,"d":0.8370000000000001,"h":0.1,"t":"gray"},{"id":"n","type":"tag","x":122,"y":30,"name":"one tile = 5 pieces"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"server-sent events","rows":["data: {\"t\": \"word1 \"}","data: {\"t\": \"word2 \"}","…","data: [DONE]"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":254,"name":""}],"steps":[{"title":"One answer: nothing for 4.3 s","m":[["Wait","0.2 s"],["Writing","200 × 20 ms"],["First word","!4.27 s"],["All","4.27 s"]],"o":{"p1":{"t":"gray","h":0.1},"p2":{"t":"gray","h":0.1},"p3":{"t":"gray","h":0.1},"p4":{"t":"gray","h":0.1},"p5":{"t":"gray","h":0.1},"p6":{"t":"gray","h":0.1},"p7":{"t":"gray","h":0.1},"p8":{"t":"gray","h":0.1},"p9":{"t":"gray","h":0.1},"p10":{"t":"gray","h":0.1},"p11":{"t":"gray","h":0.1},"p12":{"t":"gray","h":0.1},"p13":{"t":"gray","h":0.1},"p14":{"t":"gray","h":0.1},"p15":{"t":"gray","h":0.1},"p16":{"t":"gray","h":0.1},"p17":{"t":"gray","h":0.1},"p18":{"t":"gray","h":0.1},"p19":{"t":"gray","h":0.1},"p20":{"t":"gray","h":0.1},"p21":{"t":"gray","h":0.1},"p22":{"t":"gray","h":0.1},"p23":{"t":"gray","h":0.1},"p24":{"t":"gray","h":0.1},"p25":{"t":"gray","h":0.1},"p26":{"t":"gray","h":0.1},"p27":{"t":"gray","h":0.1},"p28":{"t":"gray","h":0.1},"p29":{"t":"gray","h":0.1},"p30":{"t":"gray","h":0.1},"p31":{"t":"gray","h":0.1},"p32":{"t":"gray","h":0.1},"p33":{"t":"gray","h":0.1},"p34":{"t":"gray","h":0.1},"p35":{"t":"gray","h":0.1},"p36":{"t":"gray","h":0.1},"p37":{"t":"gray","h":0.1},"p38":{"t":"gray","h":0.1},"p39":{"t":"gray","h":0.1},"p40":{"t":"gray","h":0.1},"k":{"t":"gray","nm":"one answer","rows":["first word   4.27 s","all of it    4.27 s","the screen: blank","for 4 seconds"],"hl":{"0":"red"}},"z":{"p":"=the whole letter, or nothing","pt":"gray"}},"f":[],"what":"Asked for one answer, the service writes all 200 pieces before sending anything. <b>For 4.3 seconds the customer sees nothing<\/b>. People leave long before an answer arrives if nothing happens on the screen.","say":"Non-streamed: TTFT = total latency.","ask":["Is it faster in total?","No: the same 4.3 s. Only the waiting feels different."]},{"title":"Streamed: first word after 0.2 s","m":[["First word","0.20 s"],["All","4.35 s"],["Pieces","200"],["End","data: [DONE]"]],"o":{"p1":{"t":"blue","h":0.5},"p2":{"t":"blue","h":0.5},"p3":{"t":"blue","h":0.5},"p4":{"t":"blue","h":0.5},"p5":{"t":"blue","h":0.5},"p6":{"t":"blue","h":0.5},"p7":{"t":"blue","h":0.5},"p8":{"t":"blue","h":0.5},"p9":{"t":"blue","h":0.5},"p10":{"t":"blue","h":0.5},"p11":{"t":"blue","h":0.5},"p12":{"t":"blue","h":0.5},"p13":{"t":"gray","h":0.1},"p14":{"t":"gray","h":0.1},"p15":{"t":"gray","h":0.1},"p16":{"t":"gray","h":0.1},"p17":{"t":"gray","h":0.1},"p18":{"t":"gray","h":0.1},"p19":{"t":"gray","h":0.1},"p20":{"t":"gray","h":0.1},"p21":{"t":"gray","h":0.1},"p22":{"t":"gray","h":0.1},"p23":{"t":"gray","h":0.1},"p24":{"t":"gray","h":0.1},"p25":{"t":"gray","h":0.1},"p26":{"t":"gray","h":0.1},"p27":{"t":"gray","h":0.1},"p28":{"t":"gray","h":0.1},"p29":{"t":"gray","h":0.1},"p30":{"t":"gray","h":0.1},"p31":{"t":"gray","h":0.1},"p32":{"t":"gray","h":0.1},"p33":{"t":"gray","h":0.1},"p34":{"t":"gray","h":0.1},"p35":{"t":"gray","h":0.1},"p36":{"t":"gray","h":0.1},"p37":{"t":"gray","h":0.1},"p38":{"t":"gray","h":0.1},"p39":{"t":"gray","h":0.1},"p40":{"t":"gray","h":0.1},"k":{"t":"blue","nm":"streamed","rows":["first word   0.20 s","all of it    4.35 s","200 pieces","ends: [DONE]"],"hl":{"0":"lime"}},"z":{"p":"=word by word, as it’s written","pt":"blue"}},"f":[],"what":"With stream: true each piece comes as a line “data: …” as soon as it’s written. <b>First word after 0.2 s<\/b>, the last after 4.35 s, practically the same total. The client reads line by line, adds the pieces, and shows them.","say":"SSE streaming; time to first token (topic 104).","ask":["Why is the total a bit longer?","Each piece has its own small overhead. 0.08 s for 200 is a good trade."]},{"title":"Broken after 120: no [DONE]","m":[["Received","120 pieces"],["[DONE]","!missing"],["Looks","like an answer"],["Is","!a broken one"]],"o":{"p1":{"t":"red","h":0.5},"p2":{"t":"red","h":0.5},"p3":{"t":"red","h":0.5},"p4":{"t":"red","h":0.5},"p5":{"t":"red","h":0.5},"p6":{"t":"red","h":0.5},"p7":{"t":"red","h":0.5},"p8":{"t":"red","h":0.5},"p9":{"t":"red","h":0.5},"p10":{"t":"red","h":0.5},"p11":{"t":"red","h":0.5},"p12":{"t":"red","h":0.5},"p13":{"t":"red","h":0.5},"p14":{"t":"red","h":0.5},"p15":{"t":"red","h":0.5},"p16":{"t":"red","h":0.5},"p17":{"t":"red","h":0.5},"p18":{"t":"red","h":0.5},"p19":{"t":"red","h":0.5},"p20":{"t":"red","h":0.5},"p21":{"t":"red","h":0.5},"p22":{"t":"red","h":0.5},"p23":{"t":"red","h":0.5},"p24":{"t":"red","h":0.5},"p25":{"t":"gray","h":0.1},"p26":{"t":"gray","h":0.1},"p27":{"t":"gray","h":0.1},"p28":{"t":"gray","h":0.1},"p29":{"t":"gray","h":0.1},"p30":{"t":"gray","h":0.1},"p31":{"t":"gray","h":0.1},"p32":{"t":"gray","h":0.1},"p33":{"t":"gray","h":0.1},"p34":{"t":"gray","h":0.1},"p35":{"t":"gray","h":0.1},"p36":{"t":"gray","h":0.1},"p37":{"t":"gray","h":0.1},"p38":{"t":"gray","h":0.1},"p39":{"t":"gray","h":0.1},"p40":{"t":"gray","h":0.1},"k":{"t":"red","nm":"broken line","rows":["120 pieces","no [DONE]","→ incomplete","not the answer"],"hl":{"1":"red"}},"z":{"p":"=a letter torn off mid-sentence","pt":"red"}},"f":[],"what":"The line breaks after 120 pieces. The client got text, and the loop ended normally: <b>without the [DONE] at the end<\/b> it’s a broken answer, not a short one. Check for it, mark the answer as incomplete, and don’t store or show it as finished.","say":"Detect truncated streams via the terminal event.","ask":["Can I continue where it broke?","Not with most services. Try again, or show what you have with “the answer was cut off”."]},{"title":"Two timeouts while streaming","m":[["Until the first piece","e.g. 10 s"],["Between pieces","e.g. 5 s"],["Whole answer","the deadline"],["Pieces","join bytes first (B3)"]],"o":{"p1":{"t":"lime","h":0.5},"p2":{"t":"lime","h":0.5},"p3":{"t":"lime","h":0.5},"p4":{"t":"lime","h":0.5},"p5":{"t":"lime","h":0.5},"p6":{"t":"lime","h":0.5},"p7":{"t":"lime","h":0.5},"p8":{"t":"lime","h":0.5},"p9":{"t":"lime","h":0.5},"p10":{"t":"lime","h":0.5},"p11":{"t":"lime","h":0.5},"p12":{"t":"lime","h":0.5},"p13":{"t":"lime","h":0.5},"p14":{"t":"lime","h":0.5},"p15":{"t":"lime","h":0.5},"p16":{"t":"lime","h":0.5},"p17":{"t":"lime","h":0.5},"p18":{"t":"lime","h":0.5},"p19":{"t":"lime","h":0.5},"p20":{"t":"lime","h":0.5},"p21":{"t":"lime","h":0.5},"p22":{"t":"lime","h":0.5},"p23":{"t":"lime","h":0.5},"p24":{"t":"lime","h":0.5},"p25":{"t":"lime","h":0.5},"p26":{"t":"lime","h":0.5},"p27":{"t":"lime","h":0.5},"p28":{"t":"lime","h":0.5},"p29":{"t":"lime","h":0.5},"p30":{"t":"lime","h":0.5},"p31":{"t":"lime","h":0.5},"p32":{"t":"lime","h":0.5},"p33":{"t":"lime","h":0.5},"p34":{"t":"lime","h":0.5},"p35":{"t":"lime","h":0.5},"p36":{"t":"lime","h":0.5},"p37":{"t":"lime","h":0.5},"p38":{"t":"lime","h":0.5},"p39":{"t":"lime","h":0.5},"p40":{"t":"lime","h":0.5},"k":{"t":"lime","nm":"stream timeouts","rows":["first piece    10 s","between        5 s","whole call   deadline","check [DONE]"],"hl":{}},"z":{"p":"=a clock for each gap","pt":"lime"}},"f":[],"what":"A stream can be slow at the start (a long question) or stop half-way. So: <b>one timeout until the first piece, another between pieces<\/b>, and the deadline over all. And if pieces are bytes, not finished text, join them before turning them into letters (B3).","say":"Read timeout per chunk; first-token timeout.","ask":["What does a slow first piece mean?","Usually a long question or a busy service. Measure it per provider: it’s the number users feel."]}]},"cn":{"own":1,"vb":[420,266],"label":"The customer closes the window","mean":{"blue":"Customer","purple":"Service writing","red":"Written for nobody","lime":"Stopped"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":1,"name":"customer","who":1},{"id":"t","type":"box","x":130,"y":150,"w":1.3,"d":1.3,"h":0.6,"t":"blue","name":"task","pb":1},{"id":"s","type":"server","x":230,"y":140,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"service","pb":1},{"id":"b","type":"cyl","x":340,"y":170,"r":1,"h":0.7,"t":"red","name":"bill","pb":1,"g":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"200 pieces","rows":["the customer leaves","after 1 s","(about 40 pieces)",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":250,"name":""}],"steps":[{"title":"Task cancelled: 38 pieces written","m":[["Customer leaves","after 1 s"],["Task","cancelled"],["Line","closed"],["Service wrote","38 of 200"]],"o":{"t":{"t":"lime"},"s":{"t":"lime"},"b":{"g":0,"t":"lime","p":"=38 pieces"},"k":{"t":"lime","nm":"cancelled","rows":["task.cancel()","leaves async with","line closed","service stops: 38"],"hl":{"3":"lime"}},"z":{"p":"=hang up, the call ends","pt":"lime"}},"f":[{"p":["s","t"],"t":"purple","r":3}],"what":"The task that reads the stream is cancelled when the customer leaves. Cancelling leaves the “async with”, which <b>closes the line<\/b>; the service sees that and stops writing: 38 of 200 pieces. Nobody pays for the other 162.","say":"Cancellation propagates via closed connections.","ask":["How does the service notice?","It checks whether the client is still there before each piece. Good services do that."]},{"title":"Task forgotten: all 200 written","m":[["Customer","gone"],["Task","still reading"],["Service wrote","!200 of 200"],["Paid for","!162 pieces nobody saw"]],"o":{"t":{"t":"red"},"s":{"t":"red"},"b":{"g":0,"t":"red","p":"=200 pieces"},"u":{"g":1},"k":{"t":"red","nm":"forgotten","rows":["customer gone","task reads on","service writes 200","162 for nobody"],"hl":{"3":"red"}},"z":{"p":"=the tap left running","pt":"red"}},"f":[{"p":["s","t"],"t":"red","r":5}],"what":"The same, but the task was started with create_task and never cancelled. The customer is gone; <b>the task reads all 200 pieces<\/b>, the service writes them, and they’re paid for. In a busy chat this is a quiet, steady leak.","say":"Orphaned tasks leak cost.","ask":["How do I find such tasks?","Count tasks still running per request; a TaskGroup ties them to the request, so they end with it."]},{"title":"First one wins: the other is cancelled","m":[["Two providers","asked at once"],["First answer","taken"],["Other","cancelled"],["Streamed","162 pieces, not 200"]],"o":{"s":{"t":"purple"},"t":{"t":"lime"},"b":{"g":0,"t":"amber","p":"=162 pieces"},"k":{"t":"amber","nm":"race, 100 pieces each","rows":["plain answers   200","  (both written)","streamed        162","  (loser stopped)"],"hl":{"0":"red","2":"lime"}},"z":{"p":"=two taxis, cancel one","pt":"amber"}},"f":[{"p":["t","s"],"t":"blue","r":4}],"what":"Ask two providers, take the first answer, cancel the other. With plain answers <b>the cancelled one is finished and paid anyway<\/b>: 200 pieces for 100 used. Streamed, closing the line stops it: 162. Racing costs money; streaming keeps the cost of the loser small.","say":"Hedging/racing cost depends on cancellation.","ask":["When is racing worth it?","When the slow tail hurts more than a few per cent more cost. The exercise measures it."]},{"title":"Rules for cancelling","m":[["Tie tasks","to the request (TaskGroup)"],["On leaving","cancel, close"],["After cancel","clean up, no half state"],["Count","tasks still running"]],"o":{"t":{"t":"lime"},"s":{"t":"lime"},"b":{"g":0,"t":"lime","p":"=38 pieces"},"u":{"g":0},"k":{"t":"lime","nm":"the rules","rows":["TaskGroup per request","cancel on disconnect","finally: close, undo","count orphans"],"hl":{}},"z":{"p":"=whoever starts it, ends it","pt":"lime"}},"f":[{"p":["u","t","s"],"t":"blue","r":3}],"what":"Three habits: start the tasks of one request in a <b>TaskGroup<\/b>, so they end together; when the customer leaves, cancel; and write the clean-up in “finally”, because cancelling can happen at any await. Then count the tasks still running: it should be zero between requests.","say":"Structured concurrency.","ask":["What if cancelling happens in the middle of a payment?","That’s why payments carry an idempotency key (B13): a retry after a cancel must not pay twice."]}]},"ts":{"own":1,"vb":[420,246],"label":"Nine tests, no server, no waiting","mean":{"lime":"Passed","gray":"Test","amber":"Pretend clock","blue":"Pretend service"},"objects":[{"id":"t1","type":"box","x":26,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"1","pb":1},{"id":"t2","type":"box","x":56,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"2","pb":1},{"id":"t3","type":"box","x":86,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"3","pb":1},{"id":"t4","type":"box","x":116,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"4","pb":1},{"id":"t5","type":"box","x":146,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"5","pb":1},{"id":"t6","type":"box","x":176,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"6","pb":1},{"id":"t7","type":"box","x":206,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"7","pb":1},{"id":"t8","type":"box","x":236,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"8","pb":1},{"id":"t9","type":"box","x":266,"y":170,"w":0.85,"d":0.85,"h":0.45,"t":"gray","name":"9","pb":1},{"id":"fk","type":"box","x":60,"y":96,"w":1.4,"d":1.4,"h":0.6,"t":"blue","name":"played answers","pb":1},{"id":"ck","type":"box","x":200,"y":96,"w":1.3,"d":1.3,"h":0.6,"t":"amber","name":"pretend clock","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the client","rows":["limit, timeout,","deadline, tries,","jitter, Retry-After,","what to retry"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":232,"name":""}],"steps":[{"title":"A service that plays from a list","m":[["Answers","503, 503, 200"],["Or","a timeout, a 429 with Retry-After"],["Counts","how many at once"],["Network","none"]],"o":{"fk":{"t":"blue"},"z":{"p":"=a stand-in with a script","pt":"blue"}},"f":[],"what":"httpx can take a pretend transport: a function that gets each request and returns <b>whatever the test wants<\/b>: 503, 503, then 200; a timeout; a 429 that says “try again in 3 s”. No server, no network, and it counts how many requests are in at once.","say":"httpx.MockTransport for deterministic tests.","ask":["Why not the fake service from the other parts?","That’s for measuring. Tests should be exact and instant; a list of answers is both."]},{"title":"A clock that only moves when asked","m":[["sleep(3)","moves the clock by 3 s"],["Real time","0 s"],["Checks","how long it waited"],["Deadline","tested in no time"]],"o":{"ck":{"t":"amber"},"k":{"t":"amber","nm":"pretend clock","rows":["await sleep(3)","  → t = 3.0","real waiting: none","deadline test: 0 s"],"hl":{"1":"amber"}},"z":{"p":"=time travel for tests","pt":"amber"}},"f":[],"what":"The client gets its sleep and its clock from outside. In tests they’re pretend: <b>sleeping moves the hands, nothing waits<\/b>. So “honours Retry-After 3 s” and “stops at the 30-second deadline” are tested in microseconds, and the test can read exactly how long the client would have waited.","say":"Injectable clock and sleep.","ask":["Isn’t that changing the code for the tests?","It’s making it honest about what it depends on. The real ones are the defaults."]},{"title":"Nine tests: 10 ms","m":[["Retries","503, timeout, give up"],["Rules","Retry-After, no retry for 400"],["Waits","doubling, jitter, deadline"],["Limit","never more than 4 at once"]],"o":{"t1":{"t":"lime","h":0.6},"t2":{"t":"lime","h":0.6},"t3":{"t":"lime","h":0.6},"t4":{"t":"lime","h":0.6},"t5":{"t":"lime","h":0.6},"t6":{"t":"lime","h":0.6},"t7":{"t":"lime","h":0.6},"t8":{"t":"lime","h":0.6},"t9":{"t":"lime","h":0.6},"fk":{"t":"blue"},"ck":{"t":"amber"},"k":{"t":"lime","nm":"the run","rows":["9 tests        10 ms","real waits would be","  more than 45 s",""],"hl":{"0":"lime"}},"z":{"p":"=all green in a blink","pt":"lime"}},"f":[],"what":"Nine tests cover what the other parts measured: retry after 503 and timeouts, give up after five, <b>never retry a 400<\/b>, honour Retry-After, waits that double, vary and stay under the cap, the deadline, and the limit of 4 at once. 10 ms in all; with real waiting more than 45 s.","say":"Unit tests for resilience logic.","ask":["Which one finds the most bugs?","“400 is not retried”: a wrong request retried five times is five wrong requests, and sometimes five charges."]},{"title":"Then once against the real one","m":[["Nightly","a few calls to the real service"],["Checks","that the fake still fits"],["Record","real answers, replay them"],["Alert","when the real one changes"]],"o":{"t1":{"t":"lime","h":0.6},"t2":{"t":"lime","h":0.6},"t3":{"t":"lime","h":0.6},"t4":{"t":"lime","h":0.6},"t5":{"t":"lime","h":0.6},"t6":{"t":"lime","h":0.6},"t7":{"t":"lime","h":0.6},"t8":{"t":"lime","h":0.6},"t9":{"t":"lime","h":0.6},"k":{"t":"gray","nm":"against reality","rows":["a few real calls","record the answers","does the fake match?","(B30)"],"hl":{}},"z":{"p":"=check the stand-in now and then","pt":"gray"}},"f":[],"what":"Fakes drift away from reality: the real service changes a header, an error code, a field. So once a night, a few <b>real calls<\/b> check that the fake still answers the same way; their recorded answers become new fakes (B30). Fast tests for every change, a slow honest one every night.","say":"Contract tests against the real provider.","ask":["Doesn’t that cost money?","A few calls a night: rupees. A broken retry path in production costs far more."]}]}};
+const QA=[{"g":"How many at once","q":"Why a semaphore?","a":"To send no more at once than the service takes: 0 refused instead of 184."},{"g":"How many at once","q":"How do you choose the number?","a":"From the provider’s limit, a bit lower if others share the key."},{"g":"How many at once","q":"What does too low cost?","a":"Time: 4 at once took 30.6 s instead of 7.9 s."},{"g":"Timeouts","q":"Why always a timeout?","a":"Without one a hanging request makes the whole batch wait for ever."},{"g":"Timeouts","q":"Why also a deadline?","a":"Retries multiply the timeout; the deadline caps the whole call."},{"g":"Timeouts","q":"Why did timeouts cause 429s?","a":"The service still held the seats of the requests the client gave up on."},{"g":"Retries","q":"What do you retry?","a":"429, 408, 5xx and timeouts; never other 4xx."},{"g":"Retries","q":"Why jitter?","a":"Without it everyone comes back together: 9 s or 62.7 s instead of about 3 s."},{"g":"Retries","q":"What about Retry-After?","a":"Wait at least that long: the service says when."},{"g":"Retries","q":"What’s a retry budget?","a":"A maximum share of retries; beyond it, fail fast."},{"g":"Streaming","q":"Why stream?","a":"First word after 0.2 s instead of 4.3 s."},{"g":"Streaming","q":"How do you know a stream is complete?","a":"It ends with [DONE]; without it the answer is incomplete."},{"g":"Streaming","q":"Which timeouts for a stream?","a":"Until the first piece, and between pieces."},{"g":"Cancelling","q":"What happens when you cancel the task?","a":"The line closes; the service stops: 38 instead of 200 pieces."},{"g":"Cancelling","q":"And if the task is forgotten?","a":"It reads on and all 200 are paid for."},{"g":"Cancelling","q":"Is cancelling a plain answer enough?","a":"Often not: the service finishes it anyway."},{"g":"Tests","q":"How do you test retries without waiting?","a":"A pretend clock: sleeping only moves the hands."},{"g":"Tests","q":"What does a mock transport give you?","a":"Exact answers in any order, and a count of requests at once."},{"g":"Leading","q":"A batch job takes 3 hours. Where do you look first?","a":"Which limit decides (seats or per minute), retries, and whether answers are longer than needed."},{"g":"Leading","q":"The provider had an outage and we made it worse. Why?","a":"Retries without jitter or budget: we came back all together."},{"g":"Leading","q":"How do you roll out a new retry policy?","a":"Tests first, then one worker, watching 429s, retries and latency."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nB","cB","lB","rB","fB"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,c,l,r,p,f)=>{const tot=n*(1+p/100),a=tot*l/c,b=tot/r*60,t=Math.max(a,b);return ['Requests with retries: '+f(tot,0),'Limited by seats: '+Math.round(a/6)/10+' min; by the per-minute limit: '+Math.round(b/6)/10+' min','So: <b>'+Math.round(t/6)/10+' minutes</b>, the '+(a>b?'seats':'per-minute limit')+' decide','To be faster: '+(a>b?'more seats (another key or provider)':'a higher per-minute limit')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

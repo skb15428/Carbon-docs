@@ -3633,6 +3633,7 @@
   "B11": "pages/b11-mini-vector-index.html",
   "B12": "pages/b12-rag-with-no-framework.html",
   "B13": "pages/b13-agent-loop-with-no-framework.html",
-  "B14": "pages/b14-mcp-server-and-an-agent-skill.html"
+  "B14": "pages/b14-mcp-server-and-an-agent-skill.html",
+  "B15": "pages/b15-async-llm-client.html"
  }
 };
