@@ -3620,6 +3620,7 @@
   "A27": "pages/a27-video-recommendations.html",
   "A28": "pages/a28-real-time-fraud-detection.html",
   "A29": "pages/a29-ad-click-prediction.html",
-  "A30": "pages/a30-e-commerce-search-ranking.html"
+  "A30": "pages/a30-e-commerce-search-ranking.html",
+  "A31": "pages/a31-visual-search.html"
  }
 };
