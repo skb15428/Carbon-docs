@@ -1,0 +1,23 @@
+# Purpose: two ways of testing a driver. Compare his decisions with those of a person on old recordings (open), or let him really drive in a simulation, with consequences (closed). And how do you find an accident that happens once in 200,000 journeys without driving 200,000 times?
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor as Trees
+DT = .1
+def idm(g, v, dv, before=None, T=1.5, a=1.5, b=2.5, v0=16.): s = 2 + np.maximum(0, v * T + v * dv / (2 * np.sqrt(a * b))); return np.clip(a * (1 - (v / v0) ** 4 - (s / np.maximum(g, .5)) ** 2), -8, 2)          # how a careful person keeps his distance
+def ride(drive, Z, steps=150, log=False):          # Z: gap, own speed, speed of the one who cuts in, when he brakes, how hard, reaction time. All journeys at once
+    g, v, u, tb, br, tr = Z.T.copy(); n = len(Z); hist = [np.zeros(n)] * 20; worst = np.full(n, 99.); L = []; A = np.zeros(n)
+    for t in range(steps):
+        w = np.where((t * DT > tb) & (u > 0), -br, 0.); want = drive(g, v, v - u, hist[-1]); hist.append(want); k = np.minimum((tr / DT).astype(int), 19); A = np.array(hist[-20:])[19 - k, np.arange(n)]; hist = hist[-20:]; L.append((g.copy(), v.copy(), (v - u).copy(), hist[-2].copy(), want.copy())); v2, u2 = np.maximum(0, v + A * DT), np.maximum(0, u + w * DT); g = g + ((u + u2) - (v + v2)) / 2 * DT; v, u = v2, u2; worst = np.minimum(worst, g)
+    return worst, (np.array(L) if log else None)
+def world(n, r, shift=0., scale=1.): e = r.normal(size=(n, 6)) * scale + shift; return e, np.c_[np.exp(3.1 + .35 * -e[:, 0]).clip(4, 90), 13 + 1.5 * e[:, 1], 12 - 1.8 * e[:, 2], 2 + 1.2 * np.abs(e[:, 3]), np.exp(.75 + .42 * e[:, 4]).clip(.5, 9), np.clip(.35 + .12 * e[:, 5], .1, 1.5)]
+if __name__ == "__main__":
+    r = np.random.default_rng(0); _, Z = world(1500, r); _, L = ride(idm, Z, log=True); X = L[:, :4].transpose(0, 2, 1).reshape(-1, 4); y = L[:, 4].ravel(); ok = X[:, 0] > 0; X, y = X[ok], y[ok]; k = r.choice(len(X), 80_000, replace=False); fit = lambda c: Trees(max_iter=200, min_samples_leaf=200, random_state=0).fit(X[k][:, c], y[k] + r.normal(0, .25, len(k))); m3, m4 = fit([0, 1, 2]), fit([0, 1, 2, 3]); D = {"copies him, sees also what he did just before": lambda g, v, dv, p: m4.predict(np.c_[g, v, dv, p]), "copies him, sees only the road": lambda g, v, dv, p: m3.predict(np.c_[g, v, dv]), "a rule with more distance": lambda g, v, dv, p: idm(g, v, dv, T=2.1)}
+    _, Z2 = world(20_000, r); _, M = ride(idm, Z2[:800], log=True); Y = M[:, :4].transpose(0, 2, 1).reshape(-1, 4); t = M[:, 4].ravel(); print("driver                                        | on recordings: differs from the person by | driving himself: accidents in 20,000 | closest distance, worst 1%")
+    for n, d in D.items(): w, _ = ride(d, Z2); print(f"{n:46}| {np.abs(d(*Y.T) - t).mean():34.2f} m/s² | {(w <= 0).sum():36} | {np.quantile(w, .01):.1f} m")
+    drive = lambda g, v, dv, p: idm(g, v, dv); big = 0; N = 0
+    for s in range(30): _, z = world(100_000, np.random.default_rng(100 + s)); big += (ride(drive, z)[0] <= 0).sum(); N += 100_000
+    print(f"\nhow often does the careful driver have an accident? counted in {N:,} journeys: {big} = 1 in {N / max(1, big):,.0f}")
+    e, z = world(2000, r, 0., 2.5); hit = ride(drive, z)[0] <= 0; mu = min(e[hit], key=lambda x: (x ** 2).sum())          # wild journeys; of the accidents the one that's still the most ordinary
+    for step in (.8, .5, .3, .2): e = mu * r.uniform(.8, 1.02, (1000, 1)) + step * r.normal(size=(1000, 6)); _, z = world(1000, r, e, 0.); hit = ride(drive, z)[0] <= 0; mu = min([mu, *e[hit]], key=lambda x: (x ** 2).sum())          # go on from there: does it work with something even more ordinary?
+    est = []
+    for s in range(20): q = np.random.default_rng(s); e, z = world(1500, q, mu); hit = ride(drive, z)[0] <= 0; W = np.exp(-(e ** 2).sum(1) / 2 + ((e - mu) ** 2).sum(1) / 2); est.append((hit * W).mean())
+    plain = [(ride(drive, world(7500, np.random.default_rng(500 + s))[1])[0] <= 0).mean() for s in range(20)]; f = lambda x: f"1 in {1 / x:,.0f}" if x > 0 else "never"; print(f"with 7,500 journeys at random, 20 times: {sum(p == 0 for p in plain)} times not one accident, otherwise {f(max(plain))}\nwith 7,500 chosen ones (6,000 to search, 1,500 to count), 20 times: middle {f(np.median(est))}, between {f(np.quantile(est, .9))} and {f(np.quantile(est, .1))}"); names = ["gap when cutting in", "own speed", "slower than us", "brakes when", "brakes how hard", "reaction time"]; print("it gets dangerous with: " + ", ".join(f"{a} {b:+.1f}" for b, a in sorted(zip(mu, names), key=lambda x: -abs(x[0]))[:4]), "(in ordinary deviations)")
