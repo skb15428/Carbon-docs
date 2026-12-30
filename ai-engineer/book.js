@@ -3560,6 +3560,7 @@
   "129": "pages/129-lora.html",
   "130": "pages/130-qlora-and-its-cousins.html",
   "131": "pages/131-running-a-fine-tune.html",
+  "132": "pages/132-dpo-and-rl-fine-tuning-in-practice.html",
   "134": "pages/134-training-on-several-gpus.html",
   "135": "pages/135-splitting-the-model.html",
   "136": "pages/136-long-training-jobs.html",
@@ -3595,6 +3596,7 @@
   "A5": "pages/a5-code-autocomplete.html",
   "A6": "pages/a6-autonomous-coding-agent.html",
   "A7": "pages/a7-real-time-voice-assistant.html",
-  "A8": "pages/a8-insurance-claims-agent.html"
+  "A8": "pages/a8-insurance-claims-agent.html",
+  "A9": "pages/a9-document-extraction-pipeline.html"
  }
 };
