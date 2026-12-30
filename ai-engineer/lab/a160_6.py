@@ -1,0 +1,8 @@
+# Purpose: the last third of the interview: what does it cost altogether, how do we know that it works, and what can go wrong? A bill per 1,000 questions, with people and exam, and a list of dangers sorted by damage.
+DAY = 20_000
+def bill(auto=.56, look=.275): return {"language model": .21 * 1000, "search, database, servers": .05 * 1000, "judge looks at 2%": .02 * 1000 * .35, "people look at drafts (2 min)": look * 1000 * 10, "people answer the rest (6 min)": (1 - auto - look) * 1000 * 30, "wrong ones (2% of what goes out alone)": auto * 1000 * .02 * 132}
+RISKS = [("cites an old price list", 12, 900, "date per document, exam with old ones"), ("mail contains hidden instructions", .5, 40_000, "only reads, refund needs a person"), ("sees somebody else's order", .05, 500_000, "order number + signed-in customer, in the code"), ("provider down for 2 hours", .7, 25_000, "second model, otherwise a form"), ("invents a discount", 3, 1_500, "check: amounts only from the database")]          # a month; ₹ each
+if __name__ == "__main__":
+    b = bill(); s = sum(b.values()); print("per 1,000 questions"); [print(f"{n:40} ₹{v:7,.0f}  {v / s:4.0%}") for n, v in b.items()]; print(f"{'together':40} ₹{s:7,.0f}   (before: ₹30,000, all by people)")
+    c = bill(auto=.63); print(f"7 points more answered alone save ₹{s - sum(c.values()):,.0f}. A model at half the price saves ₹105: so work on the answers, not on the price per token\n")
+    print("danger                             ₹ a month   against it"); [print(f"{n:34} {k * v:8,.0f}   {g}") for n, k, v, g in sorted(RISKS, key=lambda r: -r[1] * r[2])]
