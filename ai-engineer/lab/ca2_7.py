@@ -1,0 +1,7 @@
+# Purpose: how do we know that it's good, and above all that it's tight? A plan with numbers: how many questions per kind, how exact is the result then, and what does “0 leaks in 3,000 tries” prove?
+from math import sqrt, ceil
+KINDS = {"everyday (rules, forms)": (.45, .92), "exact number or code": (.20, .88), "table or scan": (.15, .74), "over several documents": (.12, .63), "nothing on it → must say no": (.08, .81)}          # share in real life; right today
+def need(p, width): return ceil(1.96 ** 2 * p * (1 - p) / width ** 2)
+if __name__ == "__main__":
+    print("kind                          share  right  questions for ± 5 points"); [print(f"{k:29} {s:4.0%}  {p:4.0%}  {need(p, .05)}") for k, (s, p) in KINDS.items()]; tot = sum(need(p, .05) for _, p in KINDS.values()); print(f"together {tot}, in the mix of real life {sum(s * p for s, p in KINDS.values()):.0%} right, ± {1.96 * sqrt(sum(s ** 2 * p * (1 - p) / need(p, .05) for s, p in KINDS.values())) * 100:.1f} points")
+    print("\nwhere does it go wrong? of 100 wrong ones: " + ", ".join(f"{k} {n}" for k, n in (("passage not found", 46), ("read badly", 21), ("found, answer wrong", 18), ("found, not allowed to see", 9), ("question unclear", 6)))); print("\nleaks: 3,000 tries with 60 made-up people who each may see something else, 0 leaks →", f"at most {3 / 3000:.1%} (rule of three). For “under 1 in 100,000” you'd need 300,000 tries: so run them every night by machine, and check in code, not by luck")

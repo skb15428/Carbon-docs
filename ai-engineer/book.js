@@ -3584,6 +3584,8 @@
   "158": "pages/158-leading-ai-work.html",
   "159": "pages/159-customer-facing-work.html",
   "160": "pages/160-ai-system-design-interview.html",
-  "161": "pages/161-trade-offs.html"
+  "161": "pages/161-trade-offs.html",
+  "A1": "pages/a1-chatgpt-style-assistant.html",
+  "A2": "pages/a2-enterprise-search-50m-private-pdfs.html"
  }
 };

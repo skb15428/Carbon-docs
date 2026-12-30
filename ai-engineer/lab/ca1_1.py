@@ -1,0 +1,8 @@
+# Purpose: how many graphics cards does an assistant for 50 million people a day need? From messages to tokens to cards, separately for reading and writing, and with a check whether the memory is enough.
+def fleet(people=50e6, each=8, peak=2., tin=2000, cached=.75, tout=400, read=10_000, write=1_500, speed=40, spare=1.3, mb=.1, free_gb=40, rupees=198):
+    rps = people * each / 86400 * peak; r = rps * tin * (1 - cached) / read; w = rps * tout / write; atonce = rps * tout / speed; mem = atonce * (tin + tout) * mb / 1024 / free_gb
+    n = max(r + w, mem) * spare; return dict(rps=rps, atonce=atonce, read=r, write=w, memory=mem, cards=n, crore=n * rupees * 720 / 1e7, each=n * rupees * 24 / (people * each))          # tokens a second that one card reads and writes (all its chats together); MB of notes (KV) per token
+if __name__ == "__main__":
+    f = fleet(); print(f"messages a second at the peak   {f['rps']:8,.0f}\nbeing written at the same time  {f['atonce']:8,.0f}\ncards for writing               {f['write']:8,.0f}\ncards for reading (75% cached)  {f['read']:8,.0f}      without a cache {fleet(cached=0)['read']:,.0f}\ncards if only memory counted    {f['memory']:8,.0f}      so computing is the limit, not memory\n→ with 30% to spare             {f['cards']:8,.0f}      ₹{f['crore']:.0f} crore a month, {f['each'] * 100:.1f} paise per message")
+    print("\nwhat changes the number most? each assumption 30% worse"); b = f["cards"]
+    for t, k in {"answers 30% longer": dict(tout=520), "cards write 30% less": dict(write=1050), "peak 2.6 instead of 2": dict(peak=2.6), "cache only half as good": dict(cached=.375), "input 30% longer": dict(tin=2600)}.items(): print(f"   {t:26} {fleet(**k)['cards'] / b - 1:+.0%}")
