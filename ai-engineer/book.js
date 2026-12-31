@@ -3646,6 +3646,7 @@
   "B20": "pages/b20-mini-llm-gateway.html",
   "B21": "pages/b21-trace-and-monitor-an-llm-app.html",
   "B22": "pages/b22-attack-and-defend-your-own-agent.html",
-  "B23": "pages/b23-deploy-an-llm-app-to-the-cloud.html"
+  "B23": "pages/b23-deploy-an-llm-app-to-the-cloud.html",
+  "B24": "pages/b24-voice-or-document-vision-mini-app.html"
  }
 };
