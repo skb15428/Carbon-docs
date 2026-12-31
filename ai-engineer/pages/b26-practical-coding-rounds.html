@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practical coding rounds</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b26">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.3 Coding rounds / Build B26</p>
+  <h1>Practical coding rounds</h1>
+  <p class="sub">Six practical coding rounds, each built from scratch and tested against a slow, obviously right version: a key-value store with nested transactions, a credit ledger with expiring grants, an LRU cache, a duplicate-file finder, a spreadsheet that refuses loops, and an image pipeline run from an instruction file.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>1.6 → 0.003 ms</h3><p>BEGIN on 100,000 keys: copying, then layers.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>339 → 131 MB</h3><p>Read to find duplicate files.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Each round is written in plain Python the way it would be in a 60–90 minute interview, with a slow reference version to test against. Products, prices and customers are invented; times are on 2 CPU cores.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#kv">1 Key-value</a><a href="#cr">2 Credits</a><a href="#lr">3 LRU</a><a href="#du">4 Duplicates</a><a href="#ss">5 Spreadsheet</a><a href="#ip">6 Images</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Round</th><th>The idea</th><th>What I measured</th></tr></thead><tbody><tr><th>Key-value store</th><td>a layer of changes per transaction</td><td>0 of 20,000 answers different; BEGIN 0.003 vs 1.6 ms</td></tr><tr><th>Credit ledger</th><td>replay in time order, soonest expiry first</td><td>refused spends 168 vs 321 (oldest first)</td></tr><tr><th>LRU cache</th><td>dict plus doubly linked list</td><td>0.34 µs at any size; plain list 14.7 µs</td></tr><tr><th>Duplicate files</th><td>size, first 4 KB, then the whole file</td><td>131 MB read instead of 339; same copies</td></tr><tr><th>Spreadsheet</th><td>refuse loops, recompute downstream</td><td>100 cells in 0.5 ms vs 41 ms for all</td></tr><tr><th>Image pipeline</th><td>check rules, one photo at a time, skip done</td><td>6 mistakes at once; re-run 0.03 s</td></tr><tr><th>Exercise</th><td>LRU with expiry and a fake clock</td><td>0 of 30,000 answers different</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Ask the rules first and write each answer as a test.</li><li>Write the slow, obvious version too, and test the fast one against it.</li><li>Keep a log of changes instead of copies.</li><li>Do the cheap check before the expensive one.</li><li>Validate everything first; let one item fail, not the batch.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“You have 60–90 minutes: build it, make the tests pass, then we’ll extend it.”</h3>
+  <div class="frame"><div><b>1. Clarify</b><span>rules and edge cases</span></div><div><b>2. Simple first</b><span>slow but correct</span></div><div><b>3. Fast</b><span>the right structure</span></div><div><b>4. Prove</b><span>test against the simple one</span></div></div>
+  <p class="trap"><b>Common trap:</b> Starting to type before asking the rules. Does COMMIT close one transaction or all? Is a credit usable at the moment it expires? Is a hard link a duplicate? Each answer is a different program: ask, then write the answer as a test.</p>
+ </div>
+</section>
+
+<section class="band topic" id="kv">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Key-value store with transactions</h2>
+  <p class="lede">Writing in pencil on tracing paper laid over a printed page: you can write over anything, and if you change your mind you lift the sheet off. Committing presses the marks onto the page below.</p>
+  <div class="scene" data-scene="kv"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Commands: SET, GET, DELETE, COUNT (how many keys hold a value), BEGIN, ROLLBACK and COMMIT, with transactions inside transactions. <b>Each BEGIN adds an empty layer</b>; changes go into the top layer, a delete leaves a tombstone, and GET looks from the top layer down.</p>
+  <p style="max-width:78ch;color:var(--body)">ROLLBACK drops the top layer; COMMIT merges it into the one below. COUNT is kept up to date on every change, so it costs O(1); ROLLBACK undoes those counts key by key.</p>
+  <p style="max-width:78ch;color:var(--body)">Checked against a store that copies everything on BEGIN: <b>0 different answers in 20,000 random commands</b>. On 100,000 keys BEGIN takes 0.003 ms against 1.6 ms, COUNT 0.001 ms against 2.2 ms. The price: GET under 100 open transactions takes 1.25 µs instead of 0.09.</p>
+  <div class="scroll"><table><thead><tr><th>Operation</th><th>Layers</th><th>Copy on BEGIN</th></tr></thead><tbody><tr><td>BEGIN, 100,000 keys</td><td><b>0.003 ms</b></td><td>1.557 ms</td></tr><tr><td>COUNT, 100,000 keys</td><td><b>0.001 ms</b></td><td>2.161 ms (a scan)</td></tr><tr><td>GET, no transaction open</td><td>0.09 µs</td><td>—</td></tr><tr><td>GET, 10 open</td><td>0.22 µs</td><td>—</td></tr><tr><td>GET, 100 open</td><td>1.25 µs</td><td>—</td></tr><tr><td>20,000 random commands</td><td>0 different answers</td><td>the reference</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the session, layer by layer</h3>
+  <ol class="oneline"><li>SET sofa 3, SET lamp 3: COUNT 3 = 2.</li><li>BEGIN; SET sofa 5: layer 1 holds sofa = 5; COUNT 3 = 1.</li><li>BEGIN; DELETE lamp: a tombstone in layer 2; GET lamp = NULL, COUNT 3 = 0.</li><li>ROLLBACK: lamp is back (COUNT 3 = 1). COMMIT: sofa = 5 in the store. ROLLBACK again: NO TRANSACTION.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Ask: does COMMIT close one transaction or all?</li><li>A layer per transaction; GET looks top down.</li><li>Deletes leave tombstones.</li><li>Keep COUNT up to date instead of scanning.</li><li>Test against a store that copies.</li></ul></div>
+  <details class="code"><summary>Python: a key-value store with nested transactions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_1.py</a></div><pre><code><span class="c"># Purpose: a key-value store with transactions: SET, GET, DELETE, COUNT, BEGIN, ROLLBACK, COMMIT, nested. Each open transaction is a layer of changes on top of the one below, so BEGIN costs nothing however big the store is; checked against a store that copies everything on BEGIN, and timed against it.</span>
+import copy, random, time
+DEL = object()                                                     <span class="c"># a tombstone: “deleted in this transaction”</span>
+class KV:
+    def __init__(self): self.base, self.layers, self.counts = {}, [], {}       <span class="c"># counts: value → how many keys hold it</span>
+    def get(self, k):
+        for layer in reversed(self.layers):                                    <span class="c"># newest change wins</span>
+            if k in layer: return None if layer[k] is DEL else layer[k]
+        return self.base.get(k)
+    def _count(self, v, d):
+        if v is not None: self.counts[v] = self.counts.get(v, 0) + d
+    def set(self, k, v):
+        self._count(self.get(k), -1); self._count(v, +1)
+        (self.layers[-1] if self.layers else self.base)[k] = v
+    def delete(self, k):
+        old = self.get(k)
+        if old is None: return "NOT FOUND"
+        self._count(old, -1)
+        if self.layers: self.layers[-1][k] = DEL
+        else: del self.base[k]
+        return "OK"
+    def count(self, v): return self.counts.get(v, 0)                          <span class="c"># O(1): kept up to date on every change</span>
+    def begin(self): self.layers.append({})                                    <span class="c"># O(1), however big the store</span>
+    def rollback(self):
+        if not self.layers: return "NO TRANSACTION"
+        top = self.layers.pop()
+        for k, v in top.items(): self._count(None if v is DEL else v, -1); self._count(self.get(k), +1)   <span class="c"># undo the counts</span>
+        return "OK"
+    def commit(self):                                                          <span class="c"># merges the innermost transaction into the one below</span>
+        if not self.layers: return "NO TRANSACTION"
+        top = self.layers.pop(); below = self.layers[-1] if self.layers else self.base
+        for k, v in top.items():
+            if v is DEL and below is self.base: below.pop(k, None)
+            else: below[k] = v
+        return "OK"
+
+class Copying:                                                                 <span class="c"># the obvious version: copy the whole store on BEGIN</span>
+    def __init__(self): self.d, self.saved = {}, []
+    def get(self, k): return self.d.get(k)
+    def set(self, k, v): self.d[k] = v
+    def delete(self, k): return "OK" if self.d.pop(k, None) is not None else "NOT FOUND"
+    def count(self, v): return sum(1 for x in self.d.values() if x == v)       <span class="c"># O(n)</span>
+    def begin(self): self.saved.append(copy.copy(self.d))                      <span class="c"># O(n)</span>
+    def rollback(self):
+        if not self.saved: return "NO TRANSACTION"
+        self.d = self.saved.pop(); return "OK"
+    def commit(self):
+        if not self.saved: return "NO TRANSACTION"
+        self.saved.pop(); return "OK"
+
+db = KV()
+for line in ["SET sofa 3", "SET lamp 3", "COUNT 3", "BEGIN", "SET sofa 5", "COUNT 3", "BEGIN", "DELETE lamp", "GET lamp", "COUNT 3",
+             "ROLLBACK", "GET lamp", "COUNT 3", "COMMIT", "GET sofa", "ROLLBACK"]:
+    cmd, *args = line.split(); out = getattr(db, cmd.lower())(*args)
+    print(f"  {line:13} → {'NULL' if out is None and cmd == 'GET' else out if out is not None else ''}")
+
+rng = random.Random(0); a, b = KV(), Copying(); wrong = checked = 0
+for _ in range(20_000):                                                        <span class="c"># random commands, both stores, compare every answer</span>
+    op = rng.choice(["set"] * 4 + ["delete", "get", "get", "count", "begin", "rollback", "commit"]); k, v = f"k{rng.randrange(30)}", str(rng.randrange(5))
+    args = (k, v) if op == "set" else (k,) if op in ("delete", "get") else (v,) if op == "count" else ()
+    ra, rb = getattr(a, op)(*args), getattr(b, op)(*args); checked += 1; wrong += ra != rb
+print(f"\n20,000 random commands against the copying store: {wrong} different answers of {checked}")
+
+for name, cls in (("copy on BEGIN", Copying), ("layers", KV)):
+    s = cls()
+    for i in range(100_000): s.set(f"k{i}", str(i % 7))
+    t0 = time.perf_counter(); s.begin(); t_begin = time.perf_counter() - t0
+    t0 = time.perf_counter(); n = s.count("3"); t_count = time.perf_counter() - t0
+    print(f"{name:14} 100,000 keys: BEGIN {t_begin * 1e3:7.3f} ms, COUNT {t_count * 1e3:7.3f} ms ({n:,} keys hold 3)")
+s = KV(); s.set("x", "1")
+for depth in (0, 10, 100):
+    while len(s.layers) &lt; depth: s.begin()
+    t0 = time.perf_counter()
+    for _ in range(10_000): s.get("x")
+    print(f"layers: GET of a key set below {depth:3} open transactions: {(time.perf_counter() - t0) / 10_000 * 1e6:5.2f} µs")
+
+<span class="c"># Output:</span>
+<span class="c">#   SET sofa 3    → </span>
+<span class="c">#   SET lamp 3    → </span>
+<span class="c">#   COUNT 3       → 2</span>
+<span class="c">#   BEGIN         → </span>
+<span class="c">#   SET sofa 5    → </span>
+<span class="c">#   COUNT 3       → 1</span>
+<span class="c">#   BEGIN         → </span>
+<span class="c">#   DELETE lamp   → OK</span>
+<span class="c">#   GET lamp      → NULL</span>
+<span class="c">#   COUNT 3       → 0</span>
+<span class="c">#   ROLLBACK      → OK</span>
+<span class="c">#   GET lamp      → 3</span>
+<span class="c">#   COUNT 3       → 1</span>
+<span class="c">#   COMMIT        → OK</span>
+<span class="c">#   GET sofa      → 5</span>
+<span class="c">#   ROLLBACK      → NO TRANSACTION</span>
+<span class="c"># </span>
+<span class="c"># 20,000 random commands against the copying store: 0 different answers of 20000</span>
+<span class="c"># copy on BEGIN  100,000 keys: BEGIN   1.557 ms, COUNT   2.161 ms (14,286 keys hold 3)</span>
+<span class="c"># layers         100,000 keys: BEGIN   0.003 ms, COUNT   0.001 ms (14,286 keys hold 3)</span>
+<span class="c"># layers: GET of a key set below   0 open transactions:  0.09 µs</span>
+<span class="c"># layers: GET of a key set below  10 open transactions:  0.22 µs</span>
+<span class="c"># layers: GET of a key set below 100 open transactions:  1.25 µs</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cr">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Credit ledger with expiring grants</h2>
+  <p class="lede">Gift vouchers in a wallet: when you pay, you use the one that runs out soonest and keep the long-lasting one for later. Receipts can turn up in the wrong order, so the balance is worked out from the dates on them, not the order they came in.</p>
+  <div class="scene" data-scene="cr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">grant(id, amount, start, expiry), spend(amount, time), balance(time); calls can arrive out of time order. <b>The ledger keeps every event and replays them in time order</b>, with a heap of live grants ordered by expiry, so the soonest-expiring credits go first. A grant is not usable at the moment it expires.</p>
+  <p style="max-width:78ch;color:var(--body)">A spend is accepted only if the whole timeline still adds up, so a late spend can’t break one already accepted. Asha: welcome 100 until t=30, promo 50 until t=20, spend 60 at t=15 → balance 90; late spends dated t=12 and t=8 → 40.</p>
+  <p style="max-width:78ch;color:var(--body)">Spending the oldest grant first would leave her 0 at t=25 instead of 40. On 1,000 customers with a 90-day plan and short promotions, <b>soonest-expiring first refused 168 spends against 321</b>. Which spends pass depends on arrival order (0 refused in time order, 4 shuffled); the balance of the same events never does.</p>
+  <div class="scroll"><table><thead><tr><th>Measure</th><th>Soonest expiry first</th><th>Oldest grant first</th></tr></thead><tbody><tr><td>Asha at t=25</td><td><b>40</b></td><td>0</td></tr><tr><td>spends refused, 1,000 customers</td><td><b>168</b> of 4,464</td><td>321 of 4,464</td></tr><tr><td>credits expired unused</td><td>88,114</td><td>91,425</td></tr><tr><td>22 calls: time order / shuffled</td><td>0 / 4 refused</td><td>—</td></tr><tr><td>same events recorded in another order</td><td>identical balances</td><td>—</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: Asha’s credits, in time order</h3>
+  <ol class="oneline"><li>t=0 welcome 100 (until 30); t=8 spend 20 → welcome 80.</li><li>t=10 promo 50 (until 20); t=12 spend 30 → promo first: promo 20.</li><li>t=15 spend 60 → promo 20 → 0, then 40 from welcome: balance 40.</li><li>Oldest first would have taken all 60 from welcome by t=15, leaving promo’s 40 to expire at t=20.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Store events; compute balances by replaying them.</li><li>Spend the soonest-expiring credits first.</li><li>Fix the ties: a grant expiring at t is not usable at t.</li><li>Accept a spend only if the whole timeline adds up.</li><li>Ask what late events should do.</li></ul></div>
+  <details class="code"><summary>Python: a ledger with expiring grants, out-of-order calls</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_2.py</a></div><pre><code><span class="c"># Purpose: a credit ledger with expiring grants: grant, spend and balance, where calls can arrive out of time order. Credits that expire soonest are spent first; a spend is accepted only if the whole timeline still adds up. Compared with spending the oldest grant first, on 1,000 invented customers.</span>
+import heapq, random
+class Ledger:
+    def __init__(self, soonest_first=True): self.grants, self.spends, self.soonest = [], [], soonest_first
+    def _replay(self, until=None, extra=None):
+        """Replay every event in time order; return (credits left at `until`, spends that couldn’t be covered)."""
+        ev = [(t, 0, ("grant", gid, amt, exp)) for gid, amt, t, exp in self.grants]            <span class="c"># grants before spends at the same moment</span>
+        ev += [(t, 1, ("spend", amt)) for amt, t in self.spends + ([extra] if extra else [])]
+        live, short = [], []                                                                    <span class="c"># heap of [key, expiry, id, left]</span>
+        for t, _, e in sorted(ev, key=lambda x: x[:2]):
+            if until is not None and t &gt; until: break
+            live = [g for g in live if g[1] &gt; t]; heapq.heapify(live)                          <span class="c"># expired at t: not usable at t</span>
+            if e[0] == "grant": heapq.heappush(live, [e[3] if self.soonest else t, e[3], e[1], e[2]])
+            else:
+                need = e[1]
+                while need and live:
+                    g = live[0]; take = min(need, g[3]); g[3] -= take; need -= take
+                    if g[3] == 0: heapq.heappop(live)
+                if need: short.append((t, need))
+        at = until if until is not None else float("inf")
+        return sum(g[3] for g in live if g[1] &gt; at), short
+    def grant(self, gid, amount, t, expires): self.grants.append((gid, amount, t, expires)); return "OK"
+    def spend(self, amount, t, check=True):
+        _, short = self._replay(extra=(amount, t)) if check else (0, [])
+        if short: return f"REFUSED: {short[0][1]} credits short at t={short[0][0]}"
+        self.spends.append((amount, t)); return "OK"
+    def balance(self, t): return self._replay(until=t)[0]
+
+L = Ledger()
+for call in [("grant", "welcome", 100, 0, 30), ("grant", "promo", 50, 10, 20), ("spend", 60, 15), ("balance", 15), ("balance", 25),
+             ("spend", 95, 26), ("spend", 30, 12), ("balance", 15), ("spend", 20, 8), ("balance", 15)]:
+    out = getattr(L, call[0])(*call[1:]); print(f"  {call[0]:7} {str(call[1:]):22} → {out}")
+
+old = Ledger(soonest_first=False)                                              <span class="c"># same calls, oldest grant spent first</span>
+for g in L.grants: old.grant(*g)
+for s in L.spends: old.spend(*s)
+print(f"\nbalance at t=25: soonest-expiring first {L.balance(25)}, oldest first {old.balance(25)}")
+
+rng = random.Random(0); cmp = {True: [0, 0, 0], False: [0, 0, 0]}                <span class="c"># wasted credits, refused spends, spends</span>
+for c in range(1000):
+    grants = [("plan", 100, 0, 90)] + [(f"promo{i}", rng.choice([20, 50]), t := rng.randrange(0, 80), t + 10) for i in range(rng.randrange(1, 4))]
+    spends = [(rng.randrange(10, 30), rng.randrange(0, 90)) for _ in range(rng.randrange(3, 7))]   <span class="c"># a 100-credit plan for 90 days, short promotions</span>
+    for policy in (True, False):
+        led = Ledger(policy)
+        for g in grants: led.grant(*g)
+        for s in sorted(spends, key=lambda s: s[1]): cmp[policy][1] += led.spend(*s) != "OK"; cmp[policy][2] += 1
+        cmp[policy][0] += sum(a for _, a, _, _ in grants) - sum(a for a, _ in led.spends)
+for policy, name in ((True, "soonest-expiring first"), (False, "oldest grant first")):
+    w, r, n = cmp[policy]; print(f"{name:23} credits expired unused {w:6,}   spends refused {r:4} of {n}")
+
+calls = [("grant", f"g{i}", 40, i * 5, i * 5 + 20) for i in range(10)] + [("spend", 15, i * 4 + 1) for i in range(12)]
+when = lambda c: c[3] if c[0] == "grant" else c[2]
+ordered, shuffled = Ledger(), Ledger(); refused = {}
+for name, led, order in (("in time order", ordered, sorted(calls, key=when)), ("shuffled", shuffled, rng.sample(calls, len(calls)))):
+    refused[name] = sum(getattr(led, c[0])(*c[1:]) != "OK" for c in order)
+print(f"\nthe same 22 calls: refused in time order {refused['in time order']}, shuffled {refused['shuffled']} (a spend arrived before the grant that pays for it)")
+late = Ledger()
+for c in rng.sample(calls, len(calls)):
+    if c[0] == "grant": late.grant(*c[1:])
+for a, t in rng.sample(ordered.spends, len(ordered.spends)): late.spend(a, t, check=False)
+print(f"the same accepted events, recorded in another order: balances at t = 0..60 agree: {all(ordered.balance(t) == late.balance(t) for t in range(61))}")
+
+<span class="c"># Output:</span>
+<span class="c">#   grant   ('welcome', 100, 0, 30) → OK</span>
+<span class="c">#   grant   ('promo', 50, 10, 20)  → OK</span>
+<span class="c">#   spend   (60, 15)               → OK</span>
+<span class="c">#   balance (15,)                  → 90</span>
+<span class="c">#   balance (25,)                  → 90</span>
+<span class="c">#   spend   (95, 26)               → REFUSED: 5 credits short at t=26</span>
+<span class="c">#   spend   (30, 12)               → OK</span>
+<span class="c">#   balance (15,)                  → 60</span>
+<span class="c">#   spend   (20, 8)                → OK</span>
+<span class="c">#   balance (15,)                  → 40</span>
+<span class="c"># </span>
+<span class="c"># balance at t=25: soonest-expiring first 40, oldest first 0</span>
+<span class="c"># soonest-expiring first  credits expired unused 88,114   spends refused  168 of 4464</span>
+<span class="c"># oldest grant first      credits expired unused 91,425   spends refused  321 of 4464</span>
+<span class="c"># </span>
+<span class="c"># the same 22 calls: refused in time order 0, shuffled 4 (a spend arrived before the grant that pays for it)</span>
+<span class="c"># the same accepted events, recorded in another order: balances at t = 0..60 agree: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lr">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>LRU cache</h2>
+  <p class="lede">A small shelf by the till for the products people ask for most. Whatever was just asked for goes to the front; when the shelf is full, the thing at the back, untouched for longest, goes back to the storeroom.</p>
+  <div class="scene" data-scene="lr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">get(key) and put(key, value), both O(1). <b>A dictionary finds the entry; a doubly linked list keeps the order of use</b>, with two dummy ends so an empty list needs no special case. A get moves its node to the front; a put into a full cache drops the node at the back and deletes it from the dictionary.</p>
+  <p style="max-width:78ch;color:var(--body)">Checked against OrderedDict on 100,000 random calls, capacities 0, 1, 2, 5 and 50: 0 different answers. Keeping the order in a plain list makes each call O(n): <b>14.66 µs a call at capacity 10,000 against 0.34 µs</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">On 200,000 views of 10,000 product pages, a few far more popular than the rest, caching 1% of the pages served 39% of the views and 10% served 68%.</p>
+  <div class="scroll"><table><thead><tr><th>Measure</th><th>Value</th></tr></thead><tbody><tr><td>random calls against OrderedDict</td><td>0 different of 100,000</td></tr><tr><td>a call, capacity 1,000</td><td>0.33 µs (plain list 1.60 µs)</td></tr><tr><td>a call, capacity 10,000</td><td><b>0.34 µs</b> (plain list 14.66 µs)</td></tr><tr><td>hit rate, cache of 0.1% of pages</td><td>13%</td></tr><tr><td>1% of pages</td><td><b>39%</b></td></tr><tr><td>10% of pages</td><td>68%</td></tr><tr><td>50% of pages</td><td>89%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the shelf, step by step (capacity 4)</h3>
+  <ol class="oneline"><li>put sofa, lamp, rug, desk: front to back desk, rug, lamp, sofa.</li><li>get rug: rug moves to the front: rug, desk, lamp, sofa.</li><li>put bed: full, so sofa (at the back) goes: bed, rug, desk, lamp.</li><li>get sofa: a miss, None.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Dict for lookup, linked list for order.</li><li>Dummy head and tail: no special cases.</li><li>Move to the front on every get and put.</li><li>Evict from the back, and from the dict.</li><li>Test capacities 0 and 1.</li></ul></div>
+  <details class="code"><summary>Python: an LRU cache, checked, timed and measured</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_3.py</a></div><pre><code><span class="c"># Purpose: an LRU cache written by hand: a dict for finding a key and a doubly linked list for the order of use, so get and put are O(1). Checked against OrderedDict on 100,000 random calls, timed against a version that keeps the order in a plain list, and its hit rate measured on product-page views.</span>
+import random, time
+from collections import OrderedDict
+class Node:
+    __slots__ = ("k", "v", "prev", "next")
+    def __init__(self, k=None, v=None): self.k, self.v, self.prev, self.next = k, v, None, None
+class LRU:
+    def __init__(self, cap):
+        self.cap, self.map = cap, {}; self.head, self.tail = Node(), Node()      <span class="c"># two dummy ends: no special cases for empty lists</span>
+        self.head.next, self.tail.prev = self.tail, self.head
+    def _unlink(self, n): n.prev.next, n.next.prev = n.next, n.prev
+    def _front(self, n): n.prev, n.next = self.head, self.head.next; self.head.next.prev = n; self.head.next = n
+    def get(self, k):
+        n = self.map.get(k)
+        if n is None: return None
+        self._unlink(n); self._front(n); return n.v                               <span class="c"># used now: move to the front</span>
+    def put(self, k, v):
+        if self.cap == 0: return
+        if k in self.map: n = self.map[k]; n.v = v; self._unlink(n); self._front(n); return
+        if len(self.map) == self.cap: old = self.tail.prev; self._unlink(old); del self.map[old.k]   <span class="c"># evict the least recently used</span>
+        n = Node(k, v); self.map[k] = n; self._front(n)
+class Ref:                                                                        <span class="c"># the same rules with OrderedDict, to check against</span>
+    def __init__(self, cap): self.cap, self.d = cap, OrderedDict()
+    def get(self, k):
+        if k not in self.d: return None
+        self.d.move_to_end(k); return self.d[k]
+    def put(self, k, v):
+        if self.cap == 0: return
+        self.d[k] = v; self.d.move_to_end(k)
+        if len(self.d) &gt; self.cap: self.d.popitem(last=False)
+class ListLRU(Ref):                                                               <span class="c"># order kept in a list: list.remove is O(n)</span>
+    def __init__(self, cap): self.cap, self.d, self.order = cap, {}, []
+    def get(self, k):
+        if k not in self.d: return None
+        self.order.remove(k); self.order.append(k); return self.d[k]
+    def put(self, k, v):
+        if k in self.d: self.order.remove(k)
+        elif len(self.d) == self.cap: del self.d[self.order.pop(0)]
+        self.d[k] = v; self.order.append(k)
+
+rng = random.Random(0); wrong = 0
+for cap in (0, 1, 2, 5, 50):
+    a, b = LRU(cap), Ref(cap)
+    for _ in range(20_000):
+        k = rng.randrange(80)
+        if rng.random() &lt; .5: a.put(k, k * 10); b.put(k, k * 10)
+        else: wrong += a.get(k) != b.get(k)
+print(f"100,000 random calls, capacities 0, 1, 2, 5 and 50: {wrong} answers different from OrderedDict")
+
+for cap in (1_000, 10_000):
+    keys = [rng.randrange(cap * 2) for _ in range(20_000)]
+    for name, cls in (("linked list", LRU), ("plain list", ListLRU)):
+        c = cls(cap)
+        for k in range(cap): c.put(k, k)
+        t0 = time.perf_counter()
+        for k in keys:
+            if c.get(k) is None: c.put(k, k)
+        print(f"capacity {cap:6,}  {name:11}: {(time.perf_counter() - t0) / len(keys) * 1e6:7.2f} µs a call")
+
+weights = [1 / (r + 1) for r in range(10_000)]                                     <span class="c"># 10,000 products, a few far more popular (Zipf)</span>
+views = rng.choices(range(10_000), weights, k=200_000)
+for cap in (10, 100, 1_000, 5_000):
+    c, hits = LRU(cap), 0
+    for p in views:
+        if c.get(p) is None: c.put(p, f"page {p}")
+        else: hits += 1
+    print(f"cache of {cap:5,} of 10,000 product pages ({cap / 100:4.1f}%): hit rate {hits / len(views):.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># 100,000 random calls, capacities 0, 1, 2, 5 and 50: 0 answers different from OrderedDict</span>
+<span class="c"># capacity  1,000  linked list:    0.33 µs a call</span>
+<span class="c"># capacity  1,000  plain list :    1.60 µs a call</span>
+<span class="c"># capacity 10,000  linked list:    0.34 µs a call</span>
+<span class="c"># capacity 10,000  plain list :   14.66 µs a call</span>
+<span class="c"># cache of    10 of 10,000 product pages ( 0.1%): hit rate 13%</span>
+<span class="c"># cache of   100 of 10,000 product pages ( 1.0%): hit rate 39%</span>
+<span class="c"># cache of 1,000 of 10,000 product pages (10.0%): hit rate 68%</span>
+<span class="c"># cache of 5,000 of 10,000 product pages (50.0%): hit rate 89%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="du">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Finding duplicate files</h2>
+  <p class="lede">Looking for identical photos in a big box: first sort them by size, because prints of different sizes can’t be the same. Only those that match go on to a closer look, and only those that still match are compared in full.</p>
+  <div class="scene" data-scene="du"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">1,999 files, 339 MB: 300 real copies, 150 scans with the same size and the same first 8 KB, 48 empty files, a hard link and a symbolic link. Hashing every file in full reads <b>all 338.6 MB</b> and counts the hard link as a copy.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Group by size first</b> (the file system gives it, no reading), then hash the first 4 KB of files that share a size, then hash in full only files whose start matches: <b>130.6 MB read, 0.20 s against 0.48 s</b>, the same 300 groups of real copies.</p>
+  <p style="max-width:78ch;color:var(--body)">Edge cases decide the answer: symbolic links are skipped, a hard link is the same file rather than a copy, all empty files form one group, and the 150 look-alike scans are told apart only by the full hash. The copies waste 53 MB.</p>
+  <div class="scroll"><table><thead><tr><th>Search</th><th>Groups</th><th>Extra copies</th><th>Read</th><th>Time</th></tr></thead><tbody><tr><td>hash every file</td><td>302</td><td>348 (one is the hard link)</td><td>338.6 MB</td><td>0.48 s</td></tr><tr><td>size, first 4 KB, then whole</td><td>301</td><td>347</td><td><b>130.6 MB</b></td><td><b>0.20 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why 131 MB here, and far less in a real library</h3>
+  <ol class="oneline"><li>These files came in 12 sizes, so nearly every file shared a size and had its first 4 KB read: about 8 MB.</li><li>Only the 300 pairs of copies and the 150 look-alike scans matched on 4 KB and were read in full.</li><li>In a real photo library sizes differ to the byte, so most files are ruled out by size alone, with no reading.</li><li>On a real disk reading is the cost, so bytes read is the number to report.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Size first: free, from the file system.</li><li>Then a hash of the start, then the full hash.</li><li>Skip symbolic links; count a hard link once.</li><li>All empty files are equal.</li><li>Ask what counts as a duplicate.</li></ul></div>
+  <details class="code"><summary>Python: size, 4 KB, then the whole file</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_4.py</a></div><pre><code><span class="c"># Purpose: finding duplicate files in a folder tree: group by size first (no reading), then by a hash of the first 4 KB, and hash whole files only when both match. Compared with hashing every file, on 2,000 invented files with copies, same-size look-alikes, shared headers, empty files, a hard link and a symbolic link.</span>
+import hashlib, os, random, shutil, tempfile, time
+from collections import defaultdict
+root = tempfile.mkdtemp(prefix="b26_"); rng = random.Random(0); reads = {"bytes": 0}
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "wb").write(data)
+originals = []
+for i in range(1_500):                                                         <span class="c"># photos and documents, 2 KB to 600 KB</span>
+    data = rng.randbytes(rng.choice([2_048, 40_000, 120_000, 600_000]) + rng.randrange(0, 3) * 1_000)
+    p = f"{root}/{rng.choice(['photos', 'docs', 'backup/2025', 'backup/2026'])}/f{i}.bin"; write(p, data); originals.append((p, data))
+for i, (p, data) in enumerate(rng.sample(originals, 300)): write(f"{root}/copies/c{i}.bin", data)            <span class="c"># 300 real copies</span>
+header = rng.randbytes(8_192)
+for i in range(150): write(f"{root}/scans/s{i}.bin", header + rng.randbytes(112_000))                     <span class="c"># same size, same first 8 KB</span>
+for i in range(48): write(f"{root}/empty/e{i}.bin", b"")
+os.link(originals[0][0], f"{root}/copies/hardlink.bin"); os.symlink(originals[1][0], f"{root}/copies/symlink.bin")
+
+def files(top):
+    for d, _, names in os.walk(top):
+        for n in names:
+            p = os.path.join(d, n)
+            if not os.path.islink(p): yield p                                    <span class="c"># don’t follow links: a link is not a copy</span>
+def digest(p, limit=None):
+    h, left = hashlib.blake2b(), limit
+    with open(p, "rb") as f:
+        while chunk := f.read(min(1 &lt;&lt; 20, left) if left else 1 &lt;&lt; 20):
+            h.update(chunk); reads["bytes"] += len(chunk)
+            if left is not None:
+                left -= len(chunk)
+                if left == 0: break
+    return h.hexdigest()
+def groups_naive(top):
+    g = defaultdict(list)
+    for p in files(top): g[digest(p)].append(p)
+    return [sorted(v) for v in g.values() if len(v) &gt; 1]
+def groups_staged(top):
+    by_size, same_file = defaultdict(list), set()
+    for p in files(top):
+        st = os.stat(p); key = (st.st_dev, st.st_ino)
+        if key in same_file: continue                                           <span class="c"># a hard link: the same file, already counted</span>
+        same_file.add(key); by_size[st.st_size].append(p)
+    out = []
+    for size, ps in by_size.items():
+        if len(ps) &lt; 2: continue
+        if size == 0: out.append(sorted(ps)); continue                           <span class="c"># all empty files are equal</span>
+        by_head = defaultdict(list)
+        for p in ps: by_head[digest(p, 4096)].append(p)
+        for hs in by_head.values():
+            if len(hs) &lt; 2: continue
+            if size &lt;= 4096: out.append(sorted(hs)); continue                    <span class="c"># the first 4 KB was the whole file</span>
+            by_full = defaultdict(list)
+            for p in hs: by_full[digest(p)].append(p)
+            out += [sorted(v) for v in by_full.values() if len(v) &gt; 1]
+    return out
+total = sum(os.path.getsize(p) for p in files(root)); n = sum(1 for _ in files(root))
+print(f"{n:,} files, {total / 2**20:,.0f} MB (plus 1 symbolic link, skipped)")
+for name, fn in (("hash every file", groups_naive), ("size, 4 KB, then whole", groups_staged)):
+    reads["bytes"] = 0; t0 = time.perf_counter(); g = fn(root); t = time.perf_counter() - t0
+    extra = sum(len(x) - 1 for x in g)
+    print(f"{name:23} {len(g):4} groups, {extra:4} extra copies  read {reads['bytes'] / 2**20:7.1f} MB  {t:5.2f} s")
+g = groups_staged(root)
+print(f"\nempty files: one group of {max(len(x) for x in g if os.path.getsize(x[0]) == 0)}; the hard link is reported by hashing every file: "
+      f"{any('hardlink.bin' in p for x in groups_naive(root) for p in x)}, by the staged search: {any('hardlink.bin' in p for x in g for p in x)}")
+print(f"the 150 scans: same size and the same first 8 KB, yet no two alike: {not any('/scans/' in x[0] for x in g)}")
+print(f"space the copies waste: {sum(os.path.getsize(x[0]) * (len(x) - 1) for x in g) / 2**20:.0f} MB")
+shutil.rmtree(root)
+
+<span class="c"># Output:</span>
+<span class="c"># 1,999 files, 339 MB (plus 1 symbolic link, skipped)</span>
+<span class="c"># hash every file          302 groups,  348 extra copies  read   338.6 MB   0.48 s</span>
+<span class="c"># size, 4 KB, then whole   301 groups,  347 extra copies  read   130.6 MB   0.20 s</span>
+<span class="c"># </span>
+<span class="c"># empty files: one group of 48; the hard link is reported by hashing every file: True, by the staged search: False</span>
+<span class="c"># the 150 scans: same size and the same first 8 KB, yet no two alike: True</span>
+<span class="c"># space the copies waste: 53 MB</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ss">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Spreadsheet cycles</h2>
+  <p class="lede">Two people each waiting for the other to tell them a number will wait forever. A spreadsheet has to spot that loop the moment someone types it, and refuse it.</p>
+  <div class="scene" data-scene="ss"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Cells hold numbers or formulas like =A1*A2, parsed safely (numbers, cells and + − × ÷ only). <b>Before a formula is accepted, a search from the cells it reads looks for a way back to the cell itself</b>: A1 = A5/3 is refused with the loop A1 → A5 → A3 → A1, and A2 = A2+1 with A2 → A2.</p>
+  <p style="max-width:78ch;color:var(--body)">A sheet loaded from a file may already hold loops: a depth-first search with three colours (not seen, on the current path, done) finds every cell on one: B1, B2, B3 and C1. B4 only reads a looping cell; it shows an error too but is not on the loop.</p>
+  <p style="max-width:78ch;color:var(--body)">A change recomputes only the cells downstream, each after the cells it reads (a topological order): <b>100 of 10,000 cells in 0.5 ms, against 41 ms for all</b>. No recursion: a recursive evaluator crashed on a plain chain of 5,000 cells with no loop at all.</p>
+  <div class="scroll"><table><thead><tr><th>Case</th><th>Result</th></tr></thead><tbody><tr><td>A1 = A5/3</td><td>refused: A1 → A5 → A3 → A1</td></tr><tr><td>A2 = A2+1</td><td>refused: A2 → A2</td></tr><tr><td>A1 = 1500</td><td>OK: A5 = 5,310</td></tr><tr><td>sheet loaded with loops</td><td>B1, B2, B3, C1 marked</td></tr><tr><td>change one of 10,000 cells</td><td><b>100 recomputed, 0.5 ms</b></td></tr><tr><td>recompute all 10,000</td><td>41 ms</td></tr><tr><td>recursive evaluator, 5,000-cell chain</td><td>RecursionError</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how the loop A1 → A5 → A3 → A1 is found</h3>
+  <ol class="oneline"><li>The new formula for A1 reads A5.</li><li>A5 reads A3 and A4; A3 reads A1 and A2.</li><li>Following “reads” from A5, the search reaches A1, the cell being set.</li><li>So A1 would read itself: refuse, and show the path.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Check for a loop before accepting a formula.</li><li>Three colours find loops in a loaded sheet.</li><li>Recompute downstream only, in topological order.</li><li>No recursion: chains get long.</li><li>Never eval() a formula: parse it.</li></ul></div>
+  <details class="code"><summary>Python: a spreadsheet that refuses loops</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_5.py</a></div><pre><code><span class="c"># Purpose: a spreadsheet that refuses cycles: each cell holds a number or a formula like =A1*A2; setting a formula that would make a loop is refused with the loop shown, a sheet loaded with loops marks them, and a change recomputes only the cells that depend on it, in order, without recursion.</span>
+import ast, operator, re, time
+from collections import defaultdict, deque
+REF = re.compile(r"\b[A-Z]{1,2}[0-9]{1,5}\b")
+OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.USub: operator.neg}
+def calc(expr, val):                                                           <span class="c"># safe arithmetic: numbers, cells, + − × ÷, brackets</span>
+    def ev(n):
+        if isinstance(n, ast.Expression): return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return n.value
+        if isinstance(n, ast.Name): return val(n.id)
+        if isinstance(n, ast.BinOp): return OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp): return OPS[type(n.op)](ev(n.operand))
+        raise ValueError("not allowed")
+    return ev(ast.parse(expr, mode="eval"))
+class Sheet:
+    def __init__(self): self.text, self.val, self.reads, self.readers, self.recomputed = {}, {}, defaultdict(set), defaultdict(set), 0
+    def _loop(self, cell, refs):                                                <span class="c"># is `cell` reachable from its new refs? return the path</span>
+        stack, seen = [(r, [cell, r]) for r in refs], set()
+        while stack:
+            c, path = stack.pop()
+            if c == cell: return path
+            if c in seen: continue
+            seen.add(c); stack += [(n, path + [n]) for n in self.reads[c]]
+        return None
+    def set(self, cell, text):
+        refs = set(REF.findall(text)) if str(text).startswith("=") else set()
+        if (loop := self._loop(cell, refs)): return "REFUSED, loop: " + " → ".join(loop)
+        for r in self.reads[cell]: self.readers[r].discard(cell)
+        self.reads[cell] = refs; self.text[cell] = text
+        for r in refs: self.readers[r].add(cell)
+        self._recompute(cell); return "OK"
+    def _one(self, c):
+        t = self.text.get(c, 0); self.recomputed += 1
+        try: self.val[c] = calc(t[1:], lambda r: self.val.get(r, 0)) if str(t).startswith("=") else float(t)
+        except ZeroDivisionError: self.val[c] = float("nan")
+    def _recompute(self, start):                                                <span class="c"># only the cells downstream, each after what it reads</span>
+        todo, q = {start}, deque([start])
+        while q:
+            for n in self.readers[q.popleft()]:
+                if n not in todo: todo.add(n); q.append(n)
+        need = {c: len(self.reads[c] &amp; todo) for c in todo}; ready = deque(c for c in todo if need[c] == 0)
+        while ready:
+            c = ready.popleft(); self._one(c)
+            for n in self.readers[c]:
+                if n in need: need[n] -= 1; ready.append(n) if need[n] == 0 else None
+def load(cells):                                                               <span class="c"># a sheet from a file may already contain loops: mark them</span>
+    reads = {c: set(REF.findall(t)) if str(t).startswith("=") else set() for c, t in cells.items()}
+    colour, bad = {}, set()                                                    <span class="c"># white (absent), grey = on the current path, black = done</span>
+    for s in cells:
+        if s in colour: continue
+        stack = [(s, iter(reads[s]))]; colour[s] = "grey"; path = [s]
+        while stack:
+            c, it = stack[-1]; n = next(it, None)
+            if n is None: colour[c] = "black"; stack.pop(); path.pop(); continue
+            if n not in cells: continue
+            if colour.get(n) == "grey": bad |= set(path[path.index(n):])        <span class="c"># back to a cell on the path: a loop</span>
+            elif n not in colour: colour[n] = "grey"; stack.append((n, iter(reads[n]))); path.append(n)
+    return bad
+
+s = Sheet()
+for cell, text in [("A1", 1200), ("A2", 3), ("A3", "=A1*A2"), ("A4", "=A3*0.18"), ("A5", "=A3+A4")]: s.set(cell, text)
+print(f"  sofa ₹1,200 × 3, tax 18%: A3 = {s.val['A3']:,.0f}, A4 = {s.val['A4']:,.0f}, A5 = {s.val['A5']:,.0f}")
+for cell, text in [("A1", "=A5/3"), ("A2", "=A2+1"), ("A1", 1500)]:
+    print(f"  set {cell} to {str(text):6} → {s.set(cell, text)}")
+print(f"  A5 is now {s.val['A5']:,.0f}")
+print(f"loaded sheet with loops B1→B2→B3→B1 and C1→C1: cells marked as loops {sorted(load({'B1': '=B2', 'B2': '=B3', 'B3': '=B1+1', 'B4': '=B1', 'C1': '=C1', 'D1': 5}))}")
+
+big = Sheet(); cols = [chr(65 + i // 26) + chr(65 + i % 26) for i in range(100)]
+for c in cols:
+    big.set(f"{c}1", 1)
+    for r in range(2, 101): big.set(f"{c}{r}", f"={c}{r - 1}+1")            <span class="c"># 100 columns of 100 cells, each = the one above + 1</span>
+big.recomputed = 0; t0 = time.perf_counter(); big.set("AE1", 50); t_one = time.perf_counter() - t0
+print(f"\n10,000 cells: changing AE1 recomputed {big.recomputed} cells in {t_one * 1e3:.1f} ms; AE100 = {big.val['AE100']:.0f}")
+t0 = time.perf_counter()
+for c in big.text: big._one(c)
+print(f"recomputing all 10,000 cells after every change: {(time.perf_counter() - t0) * 1e3:.0f} ms")
+chain = {f"Z{i}": f"=Z{i - 1}+1" for i in range(2, 5001)}; chain["Z1"] = 1
+def naive(c): t = chain[c]; return naive(t[1:t.index("+")]) + 1 if str(t).startswith("=") else t
+try: naive("Z5000")
+except RecursionError: print("a recursive evaluator on a chain of 5,000 cells, no loop at all: RecursionError")
+ch = Sheet()
+for c in ["Z1"] + [f"Z{i}" for i in range(2, 5001)]: ch.set(c, chain[c])
+print(f"the same chain here: Z5000 = {ch.val['Z5000']:.0f}")
+
+<span class="c"># Output:</span>
+<span class="c">#   sofa ₹1,200 × 3, tax 18%: A3 = 3,600, A4 = 648, A5 = 4,248</span>
+<span class="c">#   set A1 to =A5/3  → REFUSED, loop: A1 → A5 → A3 → A1</span>
+<span class="c">#   set A2 to =A2+1  → REFUSED, loop: A2 → A2</span>
+<span class="c">#   set A1 to 1500   → OK</span>
+<span class="c">#   A5 is now 5,310</span>
+<span class="c"># loaded sheet with loops B1→B2→B3→B1 and C1→C1: cells marked as loops ['B1', 'B2', 'B3', 'C1']</span>
+<span class="c"># </span>
+<span class="c"># 10,000 cells: changing AE1 recomputed 100 cells in 0.5 ms; AE100 = 149</span>
+<span class="c"># recomputing all 10,000 cells after every change: 41 ms</span>
+<span class="c"># a recursive evaluator on a chain of 5,000 cells, no loop at all: RecursionError</span>
+<span class="c"># the same chain here: Z5000 = 5000</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ip">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>An image pipeline driven by instruction files</h2>
+  <p class="lede">A print shop gets a job sheet with every order. Someone reads the sheet first and queries anything unclear, before any paper is cut; then each print is made on its own, and one spoiled print doesn’t stop the rest.</p>
+  <div class="scene" data-scene="ip"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">An instruction file lists the steps (resize, crop, rotate, grayscale, blur) and the output format. <b>Every step is checked before any photo is touched</b>: the file with mistakes got 6 messages at once (a width given as text, an unknown op, a crop box of 3 numbers, an extra parameter, a missing radius, the format gif).</p>
+  <p style="max-width:78ch;color:var(--body)">42 photos, 2 of them broken: <b>40 done, 2 failed with their reasons</b>, and the batch carried on. Each output is written to a temporary file and renamed. Two processes: 0.66 s against 0.92 s.</p>
+  <p style="max-width:78ch;color:var(--body)">A manifest stores a key per photo: a hash of the photo and the instructions. Run again: <b>40 skipped in 0.03 s</b>; one photo replaced: 1 done. Some mistakes only show at run time: with the width changed to 400, the crop box no longer fitted the 400 × 267 image, so all 42 failed instead of being padded with black.</p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>Done</th><th>Failed</th><th>Skipped</th><th>Time</th></tr></thead><tbody><tr><td>instructions with mistakes</td><td colspan="4">refused before starting, 6 messages</td></tr><tr><td>first run, 1 process</td><td>40</td><td>2</td><td>0</td><td>0.92 s</td></tr><tr><td>first run, 2 processes</td><td>40</td><td>2</td><td>0</td><td>0.66 s</td></tr><tr><td>again, nothing changed</td><td>0</td><td>2</td><td><b>40</b></td><td><b>0.03 s</b></td></tr><tr><td>one photo replaced</td><td>1</td><td>2</td><td>39</td><td>—</td></tr><tr><td>width changed to 400</td><td>0</td><td><b>42</b></td><td>0</td><td>—</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the key includes the instructions</h3>
+  <ol class="oneline"><li>Key = hash of the photo’s bytes + the instructions.</li><li>Same photo, same instructions: same key, so the stored output is still right: skip.</li><li>Replace the photo: new bytes, new key: process it again.</li><li>Change any instruction: every key changes, so every photo is processed again.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Validate the whole file first; report every mistake.</li><li>One photo fails, the batch goes on.</li><li>Write a temporary file, then rename it.</li><li>Skip work whose inputs haven’t changed.</li><li>Check at run time too.</li></ul></div>
+  <details class="code"><summary>Python: an image pipeline run from an instruction file</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_6.py</a></div><pre><code><span class="c"># Purpose: an image pipeline driven by an instruction file: the file lists steps (resize, crop, rotate, grayscale, blur); every step is checked before any image is touched; each image is processed on its own so one broken file doesn’t stop the batch; outputs are written safely and skipped on a re-run unless the image or the instructions changed.</span>
+import hashlib, json, os, shutil, tempfile, time
+from concurrent.futures import ProcessPoolExecutor
+from PIL import Image, ImageDraw, ImageFilter
+STEPS = {                                                                      <span class="c"># op → {parameter: (type, lowest, highest)}</span>
+    "resize": {"width": (int, 1, 8000)}, "crop": {"box": (list, None, None)}, "rotate": {"degrees": (int, -360, 360)},
+    "grayscale": {}, "blur": {"radius": (float, 0, 50)}}
+def check(instr):
+    errors = []
+    if not isinstance(instr.get("steps"), list) or not instr["steps"]: return ["“steps” must be a non-empty list"]
+    if instr.get("format", "png") not in ("png", "jpeg", "webp"): errors.append(f"format {instr.get('format')!r} not supported")
+    for i, st in enumerate(instr["steps"], 1):
+        op = st.get("op")
+        if op not in STEPS: errors.append(f"step {i}: unknown op {op!r} (known: {', '.join(STEPS)})"); continue
+        for name, (typ, lo, hi) in STEPS[op].items():
+            if name not in st: errors.append(f"step {i} ({op}): missing “{name}”"); continue
+            v = st[name]
+            if typ is float and isinstance(v, int): v = float(v)
+            if not isinstance(v, typ) or isinstance(v, bool): errors.append(f"step {i} ({op}): “{name}” must be {typ.__name__}, got {v!r}"); continue
+            if lo is not None and not lo &lt;= v &lt;= hi: errors.append(f"step {i} ({op}): “{name}” = {v} outside {lo}–{hi}")
+            if op == "crop" and not (len(v) == 4 and all(isinstance(x, int) for x in v) and v[0] &lt; v[2] and v[1] &lt; v[3]): errors.append(f"step {i} (crop): box must be [left, top, right, bottom]")
+        for extra in set(st) - set(STEPS[op]) - {"op"}: errors.append(f"step {i} ({op}): unknown parameter “{extra}”")
+    return errors
+def apply(im, st):
+    if st["op"] == "resize": w = st["width"]; return im.resize((w, max(1, round(im.height * w / im.width))))
+    if st["op"] == "crop":
+        l, t, r, b = st["box"]
+        if r &gt; im.width or b &gt; im.height: raise ValueError(f"crop box {st['box']} outside the {im.width}×{im.height} image")   <span class="c"># PIL would pad with black</span>
+        return im.crop((l, t, r, b))
+    if st["op"] == "rotate": return im.rotate(st["degrees"], expand=True)
+    if st["op"] == "grayscale": return im.convert("L")
+    if st["op"] == "blur": return im.filter(ImageFilter.GaussianBlur(st["radius"]))
+def one(job):
+    src, out_dir, instr, key = job
+    try:
+        with Image.open(src) as im: im.load(); im = im.convert("RGB")
+        for st in instr["steps"]: im = apply(im, st)
+        dst = os.path.join(out_dir, os.path.splitext(os.path.basename(src))[0] + "." + instr.get("format", "png"))
+        im.save(dst + ".tmp", format=instr.get("format", "png").upper()); os.replace(dst + ".tmp", dst)   <span class="c"># never a half-written output</span>
+        return {"src": os.path.basename(src), "status": "done", "key": key, "size": im.size}
+    except Exception as e: return {"src": os.path.basename(src), "status": "failed", "error": f"{type(e).__name__}: {str(e).replace(src, os.path.basename(src))[:70]}"}
+def run(in_dir, out_dir, instr_file, workers=2):
+    instr = json.load(open(instr_file)); errors = check(instr)
+    if errors: return {"refused": errors}
+    os.makedirs(out_dir, exist_ok=True); mpath = os.path.join(out_dir, "manifest.json")
+    manifest = json.load(open(mpath)) if os.path.exists(mpath) else {}; rules = json.dumps(instr, sort_keys=True).encode()
+    jobs, skipped = [], 0
+    for name in sorted(os.listdir(in_dir)):
+        src = os.path.join(in_dir, name); key = hashlib.sha256(open(src, "rb").read() + rules).hexdigest()[:16]   <span class="c"># same image + same rules = same output</span>
+        if manifest.get(name, {}).get("key") == key and manifest[name]["status"] == "done": skipped += 1; continue
+        jobs.append((src, out_dir, instr, key))
+    with ProcessPoolExecutor(workers) as pool: results = list(pool.map(one, jobs))
+    for r in results: manifest[r["src"]] = r
+    json.dump(manifest, open(mpath + ".tmp", "w"), indent=1); os.replace(mpath + ".tmp", mpath)
+    return {"done": sum(r["status"] == "done" for r in results), "failed": [r for r in results if r["status"] == "failed"], "skipped": skipped}
+
+if __name__ == "__main__":
+    work = tempfile.mkdtemp(prefix="b26img_"); inp = f"{work}/in"; os.makedirs(inp)
+    for i in range(40):                                                         <span class="c"># 40 product photos, 3000 × 2000</span>
+        im = Image.new("RGB", (3000, 2000), (40 + i * 5, 90, 160)); d = ImageDraw.Draw(im); d.rectangle((500 + i * 10, 300, 2200, 1600), fill=(230, 200, 120)); im.save(f"{inp}/sofa{i:02}.jpg", quality=90)
+    open(f"{inp}/sofa40.jpg", "wb").write(b"not really a jpeg"); open(f"{inp}/sofa41.jpg", "wb").write(open(f"{inp}/sofa01.jpg", "rb").read()[:5000])
+    bad = {"steps": [{"op": "resize", "width": "256"}, {"op": "sharpen"}, {"op": "crop", "box": [0, 0, 100]}, {"op": "rotate", "degrees": 90, "fill": "white"}, {"op": "blur"}], "format": "gif"}
+    json.dump(bad, open(f"{work}/bad.json", "w"))
+    print("instruction file with mistakes:"); [print("  " + e) for e in run(inp, f"{work}/out", f"{work}/bad.json")["refused"]]
+    good = {"steps": [{"op": "resize", "width": 600}, {"op": "crop", "box": [50, 0, 550, 400]}, {"op": "grayscale"}, {"op": "blur", "radius": 1.5}], "format": "png"}
+    json.dump(good, open(f"{work}/good.json", "w"))
+    for label, workers in (("first run, 1 process ", 1), ("first run, 2 processes", 2)):
+        if os.path.exists(f"{work}/out"): shutil.rmtree(f"{work}/out")
+        t0 = time.perf_counter(); r = run(inp, f"{work}/out", f"{work}/good.json", workers); t = time.perf_counter() - t0
+        print(f"\n{label}: {r['done']} done, {len(r['failed'])} failed, {r['skipped']} skipped in {t:.2f} s")
+    for f in r["failed"]: print(f"  {f['src']}: {f['error']}")
+    t0 = time.perf_counter(); r = run(inp, f"{work}/out", f"{work}/good.json"); print(f"run again, nothing changed: {r['done']} done, {len(r['failed'])} failed again, {r['skipped']} skipped in {time.perf_counter() - t0:.2f} s")
+    Image.new("RGB", (3000, 2000), "white").save(f"{inp}/sofa07.jpg"); r = run(inp, f"{work}/out", f"{work}/good.json")
+    print(f"one photo replaced: {r['done']} done, {len(r['failed'])} failed again, {r['skipped']} skipped")
+    good["steps"][0]["width"] = 400; json.dump(good, open(f"{work}/good.json", "w")); r = run(inp, f"{work}/out", f"{work}/good.json")
+    print(f"instructions changed (width 400): {r['done']} done, {len(r['failed'])} failed, {r['skipped']} skipped")
+    print(f"  {r['failed'][0]['src']}: {r['failed'][0]['error']}")
+    print(f"the outputs of the last good run are still there: {Image.open(f'{work}/out/sofa03.png').size}, mode {Image.open(f'{work}/out/sofa03.png').mode}; no .tmp files left: {not any(n.endswith('.tmp') for n in os.listdir(f'{work}/out'))}")
+    shutil.rmtree(work)
+
+<span class="c"># Output:</span>
+<span class="c"># instruction file with mistakes:</span>
+<span class="c">#   format 'gif' not supported</span>
+<span class="c">#   step 1 (resize): “width” must be int, got '256'</span>
+<span class="c">#   step 2: unknown op 'sharpen' (known: resize, crop, rotate, grayscale, blur)</span>
+<span class="c">#   step 3 (crop): box must be [left, top, right, bottom]</span>
+<span class="c">#   step 4 (rotate): unknown parameter “fill”</span>
+<span class="c">#   step 5 (blur): missing “radius”</span>
+<span class="c"># </span>
+<span class="c"># first run, 1 process : 40 done, 2 failed, 0 skipped in 0.92 s</span>
+<span class="c"># </span>
+<span class="c"># first run, 2 processes: 40 done, 2 failed, 0 skipped in 0.66 s</span>
+<span class="c">#   sofa40.jpg: UnidentifiedImageError: cannot identify image file 'sofa40.jpg'</span>
+<span class="c">#   sofa41.jpg: OSError: image file is truncated (3 bytes not processed)</span>
+<span class="c"># run again, nothing changed: 0 done, 2 failed again, 40 skipped in 0.03 s</span>
+<span class="c"># one photo replaced: 1 done, 2 failed again, 39 skipped</span>
+<span class="c"># instructions changed (width 400): 0 done, 42 failed, 0 skipped</span>
+<span class="c">#   sofa00.jpg: ValueError: crop box [50, 0, 550, 400] outside the 400×267 image</span>
+<span class="c"># the outputs of the last good run are still there: (500, 400), mode L; no .tmp files left: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “a practical coding round”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Clarify</b><span>rules and edge cases</span></div><div><b>2. Simple first</b><span>slow but correct</span></div><div><b>3. Fast</b><span>the right structure</span></div><div><b>4. Prove</b><span>test against the simple one</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I start by asking about the rules, because each answer is a different program: does COMMIT close one transaction or all, is a credit usable at the moment it expires, is a hard link a duplicate. I write the answers down as test cases. Then I write the simplest correct version, even if it’s slow, because it becomes the reference: my key-value store and LRU cache were each checked against a slow version on tens of thousands of random calls, with zero differences. Then I choose the data structure that makes the common operation cheap: layers so BEGIN costs nothing, a dictionary plus a linked list so get and put are O(1), a heap of grants by expiry, file sizes before any hashing. I talk through the edge cases out loud: empty input, capacity 0, a chain too long for recursion, a broken file in the batch. And when they extend the problem, which they will, I add the new rule as a test first and keep the old tests passing.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What is the time complexity of each operation?</li><li>How would you make it safe with several threads?</li><li>How would you persist it so a crash loses nothing?</li><li>What if the data no longer fits in memory?</li><li>Which test would you write first, and why?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Clarify first</th><td>Write the rules down as tests before coding; the questions are part of the score.</td></tr><tr><th>A reference version</th><td>A slow, obviously right version to test the fast one against with random inputs.</td></tr><tr><th>Choice of structure</th><td>Name the common operation, choose the structure that makes it cheap, and say what it costs elsewhere.</td></tr><tr><th>Edge cases</th><td>Empty, one item, capacity 0, ties, very long chains, broken inputs: list them before being asked.</td></tr><tr><th>Extensions</th><td>Expect a second and a third part; keep the code small enough to change.</td></tr><tr><th>Concurrency</th><td>One lock around each operation first; finer locking only with a measured need.</td></tr><tr><th>Durability</th><td>For stores and ledgers: an append-only log, a rebuild from it, snapshots now and then.</td></tr><tr><th>Talking</th><td>Narrate trade-offs as you go; a correct but silent solution scores lower than a clear one.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Extend the LRU cache: entries also expire after a time to live, set for the cache or per entry.</p>
+  <p style="max-width:78ch;color:var(--body)">Take the time from a clock passed in, so tests can move it by hand. When the cache is full, throw out an expired entry before a live one. Check it against a slow, obvious version on random calls.</p>
+  <details class="code"><summary>Solution: an LRU cache with expiry</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b26_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b26_7.py</a></div><pre><code><span class="c"># Purpose: exercise solution: an LRU cache whose entries also expire after a time to live. Time comes from a clock passed in, so tests can move it by hand; when the cache is full, an expired entry is thrown out before a live one. Checked against a slow, obvious version on 30,000 random calls.</span>
+import heapq, random
+from collections import OrderedDict
+class TTLCache:
+    def __init__(self, cap, ttl, clock): self.cap, self.ttl, self.now, self.d, self.exp = cap, ttl, clock, OrderedDict(), []   <span class="c"># exp: heap of (expiry, key)</span>
+    def _alive(self, k): return k in self.d and self.d[k][1] &gt; self.now()
+    def get(self, k):
+        if k in self.d and not self._alive(k): del self.d[k]                   <span class="c"># expired: gone, a miss</span>
+        if k not in self.d: return None
+        self.d.move_to_end(k); return self.d[k][0]
+    def put(self, k, v, ttl=None):
+        e = self.now() + (ttl if ttl is not None else self.ttl)
+        if k in self.d: self.d[k] = (v, e); self.d.move_to_end(k)
+        else:
+            if len(self.d) &gt;= self.cap: self._make_room()
+            self.d[k] = (v, e)
+        heapq.heappush(self.exp, (e, k))
+    def _make_room(self):
+        while self.exp and self.exp[0][0] &lt;= self.now():                       <span class="c"># expired entries first, oldest expiry first</span>
+            e, k = heapq.heappop(self.exp)
+            if k in self.d and self.d[k][1] == e: del self.d[k]; return       <span class="c"># skip heap entries that were overwritten</span>
+        self.d.popitem(last=False)                                             <span class="c"># none expired: the least recently used</span>
+        if len(self.exp) &gt; 4 * self.cap: self.exp = [(e, k) for e, k in self.exp if k in self.d and self.d[k][1] == e]; heapq.heapify(self.exp)
+class Slow:                                                                    <span class="c"># obvious version: scan everything</span>
+    def __init__(self, cap, ttl, clock): self.cap, self.ttl, self.now, self.items = cap, ttl, clock, []   <span class="c"># [key, value, expiry], oldest use first</span>
+    def _find(self, k): return next((i for i, it in enumerate(self.items) if it[0] == k), None)
+    def get(self, k):
+        i = self._find(k)
+        if i is None: return None
+        it = self.items.pop(i)
+        if it[2] &lt;= self.now(): return None
+        self.items.append(it); return it[1]
+    def put(self, k, v, ttl=None):
+        e = self.now() + (ttl if ttl is not None else self.ttl); i = self._find(k)
+        if i is not None: self.items.pop(i)
+        elif len(self.items) &gt;= self.cap:
+            dead = [j for j, it in enumerate(self.items) if it[2] &lt;= self.now()]
+            self.items.pop(min(dead, key=lambda j: (self.items[j][2], j)) if dead else 0)
+        self.items.append([k, v, e])
+
+t = [0.0]; clock = lambda: t[0]
+c = TTLCache(2, ttl=10, clock=clock)
+c.put("sofa", "₹42,000"); t[0] = 5; c.put("lamp", "₹1,800"); assert c.get("sofa") == "₹42,000"
+t[0] = 11; assert c.get("sofa") is None, "expired after 10 s"
+c.put("rug", "₹6,500"); c.put("desk", "₹15,000"); assert c.get("lamp") is None and c.get("rug") == "₹6,500"   <span class="c"># lamp evicted (least recently used)</span>
+c.put("chair", "₹3,200", ttl=1); assert c.get("desk") is None                                                   <span class="c"># full, nothing expired: desk (least recently used) goes</span>
+t[0] = 12.5; c.put("bed", "₹55,000"); assert c.get("chair") is None and c.get("rug") == "₹6,500", "the expired chair went, not the rug"
+print("hand-written cases: expiry, LRU order, expired-first eviction: right")
+rng = random.Random(0); wrong = 0
+for cap in (1, 3, 10):
+    t[0] = 0; a, b = TTLCache(cap, 20, clock), Slow(cap, 20, clock)
+    for _ in range(10_000):
+        t[0] += rng.choice([0, 0, 1, 3]); k = rng.randrange(15)
+        if rng.random() &lt; .5: ttl = rng.choice([None, 5, 50]); a.put(k, k, ttl); b.put(k, k, ttl)
+        else: wrong += a.get(k) != b.get(k)
+print(f"30,000 random calls with a moving clock: {wrong} answers different from the slow version")
+assert wrong == 0
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># hand-written cases: expiry, LRU order, expired-first eviction: right</span>
+<span class="c"># 30,000 random calls with a moving clock: 0 answers different from the slow version</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much must a duplicate search read?</h2>
+  <p class="lede">Files, average size, how many share a size, how many are copies, and the disk’s speed → bytes read and time, hashing every file against size first.</p>
+  <div class="calc">
+   <div>
+    <label for="nF">Files<input id="nF" type="number" inputmode="decimal" min="0" step="any" value="200000"></label>
+    <label for="aS">Average size, MB<input id="aS" type="number" inputmode="decimal" min="0" step="any" value="3"></label>
+    <label for="sS">Files sharing a size with another, %<input id="sS" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <label for="cP">Files that are copies, %<input id="cP" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <label for="dK">Disk, MB/s<input id="dK" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200000|3|20|5|200">photo library, hard disk</button><button class="chip" type="button" data-p="200000|3|90|5|2000">many same-size files, SSD</button><button class="chip" type="button" data-p="2000|0.17|99|15|2000">like the folder on this page</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>0.003 ms</b><span>BEGIN on 100,000 keys</span></div><div><b>0 / 20,000</b><span>different from the copying store</span></div><div><b>168 vs 321</b><span>spends refused</span></div><div><b>40 vs 0</b><span>Asha’s credits at t=25</span></div><div><b>0.34 µs</b><span>an LRU call, any size</span></div><div><b>14.66 µs</b><span>plain list, 10,000 entries</span></div><div><b>39%</b><span>of views, caching 1% of pages</span></div><div><b>339 → 131 MB</b><span>read to find copies</span></div><div><b>A1 → A5 → A3 → A1</b><span>loop refused</span></div><div><b>100 of 10,000</b><span>cells recomputed</span></div><div><b>6</b><span>mistakes reported at once</span></div><div><b>0.03 s</b><span>a re-run, all skipped</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B26 in AI Engineer, Volume 5. That was B26. Next: B27, the SQL and data-cleaning round: joins, grouping and window functions, pulling a dataset from a demo database, cleaning it in pandas, removing duplicates and leakage, and explaining each choice.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"BEGIN on 100,000 keys: copying vs layers","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"red","name":"1.6 ms"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.15,"t":"lime","name":"0.003 ms"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Bytes read to find duplicates","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"gray","name":"339 MB"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.9,"t":"lime","name":"131 MB"}],"steps":[{"o":{},"f":[]}]},"kv":{"own":1,"vb":[420,256],"label":"Layers on top of the store","mean":{"teal":"The store","purple":"An open transaction","red":"Deleted (tombstone)","lime":"Checked"},"objects":[{"id":"base","type":"box","x":110,"y":215,"w":2.6,"d":2.6,"h":0.5,"t":"teal","name":"store","pa":"r"},{"id":"t1","type":"box","x":110,"y":175,"w":2.2,"d":2.2,"h":0.4,"t":"purple","name":"layer 1","pa":"r"},{"id":"t2","type":"box","x":110,"y":138,"w":1.8,"d":1.8,"h":0.4,"t":"purple","name":"layer 2","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"one store, layers on top"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"commands","rows":["SET sofa 3","SET lamp 3","COUNT 3    → 2","no transaction open"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"SET sofa 3, SET lamp 3: COUNT 3 is 2","m":[["Open","0 transactions"],["sofa","3"],["lamp","3"],["COUNT 3","2"]],"o":{"t1":{"g":1},"t2":{"g":1},"base":{"p":"sofa 3, lamp 3"},"k":{"t":"teal","nm":"commands","rows":["SET sofa 3","SET lamp 3","COUNT 3    → 2","no transaction open"],"hl":{"2":"teal"}},"z":{"p":"=plain dictionary so far","pt":"teal"}},"f":[],"what":"Commands: SET, GET, DELETE, COUNT (how many keys hold a value), BEGIN, ROLLBACK and COMMIT, with transactions inside transactions. With nothing open, changes go straight into the store: <b>sofa 3, lamp 3, so COUNT 3 is 2<\/b>.","say":"The classic in-memory database round.","ask":["What should you ask before coding?","Does COMMIT close one transaction or all of them? What does GET of a missing key print? Can values be counted? Each answer is a test."]},{"title":"BEGIN, SET sofa 5: a new layer","m":[["Open","1"],["Layer 1","sofa 5"],["COUNT 3","1"],["BEGIN cost","0.003 ms"]],"o":{"t1":{"g":0,"p":"sofa 5"},"k":{"t":"purple","nm":"layer 1","rows":["BEGIN","SET sofa 5","COUNT 3    → 1","GET sofa   → 5"],"hl":{"1":"purple"}},"z":{"p":"=tracing paper on top","pt":"purple"}},"f":[],"what":"BEGIN adds an <b>empty layer<\/b>; it copies nothing, so it costs the same on 10 keys or 100,000. SET sofa 5 goes into the layer; the store below still says 3. COUNT is kept up to date as values change, so it is 1 at once, without scanning.","say":"Copy-on-write layers.","ask":["Why not copy the store on BEGIN?","It works and is easy to get right, but costs O(n): 1.6 ms on 100,000 keys, every BEGIN."]},{"title":"BEGIN, DELETE lamp: a tombstone","m":[["Open","2"],["Layer 2","lamp ✗"],["GET lamp","NULL"],["COUNT 3","0"]],"o":{"t2":{"g":0,"p":"lamp ✗","pt":"red"},"k":{"t":"red","nm":"layer 2","rows":["BEGIN","DELETE lamp","GET lamp   → NULL","COUNT 3    → 0"],"hl":{"1":"red"}},"z":{"p":"=GET looks from the top","pt":"purple"}},"f":[{"p":["t2","t1","base"],"t":"purple","r":2}],"what":"A second BEGIN, then DELETE lamp. The store can’t forget lamp yet, in case of a rollback, so the top layer gets a <b>tombstone<\/b>: a mark that says “deleted here”. GET looks from the top layer down and stops at the first answer: NULL.","say":"Tombstones.","ask":["How long does GET take with many layers open?","It looks through each layer: 0.09 µs with none open, 1.25 µs under 100. Fine unless nesting is deep."]},{"title":"ROLLBACK, then COMMIT","m":[["ROLLBACK","layer 2 dropped"],["GET lamp","3 again"],["COMMIT","layer 1 → store"],["GET sofa","5"]],"o":{"t2":{"g":1,"p":"","pt":""},"t1":{"g":1,"p":""},"base":{"p":"sofa 5, lamp 3"},"k":{"t":"teal","nm":"closing","rows":["ROLLBACK  → lamp 3","COUNT 3   → 1","COMMIT    → sofa 5","ROLLBACK  → none open"],"hl":{"2":"teal"}},"z":{"p":"=lift off, or press down","pt":"teal"}},"f":[],"what":"ROLLBACK drops the top layer, so lamp is back, and the counts are undone key by key. COMMIT <b>merges the layer into the one below<\/b>: sofa 5 is now in the store. A third ROLLBACK has nothing to undo: NO TRANSACTION.","say":"Nested commit semantics.","ask":["What if COMMIT should close every transaction?","Merge all layers, oldest first, into the store. Ask which one they want."]},{"title":"Checked and timed: 0 of 20,000","m":[["Different answers","0 of 20,000"],["BEGIN, 100k keys","0.003 vs 1.6 ms"],["COUNT, 100k keys","0.001 vs 2.2 ms"],["GET, 100 open","1.25 µs"]],"o":{"base":{"t":"lime"},"k":{"t":"lime","nm":"layers vs copying","rows":["answers  0 different","BEGIN  0.003 / 1.6 ms","COUNT  0.001 / 2.2 ms","GET, 100 open 1.25 µs"],"hl":{"0":"lime"}},"z":{"p":"=fast, and proven right","pt":"lime"}},"f":[],"what":"The same 20,000 random commands went to this store and to the obvious one that copies everything on BEGIN: <b>0 different answers<\/b>. On 100,000 keys BEGIN took 0.003 ms against 1.6 ms, COUNT 0.001 ms against 2.2 ms.","say":"Testing against a reference.","ask":["Why random commands?","They reach orders no one thinks to write by hand: a DELETE of a key set two layers down, a ROLLBACK with nothing open."]}]},"cr":{"own":1,"vb":[420,256],"label":"Asha’s credits","mean":{"blue":"Welcome credits","amber":"Promo credits","red":"Expired unused","lime":"Kept"},"objects":[{"id":"w","type":"box","x":60,"y":215,"w":1.6,"d":1.6,"h":2,"t":"blue","name":"welcome","pb":1},{"id":"p","type":"box","x":200,"y":175,"w":1.6,"d":1.6,"h":1,"t":"amber","name":"promo","pb":1},{"id":"a","type":"crowd","x":330,"y":160,"size":1.5,"n":2,"name":"Asha","who":1},{"id":"n","type":"tag","x":122,"y":30,"name":"spend what expires first"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"grants","rows":["welcome 100 t 0–30","promo    50 t 10–20","spend: soonest","  expiry first"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Two grants for Asha","m":[["welcome","100, t=0 to 30"],["promo","50, t=10 to 20"],["Balance at t=15","150"],["Spent first","soonest to expire"]],"o":{"w":{"h":2,"p":"=100, to t=30"},"p":{"h":1,"p":"=50, to t=20"},"k":{"t":"blue","nm":"grants","rows":["welcome 100 t 0–30","promo    50 t 10–20","spend: soonest","  expiry first"],"hl":{"0":"blue"}},"z":{"p":"=two vouchers in a wallet","pt":"blue"}},"f":[],"what":"grant(id, amount, start, expiry), spend(amount, time), balance(time). Asha has a <b>welcome grant of 100 until t=30<\/b> and a <b>promo of 50 until t=20<\/b>. Calls may arrive in any time order, so the ledger stores events and works answers out from them.","say":"Event-sourced ledger.","ask":["Is a grant usable at the moment it expires?","Here no: it ends at t=30 exactly. Ask, and write it down as a test."]},{"title":"Spend 60 at t=15: promo first","m":[["From promo","50 (all of it)"],["From welcome","10"],["Balance at t=15","90"],["Balance at t=25","90"]],"o":{"p":{"h":0.08,"p":"=0 left"},"w":{"h":1.8,"p":"=90, to t=30"},"k":{"t":"amber","nm":"spend 60 at t=15","rows":["promo    50 → 0","welcome 100 → 90","balance(15) = 90","balance(25) = 90"],"hl":{"0":"amber"}},"z":{"p":"=use the one ending first","pt":"amber"}},"f":[{"p":["p","a"],"t":"amber","r":3},{"p":["w","a"],"t":"blue","r":1}],"what":"A heap of live grants ordered by expiry hands out the soonest-expiring first: <b>all 50 promo credits, then 10 of the welcome<\/b>. Balance at t=15: 90; at t=25, after the empty promo has expired, still 90.","say":"Min-heap by expiry.","ask":["Why a heap?","Each spend takes from the soonest-expiring grant: O(log n) to find it instead of scanning every grant."]},{"title":"Late calls: spends at t=12 and t=8","m":[["Arrived","after the t=15 spend"],["Replayed","in time order"],["Balance at t=15","90 → 60 → 40"],["Spend 95 at t=26","refused, 5 short"]],"o":{"w":{"h":0.8,"p":"=40, to t=30"},"k":{"t":"blue","nm":"replay in time order","rows":["t=8  spend 20","t=12 spend 30","t=15 spend 60","balance(15) = 40"],"hl":{"3":"blue"}},"z":{"p":"=dates, not arrival order","pt":"blue"}},"f":[{"p":["w","a"],"t":"blue","r":2}],"what":"Two spends arrive late, dated t=12 and t=8. Each is accepted only if <b>the whole timeline still adds up<\/b>, so a late spend can’t make an earlier-accepted one impossible. Replayed in time order, balance(15) becomes 60, then 40.","say":"Out-of-order events.","ask":["What would “check only up to its own time” get wrong?","A late spend could use credits a later, already-accepted spend relied on, leaving it unpaid."]},{"title":"Oldest first: 40 credits expire","m":[["Asha at t=25","40 vs 0"],["Refused, 1,000 people","168 vs 321"],["Expired unused","88,114 vs 91,425"],["Spends tried","4,464"]],"o":{"p":{"t":"red","h":0.8,"p":"=40 lost, oldest first"},"w":{"t":"lime","p":"=40 kept"},"k":{"t":"lime","nm":"soonest vs oldest","rows":["t=25     40 vs 0","refused 168 vs 321","of 4,464 spends","1,000 customers"],"hl":{"1":"lime"}},"z":{"p":"=the rule matters","pt":"lime"}},"f":[],"what":"Spending the oldest grant first empties the welcome grant and lets <b>40 promo credits expire<\/b>: Asha has 0 at t=25 instead of 40. On 1,000 customers with a 90-day plan and short promotions, soonest-expiring first refused 168 spends, oldest first 321.","say":"Spending policy.","ask":["Who decides the policy?","The business, but you should point out which one customers will prefer and why."]},{"title":"Arrival order: which spends pass","m":[["In time order","0 refused"],["Shuffled","4 refused"],["Balances","identical"],["So","ask what late means"]],"o":{"p":{"t":"amber","h":0.08,"p":"=0 left"},"w":{"t":"blue","h":0.8,"p":"=40, to t=30"},"k":{"t":"amber","nm":"same 22 calls","rows":["time order  0 refused","shuffled    4 refused","same events:","  same balances"],"hl":{"1":"amber"}},"z":{"p":"=answers depend on events","pt":"amber"}},"f":[],"what":"The same 22 calls in time order: none refused; shuffled: 4 refused, because <b>a spend arrived before the grant that pays for it<\/b>. The balances of a given set of events never depend on arrival order. Whether to refuse or allow a temporary overdraft is a question for the interviewer.","say":"Arrival order vs event time.","ask":["How would you avoid replaying everything each time?","Keep snapshots every so often and replay from the latest one before the event’s time."]}]},"lr":{"own":1,"vb":[420,256],"label":"The shelf by the till","mean":{"blue":"Cached product page","lime":"Just used","red":"Evicted"},"objects":[{"id":"s1","type":"box","x":50,"y":170,"w":1.3,"d":1.3,"h":0.9,"t":"blue","name":"desk","pb":1},{"id":"s2","type":"box","x":120,"y":170,"w":1.3,"d":1.3,"h":0.9,"t":"blue","name":"rug","pb":1},{"id":"s3","type":"box","x":190,"y":170,"w":1.3,"d":1.3,"h":0.9,"t":"blue","name":"lamp","pb":1},{"id":"s4","type":"box","x":260,"y":170,"w":1.3,"d":1.3,"h":0.9,"t":"blue","name":"sofa","pb":1},{"id":"out","type":"box","x":350,"y":170,"w":1.3,"d":1.3,"h":0.9,"t":"red","name":"sofa","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"front: used most recently"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"put, in this order","rows":["sofa, lamp, rug, desk","dict: key → node","list: order of use","dummy head and tail"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Full: desk, rug, lamp, sofa","m":[["Capacity","4"],["Front","desk (newest)"],["Back","sofa (oldest)"],["Lookup","dict: key → node"]],"o":{"out":{"g":1},"s1":{"p":"=desk"},"s2":{"p":"=rug"},"s3":{"p":"=lamp"},"s4":{"p":"=sofa"},"k":{"t":"blue","nm":"put, in this order","rows":["sofa, lamp, rug, desk","dict: key → node","list: order of use","dummy head and tail"],"hl":{"1":"blue"}},"z":{"p":"=two structures, one job","pt":"blue"}},"f":[],"what":"get and put must both be O(1). A <b>dictionary<\/b> finds the entry for a key; a <b>doubly linked list<\/b> holds the entries in order of use, newest at the front. Two dummy nodes at the ends mean inserting and removing never meet an empty neighbour.","say":"Hash map plus doubly linked list.","ask":["Why doubly linked?","To unlink a node from the middle in O(1) you need its previous node as well as its next one."]},{"title":"get(rug): to the front","m":[["Hit","rug"],["Moves","to the front"],["Cost","a few pointers"],["Time","0.34 µs"]],"o":{"s1":{"p":"=rug","t":"lime"},"s2":{"p":"=desk"},"k":{"t":"lime","nm":"get rug","rows":["find it in the dict","unlink it","link at the front","rug, desk, lamp, sofa"],"hl":{"3":"lime"}},"z":{"p":"=just asked for: to the front","pt":"lime"}},"f":[{"p":["s2","s1"],"t":"lime","r":2}],"what":"get(rug) finds the node through the dictionary, <b>unlinks it and links it at the front<\/b>: a few pointer changes, whatever the size of the cache. The order is now rug, desk, lamp, sofa.","say":"Move to front on access.","ask":["Does put of an existing key also move it?","Yes: it updates the value and moves it to the front, since it was just used."]},{"title":"put(bed): sofa goes","m":[["Full","4 of 4"],["Evicted","sofa (at the back)"],["New front","bed"],["Order","bed, rug, desk, lamp"]],"o":{"s1":{"p":"=bed","t":"blue"},"s2":{"p":"=rug"},"s3":{"p":"=desk"},"s4":{"p":"=lamp"},"out":{"g":0,"p":"=sofa, out"},"k":{"t":"red","nm":"put bed","rows":["full: drop the back","sofa leaves the dict","bed, rug, desk, lamp","get sofa → None"],"hl":{"1":"red"}},"z":{"p":"=back to the storeroom","pt":"red"}},"f":[{"p":["s4","out"],"t":"red","r":2}],"what":"The shelf is full, so put(bed) <b>drops the node at the back<\/b>, sofa, untouched for longest, and deletes it from the dictionary too, then puts bed at the front. Forgetting the dictionary delete is the classic bug: the cache grows without limit.","say":"Eviction.","ask":["What happens with capacity 0?","put must store nothing; the test against OrderedDict included capacities 0 and 1."]},{"title":"O(1) at any size; a list is not","m":[["Linked, 1,000","0.33 µs a call"],["Linked, 10,000","0.34 µs"],["Plain list, 10,000","14.66 µs"],["vs OrderedDict","0 of 100,000"]],"o":{"out":{"g":1,"p":""},"s1":{"t":"lime"},"s2":{"t":"lime"},"s3":{"t":"lime"},"s4":{"t":"lime"},"k":{"t":"lime","nm":"a call","rows":["linked 1,000  0.33 µs","linked 10,000 0.34 µs","list   1,000  1.60 µs","list  10,000 14.66 µs"],"hl":{"3":"red"}},"z":{"p":"=same speed at any size","pt":"lime"}},"f":[],"what":"Against OrderedDict on 100,000 random calls: <b>0 different answers<\/b>. Keeping the order in a plain list makes every call O(n): 1.60 µs at capacity 1,000 and <b>14.66 µs at 10,000<\/b>, while the linked list stays at 0.34 µs.","say":"Measured complexity.","ask":["Would you write the linked list in a real project?","In Python, OrderedDict does exactly this in C; in the interview, write it to show you know how."]},{"title":"Hit rate: 1% of pages, 39% of views","m":[["Cache 0.1%","13% hits"],["Cache 1%","39%"],["Cache 10%","68%"],["Cache 50%","89%"]],"o":{"k":{"t":"blue","nm":"200,000 page views","rows":["cache 0.1%  13% hits","cache   1%  39%","cache  10%  68%","cache  50%  89%"],"hl":{"1":"blue"}},"z":{"p":"=popular pages stay","pt":"blue"}},"f":[],"what":"On 200,000 views of 10,000 product pages, where a few products are far more popular, keeping <b>1% of the pages served 39% of views<\/b> from the cache, and 10% served 68%. Popular pages are used often, so they stay at the front.","say":"Hit rate on skewed traffic.","ask":["When does LRU do badly?","A one-off scan of many keys pushes out the popular ones; variants such as LRU-K or segmented LRU resist that."]}]},"du":{"own":1,"vb":[420,256],"label":"Cheap checks first","mean":{"gray":"Files","purple":"A check","red":"Reads everything","lime":"Reads less","amber":"Edge case"},"objects":[{"id":"f","type":"box","x":44,"y":180,"w":1.3,"d":1.3,"h":1.1,"t":"gray","name":"1,999 files","pb":1},{"id":"s1","type":"lb","x":140,"y":180,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"size","pb":1},{"id":"s2","type":"lb","x":220,"y":180,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"4 KB","pb":1},{"id":"s3","type":"lb","x":300,"y":180,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"whole","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"same size? same start? same file?"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"hash every file","rows":["read    338.6 MB","time      0.48 s","groups       302","hard link: a copy?"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"Hash every file: 339 MB read","m":[["Files","1,999"],["Read","338.6 MB"],["Time","0.48 s"],["Groups","302"]],"o":{"s1":{"g":1},"s2":{"g":1},"s3":{"t":"red"},"k":{"t":"red","nm":"hash every file","rows":["read    338.6 MB","time      0.48 s","groups       302","hard link: a copy?"],"hl":{"0":"red"}},"z":{"p":"=reads every byte","pt":"red"}},"f":[{"p":["f","s3"],"t":"red","r":4}],"what":"1,999 files, 339 MB: 300 real copies, 150 scans with the same size and the same first 8 KB, 48 empty files, a hard link and a symbolic link. Hashing every file in full finds the copies but <b>reads all 338.6 MB<\/b>, and reports the hard link as a copy.","say":"The obvious solution.","ask":["Why is reading the cost, not hashing?","A disk delivers maybe 200 MB/s; a fast hash runs at several GB/s. Fewer bytes read is what saves time."]},{"title":"Group by size: no reading at all","m":[["Read","0 bytes"],["From","the file system"],["Ruled out","files of unique size"],["Links","skipped or merged"]],"o":{"s1":{"g":0},"s3":{"g":1,"t":"purple"},"k":{"t":"purple","nm":"size first","rows":["size from os.stat","unique size: done","hard link: same inode","symlink: skipped"],"hl":{"0":"purple"}},"z":{"p":"=free to check","pt":"purple"}},"f":[{"p":["f","s1"],"t":"purple","r":4}],"what":"Files of different sizes can’t be equal, and the size comes from the file system <b>without reading the file<\/b>. A file whose size nobody else has is done. Symbolic links are skipped; a hard link (same device and inode) is the same file, so it is counted once.","say":"Size bucketing.","ask":["Is a hard link a duplicate?","It uses no extra space, so it is not a wasted copy; ask what the user wants reported."]},{"title":"First 4 KB, then the whole file","m":[["4 KB of each","about 8 MB"],["Whole files","copies, look-alikes"],["Read","130.6 MB"],["Time","0.20 s"]],"o":{"s2":{"g":0},"s3":{"g":0,"t":"lime"},"k":{"t":"lime","nm":"size, 4 KB, whole","rows":["read    130.6 MB","time      0.20 s","groups       301","same copies found"],"hl":{"0":"lime"}},"z":{"p":"=reads less than half","pt":"lime"}},"f":[{"p":["f","s1","s2","s3"],"t":"lime","r":3}],"what":"Among files of the same size, hash <b>only the first 4 KB<\/b>; most differ there. Only files whose start matches get a full hash. Result: the same 300 groups of real copies, <b>130.6 MB read instead of 338.6<\/b>, 0.20 s against 0.48 s.","say":"Progressive hashing.","ask":["Why not compare the bytes instead of hashing?","For two files, comparing is fine; for groups, hashing lets you bucket them in one pass."]},{"title":"Edge cases decide the answer","m":[["Empty files","1 group of 48"],["Look-alike scans","150, none equal"],["Hard link","not a copy"],["Space wasted","53 MB"]],"o":{"k":{"t":"amber","nm":"edge cases","rows":["48 empty: one group","150 scans: same 8 KB","  but none equal","copies waste 53 MB"],"hl":{"1":"amber"}},"z":{"p":"=ask what “duplicate” means","pt":"amber"}},"f":[{"p":["f","s1","s2","s3"],"t":"lime","r":3}],"what":"All 48 empty files are one group without any reading. The 150 scans share size and their first 8 KB, so <b>only the full hash tells them apart<\/b>: none are equal. The real copies waste 53 MB. Every one of these is a question to ask before writing code.","say":"Edge cases.","ask":["What changes for a million files over a network share?","Parallel reads, a cache of hashes keyed by path, size and modified time, and resumable progress."]}]},"ss":{"own":1,"vb":[420,256],"label":"Cells that read cells","mean":{"gray":"A number","blue":"A formula","red":"Loop","lime":"Recomputed"},"objects":[{"id":"a1","type":"box","x":50,"y":130,"w":1.1,"d":1.1,"h":0.6,"t":"gray","name":"A1","pb":1},{"id":"a2","type":"box","x":50,"y":210,"w":1.1,"d":1.1,"h":0.6,"t":"gray","name":"A2","pb":1},{"id":"a3","type":"box","x":150,"y":170,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"A3","pb":1},{"id":"a4","type":"box","x":235,"y":212,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"A4","pb":1},{"id":"a5","type":"box","x":320,"y":165,"w":1.1,"d":1.1,"h":0.6,"t":"blue","name":"A5","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"an order: sofa × 3 + tax"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"formulas","rows":["A3 = A1*A2","A4 = A3*0.18","A5 = A3+A4","A1 1,200  A2 3"],"t":"gray"}],"steps":[{"title":"An order: ₹1,200 × 3, tax 18%","m":[["A3 = A1*A2","3,600"],["A4 = A3*0.18","648"],["A5 = A3+A4","4,248"],["Cells","5"]],"o":{"a1":{"p":"1,200"},"a2":{"p":"3"},"a3":{"p":"3,600"},"a4":{"p":"648"},"a5":{"p":"4,248"},"k":{"t":"blue","nm":"formulas","rows":["A3 = A1*A2","A4 = A3*0.18","A5 = A3+A4","A1 1,200  A2 3"],"hl":{"0":"blue"}}},"f":[{"p":["a1","a3","a5"],"t":"blue","r":2},{"p":["a2","a3","a4","a5"],"t":"blue","r":2}],"what":"A cell holds a number or a formula such as =A1*A2. Formulas are parsed, not passed to eval(): only numbers, cell names and + − × ÷ are allowed. Each cell records what it <b>reads<\/b> and who reads it; the sofa order comes to 4,248.","say":"Dependency graph.","ask":["Why not eval() the formula?","It would run any Python someone types into a cell. Parse it and allow only arithmetic."]},{"title":"A1 = A5/3: refused, a loop","m":[["Typed","A1 = A5/3"],["Search","from A5, along reads"],["Reaches","A1 itself"],["Answer","refused, path shown"]],"o":{"a1":{"t":"red"},"k":{"t":"red","nm":"loop found","rows":["A1 → A5 → A3 → A1","A2 = A2+1:","  A2 → A2","both refused"],"hl":{"0":"red"}}},"f":[{"p":["a5","a1"],"t":"red","r":2},{"p":["a1","a3","a5"],"t":"red","r":2}],"what":"Before accepting A1 = A5/3, a search starts at A5 and follows what each cell reads: A5 reads A3, A3 reads A1, the cell being set. <b>A1 would read itself: refused<\/b>, with the path A1 → A5 → A3 → A1. A2 = A2+1 is the shortest loop, A2 → A2.","say":"Cycle detection on insert.","ask":["Why check before accepting, not when evaluating?","The sheet never holds a loop, so evaluation can never hang, and the user sees which cells form it."]},{"title":"A1 = 1500: only what depends on it","m":[["Changed","A1"],["Recomputed","A3, A4, A5"],["Order","A3, then A4, then A5"],["A5","5,310"]],"o":{"a1":{"t":"gray","p":"1,500"},"a3":{"t":"lime","p":"4,500"},"a4":{"t":"lime","p":"810"},"a5":{"t":"lime","p":"5,310"},"k":{"t":"lime","nm":"downstream only","rows":["A1 changed","A3 → A4 → A5","each after its inputs","A2 not touched"],"hl":{"1":"lime"}}},"f":[{"p":["a1","a3","a4","a5"],"t":"lime","r":3}],"what":"Changing A1 recomputes <b>only the cells downstream<\/b> of it, each after the cells it reads (a topological order): A3, then A4, then A5 = 5,310. A2 isn’t touched. A5 is computed once, after both A3 and A4.","say":"Topological recomputation.","ask":["What if A5 were computed before A4?","It would use A4’s old value: a wrong total that looks right. That is why the order matters."]},{"title":"10,000 cells: 100 recomputed","m":[["One change","100 cells, 0.5 ms"],["Everything","41 ms"],["Recursive, 5,000 chain","RecursionError"],["Here","Z5000 = 5000"]],"o":{"a1":{"t":"gray"},"a3":{"t":"blue"},"a4":{"t":"blue"},"a5":{"t":"blue"},"k":{"t":"lime","nm":"10,000 cells","rows":["change one   0.5 ms","  100 recomputed","recompute all 41 ms","recursion: crashed"],"hl":{"0":"lime","3":"red"}}},"f":[],"what":"A sheet of 100 columns of 100 cells: changing one top cell recomputes <b>100 cells in 0.5 ms<\/b>, against 41 ms for all 10,000. And no recursion: a recursive evaluator crashed on a chain of 5,000 cells that had no loop at all.","say":"Incremental recalculation.","ask":["How do you find loops in a sheet loaded from a file?","Depth-first search with three colours; reaching a cell still on the current path closes a loop. It marked B1, B2, B3 and C1."]}]},"ip":{"own":1,"vb":[420,256],"label":"From a job sheet to outputs","mean":{"amber":"Instructions","gray":"Photos","purple":"Check","blue":"Worker","teal":"Outputs","red":"Error","lime":"Skipped"},"objects":[{"id":"r","type":"box","x":44,"y":110,"w":1.1,"d":1.1,"h":0.6,"t":"amber","name":"rules.json","pb":1},{"id":"in","type":"box","x":44,"y":205,"w":1.3,"d":1.3,"h":1,"t":"gray","name":"42 photos","pb":1},{"id":"ck","type":"lb","x":140,"y":160,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"check","pb":1},{"id":"w1","type":"server","x":200,"y":140,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"worker 1","pa":"r"},{"id":"w2","type":"server","x":200,"y":225,"w":1.1,"d":1.1,"h":1.2,"t":"blue","name":"worker 2","pa":"r"},{"id":"o","type":"cyl","x":355,"y":150,"r":0.9,"h":0.9,"t":"teal","name":"outputs","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"check, then one photo at a time"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"refused, 6 reasons","rows":["width must be int","unknown op: sharpen","crop box: 3 numbers","blur: no radius"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"Check the rules first: 6 mistakes","m":[["Mistakes","6, all at once"],["Photos touched","0"],["For example","width \"256\" is text"],["And","unknown op sharpen"]],"o":{"r":{"t":"red"},"ck":{"t":"red"},"w1":{"g":1},"w2":{"g":1},"o":{"g":1},"k":{"t":"red","nm":"refused, 6 reasons","rows":["width must be int","unknown op: sharpen","crop box: 3 numbers","blur: no radius"],"hl":{"0":"red"}},"z":{"p":"=read the job sheet first","pt":"red"}},"f":[{"p":["r","ck"],"t":"red","r":2}],"what":"The instruction file lists steps (resize, crop, rotate, grayscale, blur) and a format. <b>Every step is checked before any photo is touched<\/b>, against a table of each op’s parameters, types and ranges, and all mistakes are reported at once: 6 here, including an extra parameter and the format gif.","say":"Validate before you run.","ask":["Why report every mistake, not the first?","So the user fixes the file once instead of six times."]},{"title":"Run: 40 done, 2 broken photos","m":[["Done","40"],["Failed","2, with reasons"],["2 processes","0.66 s (1: 0.92 s)"],["Writes","temp file, then rename"]],"o":{"r":{"t":"amber"},"ck":{"t":"purple"},"w1":{"g":0},"w2":{"g":0},"o":{"g":0,"p":"=40 outputs"},"k":{"t":"blue","nm":"per photo","rows":["sofa40: not an image","sofa41: truncated","the other 40: done","batch carried on"],"hl":{"0":"red","1":"red"}},"z":{"p":"=one bad photo, not a bad batch","pt":"blue"}},"f":[{"p":["in","ck","w1","o"],"t":"blue","r":3},{"p":["in","ck","w2","o"],"t":"blue","r":3}],"what":"Each photo is processed on its own, in two worker processes: <b>40 done, 2 failed<\/b> (one isn’t an image, one is cut short), each with its reason in the manifest, and the batch carries on. Outputs are written to a temporary file and renamed, so no half-written file is ever left.","say":"Per-item failure isolation.","ask":["Why processes, not threads?","Image work is CPU-bound Python; processes use both cores. Here 0.66 s against 0.92 s."]},{"title":"Run again: 40 skipped in 0.03 s","m":[["Key","hash of photo + rules"],["Unchanged","40 skipped"],["One photo replaced","1 done"],["Broken ones","tried again, fail"]],"o":{"w1":{"t":"gray"},"w2":{"t":"gray"},"o":{"t":"lime","p":"=40 kept"},"k":{"t":"lime","nm":"manifest","rows":["same key: skip","40 skipped, 0.03 s","new photo: new key","  → 1 done"],"hl":{"0":"lime"}},"z":{"p":"=don’t redo finished work","pt":"lime"}},"f":[],"what":"The manifest keeps, for each photo, a key: a hash of <b>the photo’s bytes and the instructions<\/b>. Same key, same output: skip. Run again: 40 skipped in 0.03 s; replace one photo and only it is processed. The two broken files are tried again and fail again.","say":"Idempotent, incremental runs.","ask":["Why put the instructions in the key?","Change any step and every output is stale; the key changes, so everything is redone."]},{"title":"Width 400: the crop no longer fits","m":[["After resize","400 × 267"],["Crop box","550 × 400"],["Failed","42, at run time"],["Instead of","black padding"]],"o":{"r":{"t":"red"},"w1":{"t":"red"},"w2":{"t":"red"},"o":{"t":"teal","p":"=stale outputs"},"k":{"t":"red","nm":"checked at run time","rows":["crop to 550 × 400","image is 400 × 267","all 42 failed","no .tmp files left"],"hl":{"0":"red"}},"z":{"p":"=some errors show only later","pt":"red"}},"f":[{"p":["in","ck","w1"],"t":"red","r":2},{"p":["in","ck","w2"],"t":"red","r":2}],"what":"Change the width to 400 and the file still passes the check, but the crop box no longer fits the <b>400 × 267<\/b> image. The library would quietly pad it with black; instead each step checks the actual image, so all 42 fail with the reason. Old outputs stay, marked stale in the manifest.","say":"Run-time validation.","ask":["How would you scale this to a million images a day?","A job queue, many workers, outputs in object storage, the manifest in a database, retries with a limit."]}]}};
+const QA=[{"g":"Key-value","q":"How does BEGIN stay cheap on a big store?","a":"It adds an empty layer; changes go into the top layer and GET looks top down: 0.003 ms on 100,000 keys against 1.6 ms for copying."},{"g":"Key-value","q":"How is a DELETE inside a transaction kept?","a":"As a tombstone in the top layer, so GET returns NULL without touching the layers below."},{"g":"Key-value","q":"How is COUNT made O(1)?","a":"A table of value → number of keys, updated on every SET and DELETE and undone key by key on ROLLBACK."},{"g":"Credits","q":"Which credits are spent first?","a":"Those that expire soonest, from a heap ordered by expiry: 168 refused spends against 321 for oldest-first."},{"g":"Credits","q":"How do you handle calls out of time order?","a":"Store every event and replay them in time order; accept a spend only if the whole timeline still adds up."},{"g":"Credits","q":"Which tie rules did you choose?","a":"A grant is not usable at the moment it expires, and grants come before spends at the same time. Ask, and write them as tests."},{"g":"LRU","q":"Which two structures make get and put O(1)?","a":"A dictionary from key to node and a doubly linked list in order of use."},{"g":"LRU","q":"Why dummy head and tail nodes?","a":"Inserting and removing never meet a missing neighbour, so empty lists need no special case."},{"g":"LRU","q":"What did a plain list cost?","a":"14.66 µs a call at capacity 10,000 against 0.34 µs: list.remove is O(n)."},{"g":"Duplicates","q":"Why group by size first?","a":"Files of different sizes can’t be equal, and the size needs no reading."},{"g":"Duplicates","q":"Why hash the first 4 KB before the whole file?","a":"Most same-size files differ early, so only matching ones are read in full: 131 MB instead of 339."},{"g":"Duplicates","q":"Is a hard link a duplicate?","a":"No: it is the same file and uses no extra space; spot it by device and inode, and ask what to report."},{"g":"Spreadsheet","q":"How do you detect a loop when a formula is typed?","a":"Search from the cells it reads along “reads” edges; if the search reaches the cell, refuse and show the path."},{"g":"Spreadsheet","q":"How do you find loops in a loaded sheet?","a":"Depth-first search with three colours; reaching a cell still on the current path closes a loop."},{"g":"Spreadsheet","q":"Why avoid recursion when recomputing?","a":"Chains get long: a recursive evaluator crashed on 5,000 cells with no loop. Use a topological order."},{"g":"Images","q":"Why check the whole instruction file first?","a":"No photo is processed with broken rules, and the user sees every mistake at once: 6 here."},{"g":"Images","q":"How do you stop one broken photo from stopping the batch?","a":"Process each photo on its own, record its error in the manifest and carry on: 40 done, 2 failed."},{"g":"Images","q":"How do you skip finished work on a re-run?","a":"Key each output by a hash of the photo and the instructions; same key, skip: 40 skipped in 0.03 s."},{"g":"Leading","q":"How do you judge a candidate in a practical round?","a":"The questions they ask, a correct first version, their tests, clear trade-offs, and how calmly they take the extension."},{"g":"Leading","q":"The store must survive crashes. What changes?","a":"Write each command to an append-only log before applying it, rebuild from the log on start, and take snapshots now and then."},{"g":"Leading","q":"The image pipeline must handle a million photos a day. What changes?","a":"A job queue, many workers, outputs in object storage, the manifest in a database, retries with a limit, metrics per step."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nF","aS","sS","cP","dK"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,a,s,c,d,f)=>{const naive=n*a,shared=n*Math.min(s,100)/100,full=n*Math.min(s,2*c,100)/100,staged=shared*0.004+full*a,mins=x=>x/Math.max(d,1)/60;return [f(Math.round(staged/1024*10)/10,1),'GB read, size first','Hashing every file: <b>'+f(Math.round(naive/1024*10)/10,1)+' GB</b>, '+f(Math.round(mins(naive)*10)/10,1)+' minutes at '+f(d,0)+' MB/s','Size first: '+f(Math.round(mins(staged)*10)/10,1)+' minutes','About '+f(Math.round(naive/Math.max(staged,0.001)),0)+' times less read']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
