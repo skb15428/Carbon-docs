@@ -3650,6 +3650,7 @@
   "B24": "pages/b24-voice-or-document-vision-mini-app.html",
   "B25": "pages/b25-train-on-more-than-one-gpu.html",
   "B26": "pages/b26-practical-coding-rounds.html",
-  "B27": "pages/b27-sql-and-data-cleaning-round.html"
+  "B27": "pages/b27-sql-and-data-cleaning-round.html",
+  "B28": "pages/b28-data-structures-and-algorithms-patterns.html"
  }
 };
