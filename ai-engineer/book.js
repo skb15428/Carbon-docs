@@ -3664,6 +3664,7 @@
   "B38": "pages/b38-concept-drills.html",
   "B39": "pages/b39-project-deep-dive.html",
   "B40": "pages/b40-take-home-and-live-builds.html",
-  "B41": "pages/b41-behavioural-stories.html"
+  "B41": "pages/b41-behavioural-stories.html",
+  "B42": "pages/b42-full-mock-interviews.html"
  }
 };
