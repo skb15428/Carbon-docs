@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sampling and beam search</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b8">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B8</p>
+  <h1>Sampling and beam search</h1>
+  <p class="sub">How the next piece gets chosen, written by hand on the small GPT trained in B6: temperature, top-k and top-p; beam search and why it likes short answers; repetition penalties and what they break; and speculative decoding, a small model guessing for a big one, with the same text out.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>70% → 1%</h3><p>Repeats: greedy vs sampling with top-p.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>1.26×</h3><p>Speculative, same text, on a CPU.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">All runs use the two models trained in B6 on docstrings of installed Python packages (3.25 and 0.30 million numbers). “Surprise” is the big model’s own average loss on the text written: low means predictable, high means odd. Speeds are on 2 CPU cores.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#tk">1 Temperature, top-k, top-p</a><a href="#bs">2 Beam search</a><a href="#rp">3 Repetition penalty</a><a href="#sd">4 Speculative decoding</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Method</th><th>What it does</th><th>What I measured</th></tr></thead><tbody><tr><th>Temperature</th><td>divide scores: sharper or flatter</td><td>0.5: 39 pieces hold 90%; 1.5: 468</td></tr><tr><th>Top-k / top-p</th><td>drop the unlikely tail</td><td>top-p keeps 250 or 1, as needed</td></tr><tr><th>Beam search</th><td>keep the best few answers</td><td>−28.5 → −11.7, but “Get the model.”</td></tr><tr><th>Length penalty</th><td>divide by length^α</td><td>37–40 pieces; 21% repeats</td></tr><tr><th>Repetition penalty</th><td>fine pieces already used</td><td>70% → 4% repeats; “ value” 32% → 4%</td></tr><tr><th>Speculative</th><td>small guesses, big checks</td><td>1.26× at k = 1; same text</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Temperature shapes, top-p cuts, then draw.</li><li>Greedy loops; high temperature babbles.</li><li>Beam search wants short answers: add a length penalty.</li><li>Penalties also break text that should repeat.</li><li>Speculative decoding is exact; its speed depends on guesses kept and their cost.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How does the model choose the next token, and how would you tune it?”</h3>
+  <div class="frame"><div><b>1. Shape</b><span>temperature</span></div><div><b>2. Cut</b><span>top-k, top-p, min-p</span></div><div><b>3. Search</b><span>greedy, beam</span></div><div><b>4. Speed</b><span>speculative</span></div></div>
+  <p class="trap"><b>Common trap:</b> Saying beam search finds the best answer. It finds the most likely one, which is short (“Get the model.”) or, with a length penalty, repetitive. For open writing, sampling with top-p reads better; beam search is for short, exact outputs.</p>
+ </div>
+</section>
+
+<section class="band topic" id="tk">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>Temperature, top-k, top-p</h2>
+  <p class="lede">A quiz team with one confident member should answer as she says. When nobody knows, it’s better to consider the few likely guesses than to shout the first one, or to pick from every wild idea in the room.</p>
+  <div class="scene" data-scene="tk"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Scores for all 2,048 pieces → divide by the temperature → drop the tail (top-k: keep k; top-p: keep the fewest reaching p) → softmax → draw one.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Temperature 0.5: 39 pieces hold 90% of the chance; 1.5: 468.</b> Top-p keeps 250 when unsure and 1 when sure; top-k always 50.</p>
+  <p style="max-width:78ch;color:var(--body)">Greedy repeats itself (70% of 4-piece runs); 1.5 babbles (surprise 5.43); 1.0 with top-p 0.9 sits between (1%, 2.46).</p>
+  <div class="scroll"><table><thead><tr><th>Setting</th><th>Repeated 4-piece runs</th><th>Surprise</th></tr></thead><tbody><tr><td>greedy</td><td><b>70%</b></td><td>0.78</td></tr><tr><td>temperature 0.7</td><td>13%</td><td>1.58</td></tr><tr><td>temperature 1.0</td><td>1%</td><td>3.11</td></tr><tr><td>temperature 1.5</td><td>0%</td><td><b>5.43</b></td></tr><tr><td>1.0 + top-k 50</td><td>1%</td><td>2.53</td></tr><tr><td><b>1.0 + top-p 0.9</b></td><td>1%</td><td>2.46</td></tr><tr><td>1.5 + top-p 0.9</td><td>0%</td><td>4.90</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: top-p on four pieces</h3>
+  <ol class="oneline"><li>Chances after sorting: 0.50, 0.30, 0.15, 0.05; top-p 0.9.</li><li>Running total before each piece: 0, 0.50, 0.80, 0.95.</li><li>Keep a piece if the total before it is under 0.9: the first three.</li><li>Share out again: 0.53, 0.32, 0.16. The 5% piece can’t be drawn.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Temperature divides scores: under 1 sharper, over 1 flatter, 0 greedy.</li><li>Top-k keeps a fixed number; top-p adapts to how sure the model is.</li><li>Too cold loops, too hot babbles.</li><li>Low temperature for code and JSON; higher for ideas.</li><li>Same seed, same settings, same text: keep both for debugging.</li></ul></div>
+  <details class="code"><summary>Python: temperature, top-k and top-p by hand</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b8_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b8_1.py</a></div><pre><code><span class="c"># Purpose: temperature, top-k and top-p written by hand, on the small GPT trained in B6: what each does to the chances of the next piece, and to 150 written pieces.</span>
+import math, numpy as np, torch
+from b3_5 import Tokenizer
+from b6_1 import DIR
+from b6_2 import GPT, Config
+END = 2047; tok = Tokenizer.load(DIR + "/tok.json")
+def load(name="main_4000"): d = torch.load(f"{DIR}/{name}.pt"); m = GPT(Config(**d["c"])); m.load_state_dict(d["m"]); return m.eval()
+@torch.no_grad()
+def scores(m, ids): return m(torch.tensor([ids[-m.c.T:]]))[0, -1]          <span class="c"># scores for the next piece, one per piece in the vocabulary</span>
+
+def pick(z, temp=1., top_k=0, top_p=1., g=None):
+    if temp == 0: return int(z.argmax())                                   <span class="c"># greedy</span>
+    z = z / temp                                                           <span class="c"># &lt; 1 sharpens, &gt; 1 flattens</span>
+    if top_k: z = z.masked_fill(z &lt; z.topk(top_k).values[-1], -math.inf)   <span class="c"># keep the k best</span>
+    if top_p &lt; 1:                                                          <span class="c"># keep the fewest best whose chances reach top_p</span>
+        s, i = z.sort(descending=True); p = s.softmax(-1); before = p.cumsum(-1) - p
+        z = z.clone(); z[i[before &gt;= top_p]] = -math.inf
+    return int(torch.multinomial(z.softmax(-1), 1, generator=g))
+
+@torch.no_grad()
+def write(m, ids, n=150, seed=0, **k):
+    g = torch.Generator().manual_seed(seed); out = list(ids)
+    for _ in range(n): out.append(pick(scores(m, out), g=g, **k))
+    return out[len(ids):]
+@torch.no_grad()
+def surprise(m, ids, new):                                                 <span class="c"># the model's own average loss on what was written</span>
+    t = torch.tensor([(ids + new)[-m.c.T - 1:]]); z = m(t[:, :-1])[0]; n = min(len(new), z.shape[0])
+    return torch.nn.functional.cross_entropy(z[-n:], t[0, -n:]).item()
+def repeats(a, n=4): g = [tuple(a[i:i + n]) for i in range(len(a) - n + 1)]; return 1 - len(set(g)) / len(g)
+show = lambda ids: tok.decode(ids).replace("\n", " ⏎ ").replace("&lt;|end|&gt;", " ‖ ")          <span class="c"># ‖ = end of one description</span>
+
+if __name__ == "__main__":
+    m = load()
+    for text in ("Return the number of", "Parameters ⏎ ----------".replace(" ⏎ ", "\n")):
+        p = scores(m, tok.encode(text)).softmax(-1); s, i = p.sort(descending=True)
+        print(f"after “{text.replace(chr(10), ' ⏎ ')}”: best " + ", ".join(f"{tok.decode([int(j)])!r} {float(q):.0%}" for j, q in zip(i[:3], s[:3])))
+        for t in (0.5, 1.0, 1.5):
+            q = (scores(m, tok.encode(text)) / t).softmax(-1).sort(descending=True).values
+            print(f"   temperature {t}: best piece {float(q[0]):4.0%}, pieces needed for 90% of the chance: {int((q.cumsum(0) &lt; .9).sum()) + 1:4}")
+        print(f"   top-k 50 keeps {float(s[:50].sum()):.0%} of the chance; top-p 0.9 keeps {int((s.cumsum(0) - s &lt; .9).sum())} pieces")
+    P = [tok.encode(t) for t in ("Return the number of", "If True, the", "Create a new", "This function", "The default")]
+    print("\nsetting                 | repeated 4-piece runs | surprise of the model | one sample")
+    for name, k in (("greedy", dict(temp=0)), ("temperature 0.7", dict(temp=.7)), ("temperature 1.0", dict(temp=1.)), ("temperature 1.5", dict(temp=1.5)),
+                    ("1.0 + top-k 50", dict(temp=1., top_k=50)), ("1.0 + top-p 0.9", dict(temp=1., top_p=.9)), ("1.5 + top-p 0.9", dict(temp=1.5, top_p=.9))):
+        outs = [write(m, p, seed=s, **k) for s, p in enumerate(P)]
+        print(f"{name:23} | {np.mean([repeats(o) for o in outs]):19.0%}   | {np.mean([surprise(m, p, o) for p, o in zip(P, outs)]):13.2f}         | Return the number of{show(outs[0])[:60]}")
+
+<span class="c"># Output:</span>
+<span class="c"># after “Return the number of”: best ' nodes' 4%, ' elements' 3%, ' the' 3%</span>
+<span class="c">#    temperature 0.5: best piece  19%, pieces needed for 90% of the chance:   39</span>
+<span class="c">#    temperature 1.0: best piece   4%, pieces needed for 90% of the chance:  250</span>
+<span class="c">#    temperature 1.5: best piece   2%, pieces needed for 90% of the chance:  468</span>
+<span class="c">#    top-k 50 keeps 57% of the chance; top-p 0.9 keeps 250 pieces</span>
+<span class="c"># after “Parameters ⏎ ----------”: best '\n' 100%, '**' 0%, ':' 0%</span>
+<span class="c">#    temperature 0.5: best piece 100%, pieces needed for 90% of the chance:    1</span>
+<span class="c">#    temperature 1.0: best piece 100%, pieces needed for 90% of the chance:    1</span>
+<span class="c">#    temperature 1.5: best piece  94%, pieces needed for 90% of the chance:    1</span>
+<span class="c">#    top-k 50 keeps 100% of the chance; top-p 0.9 keeps 1 pieces</span>
+<span class="c"># </span>
+<span class="c"># setting                 | repeated 4-piece runs | surprise of the model | one sample</span>
+<span class="c"># greedy                  |                 70%   |          0.78         | Return the number of nodes in the graph. ⏎  ⏎ Examples ⏎ -------- ⏎ &gt;&gt;&gt; G = nx.G</span>
+<span class="c"># temperature 0.7         |                 13%   |          1.58         | Return the number of nodes. ⏎  ⏎ Parameters ⏎ ---------- ⏎ G : Point ⏎     Resul</span>
+<span class="c"># temperature 1.0         |                  1%   |          3.11         | Return the number of nodes exceeded, ‖ Register a registered CustomResource into</span>
+<span class="c"># temperature 1.5         |                  0%   |          5.43         | Return the number of t exponents ⏎         include specified c.lengthadata() may</span>
+<span class="c"># 1.0 + top-k 50          |                  1%   |          2.53         | Return the number of nodes (default=True) ‖ Registers a list of CTC file into an</span>
+<span class="c"># 1.0 + top-p 0.9         |                  1%   |          2.46         | Return the number of nodes (resolved, unset.length) ‖ Calculate two complex gene</span>
+<span class="c"># 1.5 + top-p 0.9         |                  0%   |          4.90         | Return the number of t exponents ⏎         include specified c.n Promotion ⏎ per</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bs">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Beam search with length penalty</h2>
+  <p class="lede">Planning a road trip one junction at a time, always taking the road that looks best, can lead into a dead end. Keeping a few routes open a little longer finds better ones; but if every kilometre costs points, the shortest trip always “wins”.</p>
+  <div class="scene" data-scene="bs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Keep the best <i>w</i> unfinished answers; extend each by its best pieces; keep the best <i>w</i> again; stop when the finished ones can’t be beaten.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Beam 4: total −18.6 against greedy’s −28.5.</b> Beam 8: −11.7, by stopping early: “Get the model.”</p>
+  <p style="max-width:78ch;color:var(--body)">A length penalty (÷ ((5 + n) ÷ 6)^α) brings length back (37–40 pieces) and with it repetition: 21% at α 2.0.</p>
+  <div class="scroll"><table><thead><tr><th>Search</th><th>Pieces</th><th>Chance per piece</th><th>Total (log)</th><th>Repeats</th></tr></thead><tbody><tr><td>greedy</td><td>32.2</td><td>38%</td><td>−28.5</td><td>17%</td></tr><tr><td>beam 4</td><td>29.7</td><td>41%</td><td>−18.6</td><td>13%</td></tr><tr><td>beam 8</td><td><b>12.7</b></td><td>21%</td><td><b>−11.7</b></td><td>3%</td></tr><tr><td>beam 8, α 1.0</td><td>36.7</td><td>57%</td><td>−20.0</td><td>16%</td></tr><tr><td>beam 8, α 2.0</td><td>40.0</td><td>58%</td><td>−21.8</td><td><b>21%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why short answers win without a penalty</h3>
+  <ol class="oneline"><li>Answer A: 3 pieces with chances 0.5, 0.4, 0.3 (the end): log total −0.69 − 0.92 − 1.20 = −2.81.</li><li>Answer B: 10 pieces at 0.7 each: 10 × −0.36 = −3.57.</li><li>A “wins” although each of B’s pieces is more likely.</li><li>With α 1.0: A −2.81 ÷ 1.33 = −2.11; B −3.57 ÷ 2.5 = −1.43: now B wins.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Beam search maximises the chance of the whole answer.</li><li>Sums of logs prefer short answers: use a length penalty.</li><li>The most likely text is often bland or repetitive.</li><li>Use it for short, exact outputs: translation, speech, labels.</li><li>Cost grows with the beam width.</li></ul></div>
+  <details class="code"><summary>Python: beam search with a length penalty</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b8_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b8_2.py</a></div><pre><code><span class="c"># Purpose: beam search by hand: keep the best few unfinished answers at every step instead of one. What it finds that greedy misses, why it likes short answers, and what a length penalty changes.</span>
+import numpy as np, torch
+from b8_1 import load, tok, END, show, repeats
+
+@torch.no_grad()
+def beam(m, ids, width, n=40, alpha=0.):
+    score = lambda lp, k: lp / (((5 + k) / 6) ** alpha)          <span class="c"># length penalty (as in Google's translation system): alpha 0 = none</span>
+    beams, done = [(0., [])], []
+    for k in range(n):
+        z = m(torch.tensor([(ids + b)[-m.c.T:] for _, b in beams]))[:, -1].log_softmax(-1)
+        cand = [(lp + float(v), b + [int(i)]) for (lp, b), row in zip(beams, z) for v, i in zip(*row.topk(width))]
+        cand.sort(key=lambda c: score(c[0], len(c[1])), reverse=True); beams = []
+        for lp, b in cand:
+            (done if b[-1] == END else beams).append((lp, b))
+            if len(beams) == width: break
+        if not beams: break
+        if alpha == 0 and done and max(d[0] for d in done) &gt;= beams[0][0]: break          <span class="c"># without a penalty nothing unfinished can still win</span>
+    best = max(done + beams, key=lambda c: score(c[0], len(c[1])))
+    return best[1], best[0]
+
+if __name__ == "__main__":
+    m = load(); P = [tok.encode(t) for t in ("Return the number of", "If True, the", "Create a new", "This function", "The default", "Compute the", "Get the", "Raises an error if", "Load a", "Convert the")]
+    print("search               | pieces | chance per piece | whole answer (log) | repeated 4-piece runs")
+    for name, w, a in (("greedy", 1, 0.), ("beam 4", 4, 0.), ("beam 8", 8, 0.), ("beam 8, penalty 1.0", 8, 1.), ("beam 8, penalty 2.0", 8, 2.)):
+        R = [beam(m, p, w, alpha=a) for p in P]; L = [len(b) for b, _ in R]
+        print(f"{name:20} | {np.mean(L):6.1f} | {np.exp(np.mean([lp / len(b) for b, lp in R])):14.0%}   | {np.mean([lp for _, lp in R]):14.1f}     | {np.mean([repeats(b) if len(b) &gt; 4 else 0 for b, _ in R]):10.0%}")
+    for name, w, a in (("greedy", 1, 0.), ("beam 8", 8, 0.), ("beam 8, penalty 2.0", 8, 2.)):
+        print(f"\n{name}: Get the{show(beam(m, tok.encode('Get the'), w, alpha=a)[0])}")
+
+<span class="c"># Output:</span>
+<span class="c"># search               | pieces | chance per piece | whole answer (log) | repeated 4-piece runs</span>
+<span class="c"># greedy               |   32.2 |            38%   |          -28.5     |        17%</span>
+<span class="c"># beam 4               |   29.7 |            41%   |          -18.6     |        13%</span>
+<span class="c"># beam 8               |   12.7 |            21%   |          -11.7     |         3%</span>
+<span class="c"># beam 8, penalty 1.0  |   36.7 |            57%   |          -20.0     |        16%</span>
+<span class="c"># beam 8, penalty 2.0  |   40.0 |            58%   |          -21.8     |        21%</span>
+<span class="c"># </span>
+<span class="c"># greedy: Get the number of the input data. ⏎  ⏎ Returns: ⏎     A tuple of `Tensor` objects. ‖ </span>
+<span class="c"># </span>
+<span class="c"># beam 8: Get the model. ‖ </span>
+<span class="c"># </span>
+<span class="c"># beam 8, penalty 2.0: Get the model. ⏎  ⏎ Args: ⏎     model ([`~transformers.PreTrainedModel`]): ⏎         The model to use. ⏎     model ([`~transformers.Pre</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Repetition penalty</h2>
+  <p class="lede">A teacher who docks a mark every time a pupil repeats a word cures “and then, and then, and then”. She also punishes the pupil who writes “the” twice, or lists five items that all start with “The”.</p>
+  <div class="scene" data-scene="rp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Greedy writing loops: 70% of 4-piece runs repeat, one loop runs 49 pieces.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>CTRL 1.5 (seen pieces less likely): 4% repeats.</b> But “ value”, which should come again in a parameter list, drops from 32% to 4% (1% at 2.0).</p>
+  <p style="max-width:78ch;color:var(--body)">Frequency 0.5 (per use) is gentler: 10% repeats, “ value” 22%. Presence 1.0 (once) barely stops the loop: 44%.</p>
+  <div class="scroll"><table><thead><tr><th>Greedy with</th><th>Repeats</th><th>Longest loop</th><th>Surprise</th><th>Chance of “ value”</th></tr></thead><tbody><tr><td>no penalty</td><td><b>70%</b></td><td>49</td><td>0.78</td><td>32%</td></tr><tr><td>CTRL 1.2</td><td>15%</td><td>15</td><td>1.05</td><td>13%</td></tr><tr><td><b>CTRL 1.5</b></td><td>4%</td><td>2</td><td>1.70</td><td><b>4%</b></td></tr><tr><td>CTRL 2.0</td><td>0%</td><td>0</td><td>2.43</td><td>1%</td></tr><tr><td>frequency 0.5</td><td>10%</td><td>6</td><td>1.24</td><td>22%</td></tr><tr><td>presence 1.0</td><td>44%</td><td>45</td><td>0.77</td><td>15%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: CTRL 1.5 on two pieces</h3>
+  <ol class="oneline"><li>“6,” has score 4.0 and was used; “7,” has 3.0 and wasn’t.</li><li>With θ 1.5: 4.0 ÷ 1.5 = 2.67, so “7,” (3.0) now wins.</li><li>A used piece with score −1.0 becomes −1.5: also less likely.</li><li>Frequency 0.5 after 8 uses: 4.0 − 4.0 = 0.0; presence 1.0: 4.0 − 1.0 = 3.0, still the best.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Loops come from greedy or very low temperature.</li><li>Penalties can’t tell a loop from a list.</li><li>Prefer sampling; add a small frequency penalty if needed.</li><li>Don’t penalise structured output (code, JSON, tables).</li><li>Measure on your own outputs, including ones that should repeat.</li></ul></div>
+  <details class="code"><summary>Python: CTRL, frequency and presence penalties</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b8_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b8_3.py</a></div><pre><code><span class="c"># Purpose: repetition penalties by hand: greedy writing falls into loops; a penalty on pieces already used breaks them, and also breaks text that should repeat (a list of parameters).</span>
+import numpy as np, torch
+from b8_1 import load, tok, END, show, repeats, surprise, scores
+
+def penalise(z, seen, ctrl=1., freq=0., pres=0.):
+    z = z.clone(); ids = torch.tensor(sorted(set(seen))); counts = torch.bincount(torch.tensor(seen), minlength=z.shape[0]).float()
+    if ctrl != 1: s = z[ids]; z[ids] = torch.where(s &gt; 0, s / ctrl, s * ctrl)          <span class="c"># CTRL style: every piece already seen becomes less likely</span>
+    return z - freq * counts - pres * (counts &gt; 0).float()                           <span class="c"># OpenAI style: per use, and once for being used at all</span>
+@torch.no_grad()
+def greedy(m, ids, n=150, **k):
+    out = list(ids)
+    for _ in range(n): out.append(int(penalise(scores(m, out), out, **k).argmax()))
+    return out[len(ids):]
+def longest_loop(a):                                                                 <span class="c"># the longest stretch that is one short pattern again and again</span>
+    best = 0
+    for p in range(1, 9):
+        run = 0
+        for i in range(p, len(a)): run = run + 1 if a[i] == a[i - p] else 0; best = max(best, run + p if run &gt;= p else 0)
+    return best
+
+if __name__ == "__main__":
+    m = load(); P = [tok.encode(t) for t in ("Return the number of", "If True, the", "Create a new", "This function", "The default")]
+    form = tok.encode("Parameters\n----------\nx : int\n    The first value.\ny : int\n    The second"); v = tok.encode(" value")[0]   <span class="c"># here “ value” should come again</span>
+    print("greedy with          | repeated 4-piece runs | longest loop | surprise | chance of “ value” | “The second” goes on with")
+    for name, k in (("no penalty", {}), ("CTRL 1.2", dict(ctrl=1.2)), ("CTRL 1.5", dict(ctrl=1.5)), ("CTRL 2.0", dict(ctrl=2.)), ("frequency 0.5", dict(freq=.5)), ("presence 1.0", dict(pres=1.))):
+        outs = [greedy(m, p, **k) for p in P]; z = greedy(m, form, 3, **k); pv = float(penalise(scores(m, form), form, **k).softmax(-1)[v])
+        print(f"{name:21} | {np.mean([repeats(o) for o in outs]):19.0%}   | {np.mean([longest_loop(o) for o in outs]):8.0f}     | {np.mean([surprise(m, p, o) for p, o in zip(P, outs)]):6.2f}   | {pv:12.0%}       | {show(z)!r}")
+    print("\nno penalty: Return the number of" + show(greedy(m, P[0], 60)))
+    print("CTRL 1.5:   Return the number of" + show(greedy(m, P[0], 60, ctrl=1.5)))
+
+<span class="c"># Output:</span>
+<span class="c"># greedy with          | repeated 4-piece runs | longest loop | surprise | chance of “ value” | “The second” goes on with</span>
+<span class="c"># no penalty            |                 70%   |       49     |   0.78   |          32%       | ' value of the'</span>
+<span class="c"># CTRL 1.2              |                 15%   |       15     |   1.05   |          13%       | ' value of the'</span>
+<span class="c"># CTRL 1.5              |                  4%   |        2     |   1.70   |           4%       | ' element of the'</span>
+<span class="c"># CTRL 2.0              |                  0%   |        0     |   2.43   |           1%       | ' element of the'</span>
+<span class="c"># frequency 0.5         |                 10%   |        6     |   1.24   |          22%       | ' value of the'</span>
+<span class="c"># presence 1.0          |                 44%   |       45     |   0.77   |          15%       | ' value of the'</span>
+<span class="c"># </span>
+<span class="c"># no penalty: Return the number of nodes in the graph. ⏎  ⏎ Examples ⏎ -------- ⏎ &gt;&gt;&gt; G = nx.Graph([1, 2, 3, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6</span>
+<span class="c"># CTRL 1.5:   Return the number of nodes in each node. ⏎  ⏎ Examples: ⏎     &gt;&gt;&gt; import narwhals as nw ⏎     &gt;&gt;&gt; df_native = pd.DataFrame({"a": [1, 2], "b", "c": [2, 3]}) ⏎  ⏎     &gt;&gt;&gt; df_native</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sd">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Speculative decoding in miniature</h2>
+  <p class="lede">A junior drafts a reply; the senior reads the whole draft at once, keeps the lines she would have written herself, and writes the first one she disagrees with. Same reply as if she wrote it all, in less of her time.</p>
+  <div class="scene" data-scene="sd"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A small model (0.30 million numbers) guesses k pieces; the big one (3.25 million) checks all of them in one pass, keeps them up to the first disagreement, and adds its own next piece.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>The text is identical to the big model alone.</b> k = 1: 1.26× faster; k = 8: 0.63×, because later guesses fail more often and the small model is only 2.5× cheaper here.</p>
+  <p style="max-width:78ch;color:var(--body)">With sampling, keeping a guess with chance min(1, p ÷ q) gives exactly the big model’s chances: 0.019 from them, the noise of 200,000 draws.</p>
+  <div class="scroll"><table><thead><tr><th>k</th><th>Guesses kept per round</th><th>Big passes per piece</th><th>Pieces a second</th><th>Speed-up</th><th>Same text</th></tr></thead><tbody><tr><td>alone</td><td>–</td><td>1.00</td><td>259</td><td>1.00×</td><td>–</td></tr><tr><td><b>1</b></td><td>0.74 of 1</td><td>0.58</td><td>326</td><td><b>1.26×</b></td><td>yes</td></tr><tr><td>2</td><td>1.20 of 2</td><td>0.46</td><td>323</td><td>1.25×</td><td>yes</td></tr><tr><td>4</td><td>1.43 of 4</td><td>0.42</td><td>241</td><td>0.93×</td><td>yes</td></tr><tr><td>8</td><td>1.74 of 8</td><td>0.38</td><td>162</td><td>0.63×</td><td>yes</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: predicting the speed-up (k = 1)</h3>
+  <ol class="oneline"><li>Chance a guess is kept: α = 0.74; small pass costs c = 2.1 ÷ 5.2 = 0.4 of a big one.</li><li>Pieces per round: (1 − α²) ÷ (1 − α) = 0.45 ÷ 0.26 = 1.74.</li><li>Cost per round: k × c + 1 = 1.4 big passes.</li><li>1.74 ÷ 1.4 = 1.24× predicted; measured 1.26×.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Exact: same text (greedy) or same chances (sampling).</li><li>Speed-up needs guesses that are often right and cheap.</li><li>More guesses isn’t better: measure k.</li><li>The draft must share the tokenizer.</li><li>Gains are largest when the big model’s passes are slow and memory-bound (GPUs, big models).</li></ul></div>
+  <details class="code"><summary>Python: a small model guesses, the big one checks</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b8_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b8_4.py</a></div><pre><code><span class="c"># Purpose: speculative decoding in miniature: a tiny model guesses k pieces, the real model checks them all in one pass and keeps the ones it agrees with. Same text as the real model alone; how much faster depends on how often the guesses are right.</span>
+import time, numpy as np, torch
+from b8_1 import load, tok, scores
+torch.set_num_threads(2)
+
+@torch.no_grad()
+def plain(m, ids, n):
+    out = list(ids)
+    for _ in range(n): out.append(int(scores(m, out).argmax()))
+    return out[len(ids):], n                                      <span class="c"># pieces, passes of the big model</span>
+@torch.no_grad()
+def speculative(big, small, ids, n, k):
+    out, passes, kept = list(ids), 0, []
+    while len(out) - len(ids) &lt; n:
+        guess = []
+        for _ in range(k): guess.append(int(scores(small, out + guess).argmax()))      <span class="c"># cheap: the small model writes k pieces</span>
+        z = big(torch.tensor([(out + guess)[-big.c.T:]]))[0, -k - 1:].argmax(-1).tolist(); passes += 1   <span class="c"># one pass: the big model's own choice after every prefix</span>
+        a = 0
+        while a &lt; k and guess[a] == z[a]: a += 1                  <span class="c"># keep guesses up to the first disagreement</span>
+        out += guess[:a] + [z[a]]; kept.append(a)                 <span class="c"># plus one piece from the big model itself, always</span>
+    return out[len(ids):][:n], passes, np.mean(kept)
+
+if __name__ == "__main__":
+    big, small = load("main_4000"), load("w64_1000"); n = 120
+    P = [tok.encode(t) for t in ("Return the number of", "If True, the", "Create a new", "This function")]
+    print(f"small model: {sum(p.numel() for p in small.parameters()) / 1e6:.2f} million numbers, big: {sum(p.numel() for p in big.parameters()) / 1e6:.2f}")
+    t = time.perf_counter(); ref = [plain(big, p, n)[0] for p in P]; base = time.perf_counter() - t
+    print(f"big model alone: {len(P) * n / base:5.1f} pieces a second, 1 pass of the big model per piece")
+    print(" k | guesses kept per round | big passes per piece | pieces a second | speed-up | same text")
+    for k in (1, 2, 4, 6, 8):
+        t = time.perf_counter(); R = [speculative(big, small, p, n, k) for p in P]; s = time.perf_counter() - t
+        same = all(r[0] == f for r, f in zip(R, ref))
+        print(f"{k:2} | {np.mean([r[2] for r in R]):10.2f} of {k}         | {sum(r[1] for r in R) / (len(P) * n):12.2f}         | {len(P) * n / s:9.1f}       | {base / s:5.2f}×   | {same}")
+
+    <span class="c"># sampling instead of greedy: accept a guess x with chance min(1, p(x)/q(x)), else draw from what's left of p. Checked here on one real position:</span>
+    ids = tok.encode("Return the number of"); p = scores(big, ids).softmax(-1).double().numpy(); q = scores(small, ids).softmax(-1).double().numpy(); p, q = p / p.sum(), q / q.sum()
+    rng = np.random.default_rng(0); N = 200_000; x = rng.choice(len(q), N, p=q); ok = rng.random(N) &lt; np.minimum(1, p[x] / q[x])
+    rest = np.maximum(p - q, 0); rest /= rest.sum(); y = np.where(ok, x, rng.choice(len(p), N, p=rest))
+    got = np.bincount(y, minlength=len(p)) / N
+    print(f"\nsampling version, {N:,} draws at one position: {ok.mean():.0%} of guesses accepted; "
+          f"distance to the big model's chances {0.5 * np.abs(got - p).sum():.3f} (the small model's own: {0.5 * np.abs(q - p).sum():.3f}; "
+          f"drawing straight from the big model: {0.5 * np.abs(np.bincount(rng.choice(len(p), N, p=p), minlength=len(p)) / N - p).sum():.3f}, just the noise of {N:,} draws)")
+    t = time.perf_counter(); [scores(small, ids + [0] * 100) for _ in range(50)]; ts = time.perf_counter() - t
+    t = time.perf_counter(); [scores(big, ids + [0] * 100) for _ in range(50)]; tb = time.perf_counter() - t
+    print(f"one pass over 104 pieces: small {ts / 50 * 1000:.1f} ms, big {tb / 50 * 1000:.1f} ms: the small one is only {tb / ts:.1f}× cheaper here")
+
+<span class="c"># Output:</span>
+<span class="c"># small model: 0.30 million numbers, big: 3.25</span>
+<span class="c"># big model alone: 258.9 pieces a second, 1 pass of the big model per piece</span>
+<span class="c">#  k | guesses kept per round | big passes per piece | pieces a second | speed-up | same text</span>
+<span class="c">#  1 |       0.74 of 1         |         0.58         |     319.9       |  1.24×   | True</span>
+<span class="c">#  2 |       1.20 of 2         |         0.46         |     316.5       |  1.22×   | True</span>
+<span class="c">#  4 |       1.43 of 4         |         0.42         |     246.1       |  0.95×   | True</span>
+<span class="c">#  6 |       1.71 of 6         |         0.39         |     203.8       |  0.79×   | True</span>
+<span class="c">#  8 |       1.74 of 8         |         0.38         |     162.8       |  0.63×   | True</span>
+<span class="c"># </span>
+<span class="c"># sampling version, 200,000 draws at one position: 54% of guesses accepted; distance to the big model's chances 0.019 (the small model's own: 0.455; drawing straight from the big model: 0.019, just the noise of 200,000 draws)</span>
+<span class="c"># one pass over 104 pieces: small 2.1 ms, big 5.2 ms: the small one is only 2.5× cheaper here</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “how does a model choose the next token?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Shape</b><span>temperature</span></div><div><b>2. Cut</b><span>top-k, top-p, min-p</span></div><div><b>3. Search</b><span>greedy, beam</span></div><div><b>4. Speed</b><span>speculative</span></div></div>
+  <div class="say"><b>Say it in the interview</b>The model gives a score to every token; dividing by a temperature makes the distribution sharper or flatter, then I usually cut the tail with top-p, keeping the fewest tokens that cover, say, 90% of the probability, renormalise and sample. On a small model I measured the trade-off: greedy repeated itself in 70% of 4-token runs, temperature 1.5 produced text the model itself found very surprising, and 1.0 with top-p 0.9 sat in between. Beam search keeps several partial answers and maximises the probability of the whole sequence, which favours short answers, so it needs a length penalty, and even then it gets repetitive: I use it for short exact outputs, not chat. Repetition penalties stop loops but also suppress tokens that should repeat, like a field name in a parameter list, so I prefer sampling and at most a small frequency penalty. For speed, speculative decoding lets a small model propose tokens that the big model verifies in one pass; the output is exactly the big model’s, and the gain depends on how many guesses are accepted and how cheap the draft is: 1.26 times with one guess in my test, slower with eight.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What temperature would you use for code generation, and why?</li><li>Why can’t you just lower temperature to fix hallucinations?</li><li>How do you make sampling reproducible across runs?</li><li>Why must the draft model share the tokenizer in speculative decoding?</li><li>What’s min-p and when is it better than top-p?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Per task</th><td>Decoding settings belong to the product and are versioned with the prompt: extraction greedy, writing sampled.</td></tr><tr><th>Evals</th><td>Changing temperature or top-p is a model change: run the eval suite before shipping it.</td></tr><tr><th>Reproducibility</th><td>Log seed, temperature, top-p and model version with every answer; batching can still change results slightly.</td></tr><tr><th>Structured output</th><td>For JSON or code use low temperature plus constrained decoding, not penalties.</td></tr><tr><th>Penalties</th><td>Off by default; small frequency penalty only where loops are measured.</td></tr><tr><th>Speculative</th><td>Measure acceptance on real traffic; it drops for unusual inputs and languages, and so does the gain.</td></tr><tr><th>Cost</th><td>Beam search multiplies compute by the width; n-samples-and-pick multiplies by n.</td></tr><tr><th>Providers</th><td>Know what the API exposes (temperature, top-p, seed) and that defaults differ between providers.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Add min-p sampling: keep every piece whose chance is at least min_p times the best piece’s, then draw.</p>
+  <p style="max-width:78ch;color:var(--body)">Compare it with top-p 0.9: pieces kept when the model is unsure and when it’s sure, and surprise and repeats at temperature 1.0 and 1.5.</p>
+  <details class="code"><summary>Solution: min-p, compared with top-p</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b8_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b8_5.py</a></div><pre><code><span class="c"># Purpose: exercise solution: add min-p sampling (keep every piece at least min_p times as likely as the best one) and compare it with top-p, at a normal and a high temperature.</span>
+import math, numpy as np, torch
+from b8_1 import load, tok, scores, surprise, repeats, pick
+
+def pick_min_p(z, temp=1., min_p=.1, g=None):
+    p = (z / temp).softmax(-1); keep = p &gt;= min_p * p.max()          <span class="c"># the bar moves with how sure the model is</span>
+    return int(torch.multinomial(torch.where(keep, p, 0.), 1, generator=g)), int(keep.sum())
+@torch.no_grad()
+def write(m, ids, how, n=150, seed=0):
+    g = torch.Generator().manual_seed(seed); out = list(ids)
+    for _ in range(n): z = scores(m, out); out.append(how(z, g))
+    return out[len(ids):]
+
+if __name__ == "__main__":
+    m = load()
+    for text in ("Return the number of", "Parameters\n----------"):
+        z = scores(m, tok.encode(text)); p = z.softmax(-1); s = p.sort(descending=True).values
+        print(f"after “{text.replace(chr(10), ' ⏎ ')}”: top-p 0.9 keeps {int((s.cumsum(0) - s &lt; .9).sum()):3} pieces, min-p 0.1 keeps {pick_min_p(z)[1]:3}")
+    P = [tok.encode(t) for t in ("Return the number of", "If True, the", "Create a new", "This function", "The default")]
+    print("\nsetting                   | surprise | repeated 4-piece runs")
+    res = {}
+    for name, how in (("top-p 0.9, temperature 1.0", lambda z, g: pick(z, 1., top_p=.9, g=g)), ("min-p 0.1, temperature 1.0", lambda z, g: pick_min_p(z, 1., .1, g)[0]),
+                      ("top-p 0.9, temperature 1.5", lambda z, g: pick(z, 1.5, top_p=.9, g=g)), ("min-p 0.1, temperature 1.5", lambda z, g: pick_min_p(z, 1.5, .1, g)[0])):
+        outs = [write(m, p, how, seed=s) for s, p in enumerate(P)]; res[name] = np.mean([surprise(m, p, o) for p, o in zip(P, outs)])
+        print(f"{name:25} | {res[name]:6.2f}   | {np.mean([repeats(o) for o in outs]):10.0%}")
+    z = torch.randn(2048) * 3; p = z.softmax(-1); _, n = pick_min_p(z, 1., .1)
+    assert n == int((p &gt;= .1 * p.max()).sum()) and n &gt;= 1                          <span class="c"># it keeps exactly the pieces above the bar, and always the best one</span>
+    assert res["min-p 0.1, temperature 1.5"] &lt; res["top-p 0.9, temperature 1.5"]   <span class="c"># at a high temperature min-p lets in less rubbish</span>
+    print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># after “Return the number of”: top-p 0.9 keeps 250 pieces, min-p 0.1 keeps  48</span>
+<span class="c"># after “Parameters ⏎ ----------”: top-p 0.9 keeps   1 pieces, min-p 0.1 keeps   1</span>
+<span class="c"># </span>
+<span class="c"># setting                   | surprise | repeated 4-piece runs</span>
+<span class="c"># top-p 0.9, temperature 1.0 |   2.46   |         1%</span>
+<span class="c"># min-p 0.1, temperature 1.0 |   1.25   |        18%</span>
+<span class="c"># top-p 0.9, temperature 1.5 |   4.90   |         0%</span>
+<span class="c"># min-p 0.1, temperature 1.5 |   2.23   |         1%</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much faster with speculative decoding?</h2>
+  <p class="lede">Chance a guess is kept, number of guesses and the small model’s cost → pieces per round and expected speed-up.</p>
+  <div class="calc">
+   <div>
+    <label for="aK">Chance a guess is kept, %<input id="aK" type="number" inputmode="decimal" min="0" step="any" value="74"></label>
+    <label for="kG">Guesses per round (k)<input id="kG" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="cS">Cost of a small pass, % of a big one<input id="cS" type="number" inputmode="decimal" min="0" step="any" value="40"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="74|1|40">ours, k = 1</button><button class="chip" type="button" data-p="74|8|40">ours, k = 8</button><button class="chip" type="button" data-p="80|4|5">a GPU pair (draft 20× cheaper)</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>39 / 468</b><span>pieces for 90%: T 0.5 / 1.5</span></div><div><b>57%</b><span>chance inside top-k 50</span></div><div><b>250 / 1</b><span>top-p keeps: unsure / sure</span></div><div><b>70%</b><span>greedy repeats</span></div><div><b>5.43</b><span>surprise at T 1.5</span></div><div><b>−28.5 → −11.7</b><span>greedy → beam 8</span></div><div><b>12.7</b><span>pieces with beam 8</span></div><div><b>32% → 4%</b><span>“ value” with CTRL 1.5</span></div><div><b>0.74</b><span>guess kept, k = 1</span></div><div><b>1.26×</b><span>speed-up, same text</span></div><div><b>0.63×</b><span>with k = 8</span></div><div><b>0.019</b><span>sampling: = noise</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B8 in AI Engineer, Volume 5. That was B8. Next: B9, a LoRA layer by hand: wrap a linear layer, freeze the base, train only the small matrices, merge them back in, and check both give the same answer.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Loops vs rubbish","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.1,"t":"red","name":"70%"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.3,"t":"lime","name":"1%"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Guess and check","objects":[{"id":"a","type":"box","x":70,"y":122,"w":1,"d":1,"h":0.8,"t":"purple","name":""},{"id":"g0","type":"box","x":130,"y":128,"w":0.7,"d":0.7,"h":0.4,"t":"lime","name":""},{"id":"g1","type":"box","x":160,"y":128,"w":0.7,"d":0.7,"h":0.4,"t":"lime","name":""},{"id":"g2","type":"box","x":190,"y":128,"w":0.7,"d":0.7,"h":0.4,"t":"red","name":""},{"id":"b","type":"box","x":250,"y":122,"w":1.4,"d":1.4,"h":1.6,"t":"blue","name":""}],"steps":[{"o":{},"f":[]}]},"tk":{"own":1,"vb":[420,222],"label":"Shaping the chances","mean":{"blue":"Sharper","amber":"Flatter","lime":"Kept","red":"Rubbish or loops","gray":"Setting"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"T0.5","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"T1","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"T1.5","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"k50","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"p.9","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"pieces needed for 90%"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"after “Return the","rows":["number of”:","nodes      4%","elements   3%","the        3%"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Temperature: 39, 250 or 468 pieces","m":[["Temperature 0.5","best piece 19%"],["1.0","4%"],["1.5","2%"],["For 90% of the chance","39 / 250 / 468 pieces"]],"o":{"x1":{"t":"blue","h":0.35,"p":"=39"},"x2":{"t":"gray","h":1.3,"p":"=250"},"x3":{"t":"amber","h":2.3,"p":"=468"},"z":{"p":"=divide the scores","pt":"blue"}},"f":[],"what":"The model gives a score to each of 2,048 pieces; softmax turns them into chances. <b>Temperature divides the scores first<\/b>: 0.5 makes the best piece 19% instead of 4%, and 39 pieces hold 90% of the chance; 1.5 spreads it over 468. After “Return the number of” the model is honestly unsure: nodes 4%, elements 3%.","say":"Temperature scaling of logits.","ask":["What does temperature 0 mean?","Always the best piece: greedy. It’s written as a special case, since dividing by 0 isn’t possible."]},{"title":"Top-k 50 keeps 57%, top-p keeps 250","m":[["Top-k 50","50 pieces, 57% of the chance"],["Top-p 0.9","250 pieces, 90%"],["Both","cut the long tail"],["Then","share out again"]],"o":{"x1":{"t":"blue","h":0.35,"p":"=39"},"x2":{"t":"gray","h":1.3,"p":"=250"},"x3":{"t":"amber","h":2.3,"p":"=468"},"x4":{"t":"lime","h":0.45,"p":"=50"},"x5":{"t":"lime","h":1.3,"p":"=250"},"z":{"p":"=cut the tail, then draw","pt":"lime"}},"f":[],"what":"Two ways to drop unlikely pieces before drawing. <b>Top-k 50 keeps the 50 best<\/b>, here only 57% of the chance. <b>Top-p 0.9 keeps the fewest best pieces that reach 90%<\/b>: 250 here. Whatever is kept is shared out again and one piece is drawn.","say":"Top-k and nucleus (top-p) sampling.","ask":["Why keep fewer pieces at all?","The long tail holds thousands of tiny chances; together they make rubbish likely every few pieces."]},{"title":"When it’s sure: top-p keeps 1","m":[["After","“Parameters ⏎ ----------”"],["Next piece","a new line, 100%"],["Top-p 0.9","keeps 1"],["Top-k 50","still 50"]],"o":{"x1":{"t":"blue","h":0.12,"p":"=1"},"x2":{"t":"gray","h":0.12,"p":"=1"},"x3":{"t":"amber","h":0.12,"p":"=1"},"x4":{"t":"amber","h":0.45,"p":"=50"},"x5":{"t":"lime","h":0.12,"p":"=1"},"n":{"p":"=pieces needed, when it’s sure"},"k":{"t":"lime","nm":"after “Parameters","rows":["⏎ ----------”:","new line   100%","top-p keeps  1","top-k keeps 50"],"hl":{"2":"lime"}},"z":{"p":"=top-p follows the model","pt":"lime"}},"f":[],"what":"After a “Parameters” heading and its underline, the next piece is a new line with 100%. <b>Top-p keeps exactly 1 piece<\/b>; top-k would still keep 50, harmless here because the other 49 have almost no chance, but the rule doesn’t adapt. Top-p widens when the model is unsure and narrows when it’s sure.","say":"Adaptive truncation.","ask":["Is there something better than top-p?","min-p keeps pieces at least a share of the best one; the exercise builds it."]},{"title":"Greedy loops 70%; 1.5 writes rubbish","m":[["Greedy","!70% repeated runs"],["Temperature 1.5","!surprise 5.43"],["1.0 + top-p 0.9","1%, 2.46"],["Temperature 0.7","13%, 1.58"]],"o":{"x1":{"t":"red","h":1.9,"p":"=70%"},"x2":{"t":"lime","h":0.6,"p":"=2.46"},"x3":{"t":"red","h":2.4,"p":"=5.43"},"x4":{"t":"gray","h":0.6,"p":"=2.53"},"x5":{"t":"gray","h":0.75,"p":"=1.58"},"n":{"p":"=greedy · p.9 · T1.5 · k50 · T.7"},"k":{"t":"gray","nm":"150 pieces, 5 starts","rows":["greedy    70%  0.78","T 0.7     13%  1.58","T 1.0+p.9  1%  2.46","T 1.5      0%  5.43"],"hl":{"2":"lime"}},"z":{"p":"=between loops and noise","pt":"amber"}},"f":[],"what":"Write 150 pieces from 5 starts. <b>Greedy repeats itself in 70% of its 4-piece runs<\/b> (“6, 6, 6, 6”). Temperature 1.5 never repeats but its text surprises the model itself (5.43): invented words. Temperature 1.0 with top-p 0.9: 1% repeats, surprise 2.46. The settings move along one line, from loops to noise.","say":"Decoding trade-offs.","ask":["Which would you use for code or JSON?","Low temperature or greedy plus constraints (topic 37): correctness beats variety there."]}]},"bs":{"own":1,"vb":[420,222],"label":"Keep several answers going","mean":{"gray":"Greedy","blue":"Beam","red":"Too short or repeating","lime":"Better total"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"grd","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"b4","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"b8","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"p1","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"p2","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"pieces written (up to 40)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"10 starts, up to 40","rows":["greedy    32 pieces","total     −28.5","",""],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Greedy: 32 pieces, total −28.5","m":[["Search","one answer"],["Pieces","32.2"],["Total (log chance)","−28.5"],["Repeats","17%"]],"o":{"x1":{"t":"gray","h":1.6,"p":"=32"},"z":{"p":"=one road, never back","pt":"gray"}},"f":[],"what":"Greedy takes the best piece each time and never looks back. Over 10 starts it writes 32 pieces on average with a total log chance of <b>−28.5<\/b>. A slightly worse piece now could have led to a much better sentence; greedy can’t know.","say":"Greedy decoding is myopic.","ask":["Why sum log chances?","The chance of a whole answer is the product of its pieces; logs turn the product into a sum."]},{"title":"Beam 4: total −18.6","m":[["Beams","4 kept at every step"],["Total","−18.6 (greedy −28.5)"],["Pieces","29.7"],["Cost","4 answers at once"]],"o":{"x1":{"t":"gray","h":1.6,"p":"=32"},"x2":{"t":"lime","h":1.5,"p":"=30"},"k":{"t":"lime","nm":"beam 4","rows":["pieces    29.7","total     −18.6","repeats   13%","4 answers kept"],"hl":{"1":"lime"}},"z":{"p":"=four roads at once","pt":"lime"}},"f":[],"what":"Beam search keeps the <b>4 best unfinished answers<\/b> at every step, extends each by its best pieces, and keeps the 4 best again. The answers it finds are far more likely as a whole: −18.6 against −28.5. It costs 4 answers’ work.","say":"Beam search.","ask":["Is the most likely answer the best one?","For translation or short exact outputs, often. For open writing, the most likely text is bland and repetitive."]},{"title":"Beam 8: “Get the model.” and stop","m":[["Pieces","!12.7"],["Total","−11.7: “best”"],["Example","Get the model. ‖"],["Why","every piece costs"]],"o":{"x1":{"t":"gray","h":1.6,"p":"=32"},"x2":{"t":"lime","h":1.5,"p":"=30"},"x3":{"t":"red","h":0.65,"p":"=13"},"k":{"t":"red","nm":"beam 8, no penalty","rows":["pieces    12.7","total     −11.7","“Get the model. ‖”","short wins"],"hl":{"2":"red"}},"z":{"p":"=short answers win","pt":"red"}},"f":[],"what":"With 8 beams it finds answers that are “better” still, −11.7, by <b>stopping early<\/b>: “Get the model.” and the end marker. Every extra piece adds a negative number, so a sum of logs always prefers short answers. Wider beams find the short ones more reliably.","say":"Length bias of beam search.","ask":["How do you counter it?","Divide the total by a length penalty, so longer answers aren’t punished for being long."]},{"title":"Length penalty: 37–40 pieces, repeats","m":[["Penalty 1.0","36.7 pieces, 57% each"],["Penalty 2.0","40 pieces, !21% repeats"],["Example","model (…) model (…)"],["Use for","short exact outputs"]],"o":{"x1":{"t":"gray","h":1.6,"p":"=32"},"x2":{"t":"lime","h":1.5,"p":"=30"},"x3":{"t":"red","h":0.65,"p":"=13"},"x4":{"t":"blue","h":1.85,"p":"=37"},"x5":{"t":"red","h":2,"p":"=40"},"k":{"t":"blue","nm":"with a length penalty","rows":["α 1.0   37 pieces","α 2.0   40, 21% rep.","score = log chance","÷ ((5+n)/6)^α"],"hl":{"1":"red"}},"z":{"p":"=longer, and in circles","pt":"blue"}},"f":[],"what":"Dividing by ((5 + length) ÷ 6)^α, as in Google’s translation system, brings the length back: <b>37 and 40 pieces<\/b>, with 57–58% chance per piece. But at α 2.0, 21% of the 4-piece runs repeat: “model ([…]) model ([…])”. Beam search suits short, exact outputs, not open writing.","say":"Length normalisation.","ask":["Where is beam search still used?","Translation, speech recognition, constrained outputs. Chat models mostly sample."]}]},"rp":{"own":1,"vb":[420,222],"label":"A fine for repeating","mean":{"red":"Loops or damage","amber":"Some cost","lime":"Fixed","gray":"Setting"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"none","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1.2","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1.5","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2.0","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"freq","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"repeated 4-piece runs (greedy)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"loop, no penalty","rows":["[1, 2, 3, 4, 4, 4,","6, 6, 6, 6, 6, 6,","6, 6, 6, 6, 6, 6 …","49 pieces one loop"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Greedy: 70% repeated, a 49-piece loop","m":[["Repeated runs","!70%"],["Longest loop","49 pieces"],["Example","6, 6, 6, 6, …"],["Why","the best piece stays best"]],"o":{"x1":{"t":"red","h":2,"p":"=70%"},"z":{"p":"=stuck in a groove","pt":"red"}},"f":[],"what":"Greedy writing falls into loops: once “6,” follows “6,” twice, it’s the most likely next piece again and again. <b>70% of 4-piece runs repeat<\/b>, and the longest loop is 49 pieces. Small models do it more, large ones too with greedy decoding.","say":"Degenerate repetition.","ask":["Why does a loop feed itself?","Each repeat makes the pattern stronger in the context, so the next repeat becomes even more likely."]},{"title":"CTRL 1.5: 4% repeated","m":[["Rule","seen pieces: score ÷ 1.5"],["Repeated runs","4%"],["Longest loop","2"],["Surprise","1.70 (0.78)"]],"o":{"x1":{"t":"red","h":2,"p":"=70%"},"x2":{"t":"amber","h":0.45,"p":"=15%"},"x3":{"t":"lime","h":0.15,"p":"=4%"},"x4":{"t":"lime","h":0.08,"p":"=0%"},"k":{"t":"lime","nm":"CTRL penalty","rows":["1.2   15%  loop 15","1.5    4%  loop 2","2.0    0%  loop 0","seen: ÷θ (or ×θ)"],"hl":{"1":"lime"}},"z":{"p":"=already used? less likely","pt":"lime"}},"f":[],"what":"The CTRL penalty makes every piece already in the text less likely: a positive score is divided by θ, a negative one multiplied. <b>θ 1.5: 4% repeated<\/b>, the longest loop 2 pieces; θ 2.0: none. The text changes: “import narwhals as nw” instead of “6, 6, 6”.","say":"Repetition penalty (CTRL).","ask":["Why divide positives and multiply negatives?","So that both make the piece less likely; dividing a negative score would make it more likely."]},{"title":"The price: “ value” 32% → 1%","m":[["Should repeat","“The second value.”"],["No penalty","32%"],["CTRL 1.5","!4%"],["CTRL 2.0","!1%: “element”"]],"o":{"x1":{"t":"lime","h":1.2,"p":"=32%"},"x2":{"t":"amber","h":0.5,"p":"=13%"},"x3":{"t":"red","h":0.15,"p":"=4%"},"x4":{"t":"red","h":0.08,"p":"=1%"},"n":{"p":"=chance of “ value” again"},"k":{"t":"red","nm":"text that must repeat","rows":["x : int","  The first value.","y : int","  The second ___"],"hl":{"3":"red"}},"z":{"p":"=lists must repeat","pt":"red"}},"f":[],"what":"A parameter list repeats by design: after “x : int, The first value. y : int, The second”, the right piece is “ value” again, <b>32% without a penalty, 4% with CTRL 1.5, 1% with 2.0<\/b>, which writes “element”. The penalty can’t tell a loop from a list, and the text gets more surprising: 0.78 → 2.43.","say":"Penalty side effects.","ask":["Where would this hurt in production?","Code, JSON, tables and names: all repeat on purpose. Use penalties gently, or not for structured output."]},{"title":"Frequency 0.5: gentler","m":[["Rule","score − 0.5 × uses"],["Repeated runs","10%"],["“ value”","22%"],["Presence 1.0","44%, loop 45"]],"o":{"x1":{"t":"lime","h":1.2,"p":"=32%"},"x2":{"t":"amber","h":0.5,"p":"=13%"},"x3":{"t":"red","h":0.15,"p":"=4%"},"x4":{"t":"red","h":0.08,"p":"=1%"},"x5":{"t":"lime","h":0.85,"p":"=22%"},"k":{"t":"amber","nm":"OpenAI style","rows":["frequency 0.5  10%","  “ value” 22%","presence 1.0   44%","  loop 45 pieces"],"hl":{"0":"lime"}},"z":{"p":"=a little, per use","pt":"amber"}},"f":[],"what":"Subtracting 0.5 per earlier use (frequency penalty) brings repeats to 10% and keeps “ value” at 22%. A flat 1.0 for having been used at all (presence penalty) <b>hardly stops the loop<\/b>: 44% repeated, a 45-piece loop, because a loop of “6,” pays the same once as fifty times. Sampling (subtopic 1) fixes loops better than fines.","say":"Frequency vs presence penalties.","ask":["So which would you use?","Sampling with top-p first; then a small frequency penalty if loops remain, checked on your own outputs."]}]},"sd":{"own":1,"vb":[420,256],"label":"A small model guesses, the big one checks","mean":{"amber":"Guess","blue":"Big model","lime":"Kept","red":"Thrown away","purple":"Small model"},"objects":[{"id":"sm","type":"server","x":60,"y":150,"w":1.1,"d":1.1,"h":1.1,"t":"purple","name":"small 0.3M","pb":1},{"id":"g0","type":"box","x":150,"y":182,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"1","pb":1},{"id":"g1","type":"box","x":180,"y":182,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"2","pb":1},{"id":"g2","type":"box","x":210,"y":182,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"3","pb":1},{"id":"g3","type":"box","x":240,"y":182,"w":0.8,"d":0.8,"h":0.5,"t":"amber","name":"4","pb":1},{"id":"bg","type":"server","x":330,"y":150,"w":1.5,"d":1.5,"h":1.8,"t":"blue","name":"big 3.25M","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"k guesses, one check"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"big model alone","rows":["259 pieces a second","1 pass per piece","small pass  2.1 ms","big pass    5.2 ms"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"The small model guesses k pieces","m":[["Small model","0.30 million numbers"],["Big model","3.25 million"],["Guesses","k pieces, greedy"],["One small pass","2.1 ms (big 5.2)"]],"o":{"g2":{"g":1},"g3":{"g":1},"z":{"p":"=a junior drafts","pt":"purple"}},"f":[{"p":["sm","g0"],"t":"amber","r":2},{"p":["sm","g1"],"t":"amber","r":2}],"what":"A model ten times smaller (trained 1,000 steps in B6) writes k pieces the cheap way. One pass of it takes <b>2.1 ms, the big model 5.2 ms<\/b>: only 2.5 times cheaper here, because on a CPU part of each pass is fixed overhead.","say":"Draft model in speculative decoding.","ask":["Why must the draft be much cheaper?","Its k passes come on top of the big model’s one. If they cost nearly as much, nothing is saved."]},{"title":"One pass checks them all","m":[["Big model","one pass over all k"],["Keeps","until the first mismatch"],["Plus","its own next piece"],["k = 2","1.20 of 2 kept"]],"o":{"g0":{"t":"lime"},"g1":{"t":"lime"},"g2":{"g":0,"t":"red"},"g3":{"g":1},"k":{"t":"lime","nm":"kept per round","rows":["k 1   0.74 of 1","k 2   1.20 of 2","k 4   1.43 of 4","k 8   1.74 of 8"],"hl":{"1":"lime"}},"z":{"p":"=the senior checks at once","pt":"lime"}},"f":[{"p":["g0","g1","g2","bg"],"t":"blue","r":3}],"what":"The big model reads the text plus all k guesses <b>in one pass<\/b>, which gives its own choice after every prefix. Guesses are kept up to the first disagreement, plus one piece of its own. With k = 2, 1.20 of 2 guesses survive. The text is word for word what the big model writes alone: checked, every time.","say":"Parallel verification.","ask":["Why is the output exactly the same?","Every kept piece is one the big model would have chosen itself; the first mismatch is replaced by its own choice."]},{"title":"k = 1: 1.26× faster; k = 8: 0.63×","m":[["k = 1","!1.26× (326 a second)"],["k = 2","1.25×"],["k = 4","0.93×"],["k = 8","!0.63×"]],"o":{"g0":{"t":"lime"},"g1":{"t":"lime"},"g2":{"g":0,"t":"red"},"g3":{"g":0,"t":"red"},"k":{"t":"blue","nm":"speed-up","rows":["k 1  1.26×  326/s","k 2  1.25×","k 4  0.93×","k 8  0.63×  162/s"],"hl":{"0":"lime","3":"red"}},"z":{"p":"=too many guesses cost","pt":"blue"}},"f":[{"p":["g0","g1","g2","g3","bg"],"t":"blue","r":3}],"what":"With 1 guess: <b>1.26 times as fast<\/b>, 326 pieces a second instead of 259. More guesses help less and less: later ones are wrong more often (8 guesses, 1.74 kept), and each costs a small pass. At k = 8 it’s slower than the big model alone. On a GPU, with a draft 20–50 times cheaper, 3–5 guesses are common.","say":"Speculative speed-up depends on acceptance and cost.","ask":["What formula predicts it?","Pieces per round (1 − α^(k+1)) ÷ (1 − α), divided by the cost k·c + 1. With α 0.74 and c 0.4 it gives 1.24 for k = 1; we measured 1.26."]},{"title":"Sampling version: same chances","m":[["Rule","keep x with min(1, p/q)"],["Accepted","54%"],["Distance to big model","0.019"],["Noise alone","0.019"]],"o":{"g0":{"t":"lime"},"g1":{"t":"red"},"g2":{"g":1,"t":"amber"},"g3":{"g":1,"t":"amber"},"k":{"t":"lime","nm":"200,000 draws","rows":["accepted       54%","distance     0.019","noise alone  0.019","small alone  0.455"],"hl":{"1":"lime"}},"z":{"p":"=exact, not approximate","pt":"lime"}},"f":[],"what":"With sampling, a guess x is kept with chance min(1, p(x) ÷ q(x)) (big over small); if not, a piece is drawn from what’s left of the big model’s chances. On a real position, 200,000 draws: 54% of guesses kept, and the result is <b>0.019 from the big model’s chances, the same as drawing from the big model directly<\/b>. The small model alone is 0.455 away.","say":"Speculative sampling correctness.","ask":["Why does the rule give exactly p?","Accepted mass is min(p, q) per piece; the rejected part is redrawn from p − q where positive; together they add to p."]}]}};
+const QA=[{"g":"Temperature, top-k, top-p","q":"What does temperature do?","a":"Divides the scores before softmax: under 1 sharper, over 1 flatter, 0 greedy."},{"g":"Temperature, top-k, top-p","q":"Top-k vs top-p?","a":"Top-k keeps a fixed number; top-p keeps the fewest reaching a share, so it adapts."},{"g":"Temperature, top-k, top-p","q":"What happened with greedy?","a":"70% of 4-piece runs repeated: loops like “6, 6, 6”."},{"g":"Temperature, top-k, top-p","q":"And temperature 1.5?","a":"Few repeats but odd text: surprise 5.43."},{"g":"Temperature, top-k, top-p","q":"How many pieces did top-p keep?","a":"250 when unsure, 1 when the next piece was certain."},{"g":"Beam search","q":"What is beam search?","a":"Keep the best few partial answers at each step; maximise the whole answer’s chance."},{"g":"Beam search","q":"Why does it like short answers?","a":"Every piece adds a negative log; fewer pieces, higher total."},{"g":"Beam search","q":"What does a length penalty do?","a":"Divides the total by ((5 + n) ÷ 6)^α, so length isn’t punished."},{"g":"Beam search","q":"When would you use beam search?","a":"Short exact outputs: translation, speech, labels."},{"g":"Repetition penalty","q":"What does CTRL’s penalty do?","a":"Makes every piece already used less likely: ÷θ for positive scores, ×θ for negative."},{"g":"Repetition penalty","q":"What did it cost?","a":"“ value”, which should repeat in a list, fell from 32% to 4%."},{"g":"Repetition penalty","q":"Frequency vs presence?","a":"Frequency per use; presence once. Presence barely stopped the loop (44%)."},{"g":"Speculative decoding","q":"How does speculative decoding work?","a":"A small model guesses k pieces; the big one checks all in one pass and keeps the agreeing prefix."},{"g":"Speculative decoding","q":"Is the output the same?","a":"Yes: identical greedy text; with sampling, the same chances."},{"g":"Speculative decoding","q":"Why was k = 8 slower?","a":"Later guesses fail more and each costs a small pass; the draft was only 2.5× cheaper."},{"g":"Speculative decoding","q":"What decides the speed-up?","a":"How often guesses are kept and how cheap the draft is."},{"g":"Speculative decoding","q":"What’s the acceptance rule with sampling?","a":"Keep x with chance min(1, p(x) ÷ q(x)), else draw from what’s left of p."},{"g":"Temperature, top-k, top-p","q":"Why isn’t greedy deterministic in some APIs?","a":"Batching and parallel sums change the last digits, which can flip close choices."},{"g":"Leading","q":"Product wants “more creative” answers. What do you change and check?","a":"Temperature or top-p, then run evals for accuracy and format before shipping."},{"g":"Leading","q":"A provider changes default decoding. How would you notice?","a":"Pin the parameters explicitly and watch eval and output-length metrics."},{"g":"Leading","q":"Would you add speculative decoding to your serving stack?","a":"If acceptance on real traffic is high and latency matters; measure it per traffic type."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["aK","kG","cS"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(a,k,c,f)=>{const A=Math.min(a,99.9)/100,K=Math.max(Math.round(k),0),C=c/100,per=(1-Math.pow(A,K+1))/(1-A),cost=K*C+1,sp=per/cost;return [f(Math.round(sp*100)/100,2)+'×','expected speed-up over the big model alone','Pieces per round: '+f(Math.round(per*100)/100,2)+' (at most '+f(K+1,0)+')','Cost per round: '+f(Math.round(cost*100)/100,2)+' big passes',sp>=1?'<b>Faster</b>, with exactly the same text':'<b>Slower</b>: the guesses cost more than they save']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
