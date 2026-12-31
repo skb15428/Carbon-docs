@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project 1: production RAG</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b33">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.5 Portfolio projects / Build B33</p>
+  <h1>Project 1: production RAG</h1>
+  <p class="sub">Portfolio project 1, built end to end on a real document set, this site’s 162 System Design pages: hybrid search with reranking measured on held-out questions, citations checked in code, an eval report whose judge was tested first, a traced FastAPI service, and a write-up whose every number comes from the logs.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>65% → 73%</h3><p>Right page in the top 5: BM25, then reranked.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>60 of 60</h3><p>Wrong pairings the small-model judge called right.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything runs on 2 CPU cores: bge-small embeddings, a cross-encoder reranker and the 0.6-billion-parameter model. Absolute answer quality is limited by that model; the method, the measurements and the failure analysis are the project.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ds">1 Document set</a><a href="#hs">2 Hybrid search</a><a href="#ct">3 Citations</a><a href="#er">4 Eval report</a><a href="#dp">5 Deployed</a><a href="#wu">6 Write-up</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>Document set</th><td>162 pages → 2,823 chunks; Q&A held out</td><td>24% of HTML kept; 89 leaked questions dropped</td></tr><tr><th>Hybrid search</th><td>BM25, dense, RRF, cross-encoder</td><td>65%, 55%, 64%, 73% right page in top 5</td></tr><tr><th>Citations</th><td>note numbers, checked in code</td><td>79% of cited sentences supported</td></tr><tr><th>Eval report</th><td>judge tested, then 60 answers</td><td>LLM judge useless; 67% right (54–77%)</td></tr><tr><th>Deployed</th><td>FastAPI, OpenTelemetry spans</td><td>generation 85% of time; p95 22.3 s</td></tr><tr><th>Write-up</th><td>README from results.json</td><td>43 numbers, all traced to logs</td></tr><tr><th>Exercise</th><td>tune the refusal gate</td><td>90% out-of-scope stopped, 0% real, unseen</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Hold the eval questions out of the index, and check for leaks.</li><li>Measure each search method; keep only what earns its cost.</li><li>Check citations in code: present, real, and supported.</li><li>Test the judge before trusting its verdicts.</li><li>Trace every stage; let the numbers write the write-up.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Walk me through a RAG system you built and how you know it works.”</h3>
+  <div class="frame"><div><b>1. Data</b><span>corpus, chunks, held-out eval</span></div><div><b>2. Search</b><span>measured, then reranked</span></div><div><b>3. Answer</b><span>citations checked, gate</span></div><div><b>4. Proof</b><span>judged eval, traces, write-up</span></div></div>
+  <p class="trap"><b>Common trap:</b> Trusting an automatic judge without testing it. Here the small model said the answer was right for all 60 true pairings and all 60 deliberately wrong ones. Test the judge on known-bad pairs first, and report its quality next to the score.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ds">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>A real document set</h2>
+  <p class="lede">Practising a speech in front of a mirror is easy; the real test is a hall full of people. A real document set is the hall: messy pages, repeated bits, things you didn’t expect.</p>
+  <div class="scene" data-scene="ds"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The corpus is real and messy: this site’s <b>162 System Design pages</b>, 8.2 MB of HTML mixing prose, scene steps, tables, code, buttons and interview Q&A.</p>
+  <p style="max-width:78ch;color:var(--body)">Cleaning kept what a reader reads and dropped scripts, drawings, code and navigation: <b>2.0 MB of text, 24%</b>. 1,132 sections became <b>2,823 chunks</b> of up to 180 words with 40 overlapping, each carrying its page title and heading; no exact duplicates.</p>
+  <p style="max-width:78ch;color:var(--body)">The 2,920 interview questions with written answers are <b>held out as the eval set</b>. A leak check found 89 whose exact wording also appears in the indexed text; they were dropped from the eval.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Result</th></tr></thead><tbody><tr><td>pages</td><td>162, 8.2 MB of HTML</td></tr><tr><td>clean text</td><td>2.0 MB (24% kept)</td></tr><tr><td>sections → chunks</td><td>1,132 → <b>2,823</b> (180 words, 40 overlapping)</td></tr><tr><td>chunk sizes</td><td>150–180 words: 1,869 · 100–149: 577 · 50–99: 337 · 0–49: 40</td></tr><tr><td>exact duplicate chunks</td><td>0</td></tr><tr><td>held-out questions</td><td>2,920 (15–25 per page)</td></tr><tr><td>leaked into the index, dropped</td><td><b>89</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what one chunk carries</h3>
+  <ol class="oneline"><li>Text: up to 180 words of one section.</li><li>ctx: “Indexes › Composite indexes: the order of columns decides”.</li><li>page and section id, for citations and links back.</li><li>The same ctx is put in front of the text for search: it added 2 points to dense search.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Use your real, messy documents.</li><li>Clean to what a reader reads.</li><li>Chunk with overlap; keep page and heading.</li><li>Hold the eval questions out of the index.</li><li>Check for leaks; drop leaked questions.</li></ul></div>
+  <details class="code"><summary>Python: 162 pages to clean chunks, and a held-out eval set</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_1.py</a></div><pre><code><span class="c"># Purpose: a real document set: the 162 System Design pages of this site, turned into clean sections and overlapping chunks with their page and heading kept, while the 2,920 interview questions written for those pages are held out as the eval set. Measures what cleaning removed, chunk sizes, duplicates, and that no eval question leaked into the index.</span>
+import collections, glob, hashlib, os, random
+from sdcorpus import PAGES, chunks, load
+secs, qs = load(); ch = chunks(secs)
+raw = sum(os.path.getsize(p) for p in glob.glob(f"{PAGES}/*.html")); clean = sum(len(s["text"].encode()) for s in secs)
+print(f"{len({s['page'] for s in secs})} pages, {raw / 2**20:.1f} MB of HTML → {clean / 2**20:.1f} MB of text ({clean / raw:.0%} kept: scripts, drawings, code, nav and buttons removed)")
+print(f"{len(secs)} sections → {len(ch):,} chunks of up to 180 words, 40 overlapping; {sum(len(c['text'].split()) for c in ch):,} words in all")
+sizes = collections.Counter(min(len(c["text"].split()) // 50 * 50, 150) for c in ch)
+print("chunk sizes: " + ", ".join(f"{k}–{k + 49 if k &lt; 150 else 180} words {v:,}" for k, v in sorted(sizes.items())))
+dup = collections.Counter(hashlib.md5(c["text"].lower().encode()).hexdigest() for c in ch); twins = sum(v - 1 for v in dup.values() if v &gt; 1)
+print(f"chunks that are exact duplicates of another: {twins}")
+per_page = collections.Counter(q["page"] for q in qs)
+print(f"\nheld out for evaluation: {len(qs):,} interview questions with written answers, {min(per_page.values())}–{max(per_page.values())} per page")
+leaked = sum(any(q["q"].lower() in c["text"].lower() for c in ch if c["page"] == q["page"]) for q in qs)
+print(f"questions found word for word in the indexed text of their own page: {leaked} of {len(qs):,}")
+c = random.Random(4).choice([c for c in ch if c["sid"] not in ("summary", "kit", "steps")])
+print(f"\na chunk with its metadata: page={c['page']!r}, section={c['sid']!r}\n  “{c['ctx']}”: {c['text'][:220]}…")
+q = random.Random(1).choice(qs); print(f"an eval question from {q['page']!r}: “{q['q']}”\n  written answer: “{q['a'][:160]}…”")
+
+<span class="c"># Output:</span>
+<span class="c"># 162 pages, 8.2 MB of HTML → 2.0 MB of text (24% kept: scripts, drawings, code, nav and buttons removed)</span>
+<span class="c"># 1132 sections → 2,823 chunks of up to 180 words, 40 overlapping; 433,104 words in all</span>
+<span class="c"># chunk sizes: 0–49 words 40, 50–99 words 337, 100–149 words 577, 150–180 words 1,869</span>
+<span class="c"># chunks that are exact duplicates of another: 0</span>
+<span class="c"># </span>
+<span class="c"># held out for evaluation: 2,920 interview questions with written answers, 15–25 per page</span>
+<span class="c"># questions found word for word in the indexed text of their own page: 89 of 2,920</span>
+<span class="c"># </span>
+<span class="c"># a chunk with its metadata: page='28-indexes', section='comp'</span>
+<span class="c">#   “Indexes › Composite indexes: the order of columns decides”: Composite indexes: the order of columns decides A phone book is sorted by last name, then first name. Try to find all people called “Asha” in it. Remember (a, b) is sorted by a, then b. It also serves queries on a alone …</span>
+<span class="c"># an eval question from '20-load-balancers': “All gRPC requests land on one of ten pods. Explain and fix.”</span>
+<span class="c">#   written answer: “Cause: gRPC uses one long HTTP/2 connection, and a layer 4 balancer, such as a normal Kubernetes Service, decides once per connection. Fix: an L7 proxy or a ser…”</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="hs">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Hybrid search and reranking</h2>
+  <p class="lede">Looking for a book, you can scan the titles for the exact words, ask a librarian who understands what you mean, or both; then someone reads the shortlist properly. Each step costs more and sees more.</p>
+  <div class="scene" data-scene="hs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Scored on 200 held-out questions by whether a chunk from the question’s page comes back. <b>BM25: 65%</b> in the top 5, 8 ms a query. Dense bge search: <b>55%</b>, 53% without the page and heading on each chunk; embedding all chunks took 241 s once.</p>
+  <p style="max-width:78ch;color:var(--body)">Reciprocal rank fusion of the two: <b>64%, no better than BM25 alone</b>, because the weaker dense list pulled good keyword hits down.</p>
+  <p style="max-width:78ch;color:var(--body)">A cross-encoder rereading the top 30: <b>73%, MRR 0.605</b>, 8 points above any single method, at 1,415 ms a query on this CPU.</p>
+  <div class="scroll"><table><thead><tr><th>Method</th><th>Right page in top 5</th><th>MRR@10</th><th>ms a query</th></tr></thead><tbody><tr><td>BM25</td><td>65%</td><td>0.527</td><td>8</td></tr><tr><td>dense, no headings</td><td>53%</td><td>0.426</td><td>11</td></tr><tr><td>dense (bge)</td><td>55%</td><td>0.428</td><td>11</td></tr><tr><td>hybrid (RRF)</td><td>64%</td><td>0.509</td><td>19</td></tr><tr><td>hybrid + rerank</td><td><b>73%</b></td><td><b>0.605</b></td><td>1,415</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reciprocal rank fusion on one chunk</h3>
+  <ol class="oneline"><li>BM25 ranks it 2nd: 1 / (60 + 2) = 0.0161.</li><li>Dense ranks it 9th: 1 / (60 + 9) = 0.0145.</li><li>Fused score: 0.0306; a chunk first in one list and absent from the other gets 0.0164.</li><li>So agreement between the lists wins; a weak list can still push good hits down.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Measure each method on held-out questions.</li><li>Keywords are strong on technical text.</li><li>Put page and heading on each chunk.</li><li>Fusion helps only if both lists are good.</li><li>Rerank a short list; it costs the most.</li></ul></div>
+  <details class="code"><summary>Python: BM25, dense, RRF and reranking on 200 questions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_2.py</a></div><pre><code><span class="c"># Purpose: hybrid search and reranking on the real document set: keyword search (BM25), dense search (bge embeddings), the two fused with reciprocal rank fusion, and a cross-encoder reranking the top 30. Scored on 200 held-out interview questions by whether a chunk from the right page comes back in the top 5, with time per query for each stage.</span>
+import math, random, re, time
+from collections import Counter
+import numpy as np
+from lab import embed, rerank
+from sdcorpus import chunks, load
+secs, qs = load(); ch = chunks(secs)
+tok = lambda s: re.findall(r"[a-z0-9]+", s.lower())
+docs = [f"{c['ctx']}: {c['text']}" for c in ch]                                 <span class="c"># each chunk carries its page title and heading</span>
+class BM25:
+    def __init__(self, texts, k1=1.5, b=.75):
+        self.t = [Counter(tok(x)) for x in texts]; self.len = np.array([sum(c.values()) for c in self.t]); self.avg = self.len.mean(); self.k1, self.b = k1, b
+        df = Counter(w for c in self.t for w in c); n = len(texts); self.idf = {w: math.log(1 + (n - d + .5) / (d + .5)) for w, d in df.items()}
+        self.post = {}
+        for i, c in enumerate(self.t):
+            for w, f in c.items(): self.post.setdefault(w, []).append((i, f))
+    def scores(self, q):
+        s = np.zeros(len(self.t))
+        for w in set(tok(q)):
+            for i, f in self.post.get(w, []): s[i] += self.idf[w] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * self.len[i] / self.avg))
+        return s
+t0 = time.perf_counter(); bm = BM25(docs); t_bm = time.perf_counter() - t0
+t0 = time.perf_counter(); V = embed(docs); t_emb = time.perf_counter() - t0
+Vplain = embed([c["text"] for c in ch])                                         <span class="c"># the same chunks without title and heading</span>
+print(f"index: BM25 built in {t_bm:.1f} s; {len(docs):,} chunks embedded in {t_emb:.0f} s ({t_emb / len(docs) * 1000:.0f} ms each, kept on disk afterwards)")
+leaked = {q["q"] for q in qs if any(q["q"].lower() in c["text"].lower() for c in ch if c["page"] == q["page"])}
+evalset = random.Random(0).sample([q for q in qs if q["q"] not in leaked], 200)
+def rrf(*rankings, k=60):
+    s = Counter()
+    for r in rankings:
+        for rank, i in enumerate(r): s[i] += 1 / (k + rank + 1)
+    return [i for i, _ in s.most_common()]
+stats = {m: {"hit5": 0, "mrr": 0., "ms": 0.} for m in ("BM25", "dense, no headings", "dense", "hybrid (RRF)", "hybrid + rerank")}
+def score(m, ranking, page, ms):
+    pages = [ch[i]["page"] for i in ranking[:10]]; st = stats[m]
+    st["hit5"] += page in pages[:5]; st["mrr"] += next((1 / (r + 1) for r, p in enumerate(pages) if p == page), 0); st["ms"] += ms
+for q in evalset:
+    t0 = time.perf_counter(); b = list(np.argsort(-bm.scores(q["q"]))[:50]); tb = (time.perf_counter() - t0) * 1000
+    t0 = time.perf_counter(); qv = embed([q["q"]], kind="query")[0]; d = list(np.argsort(-(V @ qv))[:50]); td = (time.perf_counter() - t0) * 1000
+    dp = list(np.argsort(-(Vplain @ qv))[:50])
+    t0 = time.perf_counter(); h = rrf(b, d); th = (time.perf_counter() - t0) * 1000
+    t0 = time.perf_counter(); top = h[:30]; r = [top[i] for i in np.argsort(-rerank(q["q"], [docs[i] for i in top]))]; tr = (time.perf_counter() - t0) * 1000
+    score("BM25", b, q["page"], tb); score("dense, no headings", dp, q["page"], td); score("dense", d, q["page"], td)
+    score("hybrid (RRF)", h, q["page"], tb + td + th); score("hybrid + rerank", r, q["page"], tb + td + th + tr)
+n = len(evalset)
+print(f"\n{n} held-out questions (the {len(leaked)} found word for word in the index left out); a hit = a chunk from the question’s page")
+print(f"{'method':22} {'right page in top 5':&gt;20} {'MRR@10':&gt;7} {'ms a query':&gt;11}")
+for m, st in stats.items(): print(f"{m:22} {st['hit5'] / n:20.0%} {st['mrr'] / n:7.3f} {st['ms'] / n:11.0f}")
+
+<span class="c"># Output:</span>
+<span class="c"># index: BM25 built in 0.2 s; 2,823 chunks embedded in 241 s (85 ms each, kept on disk afterwards)</span>
+<span class="c"># </span>
+<span class="c"># 200 held-out questions (the 89 found word for word in the index left out); a hit = a chunk from the question’s page</span>
+<span class="c"># method                  right page in top 5  MRR@10  ms a query</span>
+<span class="c"># BM25                                    65%   0.527           8</span>
+<span class="c"># dense, no headings                      53%   0.426          11</span>
+<span class="c"># dense                                   55%   0.428          11</span>
+<span class="c"># hybrid (RRF)                            64%   0.509          19</span>
+<span class="c"># hybrid + rerank                         73%   0.605        1415</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ct">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Citations</h2>
+  <p class="lede">A good student’s essay has footnotes, and a good teacher checks a few of them. Citations from a model need both: the footnotes, and someone, or some code, checking them.</p>
+  <div class="scene" data-scene="ct"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The 4 reranked chunks go to the model as numbered notes, with the rule: a note number after every sentence. Of 60 answers, <b>24 cited every sentence</b>; none cited a note that didn’t exist; the small model often put the number first or only once.</p>
+  <p style="max-width:78ch;color:var(--body)">Checking each cited sentence against its note with the cross-encoder: <b>77 of 97 supported (79%)</b>. In 42 of 60 answers a cited note came from the question’s own page.</p>
+  <p style="max-width:78ch;color:var(--body)">Twenty questions the pages don’t cover: the model refused only <b>2 and answered 18 anyway</b>. A gate on the top rerank score at 0.0 stopped all 20, but also 13 of 60 real questions.</p>
+  <div class="scroll"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody><tr><td>answers where every sentence cites</td><td>24 of 60</td></tr><tr><td>citations to a note that doesn’t exist</td><td>0</td></tr><tr><td>cited sentences supported by their note</td><td><b>77 of 97 (79%)</b></td></tr><tr><td>answers citing the question’s own page</td><td>42 of 60</td></tr><tr><td>out-of-scope: refused by the model</td><td>2 of 20</td></tr><tr><td>gate at 0.0: out-of-scope / real stopped</td><td>20 of 20 / 13 of 60</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: checking one cited sentence</h3>
+  <ol class="oneline"><li>Question: “How do you show users their own change?”</li><li>Answer: a quote from note 4, the consistency-models page, cited [4]; 4 is in 1–4, so it exists.</li><li>Cross-encoder score of (sentence, note 4) above 0: the note supports it.</li><li>A sentence citing a note that scores below 0 is flagged as unsupported.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Number the notes; ask for [n] per sentence.</li><li>Check citations exist and are in range.</li><li>Check each cited note supports its sentence.</li><li>Small models rarely refuse: gate before them.</li><li>Show citations as links back to the page.</li></ul></div>
+  <details class="code"><summary>Python: cited answers, checked; out-of-scope questions and a gate</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_3.py</a></div><pre><code><span class="c"># Purpose: citations: the small model answers 60 held-out questions from the top 4 reranked chunks and must put a note number after every sentence. Each answer is checked: does every sentence cite, are the numbers real, does the cited note support the sentence (by the reranker’s score), and does a cited note come from the right page. Then 20 questions the notes can’t answer, with and without a relevance gate before the model.</span>
+import random
+from lab import rerank
+from sdrag import CH, DOCS, QUESTIONS, answer, cited, search, sentences
+qs = random.Random(0).sample([q for q in QUESTIONS if not any(q["q"].lower() in c["text"].lower() for c in CH if c["page"] == q["page"])], 200)[:60]
+st = dict(answers=0, all_cite=0, bad_num=0, sents=0, supported=0, right_page=0, refused=0)
+for q in qs:
+    hits = search(q["q"]); a = answer(q["q"], hits); ss = sentences(a)
+    if "can’t find" in a or "can't find" in a: st["refused"] += 1; continue
+    st["answers"] += 1; nums = [n for s in ss for n in cited(s)]
+    st["all_cite"] += all(cited(s) for s in ss); st["bad_num"] += any(n &lt; 1 or n &gt; len(hits) for n in nums)
+    for s in ss:
+        ok = [n for n in cited(s) if 1 &lt;= n &lt;= len(hits)]
+        if not ok: continue
+        st["sents"] += 1; st["supported"] += max(rerank(s, [DOCS[hits[n - 1][0]] for n in ok])) &gt; 0   <span class="c"># positive score: the note is about what the sentence says</span>
+    st["right_page"] += any(CH[hits[n - 1][0]]["page"] == q["page"] for n in nums if 1 &lt;= n &lt;= len(hits))
+n = st["answers"]
+print(f"60 questions: {n} answered, {st['refused']} said “I can’t find that in the notes”")
+print(f"  every sentence cites a note: {st['all_cite']} of {n} answers; a citation to a note that doesn’t exist: {st['bad_num']}")
+print(f"  cited sentences the cited note supports (reranker score &gt; 0): {st['supported']} of {st['sents']} ({st['supported'] / max(st['sents'], 1):.0%})")
+print(f"  answers citing a note from the question’s own page: {st['right_page']} of {n}")
+import re
+def well_formed(a): return len(a) &gt; 120 and all(re.search(r"\[\d+\]\.?$", x) for x in sentences(a))   <span class="c"># a number at the end of every sentence</span>
+ex = next((q for q in qs if well_formed(answer(q["q"], search(q["q"])))), qs[0])
+print(f"\nan answer cited the asked-for way: “{ex['q']}”\n  {' '.join(answer(ex['q'], search(ex['q'])).split())[:330]}")
+OUT = ["What is Kaveri Home’s return window for sofas?", "Who won the 2023 Cricket World Cup?", "How do I bake sourdough bread?", "What is the GST rate on furniture in India?",
+       "How do I fine-tune a language model with LoRA?", "What is the capital of Australia?", "How many calories are in a dosa?", "Which Python version added the walrus operator?",
+       "What is a good name for a puppy?", "How do I change a car tyre?", "What is the boiling point of water at 2,000 metres?", "How do I write a cover letter?",
+       "What is the price of an H100 GPU per hour?", "Who wrote War and Peace?", "How do vaccines work?", "What time does the Pune store open?",
+       "How do I reset my Kaveri Home password?", "What is the best phone under ₹20,000?", "How tall is Mount Everest?", "How do transformers use attention?"]
+top = [search(q)[0][1] for q in OUT]; inscope = [search(q["q"])[0][1] for q in qs]
+refused = sum(("can’t find" in (a := answer(q, search(q)))) or ("can't find" in a) for q in OUT)
+print(f"\n20 questions the notes can’t answer: the model said it couldn’t find it {refused} times, and answered {20 - refused} anyway")
+gate = 0.0
+print(f"with a gate (top rerank score must be above {gate}): out-of-scope stopped before the model {sum(s &lt;= gate for s in top)} of 20; in-scope questions wrongly stopped {sum(s &lt;= gate for s in inscope)} of 60")
+
+<span class="c"># Output:</span>
+<span class="c"># 60 questions: 60 answered, 0 said “I can’t find that in the notes”</span>
+<span class="c">#   every sentence cites a note: 24 of 60 answers; a citation to a note that doesn’t exist: 0</span>
+<span class="c">#   cited sentences the cited note supports (reranker score &gt; 0): 77 of 97 (79%)</span>
+<span class="c">#   answers citing a note from the question’s own page: 42 of 60</span>
+<span class="c"># </span>
+<span class="c"># an answer cited the asked-for way: “How do you show users their own change?”</span>
+<span class="c">#   [4] CAP, PACELC and consistency models: "We guarantee that users see their own changes with a token that holds the log position, and in my test only 1.3% of reads had to go to the leader." [4]</span>
+<span class="c"># </span>
+<span class="c"># 20 questions the notes can’t answer: the model said it couldn’t find it 2 times, and answered 18 anyway</span>
+<span class="c"># with a gate (top rerank score must be above 0.0): out-of-scope stopped before the model 20 of 20; in-scope questions wrongly stopped 13 of 60</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="er">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>An eval report</h2>
+  <p class="lede">Before trusting a weighing scale, you put a known 1 kg weight on it. Before trusting an automatic judge, you show it answers you already know are wrong.</p>
+  <div class="scene" data-scene="er"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The judge was tested first. The small model, asked whether each answer makes the same point as the written answer, said yes <b>60 of 60 times, and 60 of 60 times for deliberately wrong pairings</b>: useless. The cross-encoder separated true from wrong pairs with <b>AUC 0.86</b>; its threshold lets 10% of wrong pairs through.</p>
+  <p style="max-width:78ch;color:var(--body)">With that judge, <b>40 of 60 answers were right: 67%, 95% range 54–77%</b>. Retrieval put the right page among the 4 notes for 143 of 200 questions (72%).</p>
+  <p style="max-width:78ch;color:var(--body)">Of the 20 wrong answers, <b>6 failed in search and 14 in generation</b>. Latency p95: rerank 1,743 ms, generation 16,137 ms. At 936 tokens in and 92 out, 1,000 questions cost about ₹112 on a large hosted model and ₹13 on a small one.</p>
+  <div class="scroll"><table><thead><tr><th>Measure</th><th>Result</th></tr></thead><tbody><tr><td>small-model judge: true / wrong pairs called right</td><td><b>60 / 60 of 60</b></td></tr><tr><td>cross-encoder judge, AUC</td><td>0.86</td></tr><tr><td>answers right</td><td><b>40 of 60</b> (67%, 54–77%)</td></tr><tr><td>right page among the 4 notes</td><td>143 of 200 (72%)</td></tr><tr><td>wrong: search missed / model missed</td><td>6 / 14</td></tr><tr><td>p50 / p95 ms: bm25, dense, rerank, generate</td><td>8/16 · 11/335 · 1,273/1,743 · 7,961/16,137</td></tr><tr><td>cost per 1,000 questions</td><td>₹112 large · ₹13 small</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: testing a judge with wrong pairings</h3>
+  <ol class="oneline"><li>True pair: answer to question 3 with question 3’s written answer.</li><li>Wrong pair: the same answer with question 10’s written answer.</li><li>A working judge says “right” for most true pairs and few wrong ones.</li><li>The small model said “right” to all of both: drop it; the cross-encoder’s AUC was 0.86: keep it, and report it.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Test the judge on known-bad pairs first.</li><li>Report the judge’s quality with the score.</li><li>Give every rate its range.</li><li>Split failures: search or generation.</li><li>Latency per stage, cost per 1,000.</li></ul></div>
+  <details class="code"><summary>Python: judges tested, answers judged, failures split, cost</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_4.py</a></div><pre><code><span class="c"># Purpose: an eval report for the RAG system: retrieval on 200 held-out questions, answer correctness on 60 judged against the written answers, where the wrong answers went wrong (search or generation), refusals on 20 out-of-scope questions, measured latency per stage, and cost per 1,000 questions at hosted-model prices. Writes the report as markdown with the numbers in a JSON file next to it.</span>
+import json, math, os, random, statistics, time
+os.environ.setdefault("TIKTOKEN_CACHE_DIR", "/home/claude/tikcache")          <span class="c"># the tokenizer file, kept locally</span>
+import tiktoken
+from lab import _run, llm, p_yes, rerank
+from sdrag import CH, DOCS, QUESTIONS, SYSTEM, answer, search
+os.makedirs("/tmp/b33", exist_ok=True); enc = tiktoken.get_encoding("cl100k_base")
+def wilson(k, n, z=1.96):
+    if n == 0: return 0, 0
+    p = k / n; c = (p + z * z / (2 * n)) / (1 + z * z / n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n); return c - h, c + h
+pool = random.Random(0).sample([q for q in QUESTIONS if not any(q["q"].lower() in c["text"].lower() for c in CH if c["page"] == q["page"])], 200)
+hits = {q["q"]: search(q["q"]) for q in pool}
+r4 = sum(any(CH[i]["page"] == q["page"] for i, _ in hits[q["q"]]) for q in pool)
+judged = []
+for q in pool[:60]:
+    a = answer(q["q"], hits[q["q"]]); found = any(CH[i]["page"] == q["page"] for i, _ in hits[q["q"]]); judged.append([q, a, None, found])
+ask_judge = lambda ref, cand: p_yes(f"Reference answer: {ref}\nCandidate answer: {cand}\nDoes the candidate make the same main point as the reference, without contradicting it? Answer yes or no.")
+wrong_ref = [judged[(k + 7) % 60][0]["a"] for k in range(60)]                  <span class="c"># each answer paired with another question’s reference: should be judged wrong</span>
+llm_true = [ask_judge(j[0]["a"], j[1]) &gt; .5 for j in judged]; llm_false = [ask_judge(r, j[1]) &gt; .5 for j, r in zip(judged, wrong_ref)]
+ce_true = [float(rerank(j[0]["a"], [j[1]])[0]) for j in judged]; ce_false = [float(rerank(r, [j[1]])[0]) for j, r in zip(judged, wrong_ref)]
+auc = sum((a &gt; b) + .5 * (a == b) for a in ce_true for b in ce_false) / (60 * 60)
+cut = sorted(ce_false)[int(.9 * 60)]                                          <span class="c"># only 10% of wrong pairings pass</span>
+for j, sc in zip(judged, ce_true): j[2] = sc &gt; cut
+right = sum(j[2] for j in judged); miss_search = sum(not j[2] and not j[3] for j in judged); miss_gen = sum(not j[2] and j[3] for j in judged)
+lat = {"bm25": [], "dense": [], "rerank": [], "generate": []}
+for q in pool[60:80]:                                                         <span class="c"># timed fresh: rerank and generation without any disk cache</span>
+    t = {}; search(q["q"], timings=t); lat["bm25"].append(t["bm25"])
+    t0 = time.perf_counter(); _run("bge", ["Represent this sentence for searching relevant passages: " + q["q"]], 1); lat["dense"].append((time.perf_counter() - t0) * 1e3 + t["dense"])   <span class="c"># the query embedded fresh, not from disk</span>
+    top = [i for i, _ in search(q["q"], k=30)]; t0 = time.perf_counter(); rerank(q["q"], [DOCS[i] for i in top]); lat["rerank"].append((time.perf_counter() - t0) * 1e3)
+    notes = "\n\n".join(f"[{n + 1}] {DOCS[i]}" for n, (i, _) in enumerate(hits[q["q"]]))
+    t0 = time.perf_counter(); llm().create_chat_completion([{"role": "system", "content": SYSTEM}, {"role": "user", "content": f"Notes:\n{notes}\n\nQuestion: {q['q']} /no_think"}], max_tokens=160, temperature=0)
+    lat["generate"].append((time.perf_counter() - t0) * 1e3)
+p = lambda xs, k: sorted(xs)[min(len(xs) - 1, int(k * len(xs)))]
+tin = statistics.mean(len(enc.encode(SYSTEM + "\n".join(DOCS[i] for i, _ in hits[q["q"]]) + q["q"])) for q in pool[:60]); tout = statistics.mean(len(enc.encode(j[1])) for j in judged)
+cost = lambda pin, pout: 1000 * (tin * pin + tout * pout) / 1e6
+R = {"judge_llm_true": sum(llm_true), "judge_llm_false": sum(llm_false), "judge_auc": auc, "questions_retrieval": len(pool), "right_page_top4": r4, "answers_judged": len(judged), "answers_right": right, "wrong_search": miss_search, "wrong_generation": miss_gen,
+     "ci": wilson(right, len(judged)), "lat_p50": {k: p(v, .5) for k, v in lat.items()}, "lat_p95": {k: p(v, .95) for k, v in lat.items()}, "tokens_in": tin, "tokens_out": tout,
+     "cost_large": cost(80, 400), "cost_small": cost(9, 45), "out_of_scope": {"answered_anyway": 18, "of": 20, "gate_stops": 20, "gate_wrongly_stops": 13, "in_scope": 60}}
+json.dump(R, open("/tmp/b33/results.json", "w"), indent=1)
+lo, hi = R["ci"]
+print(f"retrieval: right page among the 4 chunks given to the model for {r4} of 200 questions ({r4 / 200:.0%})")
+print(f"checking the judges on wrong pairings (each answer against another question’s reference):")
+print(f"  the small model as judge said “same point” for {sum(llm_true)} of 60 true pairs and {sum(llm_false)} of 60 wrong ones: it can’t tell them apart")
+print(f"  the cross-encoder score: AUC {auc:.2f} between true and wrong pairs; threshold {cut:.2f} lets 10% of wrong pairs through")
+print(f"answers judged right by the cross-encoder: {right} of 60 ({right / 60:.0%}, 95% range {lo:.0%}–{hi:.0%})")
+print(f"  the {60 - right} wrong: {miss_search} had the right page missing from the search, {miss_gen} had it and the model still got it wrong")
+print(f"out of scope: answered 18 of 20 anyway without a gate; the gate stopped all 20 but also 13 of 60 good questions (from the citations run)")
+print("\nlatency, 20 fresh questions:   " + "   ".join(f"{k} p50 {R['lat_p50'][k]:,.0f} / p95 {R['lat_p95'][k]:,.0f} ms" for k in lat))
+print(f"tokens per question: {tin:,.0f} in, {tout:.0f} out → per 1,000 questions ₹{R['cost_large']:,.0f} on a large hosted model (₹80/₹400 per M), ₹{R['cost_small']:,.0f} on a small one (₹9/₹45)")
+md = f"""# RAG over Carbon Docs: eval report
+| Measure | Result |
+|---|---|
+| Right page in the 4 chunks given to the model | {r4} / 200 ({r4 / 200:.0%}) |
+| Judge check: small-model judge, true / wrong pairs | {sum(llm_true)} / {sum(llm_false)} of 60 (useless) |
+| Judge check: cross-encoder AUC | {auc:.2f} |
+| Answers judged right (cross-encoder) | {right} / 60 ({right / 60:.0%}, 95% range {lo:.0%}–{hi:.0%}) |
+| Wrong because search missed the page | {miss_search} |
+| Wrong although the page was found | {miss_gen} |
+| Out-of-scope answered anyway (no gate) | 18 / 20 |
+| p95 latency: rerank / generate | {R['lat_p95']['rerank']:,.0f} / {R['lat_p95']['generate']:,.0f} ms |
+| Cost per 1,000 questions (large / small hosted model) | ₹{R['cost_large']:,.0f} / ₹{R['cost_small']:,.0f} |
+"""
+open("/tmp/b33/eval_report.md", "w").write(md); print(f"\nwritten: /tmp/b33/eval_report.md ({len(md.splitlines())} lines) and results.json")
+
+<span class="c"># Output:</span>
+<span class="c"># retrieval: right page among the 4 chunks given to the model for 143 of 200 questions (72%)</span>
+<span class="c"># checking the judges on wrong pairings (each answer against another question’s reference):</span>
+<span class="c">#   the small model as judge said “same point” for 60 of 60 true pairs and 60 of 60 wrong ones: it can’t tell them apart</span>
+<span class="c">#   the cross-encoder score: AUC 0.86 between true and wrong pairs; threshold -8.46 lets 10% of wrong pairs through</span>
+<span class="c"># answers judged right by the cross-encoder: 40 of 60 (67%, 95% range 54%–77%)</span>
+<span class="c">#   the 20 wrong: 6 had the right page missing from the search, 14 had it and the model still got it wrong</span>
+<span class="c"># out of scope: answered 18 of 20 anyway without a gate; the gate stopped all 20 but also 13 of 60 good questions (from the citations run)</span>
+<span class="c"># </span>
+<span class="c"># latency, 20 fresh questions:   bm25 p50 8 / p95 16 ms   dense p50 11 / p95 335 ms   rerank p50 1,273 / p95 1,743 ms   generate p50 7,961 / p95 16,137 ms</span>
+<span class="c"># tokens per question: 936 in, 92 out → per 1,000 questions ₹112 on a large hosted model (₹80/₹400 per M), ₹13 on a small one (₹9/₹45)</span>
+<span class="c"># </span>
+<span class="c"># written: /tmp/b33/eval_report.md (12 lines) and results.json</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="dp">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Deployed with tracing</h2>
+  <p class="lede">A courier company knows where every parcel was at every step, so when one is late it can say exactly which van it sat in. Traces give each request that kind of record.</p>
+  <div class="scene" data-scene="dp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The system runs behind FastAPI: /health reports the chunk count, and an empty question gets <b>422 from the Pydantic check</b> before any search or model call.</p>
+  <p style="max-width:78ch;color:var(--body)">Every request is a trace: spans for BM25, dense search, rerank, the gate and generation (with its tokens). Fifteen requests: the <b>gate refused the 3 out-of-scope</b> ones without a model call; each response carries its trace id.</p>
+  <p style="max-width:78ch;color:var(--body)">The spans show where the time goes: <b>generation 85%</b> (p50 13.5 s), rerank 15%, search almost nothing. The slowest request took 22.3 s, 20.4 s of it generating from 945 tokens in.</p>
+  <div class="scroll"><table><thead><tr><th>Span</th><th>Count</th><th>p50 ms</th><th>p95 ms</th><th>Share of request time</th></tr></thead><tbody><tr><td>ask</td><td>15</td><td>12,020</td><td>22,299</td><td>100%</td></tr><tr><td>bm25</td><td>15</td><td>7</td><td>11</td><td>0%</td></tr><tr><td>dense</td><td>15</td><td>13</td><td>493</td><td>0%</td></tr><tr><td>rerank</td><td>15</td><td>1,863</td><td>2,151</td><td>15%</td></tr><tr><td>gate</td><td>15</td><td>0</td><td>0</td><td>0%</td></tr><tr><td>generate</td><td>12</td><td>13,515</td><td>20,413</td><td><b>85%</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one trace, read top to bottom</h3>
+  <ol class="oneline"><li>POST /ask 22,300 ms: the whole request.</li><li>bm25 11 ms, dense 11 ms: search is not the problem.</li><li>rerank 1,863 ms: the second cost.</li><li>generate 20,413 ms with 945 tokens in: shorter notes, a faster model, or streaming.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Validate input before any model call.</li><li>A span per stage; tokens on the model span.</li><li>Return the trace id with every answer.</li><li>Let traces decide what to speed up.</li><li>Alert on p95 and refusal rate.</li></ul></div>
+  <details class="code"><summary>Python: a FastAPI service traced with OpenTelemetry, 15 requests</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_5.py</a></div><pre><code><span class="c"># Purpose: deployed with tracing: the RAG system behind a FastAPI service, every request traced with OpenTelemetry (a span for the gate, BM25, dense search, rerank and generation, with token counts). Fifteen real requests, then the trace data answers the questions you’d ask in production: where does the time go, what does a refused request look like, what does a bad request get.</span>
+import random, statistics, threading, time
+import httpx, uvicorn
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+import sdrag
+from lab import llm
+spans = InMemorySpanExporter(); provider = TracerProvider(); provider.add_span_processor(SimpleSpanProcessor(spans)); trace.set_tracer_provider(provider)
+tracer = trace.get_tracer("carbon-rag"); GATE = 0.0
+class Ask(BaseModel): question: str = Field(min_length=3, max_length=500)
+app = FastAPI()
+@app.get("/health")
+def health(): return {"ok": True, "chunks": len(sdrag.CH)}
+@app.post("/ask")
+def ask(body: Ask):
+    with tracer.start_as_current_span("ask") as root:
+        root.set_attribute("question.chars", len(body.question)); t = {}
+        hits = sdrag.search(body.question, timings=t, fresh=True)   <span class="c"># no caches: a live service</span>
+        start = time.time_ns() - int(sum(t.values()) * 1e6)
+        for name in ("bm25", "dense", "rerank"):                                 <span class="c"># the three search stages as child spans, end to end</span>
+            s = tracer.start_span(name, start_time=start); start += int(t[name] * 1e6); s.end(end_time=start)
+        with tracer.start_as_current_span("gate") as g:
+            g.set_attribute("top_score", hits[0][1])
+            if hits[0][1] &lt;= GATE: root.set_attribute("refused", True); return {"answer": "I can’t find that in the notes.", "citations": [], "trace_id": f"{root.get_span_context().trace_id:032x}"}
+        with tracer.start_as_current_span("generate") as gen:
+            notes = "\n\n".join(f"[{n + 1}] {sdrag.DOCS[i]}" for n, (i, _) in enumerate(hits))
+            r = llm().create_chat_completion([{"role": "system", "content": sdrag.SYSTEM}, {"role": "user", "content": f"Notes:\n{notes}\n\nQuestion: {body.question} /no_think"}], max_tokens=160, temperature=0)
+            gen.set_attribute("tokens.in", r["usage"]["prompt_tokens"]); gen.set_attribute("tokens.out", r["usage"]["completion_tokens"])
+            text = r["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1].strip()
+        cites = sorted({n for s in sdrag.sentences(text) for n in sdrag.cited(s) if 1 &lt;= n &lt;= len(hits)})
+        return {"answer": text, "citations": [{"n": n, "page": sdrag.CH[hits[n - 1][0]]["page"], "section": sdrag.CH[hits[n - 1][0]]["heading"]} for n in cites], "trace_id": f"{root.get_span_context().trace_id:032x}"}
+server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8771, log_level="error")); threading.Thread(target=server.run, daemon=True).start()
+while not server.started: time.sleep(.05)
+c = httpx.Client(base_url="http://127.0.0.1:8771", timeout=120)
+print(f"GET /health → {c.get('/health').json()}")
+print(f"POST /ask with an empty question → {c.post('/ask', json={'question': ''}).status_code} (validation, no model call)")
+qs = [q["q"] for q in random.Random(0).sample(sdrag.QUESTIONS, 400)[300:312]] + ["Who won the 2023 Cricket World Cup?", "How do I bake sourdough bread?", "What is the capital of Australia?"]
+t0 = time.perf_counter(); res = [c.post("/ask", json={"question": q}).json() for q in qs]; wall = time.perf_counter() - t0
+print(f"15 requests in {wall:.0f} s; refused by the gate: {sum(not r['citations'] and 'can’t find' in r['answer'] for r in res)}")
+by = {}
+for s in spans.get_finished_spans(): by.setdefault(s.name, []).append((s.end_time - s.start_time) / 1e6)
+p = lambda xs, k: sorted(xs)[min(len(xs) - 1, int(k * len(xs)))]
+print(f"\n{'span':9} {'count':&gt;5} {'p50 ms':&gt;8} {'p95 ms':&gt;8} {'share of ask time':&gt;18}")
+total = sum(by["ask"])
+for name in ("ask", "bm25", "dense", "rerank", "gate", "generate"):
+    xs = by.get(name, [0]); print(f"{name:9} {len(by.get(name, [])):5} {p(xs, .5):8,.0f} {p(xs, .95):8,.0f} {sum(xs) / total:18.0%}")
+tok = [s.attributes for s in spans.get_finished_spans() if s.name == "generate"]
+print(f"tokens per answered request: {statistics.mean(a['tokens.in'] for a in tok):,.0f} in, {statistics.mean(a['tokens.out'] for a in tok):.0f} out")
+slow = max((s for s in spans.get_finished_spans() if s.name == "ask"), key=lambda s: s.end_time - s.start_time)
+kids = sorted((s for s in spans.get_finished_spans() if s.context.trace_id == slow.context.trace_id and s.name != "ask"), key=lambda s: s.start_time)
+print(f"\nthe slowest request, trace {slow.context.trace_id:032x}"[:60] + "…: " + " → ".join(f"{s.name} {(s.end_time - s.start_time) / 1e6:,.0f} ms" for s in kids))
+r = res[0]; print(f"a response: citations {[(x['n'], x['page']) for x in r['citations']]}, trace_id {r['trace_id'][:12]}… so a user’s complaint can be found")
+server.should_exit = True
+
+<span class="c"># Output:</span>
+<span class="c"># GET /health → {'ok': True, 'chunks': 2823}</span>
+<span class="c"># POST /ask with an empty question → 422 (validation, no model call)</span>
+<span class="c"># 15 requests in 188 s; refused by the gate: 3</span>
+<span class="c"># </span>
+<span class="c"># span      count   p50 ms   p95 ms  share of ask time</span>
+<span class="c"># ask          15   12,020   22,299               100%</span>
+<span class="c"># bm25         15        7       11                 0%</span>
+<span class="c"># dense        15       13      493                 0%</span>
+<span class="c"># rerank       15    1,863    2,151                15%</span>
+<span class="c"># gate         15        0        0                 0%</span>
+<span class="c"># generate     12   13,515   20,413                85%</span>
+<span class="c"># tokens per answered request: 945 in, 83 out</span>
+<span class="c"># </span>
+<span class="c"># the slowest request, trace e226c775b360138949a9b074cd5f9b41…: POST /ask 22,300 ms → fastapi.dependencies 0 ms → fastapi.endpoint 22,299 ms → bm25 11 ms → dense 11 ms → rerank 1,863 ms → gate 0 ms → generate 20,413 ms → fastapi.serialization 0 ms</span>
+<span class="c"># a response: citations [(2, '53-lock-free-programming')], trace_id 6a1b03eb8206… so a user’s complaint can be found</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wu">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>The write-up</h2>
+  <p class="lede">An architect’s portfolio shows the building, the drawings and what went wrong on site, not just a nice photo. A project write-up is that portfolio page, and it is often all a hiring manager reads.</p>
+  <div class="scene" data-scene="wu"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The README is written by a script from the eval report’s JSON and the search run: the <b>problem in one sentence, the data in one more</b>, the design, two results tables, what didn’t work and what’s next: 361 words.</p>
+  <p style="max-width:78ch;color:var(--body)">The section on failures says it plainly: <b>fusion didn’t beat BM25</b>, the reranker’s 8 points cost 1,415 ms, the small-model judge was useless, and most wrong answers (14 of 20) had the right page.</p>
+  <p style="max-width:78ch;color:var(--body)">Then a check: every number in it is looked up in the run logs. <b>43 distinct numbers: 41 in the logs, 2 settings or facts, none unaccounted for</b>. Its first run flagged “30”, the number of chunks reranked: a setting, now listed as one.</p>
+  <div class="scroll"><table><thead><tr><th>Write-up section</th><th>Comes from</th></tr></thead><tbody><tr><td>problem, data</td><td>the corpus run</td></tr><tr><td>design</td><td>the code</td></tr><tr><td>retrieval table</td><td>the search run (4 methods)</td></tr><tr><td>answers and service table</td><td>results.json</td></tr><tr><td>what didn’t work, next</td><td>the failure analysis</td></tr><tr><td>numbers check</td><td>all run logs: 41 found, 2 settings, 0 missing</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the order a reviewer reads it</h3>
+  <ol class="oneline"><li>One sentence of problem: do I care?</li><li>The results table: does it work, and how well?</li><li>What didn’t work: did they measure, or just build?</li><li>Next steps: do they know what to do with the results?</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Problem and data in two lines.</li><li>Tables generated from results.</li><li>Say what didn’t work.</li><li>Next steps follow from failures.</li><li>Check every number against the logs.</li></ul></div>
+  <details class="code"><summary>Python: the README from results, every number checked</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_6.py</a></div><pre><code><span class="c"># Purpose: the write-up: the project’s README written from the measured results (the eval report’s JSON and the earlier runs’ numbers), with a short problem statement, the design and why, a results table, the failures, and what I’d do next; then every number in it is checked against the logs, so the write-up can’t claim what wasn’t measured.</span>
+import json, re
+R = json.load(open("/tmp/b33/results.json"))
+retrieval = {"BM25": (65, .527, 8), "dense (bge)": (55, .428, 11), "hybrid (RRF)": (64, .509, 19), "hybrid + rerank": (73, .605, 1415)}   <span class="c"># from the search run</span>
+lo, hi = R["ci"]
+doc = f"""# Ask Carbon Docs: RAG over 162 system-design pages
+
+**Problem.** Answer system-design questions from this site’s own pages, with a citation for every sentence, and say so when the pages don’t cover it.
+
+**Data.** 162 HTML pages → 1,132 sections → 2,823 chunks of up to 180 words (page and heading kept on each). 2,920 interview questions with written answers held out as the eval set; 89 that appeared word for word in the index were dropped.
+
+**Design.** BM25 and bge embeddings fused with reciprocal rank fusion, the top 30 reranked by a cross-encoder, the best 4 given to a 0.6B model that must cite note numbers. A gate on the top rerank score refuses before calling the model. Served with FastAPI, every stage an OpenTelemetry span.
+
+| Retrieval (200 questions) | right page in top 5 | MRR@10 | ms a query |
+|---|---|---|---|
+""" + "".join(f"| {m} | {a}% | {b:.3f} | {c:,} |\n" for m, (a, b, c) in retrieval.items()) + f"""
+| Answers and service | result |
+|---|---|
+| Right page among the 4 notes | {R['right_page_top4']} / {R['questions_retrieval']} |
+| Answers right (cross-encoder judge, AUC {R['judge_auc']:.2f}) | {R['answers_right']} / {R['answers_judged']}, 95% range {lo:.0%}–{hi:.0%} |
+| Wrong: search missed / model missed | {R['wrong_search']} / {R['wrong_generation']} |
+| Out-of-scope answered without a gate | {R['out_of_scope']['answered_anyway']} / {R['out_of_scope']['of']} |
+| p95 latency: rerank / generate | {R['lat_p95']['rerank']:,.0f} / {R['lat_p95']['generate']:,.0f} ms |
+| Cost per 1,000 questions, large / small hosted model | ₹{R['cost_large']:,.0f} / ₹{R['cost_small']:,.0f} |
+
+**What didn’t work.** Fusion didn’t beat BM25 alone (64% against 65%); the reranker added 8 points for 1,415 ms a query. The small model as a judge said “right” to all 60 wrong pairings, so it was replaced by a cross-encoder check. Most wrong answers ({R['wrong_generation']} of {R['answers_judged'] - R['answers_right']}) had the right page and the model still missed.
+
+**Next.** A larger generator (most errors are generation), a tuned gate (−5.7 kept real questions and stopped 90% of out-of-scope on unseen data), streaming the answer, and a labelled set of real user questions.
+"""
+open("/tmp/b33/WRITEUP.md", "w").write(doc)
+print(doc)
+logs = " ".join(open(f"/tmp/out/b33_{k}.txt").read() for k in (1, 2, 3, 4, 5, 7)) + json.dumps(R)
+norm = lambda x: x.replace(",", "").replace("−", "-").rstrip(".%")
+nums = {norm(n) for n in re.findall(r"−?\d[\d,]*\.?\d*%?", doc)}
+have = {norm(n) for n in re.findall(r"−?-?\d[\d,]*\.?\d*%?", logs)} | {f"{float(v):.0f}" for v in re.findall(r"\d+\.\d+", json.dumps(R))}
+KNOWN = {"0.6": "the model’s size in billions", "30": "how many chunks are reranked: a setting"}   <span class="c"># facts, not measurements</span>
+missing = sorted(n for n in nums if n not in have and n not in KNOWN and not (n.isdigit() and int(n) &lt;= 10))   <span class="c"># small counts (top 4, top 5) are design, not results</span>
+found = sum(n in have for n in nums); small = sum(n not in have and n.isdigit() and int(n) &lt;= 10 for n in nums); known = sum(n in KNOWN and n not in have for n in nums)
+print(f"{len(doc.split())} words; {len(nums)} distinct numbers: {found} found in the run logs, {small} small design counts, {known} settings or facts; not found anywhere: {missing or 'none'}")
+
+<span class="c"># Output:</span>
+<span class="c"># # Ask Carbon Docs: RAG over 162 system-design pages</span>
+<span class="c"># </span>
+<span class="c"># **Problem.** Answer system-design questions from this site’s own pages, with a citation for every sentence, and say so when the pages don’t cover it.</span>
+<span class="c"># </span>
+<span class="c"># **Data.** 162 HTML pages → 1,132 sections → 2,823 chunks of up to 180 words (page and heading kept on each). 2,920 interview questions with written answers held out as the eval set; 89 that appeared word for word in the index were dropped.</span>
+<span class="c"># </span>
+<span class="c"># **Design.** BM25 and bge embeddings fused with reciprocal rank fusion, the top 30 reranked by a cross-encoder, the best 4 given to a 0.6B model that must cite note numbers. A gate on the top rerank score refuses before calling the model. Served with FastAPI, every stage an OpenTelemetry span.</span>
+<span class="c"># </span>
+<span class="c"># | Retrieval (200 questions) | right page in top 5 | MRR@10 | ms a query |</span>
+<span class="c"># |---|---|---|---|</span>
+<span class="c"># | BM25 | 65% | 0.527 | 8 |</span>
+<span class="c"># | dense (bge) | 55% | 0.428 | 11 |</span>
+<span class="c"># | hybrid (RRF) | 64% | 0.509 | 19 |</span>
+<span class="c"># | hybrid + rerank | 73% | 0.605 | 1,415 |</span>
+<span class="c"># </span>
+<span class="c"># | Answers and service | result |</span>
+<span class="c"># |---|---|</span>
+<span class="c"># | Right page among the 4 notes | 143 / 200 |</span>
+<span class="c"># | Answers right (cross-encoder judge, AUC 0.86) | 40 / 60, 95% range 54%–77% |</span>
+<span class="c"># | Wrong: search missed / model missed | 6 / 14 |</span>
+<span class="c"># | Out-of-scope answered without a gate | 18 / 20 |</span>
+<span class="c"># | p95 latency: rerank / generate | 1,743 / 16,137 ms |</span>
+<span class="c"># | Cost per 1,000 questions, large / small hosted model | ₹112 / ₹13 |</span>
+<span class="c"># </span>
+<span class="c"># **What didn’t work.** Fusion didn’t beat BM25 alone (64% against 65%); the reranker added 8 points for 1,415 ms a query. The small model as a judge said “right” to all 60 wrong pairings, so it was replaced by a cross-encoder check. Most wrong answers (14 of 20) had the right page and the model still missed.</span>
+<span class="c"># </span>
+<span class="c"># **Next.** A larger generator (most errors are generation), a tuned gate (−5.7 kept real questions and stopped 90% of out-of-scope on unseen data), streaming the answer, and a labelled set of real user questions.</span>
+<span class="c"># </span>
+<span class="c"># 361 words; 43 distinct numbers: 41 found in the run logs, 0 small design counts, 2 settings or facts; not found anywhere: none</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “walk me through a RAG system you built”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Data</b><span>corpus, chunks, held-out eval</span></div><div><b>2. Search</b><span>measured, then reranked</span></div><div><b>3. Answer</b><span>citations checked, gate</span></div><div><b>4. Proof</b><span>judged eval, traces, write-up</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I built question answering over this site’s 162 System Design pages. I cleaned them to what a reader reads, cut 2,823 overlapping chunks that keep their page and heading, and held the 2,920 interview questions out as the eval set, dropping 89 that leaked into the index. On 200 held-out questions, BM25 found the right page in the top 5 for 65%, dense search 55%, fusion 64%, so it didn’t help, and a cross-encoder reranking the top 30 got 73% at 1.4 seconds a query. Answers cite note numbers and I check the citations in code: 79% of cited sentences were supported by their note. Before trusting a judge I tested it: the small model called all 60 deliberately wrong pairings right, so I used a cross-encoder with an AUC of 0.86, which put answers at 67% right, 54 to 77%. Fourteen of the twenty failures had the right page, so the generator is the next thing to fix. The service is FastAPI with an OpenTelemetry span per stage; generation is 85% of the time, so streaming and a faster model come first. A gate on the rerank score, tuned on half the data, stopped 90% of out-of-scope questions on the other half without stopping real ones, and the write-up is generated from the results, with every number checked against the logs.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you handle documents that change every day?</li><li>How would you evaluate with real users instead of written questions?</li><li>Why did dense search lose to BM25 here?</li><li>How would you scale this to a million documents?</li><li>How do you stop the model answering from outside the notes?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Eval first</th><td>Held-out questions with answers before tuning anything; leak checks; ranges on every number.</td></tr><tr><th>Judge quality</th><td>Every automatic judge tested on known-good and known-bad pairs and against a human-labelled sample.</td></tr><tr><th>Retrieval budget</th><td>Each stage justified by measured gain per millisecond; reranking only a short list.</td></tr><tr><th>Grounding</th><td>Citations checked in code; unsupported sentences removed or flagged; a refusal gate tuned on held-out data.</td></tr><tr><th>Freshness</th><td>Incremental indexing on document change, with deletes; version the index with the eval results.</td></tr><tr><th>Observability</th><td>Traces per stage, p95 alerts, refusal and unsupported-citation rates on dashboards.</td></tr><tr><th>Cost</th><td>Tokens per question tracked; shorter notes and model choice set by measured quality.</td></tr><tr><th>Access</th><td>Documents filtered by the user’s permissions before search, never after generation.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Choose the refusal gate: every question’s top rerank score is known. On one half of the in-scope and out-of-scope questions, pick the threshold that stops as many out-of-scope as possible while wrongly stopping at most 5% of real ones.</p>
+  <p style="max-width:78ch;color:var(--body)">Check the chosen threshold on the other half, which it never saw, and compare it with the earlier gate at 0.0.</p>
+  <details class="code"><summary>Solution: tuning the refusal gate on held-out data</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b33_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b33_7.py</a></div><pre><code><span class="c"># Purpose: exercise solution: choosing the refusal gate. The top rerank score of every question is known; pick the threshold on one half of the in-scope and out-of-scope questions (stop as many out-of-scope as possible while wrongly stopping at most 5% of real ones), then check it on the other half it never saw.</span>
+import random
+from sdrag import CH, QUESTIONS, search
+OUT = ["What is Kaveri Home’s return window for sofas?", "Who won the 2023 Cricket World Cup?", "How do I bake sourdough bread?", "What is the GST rate on furniture in India?",
+       "How do I fine-tune a language model with LoRA?", "What is the capital of Australia?", "How many calories are in a dosa?", "Which Python version added the walrus operator?",
+       "What is a good name for a puppy?", "How do I change a car tyre?", "What is the boiling point of water at 2,000 metres?", "How do I write a cover letter?",
+       "What is the price of an H100 GPU per hour?", "Who wrote War and Peace?", "How do vaccines work?", "What time does the Pune store open?",
+       "How do I reset my Kaveri Home password?", "What is the best phone under ₹20,000?", "How tall is Mount Everest?", "How do transformers use attention?"]
+inscope = [q["q"] for q in random.Random(0).sample([q for q in QUESTIONS if not any(q["q"].lower() in c["text"].lower() for c in CH if c["page"] == q["page"])], 200)]
+s_in = [search(q)[0][1] for q in inscope]; s_out = [search(q)[0][1] for q in OUT]
+rng = random.Random(1); idx_in, idx_out = list(range(len(s_in))), list(range(len(s_out))); rng.shuffle(idx_in); rng.shuffle(idx_out)
+tune = ([s_in[i] for i in idx_in[:100]], [s_out[i] for i in idx_out[:10]]); test = ([s_in[i] for i in idx_in[100:]], [s_out[i] for i in idx_out[10:]])
+def rates(t, data): ins, outs = data; return sum(s &lt;= t for s in outs) / len(outs), sum(s &lt;= t for s in ins) / len(ins)
+print(f"{'threshold':&gt;9} {'out-of-scope stopped':&gt;21} {'real questions stopped':&gt;23}   (tuning half)")
+for t in (-8, -6, -4, -2, 0):
+    a, b = rates(t, tune); print(f"{t:9} {a:21.0%} {b:23.0%}")
+ok = [t / 10 for t in range(-110, 30) if rates(t / 10, tune)[1] &lt;= .05]
+best = max(ok, key=lambda t: (rates(t, tune)[0], -t))
+a, b = rates(best, tune); ta, tb = rates(best, test)
+print(f"\nchosen on the tuning half: {best:.1f} (stops {a:.0%} of out-of-scope, {b:.0%} of real questions)")
+print(f"on the half it never saw: stops {ta:.0%} of out-of-scope and {tb:.0%} of real questions")
+print(f"the earlier gate at 0.0 on the same unseen half: {rates(0, test)[0]:.0%} and {rates(0, test)[1]:.0%}")
+assert b &lt;= .05 and tb &lt;= .10 and ta &gt;= .5
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># threshold  out-of-scope stopped  real questions stopped   (tuning half)</span>
+<span class="c">#        -8                   70%                      0%</span>
+<span class="c">#        -6                   70%                      3%</span>
+<span class="c">#        -4                   90%                      6%</span>
+<span class="c">#        -2                  100%                     13%</span>
+<span class="c">#         0                  100%                     25%</span>
+<span class="c"># </span>
+<span class="c"># chosen on the tuning half: -5.7 (stops 80% of out-of-scope, 4% of real questions)</span>
+<span class="c"># on the half it never saw: stops 90% of out-of-scope and 0% of real questions</span>
+<span class="c"># the earlier gate at 0.0 on the same unseen half: 100% and 24%</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What will the RAG service cost to run?</h2>
+  <p class="lede">Questions a day, tokens in (notes and question) and out per answer, and the model’s prices → cost a day and a month.</p>
+  <div class="calc">
+   <div>
+    <label for="qD">Questions a day<input id="qD" type="number" inputmode="decimal" min="0" step="any" value="1000"></label>
+    <label for="tI">Tokens in per question<input id="tI" type="number" inputmode="decimal" min="0" step="any" value="936"></label>
+    <label for="tO">Tokens out per answer<input id="tO" type="number" inputmode="decimal" min="0" step="any" value="92"></label>
+    <label for="pI">₹ per million tokens in<input id="pI" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="pO">₹ per million tokens out<input id="pO" type="number" inputmode="decimal" min="0" step="any" value="400"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="1000|936|92|80|400">large hosted model</button><button class="chip" type="button" data-p="1000|936|92|9|45">small hosted model</button><button class="chip" type="button" data-p="100000|500|92|9|45">big traffic, shorter notes</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>162</b><span>real pages</span></div><div><b>2,823</b><span>chunks, 180 words, 40 overlap</span></div><div><b>2,920</b><span>held-out questions</span></div><div><b>89</b><span>leaked questions dropped</span></div><div><b>65%</b><span>BM25, right page in top 5</span></div><div><b>64%</b><span>hybrid: no gain</span></div><div><b>73%</b><span>with reranking, 1,415 ms</span></div><div><b>79%</b><span>cited sentences supported</span></div><div><b>60 of 60</b><span>wrong pairs the LLM judge passed</span></div><div><b>67% (54–77%)</b><span>answers right</span></div><div><b>85%</b><span>of request time generating</span></div><div><b>43 / 0</b><span>numbers checked / unaccounted</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B33 in AI Engineer, Volume 5. That was B33. Next: B34, portfolio project 2, an agent with guardrails: a useful multi-step job in LangGraph, tools through MCP, approval and limits, cost and latency per task, agent evals, and the write-up.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Right page in the top 5: BM25, then hybrid with reranking","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.9,"t":"amber","name":"65%"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"lime","name":"73%"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Wrong answer pairings the small-model judge called right","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"red","name":"60 of 60"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.5,"t":"lime","name":"AUC 0.86"}],"steps":[{"o":{},"f":[]}]},"ds":{"own":1,"vb":[420,222],"label":"From pages to chunks","mean":{"gray":"Raw pages","purple":"Cleaning","blue":"Chunks","teal":"Held-out questions","red":"Removed"},"objects":[{"id":"pg","type":"box","x":50,"y":165,"w":1.3,"d":1.3,"h":1.2,"t":"gray","name":"162 pages","pb":1},{"id":"cl","type":"lb","x":150,"y":165,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"clean","pb":1},{"id":"ck","type":"box","x":260,"y":125,"w":1.4,"d":1.4,"h":0.9,"t":"blue","name":"chunks","pa":"r"},{"id":"qa","type":"cyl","x":260,"y":200,"r":1,"h":0.9,"t":"teal","name":"questions","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"this site’s System Design pages"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"162 HTML pages","rows":["8.2 MB of HTML","scripts, drawings","code, buttons, nav","interview Q&A"],"t":"gray"}],"steps":[{"title":"162 pages, 8.2 MB of HTML","m":[["Pages","162, System Design"],["HTML","8.2 MB"],["Inside","prose, drawings, code"],["Also","2,920 Q&A pairs"]],"o":{"ck":{"g":1},"qa":{"g":1},"k":{"t":"gray","nm":"162 HTML pages","rows":["8.2 MB of HTML","scripts, drawings","code, buttons, nav","interview Q&A"],"hl":{"0":"gray"}}},"f":[],"what":"A real document set, not a toy: the <b>162 System Design pages<\/b> of this site, 8.2 MB of HTML. Each page mixes prose, step-by-step scenes, tables, code, buttons and 15–25 interview questions with written answers. The project: answer system-design questions from these pages, with citations.","say":"Choosing a corpus.","ask":["Why not a public benchmark?","A benchmark is already solved by others; your own messy documents show the problems a real deployment meets."]},{"title":"Clean: 24% kept","m":[["Text kept","2.0 MB (24%)"],["Removed","scripts, SVG, code, nav"],["Kept","headings, leads, steps, tables"],["On each piece","page and heading"]],"o":{"cl":{"t":"purple"},"k":{"t":"purple","nm":"cleaning","rows":["8.2 → 2.0 MB","drop scripts, SVG","drop code, buttons","keep page + heading"],"hl":{"0":"purple"}}},"f":[{"p":["pg","cl"],"t":"purple","r":4}],"what":"Cleaning keeps what a reader reads: headings, lead lines, the step-by-step scene text, “Remember” bullets, tables and summaries, and drops scripts, drawings, code blocks and buttons. <b>8.2 MB of HTML became 2.0 MB of text<\/b>, 24%. Every piece keeps its page title and section heading.","say":"Document parsing.","ask":["Why drop the code blocks?","Here the questions are about design, and code adds tokens that match keywords without explaining anything; another project might keep it."]},{"title":"Chunks of 180 words, 40 overlapping","m":[["Sections","1,132"],["Chunks","2,823"],["Most","150–180 words (1,869)"],["Duplicates","0"]],"o":{"ck":{"g":0,"t":"blue","p":"2,823"},"k":{"t":"blue","nm":"chunk sizes","rows":["150–180 w   1,869","100–149 w     577","50–99 w       337","0–49 w         40"],"hl":{"0":"blue"}}},"f":[{"p":["cl","ck"],"t":"blue","r":4}],"what":"Sections are cut into <b>chunks of up to 180 words with 40 words of overlap<\/b>, so an idea split at a boundary appears whole in one of them: 1,132 sections became 2,823 chunks, most of them 150–180 words. No two chunks were exact duplicates.","say":"Chunking.","ask":["Why overlap?","A sentence cut in half at a boundary loses its meaning; overlap makes sure it appears complete once."]},{"title":"Questions held out; 89 leaked, dropped","m":[["Held out","2,920 questions"],["Per page","15–25"],["In the index word for word","89"],["Used for eval","the other 2,831"]],"o":{"qa":{"g":0,"t":"teal","p":"2,920"},"k":{"t":"teal","nm":"the eval set","rows":["2,920 written Q&A","not indexed","89 found in the text","  dropped from eval"],"hl":{"2":"red"}}},"f":[{"p":["pg","qa"],"t":"teal","r":2}],"what":"The interview questions and their written answers are <b>kept out of the index<\/b> and become the eval set: 2,920 of them. A leak check found 89 whose exact wording also appears in the indexed text; they were dropped from the eval, so search can’t score by matching the question itself.","say":"Held-out evaluation data.","ask":["Where does the eval set come from in a real company?","Real user questions with answers written by experts; until then, questions written from the documents, kept apart from them."]}]},"hs":{"own":1,"vb":[420,222],"label":"Five ways to search","mean":{"gray":"Not yet","amber":"Keywords","blue":"Dense","purple":"Fused","lime":"Reranked"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"bm25","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"raw","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"dens","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"rrf","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"rank","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"top-5 hit rate, 200 questions"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"BM25","rows":["65% in the top 5","MRR 0.527","8 ms a query","built in 0.2 s"],"t":"gray"}],"steps":[{"title":"BM25: 65% in the top 5, 8 ms","m":[["Right page, top 5","65%"],["MRR@10","0.527"],["Time","8 ms a query"],["Index built","0.2 s"]],"o":{"x1":{"t":"amber","h":2,"p":"=65%"},"k":{"t":"amber","nm":"BM25","rows":["65% in the top 5","MRR 0.527","8 ms a query","built in 0.2 s"],"hl":{"0":"amber"}}},"f":[],"what":"Keyword search (BM25) scores chunks by the question’s words, weighted by how rare each word is. On 200 held-out questions a chunk from the right page was in the <b>top 5 for 65%<\/b>, in 8 ms. Technical questions share many exact terms with the text (“gRPC”, “L4”), which suits keywords.","say":"BM25.","ask":["What does MRR@10 add?","How high the first right chunk is: 1 for first place, ½ for second; 0.527 means usually first or second when found."]},{"title":"Dense: 55%; headings add 2 points","m":[["bge, chunk text only","53%"],["bge, with page and heading","55%"],["Time","11 ms a query"],["Embedding the chunks","241 s once"]],"o":{"x2":{"t":"blue","h":1.6,"p":"=53%"},"x3":{"t":"blue","h":1.7,"p":"=55%"},"k":{"t":"blue","nm":"dense search","rows":["no headings   53%","with headings 55%","11 ms a query","241 s to embed all"],"hl":{"1":"blue"}}},"f":[],"what":"Dense search with bge embeddings: <b>55%<\/b>, below BM25 here, and 53% without the page title and heading in front of each chunk. Embedding all 2,823 chunks took 241 s once, kept on disk; a query takes 11 ms. A small general-purpose embedder doesn’t beat keywords on jargon-heavy text.","say":"Dense retrieval.","ask":["Would a bigger embedder win?","Often, on paraphrased questions; measure on your own questions before paying for one."]},{"title":"Fused with RRF: 64%, no better","m":[["Reciprocal rank fusion","BM25 + dense"],["Right page, top 5","64%"],["MRR@10","0.509"],["Against BM25 alone","65%"]],"o":{"x4":{"t":"purple","h":2,"p":"=64%"},"k":{"t":"purple","nm":"hybrid (RRF)","rows":["score 1/(60 + rank)","summed over both","64% in the top 5","BM25 alone: 65%"],"hl":{"2":"purple"}}},"f":[],"what":"Reciprocal rank fusion adds 1/(60 + rank) from each list. The hybrid got <b>64%: no better than BM25 alone<\/b>, because the weaker dense list pulled some good keyword hits down. Hybrid search helps when the two methods are similarly good and wrong in different places; here they weren’t.","say":"Hybrid search.","ask":["Why report a method that didn’t help?","Because it’s what you’d try first, and the measurement is the reason not to ship it as is."]},{"title":"Reranked: 73%, at 1.4 s a query","m":[["Cross-encoder","top 30 reordered"],["Right page, top 5","73%"],["MRR@10","0.605"],["Time","1,415 ms a query"]],"o":{"x5":{"t":"lime","h":2.4,"p":"=73%"},"k":{"t":"lime","nm":"hybrid + rerank","rows":["73% in the top 5","MRR 0.605","1,415 ms a query","+8 points"],"hl":{"0":"lime"}}},"f":[],"what":"A cross-encoder reads the question and each of the top 30 chunks together and scores them: <b>73% in the top 5, MRR 0.605<\/b>, 8 points above any single method, but at 1,415 ms a query on this CPU. The reranker is the most effective and the most expensive step of the search.","say":"Reranking.","ask":["How would you cut the reranking time?","Rerank fewer candidates, use a smaller cross-encoder or a GPU, or cache scores for frequent questions."]}]},"ct":{"own":1,"vb":[420,256],"label":"Every sentence, a note number","mean":{"blue":"Notes given","purple":"The model","lime":"Supported","red":"Not supported","amber":"Out of scope"},"objects":[{"id":"n1","type":"box","x":55,"y":130,"w":1,"d":1,"h":0.6,"t":"blue","name":"[1]","pb":1},{"id":"n2","type":"box","x":55,"y":195,"w":1,"d":1,"h":0.6,"t":"blue","name":"[2]","pb":1},{"id":"n3","type":"box","x":130,"y":130,"w":1,"d":1,"h":0.6,"t":"blue","name":"[3]","pb":1},{"id":"n4","type":"box","x":130,"y":195,"w":1,"d":1,"h":0.6,"t":"blue","name":"[4]","pb":1},{"id":"m","type":"server","x":240,"y":165,"w":1.2,"d":1.2,"h":1.3,"t":"purple","name":"model","pb":1},{"id":"ans","type":"box","x":345,"y":165,"w":1.2,"d":1.2,"h":0.8,"t":"lime","name":"answer","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"4 reranked notes → answer with [n]"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"60 answers","rows":["all sentences cite 24","cites a note that","  doesn’t exist: 0","refused: 0"],"t":"gray"}],"steps":[{"title":"Every sentence cites: 24 of 60","m":[["Answers","60"],["Every sentence cited","24"],["Non-existent note cited","0"],["Refused","0"]],"o":{"ans":{"t":"amber"},"k":{"t":"amber","nm":"60 answers","rows":["all sentences cite 24","cites a note that","  doesn’t exist: 0","refused: 0"],"hl":{"0":"amber"}}},"f":[{"p":["n1","m","ans"],"t":"blue","r":2},{"p":["n4","m"],"t":"blue","r":2}],"what":"The 4 reranked chunks go to the small model as numbered notes, with the rule: a note number after every sentence. Of 60 answers, <b>24 cited every sentence<\/b>; none cited a note number that didn’t exist. The model often put the number first, or once at the end, instead of after each sentence.","say":"Citations by instruction.","ask":["How do you make citations reliable?","Check them in code after generation, and retry or drop uncited sentences; a bigger model follows the format far better."]},{"title":"Supported by the cited note: 79%","m":[["Cited sentences","97"],["Note supports it","77 (79%)"],["Check","reranker score > 0"],["Unsupported","20"]],"o":{"ans":{"t":"lime"},"k":{"t":"lime","nm":"support check","rows":["97 cited sentences","77 supported (79%)","by reranker score","20 not supported"],"hl":{"1":"lime"}}},"f":[{"p":["n2","ans"],"t":"lime","r":3}],"what":"A citation is only useful if the note says what the sentence says. Scoring each cited sentence against its note with the cross-encoder, <b>77 of 97 were supported (79%)<\/b>; 20 pointed to a note that didn’t back them up. Without the check they would look just as trustworthy.","say":"Citation verification.","ask":["What do you do with an unsupported sentence?","Remove it, or show it without a citation and lower the answer’s confidence; and log it as a failure."]},{"title":"Right page cited: 42 of 60","m":[["Cited a note from the right page","42 of 60"],["Others","cited something nearby"],["Notes given","4 per question"],["Right page among them","72%"]],"o":{"n3":{"t":"lime"},"ans":{"t":"blue"},"k":{"t":"blue","nm":"right page cited","rows":["42 of 60 answers","cite the question’s","  own page","notes right: 72%"],"hl":{"0":"blue"}}},"f":[{"p":["n3","m","ans"],"t":"lime","r":2}],"what":"In <b>42 of 60<\/b> answers at least one cited note came from the question’s own page. The citation lets a reader click through and check, which is the point: a user can see that “users see their own changes with a token that holds the log position” came from the consistency-models page.","say":"Traceability.","ask":["Is citing a different page always wrong?","No: topics overlap across pages; it’s a quick signal, not a verdict. The judged eval is the verdict."]},{"title":"Out of scope: answered 18 of 20","m":[["Questions the notes can’t answer","20"],["Model refused","2"],["Gate at 0.0 stops","20 of 20"],["But also stops","13 of 60 real ones"]],"o":{"ans":{"t":"red","p":"=answered anyway"},"k":{"t":"red","nm":"20 out of scope","rows":["refused by model  2","answered anyway  18","gate 0.0: stops 20","  and 13/60 real"],"hl":{"1":"red"}}},"f":[{"p":["n1","m","ans"],"t":"red","r":2}],"what":"Twenty questions the pages don’t cover (a cricket final, sourdough, when the Pune store opens): the model said it couldn’t find the answer only <b>twice and answered 18 anyway<\/b> from loosely related notes. A gate on the top rerank score at 0.0 stopped all 20 before the model, but also 13 of 60 real questions; the exercise tunes it.","say":"Refusal and gating.","ask":["Why gate before the model instead of trusting it to refuse?","Small models rarely refuse; a score threshold is cheap, testable and saves the generation cost."]}]},"er":{"own":1,"vb":[420,222],"label":"Checking the checker first","mean":{"gray":"Not yet","red":"Useless judge","lime":"Usable judge","blue":"Result","amber":"Failure"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"llm","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"cross","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"right","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"wrong","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"judge tested, then 60 answers"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"small model as judge","rows":["true pairs  60/60 yes","wrong pairs 60/60 yes","can’t tell apart","= not a judge"],"t":"gray"}],"steps":[{"title":"The small-model judge: useless","m":[["True pairs judged right","60 of 60"],["Wrong pairs judged right","60 of 60"],["Wrong pairs","answer vs another reference"],["Verdict","can’t tell them apart"]],"o":{"x1":{"t":"red","h":2.4,"p":"=60/60"},"k":{"t":"red","nm":"small model as judge","rows":["true pairs  60/60 yes","wrong pairs 60/60 yes","can’t tell apart","= not a judge"],"hl":{"1":"red"}}},"f":[],"what":"First the judge itself was tested. Asked whether each answer makes the same point as the written answer, the small model said yes <b>60 of 60 times, and also 60 of 60 times<\/b> when each answer was paired with a different question’s reference. A judge that can’t tell those apart measures nothing.","say":"Validating LLM judges.","ask":["How do you validate a judge in general?","Known-good and known-bad pairs, and agreement with a few hundred human labels; report its accuracy with the eval."]},{"title":"Cross-encoder judge: AUC 0.86","m":[["Score","reference vs answer"],["AUC, true vs wrong","0.86"],["Threshold","10% of wrong pairs pass"],["Value","−8.46"]],"o":{"x2":{"t":"lime","h":2.1,"p":"=0.86"},"k":{"t":"lime","nm":"cross-encoder judge","rows":["AUC 0.86","true vs wrong pairs","threshold −8.46","10% wrong pass"],"hl":{"0":"lime"}}},"f":[],"what":"Scoring each answer against its reference with the cross-encoder separated true pairs from wrong ones with an <b>AUC of 0.86<\/b>. The threshold was set where only 10% of wrong pairings pass. Not perfect, but measured: the report states the judge’s quality next to its verdicts.","say":"Choosing an automatic grader.","ask":["When would you pay for human grading?","For the release gate and to calibrate the automatic judge; automated scoring for every change in between."]},{"title":"40 of 60 right (54–77%)","m":[["Judged right","40 of 60"],["Share","67%"],["95% range","54–77%"],["Right page in notes","143 of 200 (72%)"]],"o":{"x3":{"t":"blue","h":1.9,"p":"=67%"},"k":{"t":"blue","nm":"answers","rows":["40 of 60 right","67%","range 54–77%","60 is few"],"hl":{"0":"blue"}}},"f":[],"what":"With the usable judge, <b>40 of 60 answers were right: 67%, with a 95% range of 54–77%<\/b>. Sixty answers is a small sample; the range says so. Retrieval on 200 questions put the right page among the 4 notes 72% of the time.","say":"Reporting with uncertainty.","ask":["How many answers would narrow it to ±5 points?","About 340 at this accuracy: 1.96² × 0.67 × 0.33 ÷ 0.05²."]},{"title":"Wrong: 6 search, 14 generation","m":[["Wrong answers","20"],["Right page not found","6"],["Found, still wrong","14"],["Cost per 1,000","₹112 large, ₹13 small"]],"o":{"x4":{"t":"amber","h":1.4,"p":"=20"},"k":{"t":"amber","nm":"where they failed","rows":["search missed    6","model missed    14","₹112 per 1,000 large","₹13 per 1,000 small"],"hl":{"1":"amber"}}},"f":[],"what":"Of the 20 wrong answers, <b>6 failed in search<\/b> (the right page wasn’t among the notes) and <b>14 in generation<\/b> (it was, and the model still got it wrong). So the next improvement is the generator, not the index. At 936 tokens in and 92 out, 1,000 questions cost about ₹112 on a large hosted model, ₹13 on a small one.","say":"Error analysis.","ask":["Why split failures this way?","It tells you which component to spend the next week on; here, the model."]}]},"dp":{"own":1,"vb":[420,256],"label":"A request, span by span","mean":{"gray":"Client","purple":"API","blue":"Search","amber":"Generate","red":"Slow","lime":"Healthy"},"objects":[{"id":"u","type":"crowd","x":45,"y":175,"size":1.5,"n":2,"name":"client"},{"id":"api","type":"lb","x":140,"y":175,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"FastAPI","pb":1},{"id":"se","type":"server","x":245,"y":135,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":"search","pa":"r"},{"id":"ge","type":"server","x":245,"y":215,"w":1.2,"d":1.2,"h":1.2,"t":"amber","name":"generate","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"every stage an OpenTelemetry span"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"before any model call","rows":["GET /health: ok","2,823 chunks","empty question:","  422, no model"],"t":"gray"}],"steps":[{"title":"Health, and 422 without a model call","m":[["GET /health","ok, 2,823 chunks"],["Empty question","422"],["Checked by","Pydantic, 3–500 chars"],["Model calls","0"]],"o":{"se":{"g":1},"ge":{"g":1},"api":{"t":"lime"},"k":{"t":"lime","nm":"before any model call","rows":["GET /health: ok","2,823 chunks","empty question:","  422, no model"],"hl":{"2":"lime"}}},"f":[{"p":["u","api"],"t":"ink","r":2}],"what":"The system runs as a FastAPI service. <b>/health<\/b> reports the chunk count; a request with an empty question gets <b>422<\/b> from the Pydantic check before any search or model call. Cheap rejections first: bad requests never cost a model call.","say":"Service boundaries.","ask":["What else belongs in /health?","Whether the index and the model are loaded; a deeper /ready check before traffic is sent."]},{"title":"15 requests, every stage a span","m":[["Requests","15 (3 out of scope)"],["Spans","bm25, dense, rerank, gate, generate"],["Refused by the gate","3"],["Total","188 s"]],"o":{"se":{"g":0},"ge":{"g":0},"k":{"t":"blue","nm":"one trace","rows":["ask","  bm25 · dense","  rerank · gate","  generate (tokens)"],"hl":{"0":"blue"}}},"f":[{"p":["u","api","se"],"t":"blue","r":3},{"p":["api","ge"],"t":"amber","r":2}],"what":"Fifteen real requests, three of them out of scope. Each request is a trace: an “ask” span with child spans for BM25, dense search, rerank, the gate and generation, which records its tokens. <b>The gate refused the 3 out-of-scope questions<\/b> without calling the model. Each response carries its trace id.","say":"Distributed tracing.","ask":["Why return the trace id?","A user’s complaint (“that answer was wrong”) can then be found with everything that produced it."]},{"title":"Generation is 85% of the time","m":[["ask p50 / p95","12,020 / 22,299 ms"],["generate","13,515 / 20,413 ms (85%)"],["rerank","1,863 / 2,151 ms (15%)"],["bm25, dense","7 and 13 ms"]],"o":{"ge":{"t":"red"},"se":{"t":"blue"},"k":{"t":"red","nm":"where the time goes","rows":["generate  85%","rerank    15%","bm25 + dense  ~0%","p95 22.3 s"],"hl":{"0":"red"}}},"f":[{"p":["api","ge"],"t":"red","r":3}],"what":"The spans answer “where does the time go?”: <b>generation took 85% of request time<\/b> (p50 13.5 s on this CPU), reranking 15%, BM25 and dense search almost nothing. Speeding up search would not be noticed; a faster or streamed generator would.","say":"Latency breakdown.","ask":["What would you change first?","Stream the answer so the first words show in under a second, then a faster model or a GPU."]},{"title":"The slowest trace: 22.3 s","m":[["Slowest request","22,300 ms"],["Of which generate","20,413 ms"],["Tokens per answer","945 in, 83 out"],["Found by","trace, not guesswork"]],"o":{"ge":{"t":"red","p":"20.4 s"},"k":{"t":"red","nm":"slowest request","rows":["POST /ask 22,300 ms","bm25 11  dense 11","rerank 1,863","generate 20,413"],"hl":{"3":"red"}}},"f":[{"p":["u","api","ge"],"t":"red","r":2}],"what":"The slowest trace took <b>22.3 s, 20.4 s of it in generation<\/b>; FastAPI’s own spans wrap ours. With 945 tokens in and 83 out per answer, the prompt is most of the work, so sending fewer or shorter notes is another lever. In production these spans go to a tracing backend with alerts on p95.","say":"Using traces.","ask":["Which alert would you set?","p95 request time and refusal rate per hour, and the share of answers with unsupported citations."]}]},"wu":{"own":1,"vb":[420,222],"label":"A write-up from the logs","mean":{"gray":"Not yet","blue":"Written","lime":"Checked","amber":"Honest failures"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"data","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"dsgn","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"res","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"fail","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"next","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"README written from results.json"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the write-up","rows":["problem, data","design and why","two results tables","failures, next steps"],"t":"gray"}],"steps":[{"title":"Problem and data, in two lines","m":[["Problem","cited answers, or “not found”"],["Data","162 pages, 2,823 chunks"],["Eval","2,920 held out, 89 dropped"],["Length","361 words in all"]],"o":{"x1":{"t":"blue","h":1.2},"x2":{"t":"blue","h":1.2},"k":{"t":"blue","nm":"the write-up","rows":["problem, data","design and why","two results tables","failures, next steps"],"hl":{"0":"blue"}}},"f":[],"what":"The write-up opens with the problem in one sentence (answer from this site’s pages, cite every sentence, say when they don’t cover it) and the data in one more: <b>162 pages, 2,823 chunks, 2,920 held-out questions<\/b>. Then the design: BM25 and bge fused, reranked, a 0.6B model citing notes, a gate, FastAPI with tracing.","say":"Writing for reviewers.","ask":["Who reads it?","A hiring manager in two minutes; the tables and the failures are what they look for."]},{"title":"Results tables, straight from the runs","m":[["Retrieval table","4 methods"],["Answers table","6 rows"],["Source","results.json, search log"],["Written by","the script, not by hand"]],"o":{"x3":{"t":"lime","h":1.9},"k":{"t":"lime","nm":"results","rows":["retrieval: 4 methods","answers: 67% (54–77%)","p95, cost per 1,000","from results.json"],"hl":{"1":"lime"}}},"f":[],"what":"The answers table is filled in by the script from the eval report’s JSON, and the retrieval table copies the search run’s four main methods: answers right (with the judge’s AUC and the range), where failures came from, refusals without a gate, p95 latency and cost per 1,000 questions. <b>No number in the answers table is typed by hand<\/b>, and the check below confirms the rest against the logs.","say":"Reproducible reporting.","ask":["Why generate the write-up?","When you rerun the eval, the write-up updates with it, and it can’t drift from the numbers."]},{"title":"What didn’t work, said plainly","m":[["Fusion","64% vs BM25’s 65%"],["Reranker","+8 points, 1,415 ms"],["Small-model judge","yes to all 60 wrong pairs"],["Most errors","generation, 14 of 20"]],"o":{"x4":{"t":"amber","h":1.6},"k":{"t":"amber","nm":"what didn’t work","rows":["fusion: no gain","rerank: +8, 1.4 s","LLM judge: useless","14/20 in generation"],"hl":{"2":"amber"}}},"f":[],"what":"A section on what didn’t work: <b>fusion didn’t beat BM25<\/b>, the reranker’s 8 points cost 1,415 ms a query, the small-model judge was useless, and most wrong answers had the right page. Then next steps follow from them: a larger generator, the tuned gate, streaming, real user questions.","say":"Honest reporting.","ask":["Doesn’t listing failures look bad?","The opposite: it shows you measured, and it’s what interviewers ask about first."]},{"title":"43 numbers, all traced to the logs","m":[["Numbers in the write-up","43"],["Found in the run logs","41"],["Settings or facts","2 (0.6B, top 30)"],["Not found anywhere","none"]],"o":{"x5":{"t":"lime","h":1.4},"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"lime"},"x4":{"t":"lime"},"k":{"t":"lime","nm":"numbers check","rows":["43 distinct numbers","41 in the logs","2 settings, facts","0 unaccounted for"],"hl":{"3":"lime"}}},"f":[],"what":"Last, a check: every number in the write-up is looked up in the run logs. Of <b>43 distinct numbers, 41 appear in the logs<\/b>, 2 are settings or facts (the model’s size, how many chunks are reranked) and none is unaccounted for. On its first run the check flagged “30”: how many chunks are reranked, a setting rather than a result, so it is now listed as one.","say":"Claims backed by evidence.","ask":["Is this overkill for a README?","It takes one function, and it’s the difference between a project you measured and one you described."]}]}};
+const QA=[{"g":"Document set","q":"Why use this site’s own pages?","a":"A real, messy corpus: mixed content, overlap between pages, and written Q&A to evaluate with."},{"g":"Document set","q":"How were the eval questions kept fair?","a":"Held out of the index, and 89 whose wording appeared in the indexed text were dropped."},{"g":"Document set","q":"Why overlap chunks?","a":"So an idea cut at a boundary appears whole in one chunk."},{"g":"Hybrid search","q":"Which search method won on its own?","a":"BM25: 65% right page in the top 5, against 55% for dense search."},{"g":"Hybrid search","q":"Why didn’t fusion help?","a":"The dense list was weaker and pulled some good keyword hits down: 64% against 65%."},{"g":"Hybrid search","q":"What did reranking cost and buy?","a":"8 points (to 73%) for 1,415 ms a query on this CPU."},{"g":"Citations","q":"How do you know a citation is real?","a":"Check in code: the number exists, and the cited note supports the sentence by the cross-encoder score."},{"g":"Citations","q":"How many cited sentences were supported?","a":"77 of 97 (79%)."},{"g":"Citations","q":"Did the model refuse out-of-scope questions?","a":"Only 2 of 20; a gate on the rerank score stopped them before the model."},{"g":"Eval report","q":"How did you check the judge?","a":"Pairs of answers with the wrong references: the small model called all 60 right, so it was dropped."},{"g":"Eval report","q":"What was the answer accuracy?","a":"40 of 60 (67%), 95% range 54–77%, with a cross-encoder judge of AUC 0.86."},{"g":"Eval report","q":"Where did wrong answers fail?","a":"6 in search, 14 in generation: the generator is the next fix."},{"g":"Deployed","q":"What does tracing show here?","a":"Generation is 85% of request time; search is almost nothing."},{"g":"Deployed","q":"Why return a trace id?","a":"To find everything behind an answer a user complains about."},{"g":"Deployed","q":"What happens to a bad request?","a":"A 422 from validation, before any search or model call."},{"g":"Write-up","q":"What does a good project write-up contain?","a":"Problem, data, design, results tables, what didn’t work, and next steps."},{"g":"Write-up","q":"How do you keep the write-up honest?","a":"Generate it from the results and check every number against the logs."},{"g":"Citations","q":"How was the refusal gate tuned?","a":"On half the questions; on the unseen half it stopped 90% of out-of-scope and 0% of real ones."},{"g":"Leading","q":"A stakeholder wants “95% accurate” before launch. What do you say?","a":"Measured 67% (54–77%) on 60; agree a labelled set and a target per question type, and launch to a limited group."},{"g":"Leading","q":"How would you prioritise the next month?","a":"By the failure split: generation first (14 of 20), then streaming for latency, then a bigger eval set."},{"g":"Leading","q":"The docs team edits pages daily. What changes?","a":"Incremental re-indexing with deletes, eval reruns on change, and versioned indexes you can roll back."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["qD","tI","tO","pI","pO"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(q,i,o,a,b,f)=>{const day=q*(i*a+o*b)/1e6;return ['₹'+f(Math.round(day),0),'a day','A month: <b>₹'+f(Math.round(day*30),0)+'</b>','Per 1,000 questions: ₹'+f(Math.round(1000*(i*a+o*b)/1e6*10)/10,1),'Notes are '+f(Math.round(i*a/(i*a+o*b)*100),0)+'% of the cost: send fewer or shorter ones']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

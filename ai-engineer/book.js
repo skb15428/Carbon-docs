@@ -3655,6 +3655,7 @@
   "B29": "pages/b29-async-python-for-ai.html",
   "B30": "pages/b30-typed-tested-ai-code.html",
   "B31": "pages/b31-typescript-for-ai-features.html",
-  "B32": "pages/b32-working-well-with-ai-coding-tools.html"
+  "B32": "pages/b32-working-well-with-ai-coding-tools.html",
+  "B33": "pages/b33-project-1-production-rag.html"
  }
 };
