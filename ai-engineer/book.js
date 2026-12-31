@@ -3636,6 +3636,7 @@
   "B14": "pages/b14-mcp-server-and-an-agent-skill.html",
   "B15": "pages/b15-async-llm-client.html",
   "B16": "pages/b16-dynamic-batching-server.html",
-  "B17": "pages/b17-eval-harness-with-an-llm-judge.html"
+  "B17": "pages/b17-eval-harness-with-an-llm-judge.html",
+  "B18": "pages/b18-classic-ml-project-end-to-end.html"
  }
 };

@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Classic ML project end to end</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b18">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B18</p>
+  <h1>Classic ML project end to end</h1>
+  <p class="sub">One classic project from start to finish: which orders will be sent back? Messy columns cleaned by one function, a baseline that the trees barely beat, six runs tracked in MLflow, an API that refuses bad input and shows what skipping the cleaning does, a drift check for a changed July, and one prediction taken apart.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>0.706 vs 0.709</h3><p>Logistic vs boosted trees.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>22.0 vs 24.1%</h3><p>Expected vs real, changed July.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The orders are invented, written the way real exports look (prices as text, five spellings of a city, a leaking column), so that every step can be checked against the truth. The ideas are in topics 6 to 15 and 149 to 153; here they’re one project.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#mc">1 Messy columns</a><a href="#bb">2 Baseline, then boosting</a><a href="#ml">3 Tracked runs</a><a href="#api">4 An API</a><a href="#dr">5 Drift</a><a href="#xp">6 One prediction explained</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to do</th><th>What I measured</th></tr></thead><tbody><tr><th>Clean</th><td>one function for training and API</td><td>16 cities → 6; a leak at AUC 0.98</td></tr><tr><th>Baseline</th><td>average, logistic, then trees</td><td>0.19, 0.37, 0.37 (PR-AUC)</td></tr><tr><th>Track</th><td>MLflow: settings, data, scores, model</td><td>7 leaves best; 63 overfit</td></tr><tr><th>Serve</th><td>FastAPI, schema, same clean()</td><td>skipped cleaning: 12% changed</td></tr><tr><th>Drift</th><td>PSI, expected vs real</td><td>city 0.56; 22.0 vs 24.1%</td></tr><tr><th>Explain</th><td>per-column pushes, what-ifs</td><td>0.85 → 0.11 with three changes</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Clean with one function, and call it everywhere.</li><li>A column that’s too good is a leak.</li><li>Split by time; beat a simple baseline.</li><li>Choose models by a written query.</li><li>Watch the level as well as the ranking.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Build a model to predict returns, and put it into production.”</h3>
+  <div class="frame"><div><b>1. Data</b><span>clean, leaks, time split</span></div><div><b>2. Model</b><span>baseline, trees, tracked</span></div><div><b>3. Serve</b><span>API, schema, one pipeline</span></div><div><b>4. Keep it right</b><span>drift, explain, retrain</span></div></div>
+  <p class="trap"><b>Common trap:</b> Reporting 0.97 because it’s the best number. It came from refund_issued, which is only known after the return. The honest score, by time and without the leak, was 0.37, and a straight line got the same.</p>
+ </div>
+</section>
+
+<section class="band topic" id="mc">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Tabular data with messy columns</h2>
+  <p class="lede">An address book kept by five people for ten years: “Bombay” and “Mumbai”, phone numbers with and without +91, birthdays as 4/3 or 3 April. Before you can count anything, you have to make it one book.</p>
+  <div class="scene" data-scene="mc"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">24,480 rows: prices in four formats, 16 spellings of 6 cities, 10 of 5 payments, three date formats, “NA”, blanks and 999 for missing, 480 duplicates.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>One function, clean(), turns it into numbers and categories</b>, and the API will call the same function later.</p>
+  <p style="max-width:78ch;color:var(--body)">Each column alone: most say a little (AUC 0.55–0.62). refund_issued says 0.98: it’s known only after the return, so it goes.</p>
+  <div class="scroll"><table><thead><tr><th>Column</th><th>Raw</th><th>Clean</th></tr></thead><tbody><tr><td>price</td><td>“₹1,110”, “1110”, “1110.00”, “Rs. 1110”</td><td>1110 (2.8% missing)</td></tr><tr><td>city</td><td>16 spellings</td><td>6 cities + other</td></tr><tr><td>dates</td><td>2026-05-15, 15/05/2026, 15 May 2026</td><td>days to deliver (2.1% missing)</td></tr><tr><td>past returns</td><td>0, 1, … and 999, −1</td><td>number, or unknown (22.1%) + a flag</td></tr><tr><td><b>refund_issued</b></td><td>0/1</td><td><b>dropped: known only afterwards</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one row through clean()</h3>
+  <ol class="oneline"><li>Raw: price “₹1,110”, city “ PUNE ”, ordered “15/05/2026”, delivered “18/05/2026”, discount “0.05”, past_returns 999.</li><li>Price: strip ₹ and comma → 1110. City: strip, lower, look up → Pune.</li><li>Dates: parsed day-first → 3 days to deliver. Discount: 0.05.</li><li>999 → missing, past_unknown = 1. One row, eight clean columns.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Remove exact duplicates before splitting, or the same order is in train and test.</li><li>Missing stays missing; add a flag where “unknown” may mean something.</li><li>Unknown categories go to “other”, never to a crash.</li><li>Ask of each column: when is it known? After the prediction → drop it.</li><li>Test clean() on the weirdest rows you can find.</li></ul></div>
+  <details class="code"><summary>Python: an export cleaned, and a leak found</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_1.py</a></div><pre><code><span class="c"># Purpose: step 1: messy columns. 24,000 orders as an export really looks. Every column is cleaned by one function that will later also run in the API; and one column is found that gives the answer away.</span>
+import re, numpy as np, pandas as pd
+from orders import CITIES, PAY, make
+CITY = {v.strip().lower(): k for k, vs in CITIES.items() for v in vs}; PAYS = {v.lower(): k for k, vs in PAY.items() for v in vs}
+def clean(df):          <span class="c"># the one and only cleaning: training and API both call it</span>
+    out = pd.DataFrame(index=df.index)
+    out["price"] = pd.to_numeric(df["price"].astype(str).str.replace(r"[₹,]|Rs\.?\s*", "", regex=True).replace("", np.nan), errors="coerce")
+    d0, d1 = (pd.to_datetime(df[c].replace("NA", np.nan), format="mixed", dayfirst=True, errors="coerce") for c in ("ordered", "delivered")); out["days_to_deliver"] = (d1 - d0).dt.days; out["month"] = d0.dt.month
+    out["city"] = df["city"].astype(str).str.strip().str.lower().map(CITY).fillna("other").astype("category"); out["payment"] = df["payment"].astype(str).str.lower().map(PAYS).fillna("other").astype("category"); out["category"] = df["category"].astype("category")
+    d = df["discount"].astype(str).str.rstrip("%").replace("", "0").astype(float); out["discount"] = np.where(d &gt; 1, d / 100, d)
+    p = df["past_returns"].astype(float); out["past_returns"] = p.where((p &gt;= 0) &amp; (p &lt; 100)); out["past_unknown"] = out["past_returns"].isna().astype(int); out["first_order"] = (df["first_order"] == "yes").astype(int)
+    return out
+if __name__ == "__main__":
+    raw = make(); print(f"{len(raw):,} rows, of them exact copies: {raw.duplicated().sum()}\n"); print(raw.head(4).to_string(index=False)[:900])
+    print("\nspellings: city", raw["city"].nunique(), "| payment", raw["payment"].nunique(), "| price formats e.g.", ", ".join(raw["price"].drop_duplicates().head(4)))
+    raw = raw.drop_duplicates(); X = clean(raw); print(f"\nafter cleaning: city {X['city'].nunique()} values, payment {X['payment'].nunique()}; missing: price {X['price'].isna().mean():.1%}, delivery {X['days_to_deliver'].isna().mean():.1%}, past returns {X['past_unknown'].mean():.1%}")
+    from sklearn.metrics import roc_auc_score
+    y = raw["returned"]; print("\none column at a time, how well does it alone predict a return (AUC)?"); [print(f"   {c:16} {roc_auc_score(y, s):.2f}" + ("   ← too good: it's only known AFTER the return" if roc_auc_score(y, s) &gt; .9 else "")) for c, s in (("refund_issued", raw["refund_issued"]), ("past_returns", X["past_returns"].fillna(0)), ("days_to_deliver", X["days_to_deliver"].fillna(3)), ("price", X["price"].fillna(X["price"].median())), ("order_id", raw["order_id"]))]
+
+<span class="c"># Output:</span>
+<span class="c"># 24,480 rows, of them exact copies: 480</span>
+<span class="c"># </span>
+<span class="c">#  order_id     ordered   delivered          category   price      city          payment discount  past_returns first_order  refund_issued  returned</span>
+<span class="c">#    111834  26/03/2026  28/03/2026 kitchen appliance 2400.00      pune cash on delivery      0.2           999          no              0         0</span>
+<span class="c">#    118126 15 May 2026 19 May 2026          cookware 1900.00    mumbai              COD      10%             1          no              0         0</span>
+<span class="c">#    118192  15/05/2026  18/05/2026          cookware  ₹1,110    Mumbai Cash on Delivery     0.05           999         yes              0         0</span>
+<span class="c">#    102586  2026-01-17  2026-01-25          cookware  ₹1,150 Bangalore              upi       0%             0         yes              0         0</span>
+<span class="c"># </span>
+<span class="c"># spellings: city 16 | payment 10 | price formats e.g. 2400.00, 1900.00, ₹1,110, ₹1,150</span>
+<span class="c"># </span>
+<span class="c"># after cleaning: city 6 values, payment 5; missing: price 2.8%, delivery 2.1%, past returns 22.1%</span>
+<span class="c"># </span>
+<span class="c"># one column at a time, how well does it alone predict a return (AUC)?</span>
+<span class="c">#    refund_issued    0.98   ← too good: it's only known AFTER the return</span>
+<span class="c">#    past_returns     0.59</span>
+<span class="c">#    days_to_deliver  0.56</span>
+<span class="c">#    price            0.62</span>
+<span class="c">#    order_id         0.51</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bb">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Baseline, then boosting</h2>
+  <p class="lede">Before you buy a robot to sort the post, see how far a clerk with a simple rule gets. Sometimes the robot is only a little faster, and much harder to repair.</p>
+  <div class="scene" data-scene="bb"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Trained on January to April, tested on May and June: the way it will be used.</p>
+  <p style="max-width:78ch;color:var(--body)">Average for everyone: PR-AUC 0.19. <b>Logistic regression 0.37, boosted trees 0.37</b>: the trees win by a hair, because in this data the risk adds up from its parts.</p>
+  <p style="max-width:78ch;color:var(--body)">Random split 0.39 (a little too good); with refund_issued 0.97 (useless in real life).</p>
+  <div class="scroll"><table><thead><tr><th>Model</th><th>AUC</th><th>PR-AUC</th><th>Returned among the riskiest 10%</th></tr></thead><tbody><tr><td>always the average</td><td>0.500</td><td>0.190</td><td>18%</td></tr><tr><td><b>logistic regression</b></td><td>0.706</td><td>0.368</td><td>45%</td></tr><tr><td><b>boosted trees</b></td><td>0.709</td><td>0.374</td><td>46%</td></tr><tr><td>trees, random split</td><td>0.719</td><td>0.392</td><td>48%</td></tr><tr><td>trees + refund_issued</td><td><b>0.980</b></td><td><b>0.973</b></td><td>100%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what “45% among the riskiest 10%” means</h3>
+  <ol class="oneline"><li>May–June: 9,152 orders; the model sorts them by risk.</li><li>The top tenth: 915 orders. 412 of them really came back: 45%.</li><li>Overall only 18.9% come back: the list is 2.4 times as rich.</li><li>If a call costs ₹20 and prevents a return of ₹400 in a third of cases, calling these 915 pays.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Split by time when the future is what you predict.</li><li>Always print the baseline next to the model.</li><li>PR-AUC and “returned among the top k” say what the team will feel.</li><li>Trees win with interactions; check whether your data has them.</li><li>Keep July untouched until the very end.</li></ul></div>
+  <details class="code"><summary>Python: average, logistic, trees, and two traps</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_2.py</a></div><pre><code><span class="c"># Purpose: step 2: a baseline first, then boosting. Trained on January to April, tested on May and June, the way it will be used. Compared with a random split, and with the column that gives the answer away.</span>
+import numpy as np, lightgbm as lgb, warnings
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score as ap, roc_auc_score as auc
+from b18_1 import clean
+from orders import make
+warnings.filterwarnings("ignore")
+def data():
+    raw = make().drop_duplicates(); X = clean(raw); y = raw["returned"].values; old = X["month"] &lt;= 4; return raw, X.drop(columns="month"), y, old.values
+def top10(y, s): k = len(s) // 10; return y[np.argsort(-s)[:k]].mean()          <span class="c"># of the 10% the model finds riskiest, how many really come back?</span>
+def boost(Xa, ya, seed=0): return lgb.LGBMClassifier(n_estimators=300, learning_rate=.05, num_leaves=31, min_child_samples=40, subsample=.8, subsample_freq=1, colsample_bytree=.8, random_state=seed, verbose=-1).fit(Xa, ya)
+def report(name, y, s): print(f"{name:34} AUC {auc(y, s):.3f}   PR-AUC {ap(y, s):.3f}   returns among the riskiest 10%: {top10(y, s):.0%}")
+if __name__ == "__main__":
+    raw, X, y, old = data(); print(f"trained on Jan–Apr: {old.sum():,} orders, tested on May–Jun: {(~old).sum():,}; returned overall {y.mean():.1%}\n")
+    report("always the average", y[~old], np.full((~old).sum(), y[old].mean()))
+    num = X.select_dtypes("number").fillna(X.median(numeric_only=True)); oh = np.c_[num.values, np.eye(6)[X["city"].cat.codes.clip(0, 5)], np.eye(5)[X["payment"].cat.codes.clip(0, 4)], np.eye(4)[X["category"].cat.codes]]; m, s = oh[old].mean(0), oh[old].std(0) + 1e-9
+    report("logistic regression", y[~old], LogisticRegression(max_iter=2000).fit((oh[old] - m) / s, y[old]).predict_proba((oh[~old] - m) / s)[:, 1])
+    g = boost(X[old], y[old]); report("boosted trees (LightGBM)", y[~old], g.predict_proba(X[~old])[:, 1])
+    idx = np.random.default_rng(0).random(len(y)) &lt; .67; report("boosted trees, random split", y[~idx], boost(X[idx], y[idx]).predict_proba(X[~idx])[:, 1])
+    L = X.assign(refund_issued=raw["refund_issued"].values); report("boosted trees + refund_issued", y[~old], boost(L[old], y[old]).predict_proba(L[~old])[:, 1])
+
+<span class="c"># Output:</span>
+<span class="c"># trained on Jan–Apr: 14,848 orders, tested on May–Jun: 9,152; returned overall 18.9%</span>
+<span class="c"># </span>
+<span class="c"># always the average                 AUC 0.500   PR-AUC 0.190   returns among the riskiest 10%: 18%</span>
+<span class="c"># logistic regression                AUC 0.706   PR-AUC 0.368   returns among the riskiest 10%: 45%</span>
+<span class="c"># boosted trees (LightGBM)           AUC 0.709   PR-AUC 0.374   returns among the riskiest 10%: 46%</span>
+<span class="c"># boosted trees, random split        AUC 0.719   PR-AUC 0.392   returns among the riskiest 10%: 48%</span>
+<span class="c"># boosted trees + refund_issued      AUC 0.980   PR-AUC 0.973   returns among the riskiest 10%: 100%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ml">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Tracked runs in MLflow</h2>
+  <p class="lede">A cook trying recipes writes each one down: how much salt, how long, who liked it. Without the notebook, the best dish of the month is gone the day she forgets.</p>
+  <div class="scene" data-scene="ml"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Each run stores its settings, the data’s fingerprint, scores on training and test, and the model file.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Bigger or faster models were better on training and worse on new months</b>: 7 leaves 0.76 → 0.723; learning rate 0.2: 0.95 → 0.668.</p>
+  <p style="max-width:78ch;color:var(--body)">The best is found by a query (sort by test PR-AUC), registered as returns-model, and given the alias “candidate”, which the API loads.</p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>Train AUC</th><th>Test AUC</th><th>Test PR-AUC</th><th>Riskiest 10%</th></tr></thead><tbody><tr><td><b>7 leaves, rate 0.05</b></td><td>0.759</td><td><b>0.723</b></td><td><b>0.394</b></td><td>47.5%</td></tr><tr><td>15 leaves</td><td>0.797</td><td>0.718</td><td>0.384</td><td>47.4%</td></tr><tr><td>31 leaves</td><td>0.854</td><td>0.709</td><td>0.374</td><td>45.8%</td></tr><tr><td>31 leaves, rate 0.02, 1,000 trees</td><td>0.877</td><td>0.704</td><td>0.367</td><td>44.7%</td></tr><tr><td>63 leaves</td><td>0.918</td><td>0.697</td><td>0.360</td><td>44.5%</td></tr><tr><td>31 leaves, rate 0.2</td><td><b>0.951</b></td><td><b>0.668</b></td><td>0.331</td><td>42.2%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: from run to production</h3>
+  <ol class="oneline"><li>Six runs logged; search_runs sorted by test PR-AUC.</li><li>Best: leaves7-lr0.05-trees300. Register its model: returns-model, version 1.</li><li>Alias “candidate” → version 1. The API loads models:/returns-model@candidate.</li><li>Next month’s winner becomes version 2; moving the alias promotes it, moving it back rolls back.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Log the data fingerprint and the split with every run.</li><li>Log train scores too: the gap is the warning.</li><li>Choose with a written rule, by a query.</li><li>Register models; load by alias, never by path.</li><li>Keep a period nobody chooses on, for the final check.</li></ul></div>
+  <details class="code"><summary>Python: six runs, a query, a registered model</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_3.py</a></div><pre><code><span class="c"># Purpose: step 3: every training run written down: settings, the data's fingerprint, the scores, the model itself. Six runs with different settings; then the best one is found by a query, not by memory, and given the name "candidate".</span>
+import hashlib, logging, os, warnings
+os.environ.update(MLFLOW_DISABLE_TELEMETRY="true", DO_NOT_TRACK="1")          <span class="c"># nothing sent anywhere</span>
+import numpy as np, lightgbm as lgb, mlflow
+from sklearn.metrics import average_precision_score as ap, roc_auc_score as auc
+from b18_2 import data, top10
+warnings.filterwarnings("ignore"); [logging.getLogger(n).setLevel(logging.ERROR) for n in ("mlflow", "mlflow.agent", "alembic")]; os.environ["MLFLOW_LOGGING_LEVEL"] = "ERROR"
+URI = "sqlite:////tmp/mlflow.db"
+if __name__ == "__main__":
+    os.path.exists("/tmp/mlflow.db") and os.remove("/tmp/mlflow.db"); mlflow.set_tracking_uri(URI); mlflow.set_experiment("returns"); raw, X, y, old = data(); fp = hashlib.sha256(raw.to_csv(index=False).encode()).hexdigest()[:10]
+    for leaves, lr, trees in ((7, .05, 300), (15, .05, 300), (31, .05, 300), (63, .05, 300), (31, .2, 300), (31, .02, 1000)):
+        with mlflow.start_run(run_name=f"leaves{leaves}-lr{lr}-trees{trees}"):
+            m = lgb.LGBMClassifier(n_estimators=trees, learning_rate=lr, num_leaves=leaves, min_child_samples=40, subsample=.8, subsample_freq=1, colsample_bytree=.8, random_state=0, verbose=-1).fit(X[old], y[old]); s = m.predict_proba(X[~old])[:, 1]
+            mlflow.log_params({"num_leaves": leaves, "learning_rate": lr, "n_estimators": trees, "data": fp, "train": "Jan-Apr", "test": "May-Jun"}); mlflow.log_metrics({"auc": auc(y[~old], s), "pr_auc": ap(y[~old], s), "top10": top10(y[~old], s), "train_auc": auc(y[old], m.predict_proba(X[old])[:, 1])})
+            mlflow.lightgbm.log_model(m.booster_, name="model", input_example=X[old].head(2))
+    runs = mlflow.search_runs(order_by=["metrics.pr_auc DESC"]); print(runs[["tags.mlflow.runName", "metrics.train_auc", "metrics.auc", "metrics.pr_auc", "metrics.top10"]].round(3).to_string(index=False))
+    best = runs.iloc[0]; v = mlflow.register_model(f"runs:/{best.run_id}/model", "returns-model"); mlflow.MlflowClient().set_registered_model_alias("returns-model", "candidate", v.version); print(f"\nbest by PR-AUC: {best['tags.mlflow.runName']}, registered as returns-model version {v.version}, alias “candidate”; data fingerprint {fp}")
+
+<span class="c"># Output:</span>
+<span class="c">#       tags.mlflow.runName  metrics.train_auc  metrics.auc  metrics.pr_auc  metrics.top10</span>
+<span class="c">#   leaves7-lr0.05-trees300              0.759        0.723           0.394          0.475</span>
+<span class="c">#  leaves15-lr0.05-trees300              0.797        0.718           0.384          0.474</span>
+<span class="c">#  leaves31-lr0.05-trees300              0.854        0.709           0.374          0.458</span>
+<span class="c"># leaves31-lr0.02-trees1000              0.877        0.704           0.367          0.447</span>
+<span class="c">#  leaves63-lr0.05-trees300              0.918        0.697           0.360          0.445</span>
+<span class="c">#   leaves31-lr0.2-trees300              0.951        0.668           0.331          0.422</span>
+<span class="c"># Successfully registered model 'returns-model'.</span>
+<span class="c"># Created version '1' of model 'returns-model'.</span>
+<span class="c"># </span>
+<span class="c"># best by PR-AUC: leaves7-lr0.05-trees300, registered as returns-model version 1, alias “candidate”; data fingerprint fee6580e06</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="api">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>An API for predictions</h2>
+  <p class="lede">A bank counter accepts a form only if every box is filled in properly. Behind the counter, the clerk follows the same rules as the bank’s head office, not his own version of them.</p>
+  <div class="scene" data-scene="api"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">FastAPI with a declared input shape; the registered model loaded by alias; the same clean() as training. One order: 0.824.</p>
+  <p style="max-width:78ch;color:var(--body)">Wrong input (“many” returns, “maybe”, no price) gets 422 and the field’s name before any model runs.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>An endpoint that skips the cleaning reads half the prices as missing, and changes 12% of predictions by more than 0.05, without any error.</b></p>
+  <div class="scroll"><table><thead><tr><th>Request</th><th>Answer</th></tr></thead><tbody><tr><td>a proper order</td><td>200, return probability 0.824</td></tr><tr><td>past_returns “many”</td><td>422: past_returns must be an integer</td></tr><tr><td>first_order “maybe”</td><td>422: must be yes or no</td></tr><tr><td>no price</td><td>422: price is required</td></tr><tr><td><b>cleaning skipped (300 orders)</b></td><td><b>12% changed by &gt; 0.05, no error</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: catching training–serving skew</h3>
+  <ol class="oneline"><li>Take 100 rows from the training data, with their predictions from training.</li><li>Send the same 100 raw rows through the API.</li><li>Compare: every prediction must be identical, to the third digit.</li><li>Any difference means the API prepares data differently from training: stop and find it.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One clean() imported by training and API.</li><li>Declare the input shape; let the framework refuse bad requests.</li><li>Return the model’s name and version with every answer.</li><li>A test that sends training rows through the API.</li><li>Log inputs and outputs (without personal data) for drift checks.</li></ul></div>
+  <details class="code"><summary>Python: the API, bad input, and skipped cleaning</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_4.py</a></div><pre><code><span class="c"># Purpose: step 4: an API for predictions. FastAPI with a checked input shape, the registered model loaded by its alias, and the same clean() as in training. Then the classic bug: an API that skips the cleaning gets prices as text and quietly predicts something else.</span>
+import os, time, warnings
+os.environ.update(MLFLOW_DISABLE_TELEMETRY="true", DO_NOT_TRACK="1"); warnings.filterwarnings("ignore")
+import logging; [logging.getLogger(n).setLevel(logging.ERROR) for n in ("mlflow", "mlflow.agent")]
+import mlflow, numpy as np, pandas as pd
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, Field
+from b18_1 import clean
+mlflow.set_tracking_uri("sqlite:////tmp/mlflow.db"); MODEL = mlflow.lightgbm.load_model("models:/returns-model@candidate")
+class Order(BaseModel):          <span class="c"># what a caller must send: the same fields as the export, as text where the export has text</span>
+    ordered: str; delivered: str = "NA"; category: str; price: str; city: str; payment: str; discount: str = ""; past_returns: int = Field(-1, ge=-1, le=999); first_order: str = Field("no", pattern="^(yes|no)$")
+app = FastAPI()
+COLS = None
+@app.post("/predict")
+def predict(o: Order):
+    X = clean(pd.DataFrame([o.model_dump()])).drop(columns="month")[COLS]; p = float(MODEL.predict(X)[0]); return {"return_probability": round(p, 3), "model": "returns-model@candidate"}
+@app.post("/predict_unclean")          <span class="c"># the bug: someone “simplified” it and turned the text into numbers directly</span>
+def predict_unclean(o: Order):
+    X = clean(pd.DataFrame([o.model_dump()])).drop(columns="month")[COLS]; X["price"] = pd.to_numeric(pd.Series([o.price]), errors="coerce").values; return {"return_probability": round(float(MODEL.predict(X)[0]), 3)}
+if __name__ == "__main__":
+    from b18_2 import data
+    raw, X, y, old = data(); COLS = list(X.columns); c = TestClient(app)
+    o = {"ordered": "15/05/2026", "delivered": "21/05/2026", "category": "kitchen appliance", "price": "₹4,999", "city": "Bombay", "payment": "cash on delivery", "discount": "20%", "past_returns": 2, "first_order": "no"}
+    r = c.post("/predict", json=o); print("POST /predict →", r.status_code, r.json())
+    for bad in ({**o, "past_returns": "many"}, {**o, "first_order": "maybe"}, {k: v for k, v in o.items() if k != "price"}): r = c.post("/predict", json=bad); print("bad input →", r.status_code, r.json()["detail"][0]["msg"][:60], "|", r.json()["detail"][0]["loc"][-1])
+    t = time.perf_counter(); [c.post("/predict", json=o) for _ in range(200)]; print(f"\n200 requests: {(time.perf_counter() - t) / 200 * 1000:.1f} ms each")
+    test = raw[~old].head(300); a = [c.post("/predict", json=Order(**{k: (str(v) if k != "past_returns" else int(v)) for k, v in row.items() if k in Order.model_fields}).model_dump()).json()["return_probability"] for _, row in test.iterrows()]
+    b = [c.post("/predict_unclean", json=Order(**{k: (str(v) if k != "past_returns" else int(v)) for k, v in row.items() if k in Order.model_fields}).model_dump()).json()["return_probability"] for _, row in test.iterrows()]
+    t = pd.to_numeric(test["price"], errors="coerce").isna().mean(); print(f"300 test orders: price unreadable without cleaning in {t:.0%}; prediction changed by more than 0.05 in {np.mean(np.abs(np.array(a) - b) &gt; .05):.0%}; no error, no warning")
+
+<span class="c"># Output:</span>
+<span class="c"># POST /predict → 200 {'return_probability': 0.824, 'model': 'returns-model@candidate'}</span>
+<span class="c"># bad input → 422 Input should be a valid integer, unable to parse string as a | past_returns</span>
+<span class="c"># bad input → 422 String should match pattern '^(yes|no)$' | first_order</span>
+<span class="c"># bad input → 422 Field required | price</span>
+<span class="c"># </span>
+<span class="c"># 200 requests: 11.9 ms each</span>
+<span class="c"># 300 test orders: price unreadable without cleaning in 51%; prediction changed by more than 0.05 in 12%; no error, no warning</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="dr">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>A drift check</h2>
+  <p class="lede">A shop that sold umbrellas all year notices in May that half its customers are now tourists. The umbrellas are the same; who buys them, and why, isn’t.</p>
+  <div class="scene" data-scene="dr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A normal July: every column’s PSI at most 0.02; expected 18.8%, real 19.3%.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>A changed July: city 0.56 and payment 0.47, both over 0.25</b>; prices up a fifth (0.10).</p>
+  <p style="max-width:78ch;color:var(--body)">The model still ranks well (AUC 0.707), but expects 22.0% and 24.1% come back: EMI orders return more. Watch level and ranking.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>July as usual</th><th>July changed</th></tr></thead><tbody><tr><td>PSI city</td><td>0.00</td><td><b>0.56</b></td></tr><tr><td>PSI payment</td><td>0.00</td><td><b>0.47</b></td></tr><tr><td>PSI price</td><td>0.00</td><td>0.10</td></tr><tr><td>expected returns</td><td>18.8%</td><td>22.0%</td></tr><tr><td>real returns</td><td>19.3%</td><td><b>24.1%</b></td></tr><tr><td>AUC</td><td>0.699</td><td>0.707</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: PSI for one column</h3>
+  <ol class="oneline"><li>City shares, Jan–Apr: Pune 30%, Mumbai 25%, … Nagpur 5%.</li><li>July: Nagpur 30%, the others smaller.</li><li>For each city: (July − before) × ln(July / before). Nagpur: (0.30 − 0.05) × ln 6 = 0.45.</li><li>Sum over all cities: 0.56. Over 0.25: act.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>PSI daily on inputs; expected vs real weekly when labels arrive.</li><li>A quiet month belongs in the report too.</li><li>Ranking (AUC) and level (expected rate) can drift separately.</li><li>Labels for returns take weeks: plan for the delay.</li><li>Drift is a reason to look, not automatically to retrain.</li></ul></div>
+  <details class="code"><summary>Python: July as usual, and changed</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_5.py</a></div><pre><code><span class="c"># Purpose: step 5: a drift check. July arrives: once as usual, once changed (a new city grows fast, prices up 20%, EMI becomes common). Which columns moved (PSI), does the model's average still match the real return rate, and does its ranking still hold?</span>
+import numpy as np, pandas as pd, warnings
+from sklearn.metrics import roc_auc_score as auc
+from b18_1 import clean
+from b18_2 import boost, data
+from orders import make
+warnings.filterwarnings("ignore")
+def psi(a, b, cat=False):          <span class="c"># population stability index: 0.1 = look, 0.25 = act</span>
+    if cat: A, B = a.value_counts(normalize=True), b.value_counts(normalize=True); k = A.index.union(B.index); p, q = A.reindex(k, fill_value=0) + 1e-4, B.reindex(k, fill_value=0) + 1e-4
+    else: e = np.unique(np.nanquantile(a, np.linspace(0, 1, 11))); p, q = (np.histogram(np.clip(x[~np.isnan(x)], e[0], e[-1]), e)[0] / max((~np.isnan(x)).sum(), 1) + 1e-4 for x in (np.asarray(a, float), np.asarray(b, float)))
+    return float(np.sum((q - p) * np.log(q / p)))
+if __name__ == "__main__":
+    raw, X, y, old = data(); m = boost(X[old], y[old]); base = X[old]
+    for name, shift in (("July as usual", False), ("July changed", True)):
+        r = make(4000, seed=7, months=(7,), shift=shift).drop_duplicates(); J = clean(r).drop(columns="month"); s = m.predict_proba(J)[:, 1]
+        P = {c: psi(base[c], J[c], str(J[c].dtype) == "category") for c in J.columns}; top = sorted(P.items(), key=lambda x: -x[1])[:4]
+        print(f"{name}: columns that moved most (PSI): " + ", ".join(f"{c} {v:.2f}" + (" ⚠" if v &gt; .25 else "") for c, v in top))
+        print(f"   the model expects {s.mean():.1%} returns, really {r['returned'].mean():.1%}; AUC {auc(r['returned'], s):.3f} (May–Jun: {auc(y[~old], m.predict_proba(X[~old])[:, 1]):.3f})\n")
+
+<span class="c"># Output:</span>
+<span class="c"># July as usual: columns that moved most (PSI): days_to_deliver 0.02, price 0.00, category 0.00, payment 0.00</span>
+<span class="c">#    the model expects 18.8% returns, really 19.3%; AUC 0.699 (May–Jun: 0.709)</span>
+<span class="c"># </span>
+<span class="c"># July changed: columns that moved most (PSI): city 0.56 ⚠, payment 0.47 ⚠, price 0.10, days_to_deliver 0.07</span>
+<span class="c">#    the model expects 22.0% returns, really 24.1%; AUC 0.707 (May–Jun: 0.709)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="xp">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Explaining one prediction</h2>
+  <p class="lede">A doctor who says “your risk is high” isn’t much use. “Your risk is high mostly because of your blood pressure, then your weight” is something you can act on.</p>
+  <div class="scene" data-scene="xp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The average order: 15%; this one: 85% (the trees from step 2). The difference splits exactly into one push per column, in log-odds.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Two returns before +1.02, six days to deliver +0.64, cash on delivery +0.63</b>; Mumbai −0.10.</p>
+  <p style="max-width:78ch;color:var(--body)">What if: UPI 0.77, two-day delivery 0.58, all three changes 0.11. Some are levers, some aren’t.</p>
+  <div class="scroll"><table><thead><tr><th>Column</th><th>This order</th><th>Push (log-odds)</th></tr></thead><tbody><tr><td>past returns</td><td>2</td><td><b>+1.02</b></td></tr><tr><td>days to deliver</td><td>6</td><td>+0.64</td></tr><tr><td>payment</td><td>cash on delivery</td><td>+0.63</td></tr><tr><td>category</td><td>kitchen appliance</td><td>+0.57</td></tr><tr><td>price</td><td>4,999</td><td>+0.52</td></tr><tr><td>discount</td><td>0.2</td><td>+0.23</td></tr><tr><td>city</td><td>Mumbai</td><td>−0.10</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the pushes add up</h3>
+  <ol class="oneline"><li>The average order: log-odds −1.73 (15%).</li><li>Add the pushes: +1.02 + 0.64 + 0.63 + 0.57 + 0.52 + 0.23 − 0.10 − 0.06 + 0.04 = +3.49.</li><li>−1.73 + 3.49 = 1.76 → 1 / (1 + e^−1.76) = 0.85.</li><li>Exactly what the model said: nothing is left over.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>LightGBM gives these pushes itself (pred_contrib).</li><li>Explain in log-odds; show per cent to people.</li><li>A push is the model’s reason, not the customer’s.</li><li>What-ifs show levers; check which ones the shop controls.</li><li>Global importance from the average size of pushes, not from split counts.</li></ul></div>
+  <details class="code"><summary>Python: one order taken apart</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_6.py</a></div><pre><code><span class="c"># Purpose: step 6: explaining one prediction. For the order from the API (0.82), how much did each column push it up or down? The pieces add up exactly to the model's score. Then: what across all orders matters most, and what would change this one.</span>
+import numpy as np, pandas as pd, warnings
+import lightgbm as lgb
+from b18_1 import clean
+from b18_2 import boost, data
+warnings.filterwarnings("ignore")
+if __name__ == "__main__":
+    raw, X, y, old = data(); m = boost(X[old], y[old], seed=0)
+    o = pd.DataFrame([{"ordered": "15/05/2026", "delivered": "21/05/2026", "category": "kitchen appliance", "price": "₹4,999", "city": "Bombay", "payment": "cash on delivery", "discount": "20%", "past_returns": 2, "first_order": "no"}]); x = clean(o).drop(columns="month")[X.columns]
+    for c in x.columns:
+        if str(X[c].dtype) == "category": x[c] = pd.Categorical(x[c], categories=X[c].cat.categories)
+    c = m.booster_.predict(x, pred_contrib=True)[0]; base, parts = c[-1], dict(zip(X.columns, c[:-1])); p = 1 / (1 + np.exp(-(base + sum(parts.values()))))
+    print(f"this order: probability {p:.2f} (the model says {m.predict_proba(x)[0, 1]:.2f}); average order: {1 / (1 + np.exp(-base)):.2f}\nwhat pushed it (in log-odds, they add up exactly):")
+    for k, v in sorted(parts.items(), key=lambda kv: -abs(kv[1])): print(f"   {k:16} {str(x[k].iloc[0]):&gt;18}  {v:+.2f}")
+    allc = m.booster_.predict(X[~old], pred_contrib=True)[:, :-1]; imp = pd.Series(np.abs(allc).mean(0), X.columns).sort_values(ascending=False); print("\nacross May–Jun, average size of each column's push:", ", ".join(f"{k} {v:.2f}" for k, v in imp.head(5).items()))
+    for what, change in (("paid by UPI instead", {"payment": "UPI"}), ("delivered in 2 days", {"delivered": "17/05/2026"}), ("no returns before", {"past_returns": 0}), ("all three", {"payment": "UPI", "delivered": "17/05/2026", "past_returns": 0})):
+        z = clean(o.assign(**change)).drop(columns="month")[X.columns]
+        for c in z.columns:
+            if str(X[c].dtype) == "category": z[c] = pd.Categorical(z[c], categories=X[c].cat.categories)
+        print(f"   if {what:22} → {m.predict_proba(z)[0, 1]:.2f}")
+
+<span class="c"># Output:</span>
+<span class="c"># this order: probability 0.85 (the model says 0.85); average order: 0.15</span>
+<span class="c"># what pushed it (in log-odds, they add up exactly):</span>
+<span class="c">#    past_returns                    2.0  +1.02</span>
+<span class="c">#    days_to_deliver                   6  +0.64</span>
+<span class="c">#    payment                         cod  +0.63</span>
+<span class="c">#    category          kitchen appliance  +0.57</span>
+<span class="c">#    price                          4999  +0.52</span>
+<span class="c">#    discount                        0.2  +0.23</span>
+<span class="c">#    city                         Mumbai  -0.10</span>
+<span class="c">#    first_order                       0  -0.06</span>
+<span class="c">#    past_unknown                      0  +0.04</span>
+<span class="c"># </span>
+<span class="c"># across May–Jun, average size of each column's push: category 0.41, past_returns 0.35, days_to_deliver 0.29, price 0.27, payment 0.27</span>
+<span class="c">#    if paid by UPI instead    → 0.77</span>
+<span class="c">#    if delivered in 2 days    → 0.58</span>
+<span class="c">#    if no returns before      → 0.61</span>
+<span class="c">#    if all three              → 0.11</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “predict returns and put it into production”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Data</b><span>clean, leaks, time split</span></div><div><b>2. Model</b><span>baseline, boosting, tracked</span></div><div><b>3. Serve</b><span>schema, one pipeline, alias</span></div><div><b>4. Operate</b><span>drift, explain, retrain</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d start with the data: one cleaning function that both training and the API import, duplicates removed, missing values kept with indicators, and a check of when each column becomes known; refund_issued scored 0.98 alone because it’s filled in after the return, so it goes. I split by time, train on earlier months and test on later ones, and print a baseline: here logistic regression reached PR-AUC 0.37 and boosted trees the same, because the risk was mostly additive. Every run is tracked with settings, data fingerprint and scores, and the best is chosen by a query and registered with an alias; bigger trees overfit. The API validates input with a schema, cleans with the same function and loads the model by alias; I test it by sending training rows through it, because skipping the cleaning silently changed one prediction in eight. In production I watch PSI per column daily and expected against actual returns weekly: in a changed month the ranking held but the level was two points low, which a recalibration fixes in minutes; retraining when the ranking falls. And per-prediction Shapley values give the returns team reasons and levers.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Labels take weeks. How do you monitor before they arrive?</li><li>The returns team wants to call the riskiest. How many?</li><li>How would you make the API faster?</li><li>When would you retrain on a schedule instead of on drift?</li><li>How do you explain the model to someone non-technical?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Leaks</th><td>A review of “when is each column known?” before any training. Most leaks are found by asking, not by modelling.</td></tr><tr><th>Simple first</th><td>Ship the simplest model that’s within noise of the best: cheaper to run, explain and debug.</td></tr><tr><th>One pipeline</th><td>Training and serving share code, tested by replaying training rows.</td></tr><tr><th>Decision</th><td>Turn scores into an action with a cost: how many to call, at what threshold, for what saving.</td></tr><tr><th>Monitoring</th><td>Inputs daily (PSI), outputs daily (score distribution), outcomes weekly (calibration, AUC).</td></tr><tr><th>Retraining</th><td>On a schedule plus on alarms; the gate from B17 before promotion.</td></tr><tr><th>Fairness</th><td>Check results per city and payment group: different error rates can mean unfair treatment.</td></tr><tr><th>Ownership</th><td>A named owner for the model, its data and its alerts.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">July has changed. Use its first two weeks to decide, and its last two weeks to judge: keep the old model, correct only its level (add a constant to every log-odds), or retrain with the first two weeks added.</p>
+  <p style="max-width:78ch;color:var(--body)">Compare ranking (AUC) and level (expected against real returns) for the three.</p>
+  <details class="code"><summary>Solution: retrain, or only correct the level?</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b18_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b18_7.py</a></div><pre><code><span class="c"># Purpose: solution to the exercise: July has changed. Retrain, or only correct the level? The first two weeks of July are used to decide, the last two weeks to judge: ranking (AUC) and level (expected against real returns).</span>
+import numpy as np, pandas as pd, warnings
+from sklearn.metrics import roc_auc_score as auc
+from b18_1 import clean
+from b18_2 import boost, data
+from orders import make
+warnings.filterwarnings("ignore")
+if __name__ == "__main__":
+    raw, X, y, old = data(); r = make(4000, seed=7, months=(7,), shift=True).drop_duplicates(); J = clean(r); early = (pd.to_datetime(r["ordered"], format="mixed", dayfirst=True).dt.day &lt;= 14).values; J = J.drop(columns="month"); yj = r["returned"].values
+    m = boost(X[old], y[old]); s0 = m.predict_proba(J)[:, 1]
+    lo = np.log(s0 / (1 - s0)); shift = np.log(yj[early].mean() / (1 - yj[early].mean())) - np.log(s0[early].mean() / (1 - s0[early].mean())); s1 = 1 / (1 + np.exp(-(lo + shift)))          <span class="c"># only the level: add a constant to every log-odds</span>
+    n = boost(pd.concat([X, J[early]]), np.r_[y, yj[early]]); s2 = n.predict_proba(J)[:, 1]
+    print(f"judged on the last two weeks of July ({(~early).sum()} orders, really {yj[~early].mean():.1%} returned):")
+    for name, s in (("old model", s0), ("old model, level corrected", s1), ("retrained with early July", s2)): print(f"   {name:28} AUC {auc(yj[~early], s[~early]):.3f}   expects {s[~early].mean():.1%}")
+    assert abs(s1[~early].mean() - yj[~early].mean()) &lt; abs(s0[~early].mean() - yj[~early].mean()); print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># judged on the last two weeks of July (1924 orders, really 23.7% returned):</span>
+<span class="c">#    old model                    AUC 0.700   expects 21.9%</span>
+<span class="c">#    old model, level corrected   AUC 0.700   expects 23.9%</span>
+<span class="c">#    retrained with early July    AUC 0.706   expects 23.3%</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Is calling risky orders worth it?</h2>
+  <p class="lede">Model quality and costs → how many to call and what it saves.</p>
+  <div class="calc">
+   <div>
+    <label for="nO">Orders a month<input id="nO" type="number" inputmode="decimal" min="0" step="any" value="30000"></label>
+    <label for="rO">Returned, %<input id="rO" type="number" inputmode="decimal" min="0" step="any" value="19"></label>
+    <label for="kO">Call the riskiest, %<input id="kO" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <label for="hO">Returned among those, %<input id="hO" type="number" inputmode="decimal" min="0" step="any" value="45"></label>
+    <label for="sO">Returns a call prevents, %<input id="sO" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="vO">Cost of a return, ₹<input id="vO" type="number" inputmode="decimal" min="0" step="any" value="400"></label>
+    <label for="cO">Cost of a call, ₹<input id="cO" type="number" inputmode="decimal" min="0" step="any" value="20"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="30000|19|10|45|30|400|20">our model</button><button class="chip" type="button" data-p="30000|19|10|19|30|400|20">no model (random calls)</button><button class="chip" type="button" data-p="30000|19|25|35|30|400|20">call more</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>16 → 6</b><span>city spellings</span></div><div><b>480</b><span>duplicate rows</span></div><div><b>0.98</b><span>AUC of a leaking column</span></div><div><b>0.19 / 0.37</b><span>PR-AUC: average / model</span></div><div><b>0.706 vs 0.709</b><span>logistic vs trees</span></div><div><b>0.723 vs 0.668</b><span>7 leaves vs fast rate</span></div><div><b>@candidate</b><span>the alias the API loads</span></div><div><b>12%</b><span>changed without cleaning</span></div><div><b>11.9 ms</b><span>per request</span></div><div><b>0.56</b><span>PSI of city in July</span></div><div><b>22.0 vs 24.1%</b><span>expected vs real</span></div><div><b>+1.02</b><span>push of past returns</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B18 in AI Engineer, Volume 5. That was B18. Next: B19, serving and load-testing an open model: first-token and per-token time, batch size and quantization, the breaking point, and the cost per million tokens.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Messy columns made clean","objects":[{"id":"c0","type":"box","x":40,"y":96,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"c1","type":"box","x":84,"y":96,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"c2","type":"box","x":128,"y":96,"w":1,"d":1,"h":0.6,"t":"red","name":""},{"id":"c3","type":"box","x":172,"y":96,"w":1,"d":1,"h":0.6,"t":"lime","name":""},{"id":"c4","type":"box","x":216,"y":96,"w":1,"d":1,"h":0.6,"t":"lime","name":""},{"id":"c5","type":"box","x":260,"y":96,"w":1,"d":1,"h":0.6,"t":"lime","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"0.97 with a leak, 0.37 honest","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.5,"t":"red","name":"0.97"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.95,"t":"lime","name":"0.37"}],"steps":[{"o":{},"f":[]}]},"mc":{"own":1,"vb":[420,222],"label":"An export, as it really looks","mean":{"red":"Messy","lime":"Clean","amber":"Missing, marked","purple":"Gives the answer away"},"objects":[{"id":"c0","type":"box","x":30,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"price","pb":1},{"id":"c1","type":"box","x":84,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"city","pb":1},{"id":"c2","type":"box","x":138,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"dates","pb":1},{"id":"c3","type":"box","x":192,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"pay","pb":1},{"id":"c4","type":"box","x":246,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"disc","pb":1},{"id":"c5","type":"box","x":300,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"past","pb":1},{"id":"c6","type":"box","x":354,"y":150,"w":1.1,"d":1.1,"h":0.7,"t":"red","name":"refund","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"seven columns of 24,480 rows"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one row","rows":["price  “₹1,110”","city   “ PUNE ”","date   “15 May 2026”","past   999"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"16 cities, 10 ways to pay","m":[["Price","₹1,110 · 1110 · Rs. 1110"],["City","Pune · pune · Poona"],["Dates","three formats"],["Copies","480 rows twice"]],"o":{"z":{"p":"=a spreadsheet from five hands","pt":"red"}},"f":[],"what":"The export of 24,480 orders: prices as text in four formats, <b>16 spellings of 6 cities<\/b>, 10 of 5 ways to pay, dates in three formats, missing values as “NA”, blank or 999, and 480 rows that appear twice. This is what “tabular data” means in an interview, and at work.","say":"Real-world tabular data hygiene.","ask":["Why not clean it in a spreadsheet?","Because the API must clean every new order the same way. Cleaning has to be code."]},{"title":"One function cleans everything","m":[["Prices","numbers"],["Cities","16 → 6"],["Payments","10 → 5"],["Copies","removed"]],"o":{"c0":{"t":"lime"},"c1":{"t":"lime"},"c2":{"t":"lime"},"c3":{"t":"lime"},"c4":{"t":"lime"},"k":{"t":"lime","nm":"clean(df)","rows":["“₹1,110” → 1110","“ PUNE ” → Pune","dates → days","“20%”, 0.2 → 0.2"],"hl":{"0":"lime"}},"z":{"p":"=one recipe, used twice","pt":"lime"}},"f":[],"what":"<b>One function, clean(), does it all<\/b>: prices to numbers, spellings to one city, two dates to “days to deliver”, “20%” and 0.2 to 0.2. Training calls it, and later the API calls the same function. Two copies of cleaning drift apart; one can’t.","say":"Single feature pipeline for training and serving.","ask":["What about cities nobody thought of?","“other”: the model can handle an unknown, it can’t handle a crash."]},{"title":"Missing: marked, not guessed","m":[["Price","2.8% missing"],["Delivery","2.1%"],["Past returns","22.1% unknown"],["Unknown","a column of its own"]],"o":{"c5":{"t":"amber"},"c0":{"t":"lime"},"c1":{"t":"lime"},"c2":{"t":"lime"},"c3":{"t":"lime"},"c4":{"t":"lime"},"k":{"t":"amber","nm":"missing","rows":["price        2.8%","delivery     2.1%","past returns 22.1%","  + past_unknown 0/1"],"hl":{"2":"amber"}},"z":{"p":"=“don’t know” is information","pt":"amber"}},"f":[],"what":"Missing values stay missing (trees handle them), and where it matters, a column says so: <b>past returns unknown for 22%<\/b>, often new customers. “Unknown” can predict something; filling it with 0 hides it. And 999 is not a number of returns: it’s a missing value in disguise.","say":"Explicit missingness indicators.","ask":["Should I fill with the average?","For a linear model you must fill something. Add the indicator, then fill."]},{"title":"refund_issued: AUC 0.98 alone","m":[["refund_issued alone","AUC 0.98"],["past_returns alone","0.59"],["price alone","0.62"],["Why","it’s known only after the return"]],"o":{"c6":{"t":"purple"},"c0":{"t":"lime"},"c1":{"t":"lime"},"c2":{"t":"lime"},"c3":{"t":"lime"},"c4":{"t":"lime"},"c5":{"t":"amber"},"k":{"t":"purple","nm":"alone, AUC","rows":["refund_issued  0.98","price          0.62","past_returns   0.59","order_id       0.51"],"hl":{"0":"purple"}},"z":{"p":"=the answer key in the question","pt":"purple"}},"f":[],"what":"Try each column alone: most say a little (0.55 to 0.62), but <b>refund_issued says nearly everything: 0.98<\/b>. It’s filled in after the item comes back. A model trained with it would look perfect and be useless at the moment of ordering. Any single column that good is a question, not a gift (topic 7).","say":"Leakage detection by single-feature scores.","ask":["How else do you find leaks?","Ask when each column is known. If it’s after the moment you predict, it goes."]}]},"bb":{"own":1,"vb":[420,222],"label":"A baseline first","mean":{"gray":"Average","blue":"Logistic","lime":"Boosted trees","red":"Leak or optimistic"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"avg","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"lr","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"gbm","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"rand","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"leak","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"PR-AUC on May–June"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the split","rows":["train: Jan–Apr","  14,848 orders","test: May–Jun","  9,152 orders"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Always the average: 0.19","m":[["Returned","18.9%"],["PR-AUC","0.19"],["Riskiest 10%","18% returned"],["It’s","the floor"]],"o":{"x1":{"t":"gray","h":0.5,"p":"=.19"},"z":{"p":"=guessing the weather is like yesterday","pt":"gray"}},"f":[],"what":"The floor: predict the average for everyone. PR-AUC equals the return rate, <b>0.19<\/b>, and among the “riskiest” 10% just 18% come back. Every model has to beat this, on orders from <b>later months<\/b> than it was trained on, because that’s how it will be used.","say":"Baselines and time-based splits.","ask":["Why PR-AUC and not only AUC?","With 19% positives, PR-AUC shows how many of the flagged are real. It’s what the returns team feels."]},{"title":"Logistic regression: 0.37","m":[["AUC","0.706"],["PR-AUC","0.368"],["Riskiest 10%","45%"],["Lines","a few"]],"o":{"x2":{"t":"blue","h":0.97,"p":"=.37"},"k":{"t":"blue","nm":"logistic regression","rows":["AUC        0.706","PR-AUC     0.368","top 10%      45%",""],"hl":{"1":"blue"}},"z":{"p":"=a straight line already helps","pt":"blue"}},"f":[],"what":"Logistic regression on the cleaned columns: <b>PR-AUC 0.37<\/b>, and 45% of the riskiest tenth come back, 2.5 times the average. A few lines and two seconds. Without this number you can’t tell whether the next model is good or only complicated.","say":"Simple strong baseline (topic 12).","ask":["Why not start with boosting?","You might, but only with this next to it. Here it turns out to matter a lot."]},{"title":"Boosted trees: 0.37 too","m":[["AUC","0.709"],["PR-AUC","0.374"],["Riskiest 10%","46%"],["Gain","!practically none"]],"o":{"x3":{"t":"lime","h":0.98,"p":"=.37"},"k":{"t":"amber","nm":"trees vs logistic","rows":["AUC  0.709 vs 0.706","PR   0.374 vs 0.368","top  46% vs 45%","within noise"],"hl":{"3":"amber"}},"z":{"p":"=a bigger hammer, same nail","pt":"amber"}},"f":[],"what":"LightGBM, the usual winner on tables: <b>0.709 against 0.706<\/b>, within noise. In this data the risk adds up from its parts (the world was built that way), and a straight line on the right scale catches it. Boosting wins when columns interact; it’s no magic when they don’t.","say":"Model choice vs data structure (topic 13).","ask":["Which one would you ship?","The simpler one, unless the trees win clearly on fresh data. Easier to explain, faster, harder to break."]},{"title":"Random split 0.39, with the leak 0.97","m":[["Random split","0.39: a little too good"],["With refund_issued","!0.97"],["Riskiest 10%","!100%"],["Real use","0.37"]],"o":{"x4":{"t":"red","h":1.03,"p":"=.39"},"x5":{"t":"red","h":2.55,"p":"=.97"},"k":{"t":"red","nm":"too good","rows":["random split   0.392","+ refund       0.973","real (by time) 0.374",""],"hl":{"1":"red"}},"z":{"p":"=practising with the answers","pt":"red"}},"f":[],"what":"Mixing all months at random gives 0.39: <b>slightly too optimistic<\/b>, because training and test share the same weeks. With refund_issued it’s 0.97 and every flagged order comes back: a model that would fail on its first day. The honest number is the one by time, without leaks: 0.37.","say":"Optimistic evaluation from leakage and shuffling.","ask":["How big can the random-split error get?","Here small. With trends or seasons, much larger: always split by time if the future is what you predict."]}]},"ml":{"own":1,"vb":[420,256],"label":"Six runs, written down","mean":{"purple":"Run","lime":"Best on test","red":"Overfits","gray":"Registry"},"objects":[{"id":"r0","type":"box","x":30,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":"7","pb":1},{"id":"r1","type":"box","x":74,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":"15","pb":1},{"id":"r2","type":"box","x":118,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":"31","pb":1},{"id":"r3","type":"box","x":162,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":"63","pb":1},{"id":"r4","type":"box","x":206,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":".2","pb":1},{"id":"r5","type":"box","x":250,"y":150,"w":0.95,"d":0.95,"h":0.5,"t":"purple","name":".02","pb":1},{"id":"rg","type":"cyl","x":350,"y":180,"r":1,"h":0.8,"t":"gray","name":"registry","pb":1,"g":1},{"id":"n","type":"tag","x":122,"y":30,"name":"runs: leaves or learning rate"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"each run stores","rows":["settings, data print","train and test scores","the model itself","who, when"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Every run: settings, data, scores","m":[["Settings","leaves, rate, trees"],["Data","fingerprint fee6580e06"],["Scores","train and test"],["Model","stored with it"]],"o":{"rg":{"g":1},"z":{"p":"=a lab notebook that writes itself","pt":"purple"}},"f":[],"what":"Each training run writes down <b>what was tried and what came out<\/b>: the settings, a fingerprint of the data, the scores on training and test, and the model file itself. Six runs, six entries. Three months later “which model is in production and how was it made?” has an answer.","say":"Experiment tracking (topic 149).","ask":["Why the data fingerprint?","The same settings on different data are a different experiment. Without it, scores can’t be compared."]},{"title":"More leaves: train up, test down","m":[["7 leaves","train 0.76, test 0.723"],["31 leaves","0.85, 0.709"],["63 leaves","0.92, 0.697"],["Rate 0.2","0.95, !0.668"]],"o":{"r0":{"t":"lime","h":1.2},"r1":{"t":"purple","h":1},"r2":{"t":"purple","h":0.9},"r3":{"t":"red","h":0.7},"r4":{"t":"red","h":0.4},"r5":{"t":"purple","h":0.85},"k":{"t":"red","nm":"train → test AUC","rows":["7 leaves   .76 → .723","31         .85 → .709","63         .92 → .697","rate 0.2   .95 → .668"],"hl":{"0":"lime","3":"red"}},"z":{"p":"=learning the exam by heart","pt":"red"}},"f":[],"what":"The table shows it plainly: the bigger or faster the model, the <b>better on training and the worse on new months<\/b>. 7 leaves: 0.76 and 0.723; a fast learning rate: 0.95 and 0.668. The simplest one wins. Without the written runs you’d remember only “we tried a few”.","say":"Overfitting visible in train/test gap.","ask":["Is the gap the measure to watch?","The test score is. A big gap is the warning that it will fall further on even newer data."]},{"title":"Found by a query, not by memory","m":[["Query","sort by test PR-AUC"],["Best","leaves 7, rate 0.05"],["PR-AUC","0.394"],["Top 10%","47.5%"]],"o":{"r0":{"t":"lime","h":1.2},"k":{"t":"lime","nm":"search_runs","rows":["order by pr_auc","→ leaves7-lr0.05","  PR-AUC 0.394","  top 10%  47.5%"],"hl":{"1":"lime"}},"z":{"p":"=ask the notebook","pt":"lime"}},"f":[],"what":"The best run is found by asking the store: <b>sort by test PR-AUC<\/b>. That’s the 7-leaf model with 0.394. Choosing by a query that anyone can repeat beats choosing by someone’s memory of a chart, and the rule (“best PR-AUC on May–June”) is written down too.","say":"Reproducible model selection.","ask":["Isn’t choosing on the test set a leak too?","Mildly: you chose among six. Keep a third period (July) that nobody looks at until the end."]},{"title":"Registered: returns-model, “candidate”","m":[["Registry","returns-model, version 1"],["Alias","candidate"],["The API","loads by alias"],["Promote","move the alias"]],"o":{"r0":{"t":"lime","h":1.2},"rg":{"g":0,"t":"lime"},"k":{"t":"gray","nm":"the registry","rows":["returns-model","  version 1","  alias: candidate","API loads @candidate"],"hl":{"2":"lime"}},"z":{"p":"=a name tag that can move","pt":"lime"}},"f":[],"what":"The best model goes into the registry as <b>returns-model, version 1<\/b>, with the alias “candidate”. The API loads “returns-model@candidate”, never a file path. Promoting a new model means moving the alias; going back means moving it back. No redeploy for either.","say":"Model registry with aliases.","ask":["Who may move the alias?","The gate (B17) after its checks, or a person. Never by hand on a Friday evening."]}]},"api":{"own":1,"vb":[420,256],"label":"An order comes in, a probability goes out","mean":{"blue":"Request","amber":"Checked","lime":"Answer","red":"Refused, or quietly wrong"},"objects":[{"id":"u","type":"crowd","x":36,"y":150,"size":1.5,"n":1,"name":"shop","who":1},{"id":"ch","type":"box","x":120,"y":150,"w":1.2,"d":1.2,"h":0.6,"t":"amber","name":"check","pb":1},{"id":"cl","type":"box","x":200,"y":150,"w":1.2,"d":1.2,"h":0.6,"t":"lime","name":"clean()","pb":1},{"id":"m","type":"server","x":290,"y":140,"w":1.2,"d":1.2,"h":1.3,"t":"purple","name":"model","pb":1},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"POST /predict","rows":["price “₹4,999”","city “Bombay”","payment “cash on","delivery” → 0.824"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"One order: 0.824","m":[["Price","“₹4,999”"],["City, payment","Bombay, cash on delivery"],["Answer","0.824"],["Model","returns-model@candidate"]],"o":{"z":{"p":"=the export’s language in, a number out","pt":"blue"}},"f":[{"p":["u","ch","cl","m"],"t":"blue","r":3}],"what":"The shop sends an order the way its system writes it: price “₹4,999”, city “Bombay”, “cash on delivery”. The API checks the shape, cleans it with <b>the same clean() as training<\/b>, asks the registered model, and answers 0.824, with the model’s name in the answer.","say":"Online inference service.","ask":["Why return the model’s name?","So that every logged answer can be traced to the model that gave it."]},{"title":"Wrong input: 422, with the field","m":[["“many” returns","422: past_returns"],["first_order “maybe”","422: first_order"],["No price","422: price"],["The model","never sees them"]],"o":{"ch":{"t":"red"},"k":{"t":"red","nm":"refused","rows":["past_returns: integer","first_order: yes or no","price: required",""],"hl":{"0":"red","1":"red","2":"red"}},"z":{"p":"=checked at the door","pt":"red"}},"f":[{"p":["u","ch"],"t":"red","r":3}],"what":"The input shape is declared once (Pydantic): <b>past_returns must be an integer, first_order yes or no, price is required<\/b>. A wrong request gets 422 and the name of the field, before any cleaning or model. Bad input is the caller’s problem, and it should hear so.","say":"Schema validation at the API boundary.","ask":["Why not accept anything and clean it?","Cleaning fixes spelling. A missing price is a broken request, not a spelling."]},{"title":"Skip cleaning: 12% quietly off","m":[["Without clean()","“₹4,999” can’t be read"],["Unreadable prices","51% of orders"],["Prediction changed","12% by more than 0.05"],["Error","!none"]],"o":{"cl":{"t":"red","g":1},"m":{"t":"red"},"k":{"t":"red","nm":"cleaning skipped","rows":["prices unreadable 51%","predictions changed","  12% by > 0.05","no error, no warning"],"hl":{"2":"red"}},"z":{"p":"=the recipe changed in the kitchen","pt":"red"}},"f":[{"p":["u","ch","m"],"t":"red","r":3}],"what":"Someone “simplifies” the API and turns the price text into a number directly. Half the prices (“₹4,999”) can’t be read and become missing; the model still answers, <b>for 12% of orders by more than 0.05 differently<\/b>, with no error and no warning. Training–serving skew is the quietest bug in machine learning.","say":"Training–serving skew.","ask":["How do you catch it?","Send a hundred training rows through the API and compare with the training predictions: they must match exactly."]},{"title":"12 ms a request","m":[["200 requests","11.9 ms each"],["Mostly","cleaning and pandas"],["Model","a fraction of it"],["Batch scoring","for nightly lists"]],"o":{"cl":{"t":"lime","g":0},"m":{"t":"lime"},"k":{"t":"lime","nm":"speed","rows":["11.9 ms a request","one process","batch: thousands/s",""],"hl":{"0":"lime"}},"z":{"p":"=fast enough for checkout","pt":"lime"}},"f":[{"p":["u","ch","cl","m"],"t":"lime","r":5}],"what":"One request takes <b>11.9 ms<\/b>, most of it cleaning one row with pandas; the trees themselves are a fraction. Fast enough to flag risky orders at checkout. For the nightly list of “orders to call”, score them all at once: thousands a second.","say":"Online vs batch inference.","ask":["When would 12 ms be too slow?","In a page that calls ten models. Then clean without pandas, or score in batches (B16)."]}]},"dr":{"own":1,"vb":[420,222],"label":"July: as usual, and changed","mean":{"lime":"Stable","amber":"Look","red":"Act","gray":"Column"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"city","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"pay","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"price","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"days","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"PSI per column (changed July)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"PSI","rows":["0.1: have a look","0.25: act","compares July with","Jan–Apr"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"As usual: everything still","m":[["PSI","at most 0.02"],["Expected returns","18.8%"],["Real","19.3%"],["AUC","0.699"]],"o":{"x1":{"t":"lime","h":0.1,"p":"=0.00"},"x2":{"t":"lime","h":0.1,"p":"=0.00"},"x3":{"t":"lime","h":0.1,"p":"=0.00"},"x4":{"t":"lime","h":0.12,"p":"=0.02"},"n":{"p":"=PSI per column (July as usual)"},"z":{"p":"=same street, same traffic","pt":"lime"}},"f":[],"what":"First a normal July: every column’s distribution is where it was (PSI at most 0.02), the model expects 18.8% returns and 19.3% come. <b>This is what “no drift” looks like<\/b>, and it’s worth measuring too: an alarm that never shows quiet months can’t be trusted when it rings.","say":"Population stability index (topic 151).","ask":["Why PSI and not a test?","With thousands of rows every test says “different”. PSI says how much, on a scale people agree on."]},{"title":"Changed: city 0.56, payment 0.47","m":[["City","0.56: a new city grows"],["Payment","0.47: EMI is common"],["Price","0.10: up 20%"],["Alarm","two columns over 0.25"]],"o":{"n":{"p":"=PSI per column (changed July)"},"x1":{"t":"red","h":2.4,"p":"=0.56"},"x2":{"t":"red","h":2,"p":"=0.47"},"x3":{"t":"amber","h":0.45,"p":"=0.10"},"x4":{"t":"lime","h":0.3,"p":"=0.07"},"k":{"t":"red","nm":"changed July","rows":["city      0.56 ⚠","payment   0.47 ⚠","price     0.10","delivery  0.07"],"hl":{"0":"red","1":"red"}},"z":{"p":"=new people, new habits","pt":"red"}},"f":[],"what":"The changed July: Nagpur grows from 5% to 30% of orders (PSI 0.56), EMI from 2% to 20% (0.47), prices up a fifth (0.10). <b>Two columns over 0.25<\/b>: the alarm. It says what moved; it doesn’t yet say whether the model suffers.","say":"Feature drift detection.","ask":["Is drift always bad?","No: more Nagpur orders may be fine. It’s a reason to look at the model’s results next."]},{"title":"Ranking held, level didn’t","m":[["AUC","0.707 (May–Jun 0.709)"],["Expected","22.0%"],["Real","!24.1%"],["So","the model is now too calm"]],"o":{"x1":{"t":"red","h":2.4,"p":"=0.56"},"x2":{"t":"red","h":2,"p":"=0.47"},"x3":{"t":"amber","h":0.45,"p":"=0.10"},"x4":{"t":"lime","h":0.3,"p":"=0.07"},"k":{"t":"amber","nm":"the model in July","rows":["AUC     0.707","expects  22.0%","really   24.1%","(EMI returns more)"],"hl":{"1":"amber","2":"red"}},"z":{"p":"=right order, wrong numbers","pt":"amber"}},"f":[],"what":"The model still ranks orders as well as before: <b>AUC 0.707<\/b>. But it expects 22.0% returns and 24.1% come back: EMI orders return more, and the model never saw that. If the returns team plans staff from the expected number, they’re short. Watch both: ranking and level.","say":"Concept drift shows in calibration.","ask":["How do you know the real rate so soon?","You don’t: returns take weeks. Watch the columns now, the results when they arrive."]},{"title":"What to do: watch, correct, retrain","m":[["Columns","PSI every day"],["Level","expected vs real, weekly"],["Cheap fix","correct the level"],["Real fix","retrain (exercise)"]],"o":{"x1":{"t":"red","h":2.4,"p":"=0.56"},"x2":{"t":"red","h":2,"p":"=0.47"},"x3":{"t":"amber","h":0.45,"p":"=0.10"},"x4":{"t":"lime","h":0.3,"p":"=0.07"},"k":{"t":"lime","nm":"the routine","rows":["daily: PSI","weekly: expected vs","  real","then: fix or retrain"],"hl":{}},"z":{"p":"=a check-up, not a panic","pt":"lime"}},"f":[],"what":"The routine: PSI per column every day, expected against real returns every week. When the level is off, <b>a constant added to every score<\/b> corrects it in a minute; when the ranking falls too, retrain. The exercise measures both on the second half of July.","say":"Monitoring and remediation ladder.","ask":["When must it be retrained, not corrected?","When AUC falls, or a new kind of customer appears that the model never saw."]}]},"xp":{"own":1,"vb":[420,222],"label":"Why 0.85 for this order?","mean":{"red":"Pushes up","lime":"Pushes down","gray":"Average order","amber":"What would change it"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"past","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"days","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"pay","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"kind","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"price","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"push in log-odds"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"this order","rows":["₹4,999 appliance","6 days to deliver","cash on delivery","2 returns before"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"From the average to 0.85","m":[["Average order","0.15"],["This one","0.85"],["Pieces","one per column"],["They add up","exactly"]],"o":{"z":{"p":"=a bill with every item","pt":"gray"}},"f":[],"what":"An average order comes back with 15%; this one with 85%. Tree models can split the difference <b>exactly into one piece per column<\/b> (Shapley values, which LightGBM computes itself). The pieces add up, in log-odds, to the model’s score: nothing is left over or made up.","say":"TreeSHAP additive attributions (topic 15).","ask":["Why log-odds and not per cent?","Pieces add up in log-odds. In per cent the same push is bigger near 50% than near 5%."]},{"title":"Past returns +1.02, delivery +0.64","m":[["2 returns before","+1.02"],["6 days to deliver","+0.64"],["Cash on delivery","+0.63"],["Kitchen appliance","+0.57"]],"o":{"x1":{"t":"red","h":2.4,"p":"=1.02"},"x2":{"t":"red","h":1.5,"p":"=.64"},"x3":{"t":"red","h":1.48,"p":"=.63"},"x4":{"t":"red","h":1.34,"p":"=.57"},"x5":{"t":"red","h":1.22,"p":"=.52"},"k":{"t":"red","nm":"pushes up","rows":["past returns  +1.02","delivery      +0.64","payment       +0.63","kind, price   +1.09"],"hl":{"0":"red"}},"z":{"p":"=five reasons, ranked","pt":"red"}},"f":[],"what":"The biggest push: <b>two returns before (+1.02)<\/b>. Then six days to deliver, cash on delivery, a kitchen appliance, a high price. Mumbai pulls slightly down (−0.10). For the returns team that’s a reason they can act on, not a number they have to trust.","say":"Local explanation of a single prediction.","ask":["Is this why the customer will return it?","It’s why the model thinks so. Correlation, not cause: early delivery may still not stop a return."]},{"title":"All orders: kind, past, delivery","m":[["Category","0.41 on average"],["Past returns","0.35"],["Days to deliver","0.29"],["Price, payment","0.27 each"]],"o":{"x1":{"t":"gray","h":2.1,"p":"=.35"},"x2":{"t":"gray","h":1.75,"p":"=.29"},"x3":{"t":"gray","h":1.6,"p":"=.27"},"x4":{"t":"gray","h":2.45,"p":"=.41"},"x5":{"t":"gray","h":1.6,"p":"=.27"},"n":{"p":"=average size of push, all orders"},"k":{"t":"gray","nm":"May–Jun, all orders","rows":["category      0.41","past returns  0.35","delivery      0.29","price, payment 0.27"],"hl":{"0":"gray"}},"z":{"p":"=what matters in general","pt":"gray"}},"f":[],"what":"Averaged over all May–June orders, the size of each column’s push: <b>category 0.41, past returns 0.35, delivery 0.29<\/b>. This is the model’s overview; for one customer it can look very different, as this order shows.","say":"Global importance from mean |SHAP|.","ask":["Better than the built-in importance?","Yes: the built-in one counts splits, which favours columns with many values."]},{"title":"What would change it: 0.85 → 0.11","m":[["UPI instead","0.77"],["2 days delivery","0.58"],["No past returns","0.61"],["All three","0.11"]],"o":{"x1":{"t":"amber","h":1.6,"p":"=.61"},"x2":{"t":"amber","h":1.5,"p":"=.58"},"x3":{"t":"amber","h":2,"p":"=.77"},"x4":{"off":1,"g":1,"p":"="},"x5":{"t":"lime","h":0.3,"p":"=.11"},"n":{"p":"=probability if …"},"k":{"t":"amber","nm":"what if","rows":["UPI           0.77","2-day delivery 0.58","no returns    0.61","all three     0.11"],"hl":{"3":"lime"}},"z":{"p":"=the levers the shop has","pt":"amber"}},"f":[],"what":"Change one thing and ask again: UPI instead of cash 0.77, delivery in two days <b>0.58<\/b>, all three together 0.11. Only some of these are levers (the shop can deliver faster, it can’t change past returns). That’s the useful conversation: which risky orders could be helped, and how.","say":"Counterfactual what-if analysis.","ask":["Can I promise the customer a lower risk?","No: it’s what the model expects for orders like this, not a promise about this person."]}]}};
+const QA=[{"g":"Messy columns","q":"Why one cleaning function?","a":"Training and API must prepare data identically; two copies drift apart."},{"g":"Messy columns","q":"What do you do with missing values?","a":"Keep them missing, add a flag where “unknown” means something."},{"g":"Messy columns","q":"How did you find the leak?","a":"refund_issued alone scored AUC 0.98; it’s known only after the return."},{"g":"Messy columns","q":"Why remove duplicates first?","a":"Otherwise the same order lands in train and test."},{"g":"Baseline, then boosting","q":"Why split by time?","a":"The model predicts later orders; a random split was a little too optimistic."},{"g":"Baseline, then boosting","q":"Did boosting win?","a":"Barely: 0.374 vs 0.368 PR-AUC; the risk was mostly additive."},{"g":"Baseline, then boosting","q":"Why PR-AUC?","a":"With 19% returns it shows how many flagged orders really return."},{"g":"Tracked runs","q":"What does each run store?","a":"Settings, data fingerprint, train and test scores, the model."},{"g":"Tracked runs","q":"What did the runs show?","a":"Bigger or faster models overfit: test AUC 0.723 down to 0.668."},{"g":"Tracked runs","q":"How is the model promoted?","a":"Registered, with an alias the API loads; moving the alias promotes or rolls back."},{"g":"An API","q":"What does the schema do?","a":"Refuses wrong input with 422 and the field, before any model runs."},{"g":"An API","q":"What’s training–serving skew?","a":"Different preparation in the API: skipping cleaning changed 12% of predictions silently."},{"g":"An API","q":"How do you test for it?","a":"Send training rows through the API; predictions must match exactly."},{"g":"Drift","q":"What’s PSI?","a":"How far a column’s distribution moved; 0.1 look, 0.25 act."},{"g":"Drift","q":"What drifted in July?","a":"City 0.56, payment 0.47; the model’s level fell behind (22.0 vs 24.1%)."},{"g":"Drift","q":"Ranking or level?","a":"Ranking held (AUC 0.707), level didn’t: correct it or retrain."},{"g":"One prediction explained","q":"How is one prediction explained?","a":"One push per column that adds up exactly to the score (Shapley values)."},{"g":"One prediction explained","q":"What pushed this order most?","a":"Two past returns: +1.02 in log-odds."},{"g":"One prediction explained","q":"What’s a what-if good for?","a":"Finding levers: faster delivery took it from 0.85 to 0.58."},{"g":"Leading","q":"A colleague reports AUC 0.97 for returns. What do you ask?","a":"When each column is known, and whether the split was by time."},{"g":"Leading","q":"Which model do you ship, 0.709 or 0.706?","a":"The simpler one, unless the better one wins clearly on fresh data."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["nO","rO","kO","hO","sO","vO","cO"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,r,k,h,s,v,c,f)=>{const calls=n*k/100,caught=calls*h/100,saved=caught*s/100*v,cost=calls*c;return ['Calls: '+f(calls,0)+', of them would return: '+f(caught,0),'Returns prevented: '+f(caught*s/100,0)+', worth ₹'+f(saved,0),'Calls cost ₹'+f(cost,0),'Net per month: <b>₹'+f(saved-cost,0)+'</b>'+(saved>cost?'':' (it doesn’t pay)')]};
+function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=work(...v,fmt);$('kOut').textContent=r[0];$('kUnit').textContent=r[1];$('kText').innerHTML=r.slice(2).filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
