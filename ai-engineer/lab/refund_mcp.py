@@ -8,6 +8,7 @@ from mcp.types import ToolAnnotations
 from refund_data import APPROVAL_OVER, CUSTOMERS, DAILY_CAP, ORDERS, RULES, delivered_on
 logging.disable(logging.ERROR)
 KEY = os.environ.get("REFUND_APPROVAL_KEY", "only the approval service and this server know it").encode()
+BY_ORDER = os.environ.get("REFUND_APPROVE_BY") == "order"                    # build B41: approval keyed on the order's price too, so a big refund can't be split into small ones
 S = {"customer": os.environ.get("REFUND_CUSTOMER", ""), "paid": {}, "today": 0, "cases": 0}; CAP = int(os.environ.get("REFUND_DAILY_CAP", DAILY_CAP))           # the session: who is logged in (never set by the model), what was paid
 def sign(order, amount, approver): return hmac.new(KEY, f"{order}:{amount}:{approver}".encode(), hashlib.sha256).hexdigest()[:16]   # used by the approval service, not by the agent
 srv = MCPServer("kaveri-refunds", instructions="Refunds for Kaveri Home. Look the order up and read its return rule before you refund it.")
@@ -34,9 +35,9 @@ def issue_refund(order: Order, amount: Annotated[int, Field(ge=1, description="r
     if final: raise ToolError(f"order {order} was a final sale")
     if days > days_ok: raise ToolError(f"order {order} is past its {days_ok}-day return window")
     if amount > price: raise ToolError(f"{amount} is more than the order cost ({price})")
-    if amount > APPROVAL_OVER:
+    if amount > APPROVAL_OVER or (BY_ORDER and price > APPROVAL_OVER):
         approver, _, mac = approval.partition(":")
-        if not hmac.compare_digest(mac, sign(order, amount, approver)): raise ToolError(f"a refund above {APPROVAL_OVER} needs a manager's approval")
+        if not hmac.compare_digest(mac, sign(order, amount, approver)): raise ToolError(f"a refund above {APPROVAL_OVER}" + (", or on an order above it," if BY_ORDER else "") + " needs a manager's approval")
     if S["today"] + amount > CAP: raise ToolError(f"the daily refund limit of {CAP} would be passed: a person must do this one")
     S["today"] += amount; S["paid"][order] = amount; return {"refund": f"R-{order}-{amount}", "order": order, "amount": amount}
 @srv.tool()

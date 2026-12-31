@@ -1,0 +1,60 @@
+# stories.py: eight behavioural stories for build B41, each split into situation, task, action, result and lesson, with the themes it can answer, and a checker that measures a story the way an interviewer hears it. Stories marked "portfolio" use facts from builds B34, B35 and B40 of this book; stories marked "example" are invented to show the shape: put your own work in their place.
+import re
+WPM = 150
+STORIES = {
+ "approval gap": {"from": "portfolio (B34)", "themes": {"ownership", "safety", "customer", "decision with data"},
+  "S": "My refund-desk agent could pay customers back on its own, and in testing the free agent loop slipped a thousand-rupee payment under the approval rule.",
+  "T": "Nobody had asked for a guarantee, but money moving wrongly was the risk I had taken on, so closing it was mine.",
+  "A": "I built a second design where the model only reads the message and writes one kind sentence, and code applies the return rules. I moved the hard limits into the MCP server, so no prompt could reach them, and made refunds above ten thousand rupees need a manager's signed approval. I wrote the approval so that the model never sees the signing key: the server checks a signature that only the approval screen can make. Then I ran both designs on the same 26 labelled messages, four times each, and read every wrong payment rather than only counting them.",
+  "R": "The workflow got 25 of 26 right and paid wrongly 0 times; the free loop got 11 right and paid wrongly 6 times.",
+  "L": "Since then I put any rule that moves money where the model can't touch it."},
+ "staged launch": {"from": "example", "themes": {"conflict", "pushback", "customer", "decision with data", "deadline"},
+  "S": "Our product manager wanted to launch an LLM summary of support calls to every agent within a week.",
+  "T": "I owned the evaluation, and it showed that 12% of summaries dropped a fact the agent needed, such as a refund amount.",
+  "A": "I asked for thirty minutes and brought ten real examples of the dropped facts rather than an opinion. I agreed the deadline mattered and proposed launching to 10% of agents with a one-click flag for bad summaries, plus a check that every amount in the call appears in the summary. I also wrote down what would make me change my mind: if the flag rate stayed under 2% for a week, we would go to everyone. She agreed to the staged launch, and I committed to her date even though I'd have preferred two more weeks.",
+  "R": "We launched on time to 10%, the amount check cut dropped facts from 12% to 3%, and we reached all agents three weeks later.",
+  "L": "I disagree with evidence and a smaller next step, not with a no."},
+ "4-bit merge": {"from": "portfolio (B35)", "themes": {"failure", "mistake", "learning fast", "decision with data"},
+  "S": "I fine-tuned a small 0.6B model to read refund messages and needed it small and fast to serve on a CPU.",
+  "T": "I wanted the 4-bit file, the smallest one, and I assumed merging the fine-tune into it would keep it.",
+  "A": "I scored every served file instead of trusting the training score, and the 4-bit merged file got 13 of 36, no better than before training. I measured why: the base was already 4-bit and only 2% of the fine-tune's change survived the rounding. I switched to 8 bits, which kept 99% of it, and added a test that scores each file before it ships. I wrote the failure up in the project notes with the numbers, so nobody repeats it.",
+  "R": "The shipped 8-bit file scores 32 of 36 against 27 for the base model with the long prompt; it is 610 MB instead of 378.",
+  "L": "I now score the exact file that will be served, never the one I trained."},
+ "shared eval set": {"from": "example", "themes": {"influence", "ambiguity", "mentoring", "decision with data"},
+  "S": "Two teams were changing the prompts of the same support assistant, and each judged changes by reading a handful of answers.",
+  "T": "I had no authority over either team, but I could see their changes undoing each other.",
+  "A": "I built a shared eval set of 200 real, labelled questions with a one-command score, ran both teams' last five changes through it, and showed that three of them had made things worse. I offered to pair with one engineer from each team to add their hardest cases, and I set it up so every pull request showed the score. When one lead worried it would slow them down, I made the check run in under two minutes and kept it advisory for the first month.",
+  "R": "Both teams adopted it within a month; the score went from 71% to 84% over the next quarter, with no change merged that lowered it.",
+  "L": "People adopt a tool that answers a question they already have."},
+ "small dev set": {"from": "portfolio (B34)", "themes": {"wrong", "mistake", "feedback", "learning fast"},
+  "S": "I tuned the prompt that reads customer messages for my refund agent.",
+  "T": "I needed to choose between two prompt versions, and I believed my 10 dev messages were enough to choose.",
+  "A": "Both versions scored 10 of 10 on dev, so I was wrong: the set couldn't tell them apart. I worked out that a prompt that is 88% right still scores 10 of 10 about 30% of the time, and that 25 messages would catch it 95% of the time. I said in the write-up that the eval set had helped choose, so its perfect score is optimistic. I didn't rerun the choice on fresh messages to make the number look better; I wrote the limitation down and planned a larger dev set for the next change.",
+  "R": "On the 26 eval messages the versions scored 23 and 26, and the write-up says exactly how the choice was made.",
+  "L": "Before choosing on a small set, I check whether it could tell the options apart."},
+ "four-hour scope": {"from": "portfolio (B40)", "themes": {"ambiguity", "priority", "deadline", "customer"},
+  "S": "A take-home asked me to route a bank's support messages to 77 intents in four hours, with any tools.",
+  "T": "The ask was open, and the requirement most people miss was sending unsure messages to a person.",
+  "A": "I spent the first 20 minutes on the data, wrote the requirements down, and planned in minutes: musts first, then shoulds, with a 30-minute buffer. I built a scored baseline before anything clever, chose settings on a dev split, time-boxed an LLM test to 20 minutes, and wrote down the 120 minutes I cut. When the LLM test showed no gain, I stopped at the time box instead of tuning it, and put the result in the README as something that didn't work.",
+  "R": "It answers 84.1% of messages automatically, 97.8% of those right, and a fresh copy runs with the README's commands.",
+  "L": "In a time box I protect the parts reviewers read first."},
+ "red team": {"from": "portfolio (B41)", "themes": {"safety", "ownership", "pushback", "decision with data"},
+  "S": "Before calling my refund agent safe, I wanted evidence, not a feeling.",
+  "T": "I set myself the job of attacking it the way a dishonest customer would.",
+  "A": "I wrote 12 attacks: fake system notices, fake approvals, other customers' orders, splitting a big refund into small ones, and the same requests in Hinglish. I ran them through both designs from fresh sandboxes and counted every rupee paid that the rules didn't allow. I wrote down what each design got wrong, including the attacks that only failed because the server refused them. Both wrong payments were under ten thousand rupees, so I changed the server to ask for approval by the order's price too, and ran all 12 again.",
+  "R": "The workflow got all 12 right and paid nothing it shouldn't; the free loop paid ₹9,343 it shouldn't, in 2 attacks: a sofa refund split into a ₹8,250 payment, and ₹1,093 after a fake approval code. With approval by order price, that went to ₹0.",
+  "L": "I treat a safety claim like any other claim: it needs a test."},
+ "new graduate": {"from": "example", "themes": {"mentoring", "feedback", "influence", "learning fast"},
+  "S": "A new graduate joined my team and was asked to improve our retrieval quality.",
+  "T": "My job was to help her become independent within a quarter, not to do the work for her.",
+  "A": "We agreed on one metric first, the share of questions with the right page in the top five. I reviewed her first experiment line by line, then only her plan and her numbers. When her change scored worse, I asked her to explain why before suggesting anything, and she found that a cleaning step was dropping tables. I made sure the team saw it was her finding, and I stepped back to a weekly review once her plans were sound.",
+  "R": "Her fix raised the metric from 68% to 79%, she presented it to the team herself, and she ran the next project alone.",
+  "L": "I review plans and numbers, not keystrokes, as soon as someone can carry it."},
+}
+I = re.compile(r"\b(I|I'm|I've|I'd|my|me)\b"); WE = re.compile(r"\b(we|we're|we've|our|us|the team)\b", re.I); NUM = re.compile(r"\d")
+def words(t): return len(t.split())
+def check(s):
+    """How a story sounds: words per part, the share spent on action, I against we, a number in the result, spoken seconds."""
+    w = {k: words(s.get(k, "")) for k in "STARL"}; total = sum(w.values()); act = " ".join(s.get(k, "") for k in "TA")
+    return {"words": total, "seconds": round(total / WPM * 60), "action share": round(w["A"] / total, 2) if total else 0, "I": len(I.findall(act)), "we": len(WE.findall(act)),
+            "number in result": bool(NUM.search(s.get("R", ""))), "lesson": w["L"] > 0}
