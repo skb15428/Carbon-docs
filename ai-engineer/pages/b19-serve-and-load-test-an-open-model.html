@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serve and load-test an open model</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b19">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B19</p>
+  <h1>Serve and load-test an open model</h1>
+  <p class="sub">A small open model behind an OpenAI-style server, measured the way you would measure vLLM: the wait for the first piece and the speed after it, what more seats and fewer bits buy, the load at which it breaks, and what a million pieces cost. Everything on a 2-core machine, including a 120-line batching engine of our own.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>12 vs 46 a second</h3><p>One at a time vs 8 seats.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>0.5 → 37 s</h3><p>First piece, 50 → 3,200 pieces in.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">There’s no GPU here, so the server is llama.cpp and the batching engine is our own (minivllm.py), on the same 4-bit Qwen3-0.6B model. The method, the API and the shapes of the results are the ones you would get with vLLM on a GPU; the absolute numbers aren’t. This shared machine varies between runs, so timings are the middle of three.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#vl">1 Run a model</a><a href="#tt">2 First piece and per piece</a><a href="#bq">3 Seats and bits</a><a href="#bp">4 Breaking point</a><a href="#co">5 Cost per million</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to do</th><th>What I measured</th></tr></thead><tbody><tr><th>Run it</th><td>one command, OpenAI-style API</td><td>ready 0.9 s; 4 users queue: 5.7 s</td></tr><tr><th>Two speeds</th><td>first piece, then per piece</td><td>0.5 → 37 s; 51 → 79 ms</td></tr><tr><th>Seats</th><td>sweep the batch size</td><td>8 seats: 79/s, 16 seats: 38/s</td></tr><tr><th>Bits</th><td>size, speed and quality</td><td>2-bit surprise 17 → 131</td></tr><tr><th>Breaking point</th><td>random arrivals, a latency line</td><td>0.2–0.4 vs 1.0–1.5 users/s</td></tr><tr><th>Cost</th><td>hour ÷ what it served</td><td>₹80 a million; ₹265 at 30% busy</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Measure the first piece and the speed after it.</li><li>Batching multiplies what one machine serves.</li><li>Find the best batch size by measuring.</li><li>A server breaks long before 100% busy.</li><li>Cost per piece depends on how busy you keep it.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“We want to host an open model ourselves. Is it worth it, and how big a machine?”</h3>
+  <div class="frame"><div><b>1. Speeds</b><span>first piece, per piece</span></div><div><b>2. Knobs</b><span>seats, bits, length</span></div><div><b>3. Limit</b><span>load test to a line</span></div><div><b>4. Money</b><span>₹ per million vs hosted</span></div></div>
+  <p class="trap"><b>Common trap:</b> Quoting the flat-out number: 46 pieces a second, ₹45 a million, the same as the hosted model. At that load the slowest users waited 40 s. The number that counts is the one at a load people accept: 26 a second and ₹80.</p>
+ </div>
+</section>
+
+<section class="band topic" id="vl">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Run a small model with vLLM</h2>
+  <p class="lede">Opening a restaurant isn’t the hard part: you unlock the door and the cook starts. The questions come later: how many tables, how fast the food, what happens on a Saturday night.</p>
+  <div class="scene" data-scene="vl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">vLLM is one command: <code>vllm serve Qwen/Qwen3-0.6B</code>, and an OpenAI-style API answers. It needs a GPU; here the llama.cpp server does the same job on the same API.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Ready in 0.9 s, 1,326 MB of memory</b> for a 378 MB model, and the usual OpenAI client works by changing base_url.</p>
+  <p style="max-width:78ch;color:var(--body)">Four users at once queue: the fourth waits 5.7 s for its first piece. And the default setting cut a running answer off when a new one arrived.</p>
+  <div class="scroll"><table><thead><tr><th>vLLM setting</th><th>What it decides</th><th>Here</th></tr></thead><tbody><tr><td><code>--max-num-seqs</code></td><td>answers written together (seats)</td><td>1 (llama.cpp server), 8 (ours)</td></tr><tr><td><code>--max-model-len</code></td><td>longest question plus answer</td><td>4,096 pieces</td></tr><tr><td><code>--gpu-memory-utilization</code></td><td>share of GPU memory it takes, mostly for the KV cache</td><td>n/a</td></tr><tr><td><code>--quantization</code> or a quantized model</td><td>fewer bits per weight</td><td>4-bit file</td></tr><tr><td><code>--enable-prefix-caching</code></td><td>keep the start of repeated questions</td><td>the server keeps the last one</td></tr><tr><td><code>--tensor-parallel-size</code></td><td>split one model over several GPUs</td><td>n/a</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where 1,326 MB go</h3>
+  <ol class="oneline"><li>The model file: 378 MB of 4-bit weights.</li><li>Memory per piece (KV cache): 28 layers × 8 heads × 128 numbers × 2 (keys and values) × 2 bytes = 112 KB.</li><li>Room for 4,096 pieces: 4,096 × 112 KB = 448 MB.</li><li>378 + 448 = 826 MB; the rest, about 500 MB, is working space. Measured: 1,326 MB.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One command starts an OpenAI-style server; the client only changes base_url.</li><li>Memory = weights + KV cache + working space; the KV cache grows with seats and length.</li><li>A server without batching makes users queue.</li><li>Check every default (here: new requests cut running ones).</li><li>Load-test with real streamed answers, and check they arrive whole.</li></ul></div>
+  <details class="code"><summary>Python: start a server, call it, and send four at once</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_1.py</a></div><pre><code><span class="c"># Purpose: start a real OpenAI-style server for a small open model, call it with the usual client, and see that it answers one request at a time.</span>
+import asyncio, time, httpx
+from openai import OpenAI
+from llmserve import start, stop, memory_mb, astream
+
+p, url, secs = start("qwen3-0.6b-q4.gguf", port=8019)           <span class="c"># the same idea as: vllm serve Qwen/Qwen3-0.6B</span>
+try:
+    print(f"server ready in {secs:.1f} s, using {memory_mb(p):,.0f} MB of memory (model file 378 MB)")
+
+    client = OpenAI(base_url=url + "/v1", api_key="not-needed")      <span class="c"># the client code is the same for vLLM, llama.cpp or a provider</span>
+    t = time.time()
+    r = client.chat.completions.create(model="qwen3-0.6b", temperature=0, max_tokens=40,
+            messages=[{"role": "user", "content": "In one sentence: why do customers return a kettle? /no_think"}])
+    print(f"one answer in {time.time()-t:.2f} s: {r.usage.prompt_tokens} pieces in, {r.usage.completion_tokens} out")
+    print("  ", r.choices[0].message.content.split("&lt;/think&gt;")[-1].strip()[:110])
+
+    async def four_at_once():
+        async with httpx.AsyncClient(timeout=None) as c:
+            t0 = time.time()
+            res = await asyncio.gather(*[astream(url, f"Name {k} reasons to buy a kettle.", 32, c) for k in (2, 3, 4, 5)])
+            return [(x["start"] + x["ttft"] - t0, x["start"] + x["total"] - t0) for x in res]
+    print("four users send at the same moment (32 pieces each):")
+    for k, (first, done) in enumerate(sorted(asyncio.run(four_at_once()), key=lambda x: x[1]), 1):
+        print(f"  user {k}: first piece after {first:4.1f} s, done after {done:4.1f} s")
+finally:
+    stop(p)
+
+<span class="c"># The same two requests against this server's default setting, which stops a running answer when a new one arrives</span>
+p2, url2, _ = start("qwen3-0.6b-q4.gguf", port=8020, extra=["--interrupt_requests", "True"])
+async def count(c, text, wait):
+    await asyncio.sleep(wait); n = 0
+    try:
+        async with c.stream("POST", url2 + "/v1/completions", json={"prompt": text, "max_tokens": 32, "temperature": 0, "stream": True}) as r:
+            async for line in r.aiter_lines(): n += line.startswith("data: {")
+        return "the whole answer"
+    except httpx.HTTPError as e: return f"cut off after {n} pieces ({type(e).__name__})"
+async def two():
+    async with httpx.AsyncClient(timeout=None) as c:
+        return await asyncio.gather(count(c, "Name 5 reasons to buy a kettle.", 0), count(c, "Name 5 reasons to buy a fan.", 0.6))
+try:
+    a, b = asyncio.run(two())
+    print(f"default setting (interrupt_requests on): user 1 got {a}; user 2 got {b}")
+finally:
+    stop(p2)
+
+<span class="c"># Output:</span>
+<span class="c"># server ready in 0.9 s, using 1,326 MB of memory (model file 378 MB)</span>
+<span class="c"># one answer in 1.26 s: 23 pieces in, 19 out</span>
+<span class="c">#    Customers return a kettle because it is convenient and efficient for their daily use.</span>
+<span class="c"># four users send at the same moment (32 pieces each):</span>
+<span class="c">#   user 1: first piece after  0.2 s, done after  1.9 s</span>
+<span class="c">#   user 2: first piece after  2.0 s, done after  3.7 s</span>
+<span class="c">#   user 3: first piece after  3.9 s, done after  5.6 s</span>
+<span class="c">#   user 4: first piece after  5.7 s, done after  7.3 s</span>
+<span class="c"># default setting (interrupt_requests on): user 1 got cut off after 11 pieces (RemoteProtocolError); user 2 got the whole answer</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tt">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Measure first-token and per-token time</h2>
+  <p class="lede">At a restaurant two waits matter: until the first plate arrives, and how quickly the rest follow. A big order takes longer before anything comes out of the kitchen.</p>
+  <div class="scene" data-scene="tt"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Time to first token (TTFT): the question is read (prefill) and the first piece is written. Time per output token (TPOT): every piece after it.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>50 pieces in: 0.5 s; 800: 6.1 s; 3,200: 37.3 s.</b> Four times as long, six times the wait. Per piece after it: 51 → 79 ms.</p>
+  <p style="max-width:78ch;color:var(--body)">The same 3,200-piece question again: 0.09 s, because the server kept its start (prefix caching).</p>
+  <div class="scroll"><table><thead><tr><th>Question</th><th>First piece</th><th>Each piece after</th><th>Pieces a second</th></tr></thead><tbody><tr><td>50 pieces</td><td>0.5 s</td><td>51 ms</td><td>19.8</td></tr><tr><td>200</td><td>1.3 s</td><td>51 ms</td><td>19.8</td></tr><tr><td>800</td><td>6.1 s</td><td>58 ms</td><td>17.2</td></tr><tr><td>1,600</td><td>15.1 s</td><td>67 ms</td><td>14.9</td></tr><tr><td>3,200</td><td><b>37.3 s</b></td><td>79 ms</td><td>12.7</td></tr><tr><td>3,200, same again</td><td><b>0.09 s</b></td><td>–</td><td>–</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how long one answer takes</h3>
+  <ol class="oneline"><li>An 800-piece question and an answer of 200 pieces.</li><li>First piece: 6.1 s.</li><li>The other 199: 199 × 58 ms = 11.5 s.</li><li>Total 17.6 s; the user sees the first piece after 6.1 s and the rest streaming.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Two numbers: time to the first piece (TTFT) and per piece after it (TPOT).</li><li>TTFT grows with the question, faster than its length.</li><li>Per-piece time grows with everything already in memory.</li><li>Repeated starts are cheap if the server keeps them: fixed parts first.</li><li>Report the middle of several runs, never one.</li></ul></div>
+  <details class="code"><summary>Python: first piece and per piece against question length</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_2.py</a></div><pre><code><span class="c"># Purpose: measure the two speeds a user feels, time to the first piece and time per piece after it, as the question gets longer, and see what reusing a prompt does.</span>
+import statistics as st, os
+from llama_cpp import Llama
+import shop
+from llmserve import start, stop, stream
+
+vocab = Llama(f"{os.environ.get('LAB_MODELS','/home/claude/models')}/qwen3-0.6b-q4.gguf", vocab_only=True, verbose=False, n_ctx=8192)
+pieces = lambda s: len(vocab.tokenize(s.encode()))
+text = " ".join(d[3] for d in shop.DOCS.values()) * 3
+def question(n_pieces, k):                          <span class="c"># a different first line each time, so nothing can be reused</span>
+    words = text.split(); lo, hi = 0, len(words)
+    while lo &lt; hi:
+        mid = (lo + hi) // 2
+        if pieces(" ".join(words[:mid])) &lt; n_pieces: lo = mid + 1
+        else: hi = mid
+    return f"Ticket {k}. Using these notes:\n" + " ".join(words[:lo]) + "\nIn one line, what is the return window?"
+
+p, url, _ = start(port=8021)
+try:
+    print(" question   first piece   per piece after it   pieces/s")
+    for n in (50, 200, 800, 1600, 3200):
+        runs = [stream(url, question(n, k), 32) for k in range(3)]
+        ttft = st.median(r["ttft"] for r in runs); gap = st.median(g for r in runs for g in r["gaps"])
+        print(f"{n:6} pieces  {ttft*1000:7.0f} ms   {gap*1000:9.1f} ms          {1/gap:5.1f}")
+    q = question(3200, 99)
+    a, b = stream(url, q, 32), stream(url, q, 32)    <span class="c"># the same long question twice in a row</span>
+    print(f"same 3,200-piece question again: first piece {a['ttft']*1000:,.0f} ms, then {b['ttft']*1000:,.0f} ms (its start was kept)")
+finally:
+    stop(p)
+
+<span class="c"># Output:</span>
+<span class="c">#  question   first piece   per piece after it   pieces/s</span>
+<span class="c">#     50 pieces      502 ms        50.6 ms           19.8</span>
+<span class="c">#    200 pieces     1252 ms        50.5 ms           19.8</span>
+<span class="c">#    800 pieces     6139 ms        58.0 ms           17.2</span>
+<span class="c">#   1600 pieces    15080 ms        67.2 ms           14.9</span>
+<span class="c">#   3200 pieces    37336 ms        78.6 ms           12.7</span>
+<span class="c"># same 3,200-piece question again: first piece 44,766 ms, then 87 ms (its start was kept)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bq">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Change batch size and quantization</h2>
+  <p class="lede">A bus doesn’t take much longer to drive with eight passengers than with one. Past a point it’s full and every stop takes longer. And a smaller bus is cheaper, until the seats are too narrow to sit in.</p>
+  <div class="scene" data-scene="bq"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Our engine gives each seated answer one more piece per step. <b>8 seats: 101 ms a step, 79 pieces a second, 4.2 times one seat</b>; each user still gets 9.9 a second, and the answers are the same.</p>
+  <p style="max-width:78ch;color:var(--body)">16 seats: 417 ms a step, 38 a second. The best number is measured, not assumed.</p>
+  <p style="max-width:78ch;color:var(--body)">Fewer bits: 2-bit is 25% smaller and a little faster, and its surprise at shop text goes from 17 to 131. 8 bits with one scale per matrix (56) is worse than block-wise 4 bits (17).</p>
+  <div class="scroll"><table><thead><tr><th>Seats</th><th>One step</th><th>Each user</th><th>All users</th></tr></thead><tbody><tr><td>1</td><td>53 ms</td><td>18.9/s</td><td>18.9/s</td></tr><tr><td>2</td><td>81 ms</td><td>12.3/s</td><td>24.6/s</td></tr><tr><td>4</td><td>90 ms</td><td>11.1/s</td><td>44.6/s</td></tr><tr><td><b>8</b></td><td>101 ms</td><td>9.9/s</td><td><b>79.3/s</b></td></tr><tr><td>16</td><td>417 ms</td><td>2.4/s</td><td>38.3/s</td></tr></tbody></table><table><thead><tr><th>Format</th><th>Size</th><th>Pieces/s</th><th>Surprise</th></tr></thead><tbody><tr><td>4-bit (Q4_K_M)</td><td>378 MB</td><td>19.1</td><td>17.2</td></tr><tr><td>3-bit (Q3_K_M)</td><td>331 MB</td><td>20.3</td><td>22.9</td></tr><tr><td>2-bit (Q2_K)</td><td>283 MB</td><td>22.0</td><td><b>131.5</b></td></tr><tr><td>32-bit, unpacked</td><td>2,274 MB</td><td>7.1</td><td>17.2</td></tr><tr><td>8-bit, one scale</td><td>–</td><td>13.2</td><td><b>56.3</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how many seats fit on a GPU</h3>
+  <ol class="oneline"><li>Memory per piece for this model: 112 KB.</li><li>A conversation of 2,000 pieces: 2,000 × 112 KB = 229 MB.</li><li>A GPU with 70 GB left after the weights: 70,000 ÷ 229 ≈ 305 seats.</li><li>So on a GPU memory, not maths, usually sets the number of seats: that’s why vLLM hands it out in pages.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Batching: more pieces a second in total, fewer for each user.</li><li>Sweep the seats and pick the best; it depends on the hardware.</li><li>Check that batched answers equal unbatched ones.</li><li>Fewer bits: smaller and faster, until quality falls off a cliff.</li><li>Measure quality (surprise, or your exam) for every format you try.</li></ul></div>
+  <details class="code"><summary>Python: seats on our engine, and five number formats</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_3.py</a></div><pre><code><span class="c"># Purpose: see what more seats buy (more words a second in total, fewer for each user) and what fewer bits buy (smaller, faster, a little or a lot worse), on the same small model.</span>
+import os, time, statistics as st, warnings, numpy as np, torch
+from llama_cpp import Llama
+from minivllm import Engine, prompt
+import shop
+warnings.filterwarnings("ignore"); torch.set_num_threads(2)
+DIR = os.environ.get("LAB_MODELS", "/home/claude/models")
+
+print("1) seats on our batching engine (4-bit model, 32 pieces each, all users arrive together)")
+print(" seats | one step | each user | all users | same answer as alone")
+qs = [q for q, *_ in shop.Q] * 2
+e = Engine(seats=16, ctx_per_seat=512); alone = None
+for b in (1, 2, 4, 8, 16):
+    outs = {k: [] for k in range(b)}
+    for k in range(b): e.submit(prompt(qs[k]), 32, (lambda k: lambda p: outs[k].append(p))(k))
+    e.step_log = []
+    while e.step(): pass
+    step = st.median(t for n, read, t in e.step_log if read == 0 and n == b)     <span class="c"># steps where all b were writing</span>
+    text = ["".join(x for x in outs[k] if x) for k in range(b)]
+    if alone is None: alone = [text[0]]
+    same = "" if b == 1 else f"{sum(t == a for t, a in zip(text, alone)) if b &lt;= len(alone) else '-'}"
+    if b == 1:                                                          <span class="c"># one by one, to know each answer when alone</span>
+        for k in range(1, 16):
+            o = []; e.submit(prompt(qs[k]), 32, o.append)
+            while e.step(): pass
+            alone.append("".join(x for x in o if x))
+    print(f"  {b:3}  | {step*1000:5.0f} ms | {1/step:5.1f} pieces/s | {b/step:5.1f} pieces/s | {same if b &gt; 1 else 'n/a'}{'/'+str(b) if b &gt; 1 else ''}")
+e.close()
+
+text = " ".join(d[3] for d in list(shop.DOCS.values())[:6])
+def surprise_llama(f):
+    m = Llama(f"{DIR}/{f}", n_ctx=1024, n_threads=2, logits_all=True, verbose=False)
+    ids = m.tokenize(text.encode())[:800]; m.reset(); m.eval(ids); nll = []
+    for i in range(len(ids) - 1):                                <span class="c"># one row at a time, to keep memory small</span>
+        row = m.scores[i].astype(np.float64); row -= row.max(); nll.append(np.log(np.exp(row).sum()) - row[ids[i+1]])
+    speeds = []
+    for _ in range(3):                                           <span class="c"># three times, keep the middle one: this machine is noisy</span>
+        m.reset(); n = 0
+        for _ in m.generate(m.tokenize(prompt("Describe a good kettle.").encode()), temp=0):
+            n += 1
+            if n == 1: t1 = time.time()
+            if n == 65: break
+        speeds.append(64 / (time.time() - t1))
+    del m
+    return sorted(speeds)[1], np.exp(np.mean(nll))
+
+print("\n2) fewer bits (one user; surprise on 800 pieces of shop text, lower is better)")
+print(" format                         | size     | pieces/s | surprise")
+for f, name in (("qwen3-0.6b-q4.gguf", "llama.cpp 4-bit (Q4_K_M)"), ("qwen3-0.6b-q3.gguf", "llama.cpp 3-bit (Q3_K_M)"), ("qwen3-0.6b-q2.gguf", "llama.cpp 2-bit (Q2_K)")):
+    s, p = surprise_llama(f); print(f" {name:30} | {os.path.getsize(f'{DIR}/{f}')/2**20:4.0f} MB | {s:6.1f}  | {p:6.2f}")
+
+from transformers import AutoModelForCausalLM, AutoTokenizer
+tok = AutoTokenizer.from_pretrained(DIR, gguf_file="qwen3-0.6b-q4.gguf")
+model = AutoModelForCausalLM.from_pretrained(DIR, gguf_file="qwen3-0.6b-q4.gguf", dtype=torch.float32).eval()   <span class="c"># the 4-bit file unpacked into ordinary 32-bit numbers</span>
+def surprise_torch(m):
+    ids = tok(text, return_tensors="pt").input_ids[:, :800]; sp = []
+    with torch.no_grad():
+        nll = torch.nn.functional.cross_entropy(m(ids).logits[0, :-1], ids[0, 1:]).item()
+        x = tok([prompt("Describe a good kettle.")], return_tensors="pt"); m.generate(**x, max_new_tokens=2)
+        for _ in range(3):
+            t = time.time(); m.generate(**x, max_new_tokens=33, min_new_tokens=33, do_sample=False); sp.append(32 / (time.time() - t))
+    return sorted(sp)[1], np.exp(nll)
+s, p = surprise_torch(model); print(f" {'PyTorch 32-bit, unpacked':30} | {sum(t.numel()*4 for t in model.parameters())/2**20:4.0f} MB | {s:6.1f}  | {p:6.2f}")
+torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8, inplace=True)   <span class="c"># 8 bits, one scale per weight matrix</span>
+s, p = surprise_torch(model); print(f" {'PyTorch 8-bit, one scale':30} | {'':4}    | {s:6.1f}  | {p:6.2f}")
+
+<span class="c"># Output:</span>
+<span class="c"># 1) seats on our batching engine (4-bit model, 32 pieces each, all users arrive together)</span>
+<span class="c">#  seats | one step | each user | all users | same answer as alone</span>
+<span class="c">#     1  |    53 ms |  18.9 pieces/s |  18.9 pieces/s | n/a</span>
+<span class="c">#     2  |    81 ms |  12.3 pieces/s |  24.6 pieces/s | 2/2</span>
+<span class="c">#     4  |    90 ms |  11.1 pieces/s |  44.6 pieces/s | 4/4</span>
+<span class="c">#     8  |   101 ms |   9.9 pieces/s |  79.3 pieces/s | 8/8</span>
+<span class="c">#    16  |   417 ms |   2.4 pieces/s |  38.3 pieces/s | 16/16</span>
+<span class="c"># </span>
+<span class="c"># 2) fewer bits (one user; surprise on 800 pieces of shop text, lower is better)</span>
+<span class="c">#  format                         | size     | pieces/s | surprise</span>
+<span class="c">#  llama.cpp 4-bit (Q4_K_M)       |  378 MB |   19.1  |  17.24</span>
+<span class="c">#  llama.cpp 3-bit (Q3_K_M)       |  331 MB |   20.3  |  22.93</span>
+<span class="c">#  llama.cpp 2-bit (Q2_K)         |  283 MB |   22.0  | 131.48</span>
+<span class="c">#  PyTorch 32-bit, unpacked       | 2274 MB |    7.1  |  17.20</span>
+<span class="c">#  PyTorch 8-bit, one scale       |         |   13.2  |  56.31</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bp">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Find the breaking point</h2>
+  <p class="lede">A shop with one till is fine at 10 a.m. and has a queue out of the door at 6 p.m., although the cashier isn’t working any slower. The queue comes from people arriving in bunches.</p>
+  <div class="scene" data-scene="bp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Users arrive at random, on average so many a second, for 40 s each; broken when the slowest 5% wait over 2 s for the first piece.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>One at a time breaks between 0.2 and 0.4 users a second</b>, at two-thirds busy: random bunches build a queue.</p>
+  <p style="max-width:78ch;color:var(--body)">8 seats: fine at 1.0, broken at 1.5. About four times the load, up to 46 pieces a second instead of 12.</p>
+  <div class="scroll"><table><thead><tr><th>Server</th><th>Users/s</th><th>First piece p95</th><th>Whole answer p95</th><th>Served/s</th></tr></thead><tbody><tr><td>one at a time</td><td>0.2</td><td>1.1 s</td><td>3.4 s</td><td>4.3</td></tr><tr><td>one at a time</td><td>0.4</td><td><b>7.5 s</b></td><td>9.7 s</td><td>9.5</td></tr><tr><td>one at a time</td><td>0.8</td><td>29.6 s</td><td>32.0 s</td><td>12.4</td></tr><tr><td>8 seats</td><td>1.0</td><td>0.5 s</td><td>6.1 s</td><td>26.2</td></tr><tr><td>8 seats</td><td>1.5</td><td><b>8.7 s</b></td><td>14.1 s</td><td>35.7</td></tr><tr><td>8 seats</td><td>3.0</td><td>43.5 s</td><td>48.0 s</td><td>46.2</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: predicting the wall</h3>
+  <ol class="oneline"><li>One at a time: one answer takes about 1.7 s → at most 0.59 users a second.</li><li>It broke at 0.4, about 68% of that; random arrivals need room.</li><li>8 seats: 8 answers together take about 3.4 s → at most 2.4 users a second; it broke at 1.5, about 64%.</li><li>Rule of thumb: plan for 60% of the maximum, then confirm with a load test (the exercise does exactly this).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Load-test with random arrivals and streamed, checked answers.</li><li>Decide the line first (here p95 first piece ≤ 2 s).</li><li>Servers break long before 100% busy.</li><li>Report the breaking point as a range of loads.</li><li>Above it: more machines, a queue with a limit, or a polite “busy”.</li></ul></div>
+  <details class="code"><summary>Python: two servers pushed until they break</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_4.py</a></div><pre><code><span class="c"># Purpose: send more and more users to two servers until each one breaks: the one that answers one at a time, and our batching one with 8 seats.</span>
+import asyncio, random, time, httpx
+from llmserve import start, start_mini, stop, astream
+import shop
+QS = [q for q, *_ in shop.Q]
+
+async def load(url, rate, secs=40, seed=0):
+    """Users arrive at random (on average `rate` a second) for `secs` seconds; each wants 32 pieces."""
+    rnd = random.Random(seed); tasks = []
+    async with httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=1000)) as c:
+        t0 = time.time(); t = 0
+        while (t := t + rnd.expovariate(rate)) &lt; secs:
+            await asyncio.sleep(max(0, t0 + t - time.time()))
+            tasks.append(asyncio.create_task(astream(url, rnd.choice(QS), 32, c)))
+        res = await asyncio.gather(*tasks); took = time.time() - t0
+    q = lambda xs, f: sorted(xs)[min(len(xs) - 1, int(f * len(xs)))]
+    first = [r["ttft"] for r in res]
+    return {"n": len(res), "p50": q(first, .5), "p95": q(first, .95), "all95": q([r["total"] for r in res], .95),
+            "words": sum(r["pieces"] for r in res) / took}
+
+def table(name, url, rates):
+    print(f"{name}\n users/s | asked | first piece p50 | p95     | whole answer p95 | pieces/s served")
+    for rate in rates:
+        r = asyncio.run(load(url, rate))
+        ok = "ok" if r["p95"] &lt;= 2 else "BROKEN"
+        print(f"  {rate:4.1f}   | {r['n']:4}  | {r['p50']:6.1f} s       | {r['p95']:5.1f} s | {r['all95']:6.1f} s         | {r['words']:5.1f}   {ok}")
+
+p, url, _ = start(port=8031)
+try: table("one at a time (llama.cpp server)", url, (0.2, 0.4, 0.5, 0.6, 0.8))
+finally: stop(p)
+p, url, _ = start_mini(seats=8, port=8032)
+try: table("\n8 seats, batching (minivllm.py)", url, (0.5, 1.0, 1.5, 2.0, 2.5, 3.0))
+finally: stop(p)
+print("\nbroken = the slowest 5% wait more than 2 s for their first piece")
+
+<span class="c"># Output:</span>
+<span class="c"># one at a time (llama.cpp server)</span>
+<span class="c">#  users/s | asked | first piece p50 | p95     | whole answer p95 | pieces/s served</span>
+<span class="c">#    0.2   |    5  |    0.2 s       |   1.1 s |    3.4 s         |   4.3   ok</span>
+<span class="c">#    0.4   |   15  |    2.1 s       |   7.5 s |    9.7 s         |   9.5   BROKEN</span>
+<span class="c">#    0.5   |   20  |    6.8 s       |  11.3 s |   13.5 s         |  11.4   BROKEN</span>
+<span class="c">#    0.6   |   23  |    9.0 s       |  18.2 s |   20.6 s         |  12.0   BROKEN</span>
+<span class="c">#    0.8   |   29  |   15.6 s       |  29.6 s |   32.0 s         |  12.4   BROKEN</span>
+<span class="c"># </span>
+<span class="c"># 8 seats, batching (minivllm.py)</span>
+<span class="c">#  users/s | asked | first piece p50 | p95     | whole answer p95 | pieces/s served</span>
+<span class="c">#    0.5   |   20  |    0.2 s       |   0.4 s |    5.9 s         |  15.0   ok</span>
+<span class="c">#    1.0   |   35  |    0.3 s       |   0.5 s |    6.1 s         |  26.2   ok</span>
+<span class="c">#    1.5   |   57  |    2.6 s       |   8.7 s |   14.1 s         |  35.7   BROKEN</span>
+<span class="c">#    2.0   |   76  |    9.9 s       |  20.6 s |   26.5 s         |  37.7   BROKEN</span>
+<span class="c">#    2.5   |  111  |   16.6 s       |  37.1 s |   41.7 s         |  42.6   BROKEN</span>
+<span class="c">#    3.0   |  129  |   20.5 s       |  43.5 s |   48.0 s         |  46.2   BROKEN</span>
+<span class="c"># </span>
+<span class="c"># broken = the slowest 5% wait more than 2 s for their first piece</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="co">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Work out cost per million tokens</h2>
+  <p class="lede">A taxi you own costs the same each day whether it drives or waits. The cost per ride depends on how many rides you give, not on the price of the car.</p>
+  <div class="scene" data-scene="co"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Cost per million pieces = the hour’s price ÷ pieces served in that hour.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>At ₹7.5 an hour: one at a time ₹484, 8 seats ₹80 per million</b> at a load that still felt fast; flat out ₹45, with waits of 20 s and more.</p>
+  <p style="max-width:78ch;color:var(--body)">At 30% of that load on average: ₹265 per million. An H100 at ₹359 an hour must serve 2,216 pieces a second all day to beat the hosted ₹45.</p>
+  <div class="scroll"><table><thead><tr><th>₹ per million pieces out</th><th>At a load that felt fast</th><th>Flat out</th><th>30% of that load</th></tr></thead><tbody><tr><td>one at a time</td><td>₹484</td><td>₹168</td><td>₹1,615</td></tr><tr><td><b>8 seats</b></td><td><b>₹80</b></td><td>₹45</td><td>₹265</td></tr><tr><td>hosted small model</td><td colspan="3">₹45 out, ₹9 in</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: ₹ per million for 8 seats</h3>
+  <ol class="oneline"><li>Machine: ₹7.5 an hour.</li><li>Served at 1 user a second: 26.2 pieces a second = 94,320 an hour.</li><li>₹7.5 ÷ 94,320 = ₹0.0000795 per piece.</li><li>× 1,000,000 = ₹80 per million.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Cost per piece = hour ÷ pieces served; idle hours count.</li><li>Use the load users accept, not flat out.</li><li>Average busy share changes the cost several times over.</li><li>Work out the break-even against the hosted price.</li><li>Add people and operations to the bill.</li></ul></div>
+  <details class="code"><summary>Python: rupees per million pieces and per answer</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_5.py</a></div><pre><code><span class="c"># Purpose: turn measured speed into rupees, per million words and per answer, and see why how busy the machine is matters as much as how fast it is.</span>
+import os
+from llama_cpp import Llama
+from llmserve import prompt
+import shop
+
+HOUR = 7.5               <span class="c"># ₹ an hour for a 2-core, 8 GB cloud machine like this one (about $0.08): an assumption, check your own price</span>
+API_IN, API_OUT = 9, 45  <span class="c"># ₹ per million pieces for a small hosted model (this book's example prices)</span>
+served = {"one at a time": (4.3, 12.4), "8 seats": (26.2, 46.2)}   <span class="c"># pieces/s from the load test: at the last load that felt fast, and the most it ever served</span>
+per_m = lambda pieces_per_s: HOUR / (pieces_per_s * 3600) * 1e6
+
+print("₹ per million pieces out | at the busiest load that felt fast | flat out (waits of 20 s+) | 30% of that load")
+for name, (ok, top) in served.items():
+    print(f" {name:23} | ₹{per_m(ok):5.0f}                             | ₹{per_m(top):5.0f}                    | ₹{per_m(ok*0.3):5.0f}")
+
+vocab = Llama(f"{os.environ.get('LAB_MODELS','/home/claude/models')}/qwen3-0.6b-q4.gguf", vocab_only=True, verbose=False)
+pin = sum(len(vocab.tokenize(prompt(q).encode(), special=True)) for q, *_ in shop.Q) / len(shop.Q)
+api = (pin * API_IN + 32 * API_OUT) / 1e6
+own = HOUR / (1.0 * 3600)                  <span class="c"># 8 seats at 1 user a second, the busiest load that still felt fast</span>
+print(f"\none answer: {pin:.0f} pieces in, 32 out")
+print(f"  hosted small model: ₹{api*1000:.2f} per thousand answers")
+print(f"  our 8 seats, kept at 1 user/s: ₹{own*1000:.2f} per thousand answers; at 0.3 users/s on average: ₹{own/0.3*1000:.2f}")
+for gpu, price in (("H100", 359), ("H100 reserved", 198)):
+    need = price / API_OUT * 1e6 / 3600
+    print(f"  an {gpu} at ₹{price}/h beats ₹{API_OUT} per million only if it serves {need:,.0f} pieces a second, on average, all day")
+
+<span class="c"># Output:</span>
+<span class="c"># ₹ per million pieces out | at the busiest load that felt fast | flat out (waits of 20 s+) | 30% of that load</span>
+<span class="c">#  one at a time           | ₹  484                             | ₹  168                    | ₹ 1615</span>
+<span class="c">#  8 seats                 | ₹   80                             | ₹   45                    | ₹  265</span>
+<span class="c"># </span>
+<span class="c"># one answer: 22 pieces in, 32 out</span>
+<span class="c">#   hosted small model: ₹1.64 per thousand answers</span>
+<span class="c">#   our 8 seats, kept at 1 user/s: ₹2.08 per thousand answers; at 0.3 users/s on average: ₹6.94</span>
+<span class="c">#   an H100 at ₹359/h beats ₹45 per million only if it serves 2,216 pieces a second, on average, all day</span>
+<span class="c">#   an H100 reserved at ₹198/h beats ₹45 per million only if it serves 1,222 pieces a second, on average, all day</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “should we host an open model ourselves?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Speeds</b><span>TTFT and TPOT</span></div><div><b>2. Knobs</b><span>seats, bits, length</span></div><div><b>3. Limit</b><span>load test to a line</span></div><div><b>4. Money</b><span>₹ per million, break-even</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d stand the model up behind an OpenAI-compatible server, vLLM on a GPU, so the client doesn’t change, and measure two speeds: time to the first token, which grows with the prompt and dropped to almost nothing when the prompt’s start was cached, and time per token after it. Then I’d sweep the batch size: in my test eight seats gave four times the throughput of one, each user still faster than reading speed, while sixteen was worse on that hardware, so I measure it rather than assume it. I’d compare quantized versions on our own evals: 4-bit kept quality, 2-bit broke it. Then a load test with random arrivals against a latency target, say p95 first token under 2 seconds: the unbatched server broke at two-thirds busy, the batched one at about four times the load. Finally cost: the hour divided by what it serves at an acceptable load, and at our real average load. If that’s above the hosted price, I host only for privacy, control or steady high volume.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Your p95 first token is 8 s at peak. What do you change?</li><li>How would you set max-num-seqs and the context length on a 24 GB GPU?</li><li>Would you use 4-bit in production? How would you decide?</li><li>How do you load-test streaming answers correctly?</li><li>Traffic doubles in the evening. Autoscale or queue?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Targets first</th><td>Agree TTFT and TPOT targets per product before any benchmark: chat, batch and agents need different ones.</td></tr><tr><th>Realistic load</th><td>Replay real question lengths and answer lengths; a fixed 30-piece prompt hides prefill costs.</td></tr><tr><th>Capacity plan</th><td>Measure the wall per machine, plan for about 60% of it, and keep headroom for one machine failing.</td></tr><tr><th>Quantization gate</th><td>A new format ships only after the eval suite and a quality comparison on real traffic.</td></tr><tr><th>Memory</th><td>Size the KV cache: seats × length × memory per piece decides the batch, not the maths.</td></tr><tr><th>Overload</th><td>A queue with a limit and a clear “busy” beats unlimited waiting; shed or fall back to a hosted model.</td></tr><tr><th>Cost</th><td>Track ₹ per million at real utilisation monthly against hosted prices; models and prices change fast.</td></tr><tr><th>Operations</th><td>Upgrades, driver versions, monitoring and on-call belong in the build-vs-buy decision.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Predict, from one quiet measurement, how many users a second a server with 4 seats can take; plan for 60% of it.</p>
+  <p style="max-width:78ch;color:var(--body)">Then check with a real load test: at the planned load the slowest 5% must see the first piece within 2 s, and at 1.5 × the maximum it must break.</p>
+  <details class="code"><summary>Solution: predict the wall, then load-test it</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b19_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b19_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: predict how many users a second 4 seats can take from one quiet measurement, then check the prediction with a real load test.</span>
+import asyncio, random, time, httpx
+from minivllm import Engine, prompt
+from llmserve import start_mini, stop, astream
+import shop
+QS = [q for q, *_ in shop.Q]
+
+<span class="c"># 1) one quiet measurement: 4 users together, how long until all four answers are done?</span>
+e = Engine(seats=4, ctx_per_seat=512); done = []
+t = time.time()
+for k in range(4): e.submit(prompt(QS[k]), 32, lambda p: done.append(time.time()) if p is None else None)
+while e.step(): pass
+answer_s = time.time() - t; e.close()
+capacity = 4 / answer_s                         <span class="c"># 4 seats, each frees up every answer_s seconds</span>
+safe = 0.6 * capacity                           <span class="c"># leave room: random arrivals bunch up</span>
+print(f"4 answers together took {answer_s:.1f} s -&gt; at most {capacity:.2f} users/s; plan for {safe:.2f}")
+
+<span class="c"># 2) check it: random arrivals for 40 s at the planned load, and at 1.5 x the most</span>
+async def load(url, rate, secs=40, seed=1):
+    rnd = random.Random(seed); tasks = []
+    async with httpx.AsyncClient(timeout=None) as c:
+        t0 = time.time(); t = 0
+        while (t := t + rnd.expovariate(rate)) &lt; secs:
+            await asyncio.sleep(max(0, t0 + t - time.time()))
+            tasks.append(asyncio.create_task(astream(url, rnd.choice(QS), 32, c)))
+        res = await asyncio.gather(*tasks)
+    return sorted(r["ttft"] for r in res)[int(0.95 * len(res))]
+p, url, _ = start_mini(seats=4, port=8033)
+try:
+    at_plan, over = asyncio.run(load(url, safe)), asyncio.run(load(url, 1.5 * capacity))
+finally:
+    stop(p)
+print(f"slowest 5% wait for the first piece: {at_plan:.1f} s at the planned load, {over:.1f} s at 1.5 x the most")
+assert at_plan &lt;= 2, "the plan was too optimistic"
+assert over &gt; 2, "it should break above its capacity"
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># 4 answers together took 2.8 s -&gt; at most 1.40 users/s; plan for 0.84</span>
+<span class="c"># slowest 5% wait for the first piece: 0.6 s at the planned load, 40.1 s at 1.5 x the most</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does a million pieces cost on your own machine?</h2>
+  <p class="lede">Hourly price, speed at an acceptable load and average busy share → ₹ per million pieces and the break-even.</p>
+  <div class="calc">
+   <div>
+    <label for="pH">Machine price, ₹ an hour<input id="pH" type="number" inputmode="decimal" min="0" step="any" value="7.5"></label>
+    <label for="sP">Pieces a second it serves while still fast<input id="sP" type="number" inputmode="decimal" min="0" step="any" value="26"></label>
+    <label for="bU">Average busy share, % of that<input id="bU" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <label for="aP">Hosted price, ₹ per million out<input id="aP" type="number" inputmode="decimal" min="0" step="any" value="45"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="7.5|26|30|45">our 8 seats, real traffic</button><button class="chip" type="button" data-p="7.5|26|100|45">our 8 seats, always busy</button><button class="chip" type="button" data-p="359|3000|50|45">an H100 serving 3,000/s, half busy</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>0.9 s</b><span>server ready</span></div><div><b>1,326 MB</b><span>memory for a 378 MB model</span></div><div><b>112 KB</b><span>memory per piece (KV)</span></div><div><b>5.7 s</b><span>4th user, one at a time</span></div><div><b>0.5 → 37 s</b><span>first piece, 50 → 3,200 in</span></div><div><b>0.09 s</b><span>same question again</span></div><div><b>79/s</b><span>8 seats (19 with one)</span></div><div><b>417 ms</b><span>a step with 16 seats</span></div><div><b>17 → 131</b><span>surprise, 4-bit → 2-bit</span></div><div><b>0.2–0.4</b><span>users/s, one at a time breaks</span></div><div><b>₹80</b><span>per million, 8 seats</span></div><div><b>2,216/s</b><span>an H100 to beat ₹45</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B19 in AI Engineer, Volume 5. That was B19. Next: B20, a mini LLM gateway: one API over two providers, fallback on failure, a token budget per user, an exact-match cache and a cost log for every request.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"One at a time vs 8 seats","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":0.55,"t":"red","name":"12/s"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2.1,"t":"lime","name":"46/s"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Longer question, later first piece","objects":[{"id":"t0","type":"box","x":50,"y":122,"w":1,"d":1,"h":0.15,"t":"blue","name":""},{"id":"t1","type":"box","x":100,"y":122,"w":1,"d":1,"h":0.25,"t":"blue","name":""},{"id":"t2","type":"box","x":150,"y":122,"w":1,"d":1,"h":0.6,"t":"amber","name":""},{"id":"t3","type":"box","x":200,"y":122,"w":1,"d":1,"h":1.2,"t":"red","name":""},{"id":"t4","type":"box","x":250,"y":122,"w":1,"d":1,"h":2.2,"t":"red","name":""}],"steps":[{"o":{},"f":[]}]},"vl":{"own":1,"vb":[420,256],"label":"One command, one server","mean":{"blue":"Request","purple":"Server","teal":"Model and memory","red":"Waiting or cut off","lime":"Answered"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"shop","who":1},{"id":"q0","type":"box","x":92,"y":176,"w":0.7,"d":0.7,"h":0.45,"t":"blue","name":"","off":1},{"id":"q1","type":"box","x":114,"y":176,"w":0.7,"d":0.7,"h":0.45,"t":"blue","name":"","off":1},{"id":"q2","type":"box","x":136,"y":176,"w":0.7,"d":0.7,"h":0.45,"t":"blue","name":"","off":1},{"id":"q3","type":"box","x":158,"y":176,"w":0.7,"d":0.7,"h":0.45,"t":"blue","name":"","off":1},{"id":"s","type":"server","x":218,"y":138,"w":1.3,"d":1.3,"h":1.5,"t":"purple","name":"llama.cpp","pb":1},{"id":"m","type":"cyl","x":316,"y":190,"r":1,"h":0.9,"t":"teal","name":"378 MB","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"an OpenAI-style server"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"started","rows":["ready      0.9 s","memory  1,326 MB","model file 378 MB","API /v1/completions"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":236,"name":""}],"steps":[{"title":"Ready in 0.9 s, 1.3 GB","m":[["Ready","0.9 s"],["Memory","1,326 MB"],["Model file","378 MB"],["Same API as","vLLM, providers"]],"o":{"z":{"p":"=a kitchen with one cook","pt":"purple"}},"f":[],"what":"vLLM’s usual install needs an NVIDIA GPU, and this machine has none, so the same job is done by the llama.cpp server: one command, and <b>an OpenAI-style API in 0.9 s<\/b>. It takes 1,326 MB: the 378 MB model, a reserved space for remembered words (the KV cache) and working memory.","say":"Self-hosting with an OpenAI-compatible server.","ask":["What does vLLM add over this?","Many answers written together (continuous batching) and memory handed out in pages (PagedAttention). We build the first one in subtopic 3."]},{"title":"One answer: 1.26 s","m":[["In","23 pieces"],["Out","19 pieces"],["Time","1.26 s"],["Client","the usual OpenAI one"]],"o":{"u":{"t":"blue"},"s":{"t":"purple"},"m":{"t":"teal"},"k":{"t":"lime","nm":"one answer","rows":["in         23","out        19","time    1.26 s","base_url = server"],"hl":{"2":"lime"}},"z":{"p":"=same client, other address","pt":"lime"}},"f":[{"p":["u","s","m"],"t":"blue","r":3}],"what":"The client is the ordinary OpenAI library with a different <b>base_url<\/b>: the code doesn’t change between vLLM, llama.cpp and a provider. A short question, 23 pieces in and 19 out, takes 1.26 s. That’s the whole “run a model” step; the work is in what comes next.","say":"OpenAI-compatible client portability.","ask":["Why does the same client work?","The servers copy the OpenAI request and answer format, so only the address and the model name change."]},{"title":"Four at once: they queue","m":[["User 1","first piece 0.2 s"],["User 2","2.0 s"],["User 3","3.9 s"],["User 4","!5.7 s"]],"o":{"q1":{"off":0,"t":"red"},"q2":{"off":0,"t":"red"},"q3":{"off":0,"t":"red"},"s":{"t":"purple"},"k":{"t":"red","nm":"first piece after","rows":["user 1   0.2 s","user 2   2.0 s","user 3   3.9 s","user 4   5.7 s"],"hl":{"3":"red"}},"z":{"p":"=one cook, four orders","pt":"red"}},"f":[{"p":["u","s"],"t":"blue","r":2}],"what":"Four users press send together. The first sees a word after 0.2 s; <b>the fourth waits 5.7 s<\/b>, because this server writes one answer at a time and the others queue. Done after 1.9, 3.7, 5.6 and 7.3 s. Each answer is as fast as before; the waiting is what grows.","say":"Head-of-line blocking without batching.","ask":["Is this server useless then?","For one user on a laptop it’s fine. For many users you want an engine that writes answers together."]},{"title":"The default cut user 1 off","m":[["Setting","interrupt_requests"],["Default","on"],["User 1","!cut after 11 pieces"],["User 2","whole answer"]],"o":{"q0":{"off":0,"t":"red"},"q1":false,"q2":false,"q3":false,"u":{"t":"red"},"k":{"t":"red","nm":"default setting","rows":["a new request stops","the running answer","user 1: 11 pieces","user 2: whole"],"hl":{"2":"red"}},"z":{"p":"=read the defaults","pt":"red"}},"f":[{"p":["u","s"],"t":"red","r":2}],"what":"With this server’s default setting, a new request <b>stops the answer being written<\/b>: user 1 got 11 pieces and a broken connection. Sensible for one person at a keyboard, a silent failure for a service. We set it off for everything else; check every default before you load-test.","say":"Serving configuration pitfalls.","ask":["How would you notice this in production?","Answers ending early with a broken stream, only under load. A load test with checked answers finds it."]}]},"tt":{"own":1,"vb":[420,222],"label":"Longer question, later first piece","mean":{"blue":"Short","amber":"Longer","red":"Long","lime":"Kept from before"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"50","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"200","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"800","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1.6k","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"3.2k","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"question 50–3.2k → first (s)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"question → first piece","rows":["50        0.5 s","800       6.1 s","3,200    37.3 s","then 51–79 ms each"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Short question: 0.5 s, then 51 ms","m":[["Question","50 pieces"],["First piece","0.5 s"],["Each after","51 ms"],["Speed","20 a second"]],"o":{"x1":{"t":"blue","h":0.18,"p":"=0.5"},"z":{"p":"=two speeds the user feels","pt":"blue"}},"f":[],"what":"Two numbers describe what a user feels: <b>time to the first piece<\/b> (TTFT: reading the question, then the first piece) and <b>time per piece after it<\/b> (TPOT). A 50-piece question: 0.5 s, then 51 ms a piece, 20 a second, faster than anyone reads.","say":"TTFT and TPOT definitions.","ask":["Which one matters more?","For chat, the first piece: people wait for something to appear. For long answers, the speed after it."]},{"title":"800 pieces: 6.1 s before anything","m":[["Question","800 pieces"],["First piece","!6.1 s"],["Each after","58 ms"],["Reading","about 130 a second"]],"o":{"x1":{"t":"blue","h":0.18,"p":"=0.5"},"x2":{"t":"blue","h":0.3,"p":"=1.3"},"x3":{"t":"amber","h":0.75,"p":"=6.1"},"z":{"p":"=reading takes time","pt":"amber"}},"f":[],"what":"Put retrieved notes into the question and it grows. 800 pieces: <b>6.1 s before the first piece<\/b>, because the model must read all of them first (prefill). On this CPU reading runs at about 130 pieces a second; a GPU reads thousands, but the shape is the same.","say":"Prefill cost grows with prompt length.","ask":["Why is reading slower than writing here?","It isn’t per piece: writing is 17 a second. But a long question has hundreds of pieces to read before the first one is written."]},{"title":"3,200 pieces: 37 s; 79 ms each","m":[["Question","3,200 pieces"],["First piece","!37.3 s"],["Each after","79 ms"],["4× longer","6× slower start"]],"o":{"x1":{"t":"blue","h":0.18,"p":"=0.5"},"x2":{"t":"blue","h":0.3,"p":"=1.3"},"x3":{"t":"amber","h":0.75,"p":"=6.1"},"x4":{"t":"red","h":1.4,"p":"=15"},"x5":{"t":"red","h":2.6,"p":"=37"},"z":{"p":"=long questions cost twice","pt":"red"}},"f":[],"what":"From 800 to 3,200 pieces, four times longer, the first piece comes <b>six times later<\/b> (6.1 → 37.3 s): each piece looks back at all the others. And every piece after it is slower too, 51 → 79 ms, because it reads a longer memory. Long context costs at both ends.","say":"Attention cost and context length.","ask":["What would you do about a 37 s first piece?","Shorter context (better retrieval), reuse the start (next step), or a GPU. And show progress, never a blank screen."]},{"title":"Same question again: 0.09 s","m":[["First time","44.8 s"],["Again","!0.09 s"],["Why","its start was kept"],["Name","prefix caching"]],"o":{"x1":{"t":"blue","h":0.18,"p":"=0.5"},"x2":{"t":"blue","h":0.3,"p":"=1.3"},"x3":{"t":"amber","h":0.75,"p":"=6.1"},"x4":{"t":"red","h":1.4,"p":"=15"},"x5":{"t":"lime","h":0.1,"p":"=0.1"},"k":{"t":"lime","nm":"same question twice","rows":["first     44.8 s","second    0.09 s","memory kept from","the run before"],"hl":{"1":"lime"}},"z":{"p":"=don’t read it twice","pt":"lime"}},"f":[],"what":"Send the same 3,200-piece question twice: 44.8 s, then <b>0.09 s<\/b>. The server kept the memory of the last question and only reads what’s new. That’s prefix caching (topic 108), and why a fixed system prompt and fixed documents belong at the start, the changing part at the end.","say":"Prefix caching effect on TTFT.","ask":["Why did the first take 44.8 s, not 37?","This machine is shared and noisy. Always measure several times and report the middle value."]}]},"bq":{"own":1,"vb":[420,222],"label":"More seats, fewer bits","mean":{"gray":"Seats","lime":"Best total","red":"Worse","amber":"Bits"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"2","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"4","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"8","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"16","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"seats 1–16 → pieces/s, all"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"seats","rows":["1   53 ms a step","8  101 ms a step","16 417 ms a step","same answers: yes"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One seat: 19 a second","m":[["Seats","1"],["One step","53 ms"],["Each user","18.9 a second"],["All users","18.9 a second"]],"o":{"x1":{"t":"gray","h":0.45,"p":"=19"},"z":{"p":"=one answer per step","pt":"gray"}},"f":[],"what":"Our own engine (minivllm.py, about 120 lines on llama.cpp) gives every seated answer one more piece per step. With <b>one seat<\/b>, a step takes 53 ms: 19 pieces a second, for one user. Most of the step is reading the model’s weights from memory, once per step.","say":"Decode is memory-bandwidth bound.","ask":["Why would one seat waste the machine?","Each step reads all the weights to make one piece; the same read could make several."]},{"title":"8 seats: 101 ms, 79 a second","m":[["Seats","8"],["One step","101 ms"],["Each user","9.9 a second"],["All users","!79 a second"]],"o":{"x1":{"t":"gray","h":0.45,"p":"=19"},"x2":{"t":"gray","h":0.6,"p":"=25"},"x3":{"t":"gray","h":1.1,"p":"=45"},"x4":{"t":"lime","h":1.95,"p":"=79"},"k":{"t":"lime","nm":"8 seats","rows":["step     101 ms","each user  9.9/s","all users  79/s","= 4.2 × one seat"],"hl":{"3":"lime"}},"z":{"p":"=one trip, eight deliveries","pt":"lime"}},"f":[],"what":"Eight answers share each step: the step takes 101 ms instead of 53, so each user gets 9.9 pieces a second (still faster than reading), and the machine makes <b>79 a second, 4.2 times as many<\/b>. Every answer was word for word the same as when written alone. This is what vLLM does, with dozens or hundreds of seats on a GPU.","say":"Continuous batching throughput.","ask":["What does each user lose?","Speed per user: 19 → 9.9 a second. Choose seats so that each user still gets enough."]},{"title":"16 seats: 417 ms, worse","m":[["Seats","16"],["One step","!417 ms"],["Each user","!2.4 a second"],["All users","38 a second"]],"o":{"x1":{"t":"gray","h":0.45,"p":"=19"},"x2":{"t":"gray","h":0.6,"p":"=25"},"x3":{"t":"gray","h":1.1,"p":"=45"},"x4":{"t":"lime","h":1.95,"p":"=79"},"x5":{"t":"red","h":0.95,"p":"=38"},"k":{"t":"red","nm":"past 8 seats","rows":["10 seats  200 ms","14 seats  381 ms","16 seats  417 ms","checked twice"],"hl":{"2":"red"}},"z":{"p":"=measure, don’t assume","pt":"red"}},"f":[],"what":"Double again and it gets <b>worse<\/b>: one step takes 417 ms, 38 pieces a second in total. Above 8 seats the step time jumps on this CPU (checked twice: 10 seats 200 ms, 14 seats 381 ms), probably because the maths changes method for bigger batches. The best number of seats is measured on your hardware.","say":"Batch size sweet spot is hardware-specific.","ask":["Where is the sweet spot on a GPU?","Much higher, often limited by memory for the KV cache, not by maths. Same method: sweep and measure."]},{"title":"Fewer bits: 2-bit is lost","m":[["4-bit","378 MB, surprise 17"],["3-bit","331 MB, 23"],["2-bit","283 MB, !131"],["8-bit, one scale","!56"]],"o":{"x1":{"t":"amber","h":0.5,"p":"=17"},"x2":{"t":"amber","h":0.65,"p":"=23"},"x3":{"t":"red","h":2.6,"p":"=131"},"x4":{"t":"amber","h":0.5,"p":"=17"},"x5":{"t":"red","h":1.3,"p":"=56"},"n":{"p":"=surprise: 4b 3b 2b 32f 8b"},"k":{"t":"amber","nm":"bits (speed /s)","rows":["4-bit  378 MB  19","3-bit  331 MB  20","2-bit  283 MB  22","32-bit 2.2 GB    7"],"hl":{}},"z":{"p":"=how matters more than bits","pt":"amber"}},"f":[],"what":"Fewer bits: 4-bit to 2-bit saves a quarter of the size and adds 15% speed here, but the model’s surprise at ordinary shop text goes from 17 to <b>131<\/b>: broken. And 8 bits with one scale per matrix (56) is worse than 4 bits done in small blocks (17). How you quantize matters more than the number of bits.","say":"Quantization quality vs bits (topic 109).","ask":["Why is 8-bit worse than 4-bit here?","One scale for a whole matrix wastes most of the range on a few large values. Block-wise formats give each small group its own scale."]}]},"bp":{"own":1,"vb":[420,256],"label":"More users until it breaks","mean":{"blue":"Arriving","purple":"Seat","red":"Waiting","lime":"Fast enough"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"users"},{"id":"w0","type":"box","x":88,"y":178,"w":0.6,"d":0.6,"h":0.4,"t":"red","name":"","off":1},{"id":"w1","type":"box","x":108,"y":178,"w":0.6,"d":0.6,"h":0.4,"t":"red","name":"","off":1},{"id":"w2","type":"box","x":128,"y":178,"w":0.6,"d":0.6,"h":0.4,"t":"red","name":"","off":1},{"id":"w3","type":"box","x":148,"y":178,"w":0.6,"d":0.6,"h":0.4,"t":"red","name":"","off":1},{"id":"w4","type":"box","x":168,"y":178,"w":0.6,"d":0.6,"h":0.4,"t":"red","name":"","off":1},{"id":"one","type":"server","x":230,"y":140,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"one at a time","pb":1},{"id":"e0","type":"box","x":196,"y":128,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e1","type":"box","x":220,"y":128,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e2","type":"box","x":244,"y":128,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e3","type":"box","x":268,"y":128,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e4","type":"box","x":196,"y":158,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e5","type":"box","x":220,"y":158,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e6","type":"box","x":244,"y":158,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"e7","type":"box","x":268,"y":158,"w":0.7,"d":0.7,"h":0.5,"t":"purple","name":"","off":1},{"id":"n","type":"tag","x":122,"y":30,"name":"users a second →"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"broken when","rows":["the slowest 5% wait","more than 2 s for","the first piece","40 s of traffic"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":236,"name":""}],"steps":[{"title":"One at a time, 0.2/s: fine","m":[["Users","0.2 a second"],["First piece, p95","1.1 s"],["Served","4.3 a second"],["Verdict","ok"]],"o":{"one":{"t":"lime"},"z":{"p":"=a quiet shop","pt":"lime"}},"f":[{"p":["u","one"],"t":"blue","r":1}],"what":"A load test sends users at random times, on average 0.2 a second, each wanting 32 pieces. <b>The slowest 5% wait 1.1 s<\/b> for the first piece: fine. Our line: broken when that wait is over 2 s. Every row is 40 s of random arrivals, measured for real against the server.","say":"Load testing with Poisson arrivals and SLOs.","ask":["Why random arrivals and not one every 5 s?","Real users bunch up. Even spacing hides the queue that bunching creates."]},{"title":"0.4/s: broken already","m":[["Users","0.4 a second"],["First piece, p95","!7.5 s"],["Served","9.5 a second"],["Busy","about 68%"]],"o":{"one":{"t":"red"},"w0":{"off":0},"w1":{"off":0},"w2":{"off":0},"k":{"t":"red","nm":"one at a time","rows":["0.2/s  p95  1.1 s","0.4/s  p95  7.5 s","0.6/s  p95 18.2 s","most served 12/s"],"hl":{"1":"red"}},"z":{"p":"=busy two-thirds, broken","pt":"red"}},"f":[{"p":["u",["w0","w1","w2"]],"t":"red","r":3}],"what":"Double it: <b>the slowest 5% wait 7.5 s<\/b>. One answer takes 1.7 s, so the server could do 0.59 a second, and 0.4 is only two-thirds of that. But random bunches build a queue that takes long to clear. It breaks well before it’s 100% busy; at 0.8 users a second people wait 30 s.","say":"Queueing: latency explodes before full utilization.","ask":["How busy can a server be before it breaks?","Depends on the variation; with random arrivals plan for about 60% of the maximum."]},{"title":"8 seats, 1 user/s: still fine","m":[["Users","1.0 a second"],["First piece, p95","0.5 s"],["Whole answer, p95","6.1 s"],["Served","26 a second"]],"o":{"one":false,"w0":false,"w1":false,"w2":false,"e0":{"off":0},"e1":{"off":0},"e2":{"off":0},"e3":{"off":0},"e4":{"off":0},"e5":{"off":0},"e6":{"off":0},"e7":{"off":0},"k":{"t":"lime","nm":"8 seats","rows":["0.5/s  p95  0.4 s","1.0/s  p95  0.5 s","1.5/s  p95  8.7 s","most served 46/s"],"hl":{"1":"lime"}},"z":{"p":"=more tables, same kitchen","pt":"lime"}},"f":[{"p":["u",["e0","e1","e2","e3","e4","e5","e6","e7"]],"t":"blue","r":4}],"what":"Same machine, our batching server with 8 seats: at <b>1 user a second, 2.5 times the load<\/b> that broke the other, the slowest wait 0.5 s for the first piece. Answers take longer to finish (6.1 s for the slowest), because eight share each step.","say":"Batching raises the capacity knee.","ask":["Why does the whole answer get slower?","Each user gets about 10 pieces a second instead of 19. Fine, if that’s still faster than people read."]},{"title":"8 seats, 1.5/s: broken too","m":[["Users","1.5 a second"],["First piece, p95","!8.7 s"],["Served","36 a second"],["Breaking point","between 1.0 and 1.5"]],"o":{"e0":{"off":0,"t":"red"},"e1":{"off":0,"t":"red"},"e2":{"off":0,"t":"red"},"e3":{"off":0,"t":"red"},"e4":{"off":0,"t":"red"},"e5":{"off":0,"t":"red"},"e6":{"off":0,"t":"red"},"e7":{"off":0,"t":"red"},"w0":{"off":0},"w1":{"off":0},"w2":{"off":0},"w3":{"off":0},"w4":{"off":0},"k":{"t":"red","nm":"breaking points","rows":["one at a time","  0.2–0.4 users/s","8 seats","  1.0–1.5 users/s"],"hl":{"3":"red"}},"z":{"p":"=every server has a wall","pt":"red"}},"f":[{"p":["u",["w0","w1","w2","w3","w4"]],"t":"red","r":5}],"what":"At 1.5 users a second the eight seats are full, a queue forms and <b>the slowest wait 8.7 s<\/b>. Breaking point: between 1.0 and 1.5, about four times the other server, and it served up to 46 pieces a second instead of 12. Write down the wall before users find it.","say":"Capacity planning from load tests.","ask":["What would you do at 1.5 users a second?","A second machine behind a load balancer, or a queue and an honest “busy” message. Never let the wait grow without limit."]}]},"co":{"own":1,"vb":[420,222],"label":"From speed to rupees","mean":{"red":"Expensive","amber":"Half busy","lime":"Cheapest","gray":"Hosted model"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"1×","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"8","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"full","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"30%","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"API","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"₹ per million pieces out"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"assumed","rows":["machine  ₹7.5/hour","(2 cores, 8 GB)","hosted   ₹45/million","H100     ₹359/hour"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One at a time: ₹484 a million","m":[["Machine","₹7.5 an hour"],["Served","4.3 pieces a second"],["Per hour","15,480 pieces"],["Per million","!₹484"]],"o":{"x1":{"t":"red","h":2.6,"p":"=484"},"z":{"p":"=paying for an idle cook","pt":"red"}},"f":[],"what":"The machine costs about ₹7.5 an hour (an assumption: a 2-core, 8 GB cloud machine). At the busiest load that still felt fast, one at a time served 4.3 pieces a second, 15,480 an hour: <b>₹484 per million pieces<\/b>. Ten times the hosted small model’s ₹45.","say":"Self-hosted cost per token.","ask":["Where does the cost come from?","You pay for the hour whether pieces come out or not. Cost per piece is the hour divided by what it served."]},{"title":"8 seats: ₹80; flat out ₹45","m":[["8 seats, still fast","₹80"],["8 seats, flat out","₹45"],["But flat out","waits of 20 s+"],["Hosted","₹45"]],"o":{"x1":{"t":"red","h":2.6,"p":"=484"},"x2":{"t":"amber","h":0.43,"p":"=80"},"x3":{"t":"lime","h":0.25,"p":"=45"},"x5":{"t":"gray","h":0.25,"p":"=45"},"z":{"p":"=same hour, six times the work","pt":"amber"}},"f":[],"what":"Batching changes the bill more than anything: 8 seats served 26 a second while still fast, <b>₹80 per million<\/b>. Flat out it reaches ₹45, the hosted price, but only with users waiting 20 s and more. The fair number is the one at a load users accept.","say":"Batching lowers cost per token.","ask":["So we match the hosted price?","Only at a load nobody would accept. At an acceptable load it costs nearly twice as much."]},{"title":"30% busy on average: ₹265","m":[["Real traffic","quiet nights"],["Average busy","30% of the test load"],["Cost","!₹265 a million"],["Per 1,000 answers","₹6.94 vs ₹1.64"]],"o":{"x1":{"t":"red","h":2.6,"p":"=484"},"x2":{"t":"amber","h":0.43,"p":"=80"},"x3":{"t":"lime","h":0.25,"p":"=45"},"x4":{"t":"red","h":1.45,"p":"=265"},"x5":{"t":"gray","h":0.25,"p":"=45"},"k":{"t":"red","nm":"per 1,000 answers","rows":["hosted      ₹1.64","8 seats, 1/s ₹2.08","at 30% busy ₹6.94","(22 in, 32 out)"],"hl":{"2":"red"}},"z":{"p":"=the night shift still costs","pt":"red"}},"f":[],"what":"Traffic isn’t flat: if the machine runs at 30% of that load on average, nights and weekends included, <b>₹265 per million<\/b>, ₹6.94 per thousand answers against ₹1.64 hosted. How busy you keep the machine matters as much as how fast it is.","say":"Utilization drives self-hosting cost.","ask":["How do you raise the average?","Batch jobs at night, scale to zero, share one model across products, or a hosted API for the peaks."]},{"title":"An H100 needs 2,216 a second","m":[["H100","₹359 an hour"],["To beat ₹45","2,216 pieces a second"],["Reserved ₹198","1,222 a second"],["On average","all day"]],"o":{"x1":{"t":"red","h":2.6,"p":"=484"},"x2":{"t":"amber","h":0.43,"p":"=80"},"x3":{"t":"lime","h":0.25,"p":"=45"},"x4":{"t":"red","h":1.45,"p":"=265"},"x5":{"t":"gray","h":0.25,"p":"=45"},"k":{"t":"gray","nm":"break-even, H100","rows":["₹359/h ÷ ₹45/million","= 2,216 pieces/s","reserved ₹198/h","= 1,222 pieces/s"],"hl":{"1":"gray"}},"z":{"p":"=know your break-even","pt":"gray"}},"f":[],"what":"Work it backwards for a GPU: an H100 at ₹359 an hour beats ₹45 per million only if it serves <b>2,216 pieces a second on average, all day<\/b>; reserved at ₹198, 1,222. A busy batching server can do that for a small model; a quiet one never will. Self-host for steady volume, privacy or control, not by default.","say":"Build vs buy break-even.","ask":["What else goes on the bill?","People: on-call, upgrades, security. A cheaper hour can still be the more expensive service."]}]}};
+const QA=[{"g":"Run a model","q":"What does vLLM give you?","a":"An OpenAI-style server that writes many answers together and hands out memory in pages."},{"g":"Run a model","q":"Why does the same client work for vLLM and a provider?","a":"They share the OpenAI request format; only base_url and the model name change."},{"g":"Run a model","q":"Where does a model server’s memory go?","a":"Weights, the KV cache (seats × length × 112 KB here) and working space."},{"g":"Run a model","q":"What went wrong with the default setting?","a":"A new request cut the running answer off: user 1 got 11 pieces."},{"g":"First piece and per piece","q":"What are TTFT and TPOT?","a":"Time to the first piece (reading the question), and time per piece after it."},{"g":"First piece and per piece","q":"How did TTFT grow with the question?","a":"50 pieces 0.5 s, 800 6.1 s, 3,200 37 s: faster than the length."},{"g":"First piece and per piece","q":"What did repeating the question do?","a":"44.8 s → 0.09 s: the server kept its start (prefix caching)."},{"g":"Seats and bits","q":"What did 8 seats buy?","a":"79 pieces a second instead of 19; each user 9.9 instead of 19."},{"g":"Seats and bits","q":"Why not 16 seats?","a":"On this CPU a step jumped to 417 ms: 38 a second. Measure the sweet spot."},{"g":"Seats and bits","q":"What did 2-bit cost?","a":"25% smaller, a little faster, surprise 17 → 131: broken."},{"g":"Seats and bits","q":"Why was 8-bit worse than 4-bit?","a":"One scale per matrix; the 4-bit format gives each small block its own scale."},{"g":"Breaking point","q":"How do you load-test an LLM server?","a":"Random arrivals, streamed answers, a latency line, several loads, 40 s or more each."},{"g":"Breaking point","q":"When did one at a time break?","a":"Between 0.2 and 0.4 users a second, at about two-thirds busy."},{"g":"Breaking point","q":"And 8 seats?","a":"Between 1.0 and 1.5: about four times the load."},{"g":"Breaking point","q":"Why does it break before 100% busy?","a":"Random arrivals bunch up and build a queue that takes long to clear."},{"g":"Cost per million","q":"How do you get ₹ per million?","a":"The hour’s price divided by the pieces served in that hour, times a million."},{"g":"Cost per million","q":"What did 8 seats cost?","a":"₹80 per million at an acceptable load, ₹265 at 30% average busy."},{"g":"Cost per million","q":"When does an H100 beat ₹45 per million?","a":"Serving 2,216 pieces a second on average, all day (1,222 reserved)."},{"g":"Leading","q":"A team says self-hosting is cheaper. What do you ask?","a":"At what load and latency, what average busy share, and who runs it."},{"g":"Leading","q":"How do you decide the batch size for production?","a":"Sweep it on the real hardware against a per-user speed target, then load-test."},{"g":"Leading","q":"What’s the first thing you monitor on a self-hosted model?","a":"p95 time to first piece and queue length, per machine."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["pH","sP","bU","aP"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(h,s,b,a,f)=>{const u=s*b/100,c=u>0?h/(u*3600)*1e6:Infinity,need=a>0?h/a*1e6/3600:Infinity;return [isFinite(c)?'₹'+f(Math.round(c),0):'no traffic',isFinite(c)?'per million pieces out':'nothing served, the hour still costs ₹'+f(h,0),'Hosted: ₹'+f(a,0)+' per million: '+(c<=a?'<b>yours is cheaper</b>':'<b>hosted is cheaper</b>'),'To break even it must serve on average '+(isFinite(need)?f(Math.round(need),0):'any number of')+' pieces a second, all day']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
