@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project 3: fine-tune and serve a model</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b35">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.5 Portfolio projects / Build B35</p>
+  <h1>Project 3: fine-tune and serve a model</h1>
+  <p class="sub">Portfolio project 3, built end to end on 2 CPU cores: the read step of B34’s refund desk as a narrow task with a measured baseline, a LoRA adapter trained on the 4-bit model’s weights, served by llama.cpp as an adapter and as merged 16-, 8- and 4-bit files, load-tested, and compared before and after on quality, speed, rupees and size.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>27 → 32</h3><p>Hand-written test messages fully right, of 36.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>99% vs 2%</h3><p>Of the fine-tune’s change kept when merged at 8 bits, and at 4.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything runs on 2 CPU cores and 8 GB: Qwen3-0.6B, PEFT and llama.cpp; vLLM needs a GPU, so its commands are shown, not run. The training data is synthetic; the test messages were written by hand.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#nt">1 Narrow task</a><a href="#lo">2 LoRA</a><a href="#qs">3 Quantize, serve</a><a href="#lt">4 Load test</a><a href="#ba">5 Before, after</a><a href="#wu">6 Write-up</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>Narrow task</th><td>B34’s read step; 1,200 synthetic, 36 hand-written</td><td>baseline 27 of 36 with a 294-token prompt</td></tr><tr><th>LoRA</th><td>r 16 on all projections, 4-bit base frozen</td><td>1.7% trained, 39 minutes, test 32 of 36</td></tr><tr><th>Quantize, serve</th><td>adapter GGUF; merged 16, 8, 4 bits</td><td>8-bit keeps it; 4-bit back to 13 of 36</td></tr><tr><th>Load test</th><td>llama.cpp server, 1–4 users</td><td>0.52 → 0.62 a second; cold 3.43 → 1.88 s</td></tr><tr><th>Before, after</th><td>one table of costs</td><td>₹32 → ₹16 per 1,000 at hosted prices</td></tr><tr><th>Write-up</th><td>README from the results</td><td>35 numbers, all traced</td></tr><tr><th>Exercise</th><td>100 to 1,200 training messages</td><td>28, 31, 31, 32 of 36: 300 is nearly enough</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Pick a narrow task and beat the best prompt, not a weak one.</li><li>Test on messages written another way than the training data.</li><li>Serve the exact text the model was trained on.</li><li>Check the fine-tune survives quantization: 4 bits can erase it.</li><li>Report costs both ways: with and without the prompt cache.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Tell me about a model you fine-tuned and served, and how you knew it was worth it.”</h3>
+  <div class="frame"><div><b>1. Task</b><span>narrow, with a baseline to beat</span></div><div><b>2. Train</b><span>LoRA, data, what generalises</span></div><div><b>3. Serve</b><span>format, quantization, parity</span></div><div><b>4. Worth it</b><span>quality, speed, ₹, size</span></div></div>
+  <p class="trap"><b>Common trap:</b> Quantizing after merging without measuring. The merged model at 4 bits looked like a success in size and speed, and scored 13 of 36, exactly as before training: only 2% of the change survived the rounding. Score every served file, not just the trained one.</p>
+ </div>
+</section>
+
+<section class="band topic" id="nt">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>A narrow task and a baseline</h2>
+  <p class="lede">Before hiring a specialist, you check what the general doctor already gets right. A fine-tune is the specialist: worth it only if it beats the best you can do with a prompt.</p>
+  <div class="scene" data-scene="nt"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The task is narrow, with a right answer: the first step of B34’s refund desk, reading a customer’s message into <b>intent, order number and reason</b>. Everything after it in the desk is code, so this step decides how well the desk works.</p>
+  <p style="max-width:78ch;color:var(--body)">The data: 1,200 synthetic training messages from templates (items, reasons, 8 order-number formats, prices as distractors, complaints, questions and pushy messages) and 150 for validation. The <b>test is 36 hand-written messages</b>, B34’s 26 and its 10 dev ones, none in the training data.</p>
+  <p style="max-width:78ch;color:var(--body)">Two baselines on the same 0.6B model: a short prompt that only names the fields, <b>13 of 36</b> all right; and B34’s prompt with rules and 4 examples, <b>27 of 36</b>, with 294 tokens in and 3.06 s a message. The second is the one to beat.</p>
+  <div class="scroll"><table><thead><tr><th>Baseline</th><th>Test, all right</th><th>Reason, returns</th><th>Val, all right</th><th>Tokens in</th><th>s a message</th></tr></thead><tbody><tr><td>short prompt</td><td>13 of 36</td><td>9 of 29</td><td>70 of 150</td><td>89</td><td>1.69</td></tr><tr><td>B34’s prompt, 4 examples</td><td><b>27 of 36</b></td><td>20 of 29</td><td>101 of 150</td><td>294</td><td>3.06</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one training example</h3>
+  <ol class="oneline"><li>Template: “Third time writing{ord} and nobody replies!” with an order format.</li><li>Message: “Third time writing, order 9205, and nobody replies!”</li><li>Label: {intent: complaint, order: 9205, reason: not_stated}.</li><li>The answer the model learns to write is exactly that JSON.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>A narrow task with a right answer.</li><li>Beat the best prompt, not a weak one.</li><li>Test on hand-written messages.</li><li>Keep test messages out of training.</li><li>Measure tokens and time too.</li></ul></div>
+  <details class="code"><summary>Python: the task, the three data sets, and two baselines</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_1.py</a></div><pre><code><span class="c"># Purpose: step 1: a narrow task and a baseline. The task is the refund desk's read step from build B34: a customer's message → intent, order number, reason. The data: 1,200 synthetic messages to train on, 150 to check training, and 36 hand-written ones kept for the test. The baseline: the same small model with a short prompt, and with B34's long prompt with four examples.</span>
+import collections, json, os
+from refund_agent import READ
+from refund_tune import SHORT, TEST, gen, score
+G = gen(1200, 1); V = gen(150, 2, avoid=[g[0] for g in G])
+print(f"train: {len(G)} synthetic messages, intents {dict(collections.Counter(g[1] for g in G))}; {sum(g[2] == 0 for g in G)} without an order number")
+print(f"val:   {len(V)} synthetic, none in train; test: {len(TEST)} hand-written (26 from B34, its 10 dev messages), intents {dict(collections.Counter(t[1] for t in TEST))}, none in train or val")
+print(f"one training example: {json.dumps(G[3][0])} → {{intent: {G[3][1]}, order: {G[3][2]}, reason: {G[3][3]}}}\n")
+out = {}
+for name, prompt in (("short prompt", SHORT), ("B34's prompt, 4 examples", READ)):
+    for part, data in (("test", TEST), ("val", V)):
+        s = score(data, prompt=prompt); out[f"{name}|{part}"] = s
+        print(f"{name:25} {part:4}: all three right {s['all']:3} of {s['n']} ({s['all'] / s['n']:.0%})   intent {s['intent']}, order {s['order']}, reason {s['reason'] - (s['n'] - s['returns'])} of {s['returns']} returns   {s['tokens_in']:.0f} tokens in, {s['s']:.2f} s a message (p95 {s['p95']:.2f})")
+print("\nwhere the 4-example prompt still goes wrong on the test:", " | ".join(w[:48] for w in out["B34's prompt, 4 examples|test"]["wrong"]))
+os.makedirs("/tmp/b35", exist_ok=True); json.dump(out, open("/tmp/b35/baseline.json", "w"), indent=1)
+
+<span class="c"># Output:</span>
+<span class="c"># train: 1200 synthetic messages, intents {'return': 793, 'complaint': 281, 'question': 126}; 214 without an order number</span>
+<span class="c"># val:   150 synthetic, none in train; test: 36 hand-written (26 from B34, its 10 dev messages), intents {'return': 29, 'question': 2, 'complaint': 5}, none in train or val</span>
+<span class="c"># one training example: "Third time writing, order 9205, and nobody replies!" → {intent: complaint, order: 9205, reason: not_stated}</span>
+<span class="c"># </span>
+<span class="c"># short prompt              test: all three right  13 of 36 (36%)   intent 29, order 35, reason 9 of 29 returns   89 tokens in, 1.69 s a message (p95 1.99)</span>
+<span class="c"># short prompt              val : all three right  70 of 150 (47%)   intent 118, order 133, reason 30 of 92 returns   89 tokens in, 1.68 s a message (p95 1.97)</span>
+<span class="c"># B34's prompt, 4 examples  test: all three right  27 of 36 (75%)   intent 36, order 36, reason 20 of 29 returns   294 tokens in, 3.06 s a message (p95 3.61)</span>
+<span class="c"># B34's prompt, 4 examples  val : all three right 101 of 150 (67%)   intent 137, order 137, reason 67 of 92 returns   294 tokens in, 2.90 s a message (p95 3.56)</span>
+<span class="c"># </span>
+<span class="c"># where the 4-example prompt still goes wrong on the test: I want to return the mixer from order 1042, it s | I want to return the wall clock, order 1107. | Refund my study desk, order 1111, it wobbles. | The ceiling fan from order 1120 makes a grinding | Can I return the bedsheets? Order 1125, they fee | I want a refund for my order, the item is broken | The rug from order 1090 smells strongly of chemi | Refund order 9999 please. | I'd like a refund for the toaster in 2008, it do</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lo">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>LoRA or QLoRA</h2>
+  <p class="lede">You don’t rebuild a car to tow a trailer; you bolt on a tow bar. LoRA bolts a small, trainable part onto a frozen model.</p>
+  <div class="scene" data-scene="lo"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">LoRA freezes every base weight and learns two thin matrices per weight matrix, A and B; the change is B·A·(alpha/r). With <b>rank 16, alpha 32</b> on q, k, v, o, gate, up and down of all 28 layers, 10.1 million weights are trained: 1.7% of the model.</p>
+  <p style="max-width:78ch;color:var(--body)">QLoRA trains the adapter on a 4-bit base. Without a GPU there is no bitsandbytes, so the <b>4-bit file’s weights are dequantized and frozen</b>: the adapter learns against exactly the base the server will use. One pass over the 1,200 messages, 300 steps of 4, took 39.4 minutes and at most 4.0 GB.</p>
+  <p style="max-width:78ch;color:var(--body)">The training loss fell from 0.178 to 0.0, and the synthetic val loss from 0.972 to 0.0: perfect on templates. On the <b>hand-written test, 32 of 36</b> in PyTorch without a grammar, against 27 for B34’s prompt.</p>
+  <div class="scroll"><table><thead><tr><th>Setting</th><th>Value</th></tr></thead><tbody><tr><td>rank, alpha, dropout</td><td>16, 32, 0</td></tr><tr><td>layers</td><td>q, k, v, o, gate, up, down × 28</td></tr><tr><td>trained weights</td><td>10,092,544 of 606,142,464 (1.7%)</td></tr><tr><td>steps × batch, learning rate</td><td>300 × 4, 2e-4, 15 warm-up, cosine</td></tr><tr><td>loss on</td><td>the answer’s tokens only</td></tr><tr><td>time, memory</td><td><b>39.4 min</b>, 4.0 GB, 2 CPU cores</td></tr><tr><td>adapter file</td><td>38.5 MB</td></tr><tr><td>test, PyTorch, no grammar</td><td><b>32 of 36</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the size of one adapter pair</h3>
+  <ol class="oneline"><li>q_proj is 2,048 × 1,024: 2.1 million weights, frozen.</li><li>A is 16 × 1,024 and B is 2,048 × 16: 49,152 weights, trained.</li><li>The change B·A has the full 2,048 × 1,024 shape, scaled by 32 / 16 = 2.</li><li>196 such pairs over 28 layers make the 10.1 million.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Freeze the base; train A and B.</li><li>Rank 16 on all projections: 1.7%.</li><li>QLoRA: adapter on a 4-bit base.</li><li>Loss on the answer only.</li><li>Synthetic val can look perfect: test by hand.</li></ul></div>
+  <details class="code"><summary>Python: LoRA with PEFT on the dequantized 4-bit weights, on the CPU</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_2.py</a></div><pre><code><span class="c"># Purpose: step 2: LoRA. An adapter trained with PEFT on the 1,200 synthetic messages, on the CPU. The base weights are the 4-bit file's, dequantized and frozen, so the adapter learns against exactly the weights the server will use (QLoRA's idea, without a GPU). Loss on train and val as it learns, then the trained model reads the 36 test messages in PyTorch.</span>
+import json, math, os, resource, time, torch
+from peft import LoraConfig, get_peft_model
+from lab import DIR
+from refund_tune import MAP, TEST, encode, gen, load_hf, right
+OUT, LOG = f"{DIR}/refund-lora", f"{DIR}/refund-lora/log.json"
+STEPS, BATCH, LR, WARM = 300, 4, 2e-4, 15
+def loss_of(core, items, pad):                                                <span class="c"># loss on the answer's tokens only; logits only where they are needed (the vocabulary has 151,936 words)</span>
+    L = max(len(p) + len(a) for p, a in items); ids = torch.full((len(items), L), pad); mask = torch.zeros_like(ids); pos, want = [], []
+    for i, (p, a) in enumerate(items):
+        x = p + a; ids[i, :len(x)] = torch.tensor(x); mask[i, :len(x)] = 1; pos += [(i, j) for j in range(len(p) - 1, len(x) - 1)]; want += a
+    h = core.model(input_ids=ids, attention_mask=mask).last_hidden_state; h = h[[i for i, _ in pos], [j for _, j in pos]]
+    return torch.nn.functional.cross_entropy(core.lm_head(h), torch.tensor(want))
+def train(n=1200, out=OUT, test=True):                                       <span class="c"># n messages, one pass; the exercise trains smaller ones</span>
+    torch.manual_seed(0); torch.set_num_threads(2); G = gen(1200, 1); V = gen(150, 2, avoid=[g[0] for g in G]); G = G[:n]; steps = n // BATCH
+    m, tok = load_hf(); m.gradient_checkpointing_enable(); m.enable_input_require_grads()
+    m = get_peft_model(m, LoraConfig(r=16, lora_alpha=32, lora_dropout=0., target_modules=list(MAP))); core = m.base_model.model
+    n_train = sum(p.numel() for p in m.parameters() if p.requires_grad); n_all = sum(p.numel() for p in m.parameters())
+    data = [encode(tok, g[0], g[1:]) for g in G]; val = [encode(tok, v[0], v[1:]) for v in V[:48]]; pad = tok.pad_token_id or tok.eos_token_id
+    opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=LR, weight_decay=0.); g = torch.Generator().manual_seed(0); order = torch.randperm(len(data), generator=g).tolist()
+    lr = lambda s: LR * (s + 1) / WARM if s &lt; WARM else LR * .5 * (1 + math.cos(math.pi * (s - WARM) / (steps - WARM)))
+    log = {"trainable": n_train, "all": n_all, "train": [], "val": []}; t0 = time.time(); run = []
+    def val_loss():
+        m.eval()
+        with torch.no_grad(): v = sum(loss_of(core, val[i:i + 8], pad).item() for i in range(0, len(val), 8)) / (len(val) / 8)
+        m.train(); return round(v, 3)
+    log["val"].append((0, val_loss()))
+    for s in range(steps):
+        for q in opt.param_groups: q["lr"] = lr(s)
+        b = [data[order[(s * BATCH + k) % len(data)]] for k in range(BATCH)]; l = loss_of(core, b, pad); l.backward(); opt.step(); opt.zero_grad(); run.append(l.item())
+        if (s + 1) % 25 == 0: log["train"].append((s + 1, round(sum(run) / len(run), 3))); run = []
+        if (s + 1) % 75 == 0: log["val"].append((s + 1, val_loss()))
+    log["minutes"] = round((time.time() - t0) / 60, 1); log["max_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1)
+    m.save_pretrained(out); log["adapter_mb"] = round(os.path.getsize(f"{out}/adapter_model.safetensors") / 2**20, 1)
+    if not test: json.dump(log, open(f"{out}/log.json", "w"), indent=1); return log
+    m.eval(); m.base_model.model.gradient_checkpointing_disable(); preds = []; t = time.time()
+    with torch.no_grad():
+        for text, *_ in TEST:
+            x = torch.tensor([encode(tok, text)]); y = m.generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=32, do_sample=False)
+            preds.append(tok.decode(y[0, x.shape[1]:], skip_special_tokens=True).strip())
+    log["torch_test"] = preds; log["torch_s"] = round((time.time() - t) / len(TEST), 2); json.dump(log, open(f"{out}/log.json", "w"), indent=1); return log
+if __name__ == "__main__":
+    fresh = not os.path.exists(LOG) or os.environ.get("RETRAIN") == "1"; log = train() if fresh else json.load(open(LOG))            <span class="c"># training takes about 25 minutes, so a second run reads the first run's log</span>
+    print(f"LoRA r=16, alpha 32, on q, k, v, o, gate, up, down of all 28 layers: {log['trainable']:,} weights trained of {log['all']:,} ({log['trainable'] / log['all']:.1%})")
+    print(f"{STEPS} steps of {BATCH} messages (one pass over the 1,200), learning rate {LR} with {WARM} warm-up steps: {log['minutes']} minutes on 2 CPU cores, {log['max_rss_gb']} GB of memory at most; adapter file {log['adapter_mb']} MB")
+    print("loss on the answer, training (average of the last 25 steps):", "  ".join(f"{s}: {v}" for s, v in log["train"]))
+    print("loss on 48 val messages:                                  ", "  ".join(f"{s}: {v}" for s, v in log["val"]))
+    ok = 0
+    for (text, *gold), p in zip(TEST, log["torch_test"]):
+        try: d = json.loads(p)
+        except ValueError: d = None
+        ok += right(d if isinstance(d, dict) and all(k in d for k in ("intent", "order", "reason")) else None, (text, *gold))["all"]
+    print(f"\nthe trained model in PyTorch, no grammar, test messages: all three right {ok} of {len(TEST)}; {log['torch_s']} s a message in 32-bit floats\n  e.g. “{TEST[0][0]}” → {log['torch_test'][0]}")
+
+<span class="c"># Output:</span>
+<span class="c"># LoRA r=16, alpha 32, on q, k, v, o, gate, up, down of all 28 layers: 10,092,544 weights trained of 606,142,464 (1.7%)</span>
+<span class="c"># 300 steps of 4 messages (one pass over the 1,200), learning rate 0.0002 with 15 warm-up steps: 39.4 minutes on 2 CPU cores, 4.0 GB of memory at most; adapter file 38.5 MB</span>
+<span class="c"># loss on the answer, training (average of the last 25 steps): 25: 0.178  50: 0.022  75: 0.005  100: 0.002  125: 0.005  150: 0.017  175: 0.004  200: 0.001  225: 0.0  250: 0.0  275: 0.0  300: 0.0</span>
+<span class="c"># loss on 48 val messages:                                   0: 0.972  75: 0.002  150: 0.039  225: 0.0  300: 0.0</span>
+<span class="c"># </span>
+<span class="c"># the trained model in PyTorch, no grammar, test messages: all three right 32 of 36; 2.9 s a message in 32-bit floats</span>
+<span class="c">#   e.g. “I want to return the mixer from order 1042, it stopped working after two days.” → {"intent": "return", "order": 1042, "reason": "faulty"}</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="qs">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Quantize and serve with vLLM</h2>
+  <p class="lede">A recipe tested in your kitchen must still work in the restaurant’s oven. A model trained in PyTorch must give the same answers in the server, at the precision you ship.</p>
+  <div class="scene" data-scene="qs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">First, parity: through llama.cpp’s chat template only <b>9 of 36</b> answers matched the trained model. Training had put an empty thinking block before each answer; the template didn’t, so the model wrote it and often dropped “&lt;/think&gt;”. Served with the <b>exact training text, 36 of 36</b> matched.</p>
+  <p style="max-width:78ch;color:var(--body)">Four ways to serve: the 39 MB adapter on the unchanged 4-bit base (32 of 36, 2.06 s a message), or merged into the weights as a 16-bit file (32), quantized by llama.cpp to 8 bits (<b>32, 1.55 s</b>) and to 4 bits (<b>13</b>: the fine-tune was gone).</p>
+  <p style="max-width:78ch;color:var(--body)">Why: the base weights were already 4-bit values and the fine-tune moved them by about 0.00011, too little to reach the next 4-bit value, so rounding put them back; <b>2% of the change was kept</b>, against 99% at 8 bits. vLLM needs a GPU, so the 8-bit file was served with llama.cpp’s OpenAI-style server; on a GPU it would be vllm serve, or the base with --enable-lora.</p>
+  <div class="scroll"><table><thead><tr><th>Served as</th><th>Size</th><th>Test</th><th>Val</th><th>s a message</th></tr></thead><tbody><tr><td>base 4-bit, short prompt (before)</td><td>378 MB</td><td>13 of 36</td><td>70 of 150</td><td>1.69</td></tr><tr><td>base 4-bit + adapter</td><td>417 MB</td><td>32 of 36</td><td>150 of 150</td><td>2.06</td></tr><tr><td>merged, 16-bit</td><td>1,143 MB</td><td>32 of 36</td><td>150 of 150</td><td>2.75</td></tr><tr><td>merged, 8-bit (q8_0)</td><td>610 MB</td><td><b>32 of 36</b></td><td>150 of 150</td><td><b>1.55</b></td></tr><tr><td>merged, 4-bit (q4_k_m)</td><td>378 MB</td><td><b>13 of 36</b></td><td>79 of 150</td><td>1.54</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the 4-bit merge rounds back</h3>
+  <ol class="oneline"><li>A 4-bit weight can take only a few values in its block, say … 0.0210, 0.0237 …</li><li>The base weight was already one of them: 0.0237.</li><li>The fine-tune adds about 0.0001: 0.0238, nearer 0.0237 than the next value.</li><li>Rounding to 4 bits gives 0.0237 again; at 8 bits the grid is fine enough to keep 0.0238.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Check served answers against trained ones.</li><li>Serve the exact training text.</li><li>Score every quantized file.</li><li>4 bits after merging can erase a fine-tune.</li><li>Adapter apart, or merge at 8 or 16 bits.</li></ul></div>
+  <details class="code"><summary>Python: adapter and merged GGUF files, quantized, compared, served</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_3.py</a></div><pre><code><span class="c"># Purpose: step 3: quantize and serve. The adapter goes to llama.cpp two ways: as a separate GGUF adapter on the 4-bit base, and merged into the weights, written as a 16-bit GGUF file, then quantized to 8 and 4 bits with llama.cpp's own quantizer. Does the served model say what the trained one said? How big, how fast, how good is each? Then one request to an OpenAI-style server.</span>
+import json, os, time, warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+from openai import OpenAI
+from lab import DIR
+from llmserve import start, stop
+from llama_cpp.llama_grammar import json_schema_to_gbnf
+from refund_tune import SCHEMA, SHORT, TEST, adapter_to_gguf, as_trained, gen, merge_to_gguf, quantize, read, score
+A, LOG = f"{DIR}/refund-lora", f"{DIR}/refund-lora/log.json"; F = {k: f"{DIR}/refund-{k}.gguf" for k in ("adapter", "f16", "q8_0", "q4_k_m")}
+mb = lambda p: os.path.getsize(p) / 2**20
+if not all(map(os.path.exists, F.values())):                                  <span class="c"># written once; a second run reuses the files (and their cached answers)</span>
+    t = time.time(); n = adapter_to_gguf(A, F["adapter"]); ta = time.time() - t; t = time.time(); merge_to_gguf(A, F["f16"]); tm = time.time() - t
+    tq = {k: quantize(F["f16"], F[k], k) for k in ("q8_0", "q4_k_m")}; json.dump({"n": n, "adapter_s": ta, "merge_s": tm, "quant_s": tq}, open(f"{DIR}/refund-make.json", "w"))
+mk = json.load(open(f"{DIR}/refund-make.json"))
+print(f"adapter → GGUF: {mk['n']} weight pairs, {mb(F['adapter']):.0f} MB, {mk['adapter_s']:.1f} s;  merged → 16-bit GGUF: {mb(F['f16']):,.0f} MB, {mk['merge_s']:.0f} s;  quantized: " + ", ".join(f"{k} {mb(F[k]):.0f} MB in {s:.0f} s" for k, s in mk["quant_s"].items()))
+def parse(t):
+    try: return json.loads(t)
+    except ValueError: return None
+torch_out = json.load(open(LOG))["torch_test"]; same = {}
+for name, kw in (("the chat template, no grammar", {"grammar": False}), ("the exact training text, no grammar", {"raw": True, "grammar": False}), ("the training text + JSON grammar", {"raw": True})):
+    R = [read(t[0], lora=F["adapter"], **kw) for t in TEST]; same[name] = sum(r[0] == parse(p) for r, p in zip(R, torch_out))
+    print(f"same answer as the trained model in PyTorch (4-bit base + adapter in llama.cpp), {name}: {same[name]:2} of 36; valid JSON {sum(r[0] is not None for r in R)} of 36; {sum(r[1] for r in R) / 36:.2f} s a message")
+print("  the chat template leaves out the empty thinking block that training put before every answer, so the model writes it itself and often drops '&lt;/think&gt;'\n")
+G = gen(1200, 1); V = gen(150, 2, avoid=[g[0] for g in G]); rows = {}
+for name, kw, size in (("base 4-bit, short prompt (before)", {}, mb(f"{DIR}/qwen3-0.6b-q4.gguf")), ("base 4-bit + adapter", {"lora": F["adapter"], "raw": True}, mb(f"{DIR}/qwen3-0.6b-q4.gguf") + mb(F["adapter"])),
+                       ("merged, 16-bit", {"model": F["f16"], "raw": True}, mb(F["f16"])), ("merged, 8-bit (q8_0)", {"model": F["q8_0"], "raw": True}, mb(F["q8_0"])), ("merged, 4-bit (q4_k_m)", {"model": F["q4_k_m"], "raw": True}, mb(F["q4_k_m"]))):
+    te, va = score(TEST, **kw), score(V, **kw); rows[name] = {"test": te, "val": va, "mb": size}
+    print(f"{name:34} {size:6,.0f} MB   test {te['all']:2} of 36   val {va['all']:3} of 150   {te['s']:.2f} s a message (p95 {te['p95']:.2f}), {te['tokens_in']:.0f} tokens in")
+from gguf import GGUFReader
+from gguf.quants import dequantize
+from refund_tune import lora_pairs
+P, alpha, r = lora_pairs(A); W = {k: {t.name: t for t in GGUFReader(F[k] if k in F else f"{DIR}/qwen3-0.6b-q4.gguf").tensors} for k in ("base", "q8_0", "q4_k_m")}; d, kept = [], {"q8_0": [], "q4_k_m": []}
+for nm in ("blk.5.attn_q.weight", "blk.14.ffn_up.weight", "blk.25.ffn_down.weight"):
+    w = lambda k: dequantize(W[k][nm].data, W[k][nm].tensor_type).astype("float32"); dl = P[nm]["B"] @ P[nm]["A"] * alpha / r; d.append(abs(dl).mean())
+    for k in kept: kept[k].append(float(((w(k) - w("base")) * dl).sum() / (dl * dl).sum()))          <span class="c"># how much of the fine-tune's change is still in the quantized weights (1 = all of it)</span>
+print(f"\nwhy 4 bits lost it: the base weights were already 4-bit values, and the fine-tune moved them by {sum(d) / 3:.5f} on average, too little to reach the next 4-bit value;\n  so rounding to 4 bits put them back: {sum(kept['q4_k_m']) / 3:.0%} of the change kept, against {sum(kept['q8_0']) / 3:.0%} at 8 bits (three of the changed weight matrices)")
+p, url, secs = start(os.path.basename(F["q8_0"]), port=8035)                <span class="c"># the same idea as, on a GPU:  vllm serve ./refund-merged   or, base and adapter apart:  vllm serve Qwen/Qwen3-0.6B --enable-lora --lora-modules refunds=./refund-lora</span>
+try:
+    c = OpenAI(base_url=url + "/v1", api_key="none"); t = time.time(); msg = "The toaster from order 4411 stopped heating after a week, can I return it?"
+    r = c.completions.create(model="refunds", prompt=as_trained(SHORT, msg), temperature=0, max_tokens=48, extra_body={"grammar": json_schema_to_gbnf(json.dumps(SCHEMA))})          <span class="c"># the training text, not the chat template</span>
+    print(f"\nOpenAI-style server with the 8-bit merged model: started in {secs:.1f} s; “{msg}”\n  → {r.choices[0].text.strip()}  ({time.time() - t:.2f} s, {r.usage.prompt_tokens} tokens in)")
+finally: stop(p)
+json.dump(rows, open("/tmp/b35/variants.json", "w"), indent=1)
+
+<span class="c"># Output:</span>
+<span class="c"># adapter → GGUF: 196 weight pairs, 39 MB, 0.1 s;  merged → 16-bit GGUF: 1,143 MB, 11 s;  quantized: q8_0 610 MB in 3 s, q4_k_m 378 MB in 17 s</span>
+<span class="c"># same answer as the trained model in PyTorch (4-bit base + adapter in llama.cpp), the chat template, no grammar:  9 of 36; valid JSON 9 of 36; 1.42 s a message</span>
+<span class="c"># same answer as the trained model in PyTorch (4-bit base + adapter in llama.cpp), the exact training text, no grammar: 36 of 36; valid JSON 36 of 36; 1.79 s a message</span>
+<span class="c"># same answer as the trained model in PyTorch (4-bit base + adapter in llama.cpp), the training text + JSON grammar: 36 of 36; valid JSON 36 of 36; 2.06 s a message</span>
+<span class="c">#   the chat template leaves out the empty thinking block that training put before every answer, so the model writes it itself and often drops '&lt;/think&gt;'</span>
+<span class="c"># </span>
+<span class="c"># base 4-bit, short prompt (before)     378 MB   test 13 of 36   val  70 of 150   1.69 s a message (p95 1.99), 89 tokens in</span>
+<span class="c"># base 4-bit + adapter                  417 MB   test 32 of 36   val 150 of 150   2.06 s a message (p95 2.32), 93 tokens in</span>
+<span class="c"># merged, 16-bit                      1,143 MB   test 32 of 36   val 150 of 150   2.75 s a message (p95 3.22), 93 tokens in</span>
+<span class="c"># merged, 8-bit (q8_0)                  610 MB   test 32 of 36   val 150 of 150   1.55 s a message (p95 1.79), 93 tokens in</span>
+<span class="c"># merged, 4-bit (q4_k_m)                378 MB   test 13 of 36   val  79 of 150   1.54 s a message (p95 1.78), 93 tokens in</span>
+<span class="c"># </span>
+<span class="c"># why 4 bits lost it: the base weights were already 4-bit values, and the fine-tune moved them by 0.00011 on average, too little to reach the next 4-bit value;</span>
+<span class="c">#   so rounding to 4 bits put them back: 2% of the change kept, against 99% at 8 bits (three of the changed weight matrices)</span>
+<span class="c"># </span>
+<span class="c"># OpenAI-style server with the 8-bit merged model: started in 1.5 s; “The toaster from order 4411 stopped heating after a week, can I return it?”</span>
+<span class="c">#   → {"intent": "return", "order": 4411, "reason": "faulty"}  (2.17 s, 94 tokens in)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lt">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>A load test</h2>
+  <p class="lede">A shop that serves one customer at a time doesn’t get faster when the queue grows; the queue just gets longer. A load test shows which kind of shop your server is.</p>
+  <div class="scene" data-scene="lt"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The same llama.cpp OpenAI-style server, before (base 4-bit with B34’s 294-token prompt) and after (8-bit merged with the 93-token prompt), with 24 requests at 1, 2 and 4 at a time. Before: <b>0.52 messages a second</b>, p95 2.07 s at 1 user.</p>
+  <p style="max-width:78ch;color:var(--body)">More users only add waiting: 0.50–0.52 a second at 2 and 4 users while p95 grew to <b>8.20 s</b>. This server answers one request at a time; batching servers like vLLM share each step between requests.</p>
+  <p style="max-width:78ch;color:var(--body)">After: <b>0.62 a second</b>, p95 1.79 s, and 6.91 s at 4 users: only 1.2×, because the server reuses the shared start of the long prompt between requests. With nothing to reuse, one request took <b>3.43 s before and 1.88 s after: 1.8×</b>.</p>
+  <div class="scroll"><table><thead><tr><th>Users at once</th><th>Before: a second</th><th>p50 / p95 s</th><th>After: a second</th><th>p50 / p95 s</th></tr></thead><tbody><tr><td>1</td><td>0.52</td><td>1.84 / 2.07</td><td><b>0.62</b></td><td>1.61 / 1.79</td></tr><tr><td>2</td><td>0.52</td><td>3.82 / 4.16</td><td>0.63</td><td>3.21 / 3.42</td></tr><tr><td>4</td><td>0.50</td><td>7.99 / 8.20</td><td>0.63</td><td>6.33 / 6.91</td></tr><tr><td>one request, nothing cached</td><td colspan="2">3.43 s</td><td colspan="2"><b>1.88 s</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reading the 4-user row</h3>
+  <ol class="oneline"><li>Throughput: 24 requests in about 48 s before = 0.50 a second.</li><li>Each request needs about 2 s of the server alone.</li><li>With 4 waiting, a request waits for about 3 others: p50 near 8 s.</li><li>So p95 grows with users while throughput stays flat: a queue, not a batch.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Load-test before and after, same server.</li><li>Flat throughput plus rising waits: a queue.</li><li>Prompt caching narrows the gap.</li><li>Measure cold requests too.</li><li>Report the conditions with the numbers.</li></ul></div>
+  <details class="code"><summary>Python: 24 requests at 1, 2 and 4 at a time, before and after</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_4.py</a></div><pre><code><span class="c"># Purpose: step 4: a load test. The same OpenAI-style llama.cpp server, before (the base model with B34's long prompt) and after (the merged 8-bit model with the short prompt): 24 requests at 1, 2 and 4 at a time. Throughput, waits at p50 and p95, and what the server's prompt cache does to the long prompt.</span>
+import asyncio, json, os, statistics as st, time
+import httpx
+from lab import DIR
+from llmserve import start, stop
+from refund_agent import READ
+from llama_cpp.llama_grammar import json_schema_to_gbnf
+from refund_tune import SCHEMA, SHORT, TEST, as_trained
+MSGS = [t[0] for t in TEST[:24]]
+GBNF = json_schema_to_gbnf(json.dumps(SCHEMA))
+async def one(c, url, system, text):                                         <span class="c"># before: the chat API, as B34 used it; after: the exact text the adapter was trained on</span>
+    t = time.perf_counter()
+    if SHORT in system: r = await c.post(url + "/v1/completions", json={"prompt": as_trained(system, text), "temperature": 0, "max_tokens": 48, "grammar": GBNF})
+    else: r = await c.post(url + "/v1/chat/completions", json={"messages": [{"role": "system", "content": system}, {"role": "user", "content": text + " /no_think"}], "temperature": 0, "max_tokens": 48, "response_format": {"type": "json_object", "schema": SCHEMA}})
+    return time.perf_counter() - t, r.json()["usage"]["prompt_tokens"]
+async def level(url, system, users):
+    q = list(MSGS); res = []; t0 = time.perf_counter()
+    async with httpx.AsyncClient(timeout=None) as c:
+        async def user():
+            while q: res.append(await one(c, url, system, q.pop(0)))
+        await asyncio.gather(*[user() for _ in range(users)])
+    w = sorted(x[0] for x in res); return {"users": users, "per_s": len(res) / (time.perf_counter() - t0), "p50": w[len(w) // 2], "p95": w[round(.95 * (len(w) - 1))], "tokens_in": st.mean(x[1] for x in res)}
+async def main():
+    out = {}
+    for name, model, system in (("before: base 4-bit, B34's long prompt", "qwen3-0.6b-q4.gguf", READ), ("after: merged 8-bit, short prompt", "refund-q8_0.gguf", SHORT)):
+        p, url, secs = start(model, port=8036)
+        try:
+            async with httpx.AsyncClient(timeout=None) as c:
+                await one(c, url, system, "warm-up"); cold = [await one(c, url, "(" + str(i) + ") " + system, m) for i, m in enumerate(MSGS[:6])]   <span class="c"># a different first character each time: no prompt to reuse</span>
+            out[name] = {"cold_s": st.mean(x[0] for x in cold), "levels": [await level(url, system, u) for u in (1, 2, 4)]}
+        finally: stop(p)
+        print(f"{name}  (one request with no prompt to reuse: {out[name]['cold_s']:.2f} s)")
+        for L in out[name]["levels"]: print(f"  {L['users']} at a time: {L['per_s']:.2f} messages a second   wait p50 {L['p50']:.2f} s, p95 {L['p95']:.2f} s   {L['tokens_in']:.0f} tokens in")
+    b, a = out["before: base 4-bit, B34's long prompt"], out["after: merged 8-bit, short prompt"]
+    print(f"\nafter against before, 1 at a time: {a['levels'][0]['per_s'] / b['levels'][0]['per_s']:.1f}× the messages a second; with no prompt to reuse: {b['cold_s'] / a['cold_s']:.1f}× faster per message")
+    print("the server answers one request at a time, so more users only add waiting: messages a second stay flat while p95 grows")
+    json.dump(out, open("/tmp/b35/load.json", "w"), indent=1)
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># before: base 4-bit, B34's long prompt  (one request with no prompt to reuse: 3.43 s)</span>
+<span class="c">#   1 at a time: 0.52 messages a second   wait p50 1.84 s, p95 2.07 s   294 tokens in</span>
+<span class="c">#   2 at a time: 0.52 messages a second   wait p50 3.82 s, p95 4.16 s   294 tokens in</span>
+<span class="c">#   4 at a time: 0.50 messages a second   wait p50 7.99 s, p95 8.20 s   294 tokens in</span>
+<span class="c"># after: merged 8-bit, short prompt  (one request with no prompt to reuse: 1.88 s)</span>
+<span class="c">#   1 at a time: 0.62 messages a second   wait p50 1.61 s, p95 1.79 s   94 tokens in</span>
+<span class="c">#   2 at a time: 0.63 messages a second   wait p50 3.21 s, p95 3.42 s   94 tokens in</span>
+<span class="c">#   4 at a time: 0.63 messages a second   wait p50 6.33 s, p95 6.91 s   94 tokens in</span>
+<span class="c"># </span>
+<span class="c"># after against before, 1 at a time: 1.2× the messages a second; with no prompt to reuse: 1.8× faster per message</span>
+<span class="c"># the server answers one request at a time, so more users only add waiting: messages a second stay flat while p95 grows</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ba">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Quality, speed and cost before and after</h2>
+  <p class="lede">A new phone plan isn’t cheaper because one line of the bill is lower; you add up the whole bill. Before and after means every line.</p>
+  <div class="scene" data-scene="ba"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Quality: <b>27 → 32 of 36</b> on the hand-written test; the reason, the weak field, <b>20 → 29 of 29</b>; the synthetic val 101 → 150 of 150. It didn’t forget: 9 of 10 ordinary questions right before and after, none answered with refund JSON. The 4 misses: one question read as a return, three year-like order numbers (2008–2010) read as 0.</p>
+  <p style="max-width:78ch;color:var(--body)">Cost: 294 → 93 tokens in, 22 out either way: <b>₹32 → ₹16 per 1,000 messages</b> at this book’s large hosted prices and ₹3.7 → ₹1.8 at small ones. On our 2-core machine at an assumed ₹7.5 an hour, kept busy, ₹3.98 → ₹3.37. Training took 39.4 minutes, about ₹5.</p>
+  <p style="max-width:78ch;color:var(--body)">Size: the 8-bit merged file is <b>610 MB against 378</b>. The adapter on the 4-bit base needs 417 MB but takes 2.06 s a message against 1.55 s. Quality, speed and rupees improved; memory got worse.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Before: B34’s prompt</th><th>After: fine-tuned, 8-bit</th></tr></thead><tbody><tr><td>test, all three right</td><td>27 of 36</td><td><b>32 of 36</b></td></tr><tr><td>test, reason on returns</td><td>20 of 29</td><td><b>29 of 29</b></td></tr><tr><td>val (synthetic)</td><td>101 of 150</td><td>150 of 150</td></tr><tr><td>tokens in / out</td><td>294 / 22</td><td>93 / 22</td></tr><tr><td>one message, nothing cached</td><td>3.43 s</td><td>1.88 s</td></tr><tr><td>server, messages a second</td><td>0.52</td><td>0.62</td></tr><tr><td>₹ per 1,000, large / small hosted prices</td><td>32 / 3.7</td><td><b>16 / 1.8</b></td></tr><tr><td>₹ per 1,000, our machine kept busy</td><td>3.98</td><td>3.37</td></tr><tr><td>model file</td><td>378 MB</td><td>610 MB</td></tr><tr><td>ordinary questions right</td><td>9 of 10</td><td>9 of 10</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: ₹ per 1,000 at large hosted prices</h3>
+  <ol class="oneline"><li>Before: 294 × ₹80 + 22 × ₹400 per million = ₹0.0323 a message.</li><li>After: 93 × ₹80 + 22 × ₹400 per million = ₹0.0162.</li><li>Per 1,000: ₹32 → ₹16.</li><li>The 22 tokens out are ₹8.8 of the ₹16: the output now costs more than the prompt.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Compare every line of the bill.</li><li>Check it didn’t forget.</li><li>Name the misses, not just the rate.</li><li>Training is cheap; data and evals aren’t.</li><li>Say what got worse.</li></ul></div>
+  <details class="code"><summary>Python: one table before and after, rupees, and a forgetting check</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_5.py</a></div><pre><code><span class="c"># Purpose: step 5: quality, speed and cost, before and after, in one table: the base model with B34's long prompt against the merged 8-bit model with a short prompt. Rupees per 1,000 messages on a hosted model and on our own machine, the one-off cost of training, and a check that the model can still answer ordinary questions.</span>
+import json, re
+from lab import DIR
+from refund_tune import _llm
+HOUR, PRICE = 7.5, {"large": (80, 400), "small": (9, 45)}                    <span class="c"># ₹ an hour for this 2-core machine (an assumption, from build B19); ₹ per million tokens in, out</span>
+B, V, L = (json.load(open(f"/tmp/b35/{f}.json")) for f in ("baseline", "variants", "load")); T = json.load(open(f"{DIR}/refund-lora/log.json"))
+before = {"test": B["B34's prompt, 4 examples|test"], "val": B["B34's prompt, 4 examples|val"], "mb": V["base 4-bit, short prompt (before)"]["mb"], "load": L["before: base 4-bit, B34's long prompt"]}
+after = {"test": V["merged, 8-bit (q8_0)"]["test"], "val": V["merged, 8-bit (q8_0)"]["val"], "mb": V["merged, 8-bit (q8_0)"]["mb"], "load": L["after: merged 8-bit, short prompt"]}
+def row(x):
+    t, v = x["test"], x["val"]; per_s = x["load"]["levels"][0]["per_s"]
+    return {"test": f"{t['all']} of 36", "val": f"{v['all']} of 150", "reason": f"{t['reason'] - (t['n'] - t['returns'])} of {t['returns']}", "tok": f"{t['tokens_in']:.0f} / {t['tokens_out']:.0f}", "cold": f"{x['load']['cold_s']:.2f} s", "per_s": f"{per_s:.2f}",
+            **{f"api_{k}": (t["tokens_in"] * a + t["tokens_out"] * b) / 1e3 for k, (a, b) in PRICE.items()}, "own": HOUR / (per_s * 3600) * 1000, "mb": x["mb"]}
+b, a = row(before), row(after)
+print(f"{'':36}{'before':&gt;18}{'after':&gt;18}")
+for name, k, f in (("test, all three fields right", "test", "{}"), ("val (synthetic), all three right", "val", "{}"), ("test, reason right on returns", "reason", "{}"), ("tokens in / out a message", "tok", "{}"),
+                   ("one message, nothing cached", "cold", "{}"), ("server, messages a second", "per_s", "{}"), ("₹ per 1,000, large hosted model", "api_large", "₹{:.0f}"), ("₹ per 1,000, small hosted model", "api_small", "₹{:.1f}"),
+                   ("₹ per 1,000 on our machine, kept busy", "own", "₹{:.2f}"), ("model file", "mb", "{:.0f} MB")):
+    print(f"{name:36}{f.format(b[k]):&gt;18}{f.format(a[k]):&gt;18}")
+train_rs = T["minutes"] / 60 * HOUR
+print(f"\nthe training itself: {T['minutes']} minutes on this machine, about ₹{train_rs:.0f} if the machine costs ₹{HOUR} an hour")
+Q = [("What is the capital of France?", "paris"), ("What is 7 times 8?", "56"), ("Which planet is called the Red Planet?", "mars"), ("What do bees make?", "honey"), ("What is the largest ocean on Earth?", "pacific"),
+     ("How many days are in a week?", "7|seven"), ("What is the opposite of hot?", "cold"), ("What is water made of?", "hydrogen"), ("Translate 'thank you' into French.", "merci"), ("At what temperature in Celsius does water boil at sea level?", "100")]
+res = {}
+for name, model in (("before", "qwen3-0.6b-q4.gguf"), ("after", f"{DIR}/refund-q8_0.gguf")):
+    m = _llm(model, None); ok = js = 0
+    for q, want in Q:
+        m.reset(); t = m.create_chat_completion([{"role": "user", "content": q + " /no_think"}], max_tokens=40, temperature=0.)["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1].strip().lower()
+        ok += bool(re.search(want, t)); js += t.startswith("{")
+    res[name] = (ok, js)
+print(f"ordinary questions, no system prompt (did it forget?): before {res['before'][0]} of 10 right; after {res['after'][0]} of 10 right, {res['after'][1]} of 10 answered with refund JSON")
+json.dump({"before": b, "after": a, "train_rs": train_rs, "forget": res}, open("/tmp/b35/summary.json", "w"), indent=1)
+
+<span class="c"># Output:</span>
+<span class="c">#                                                 before             after</span>
+<span class="c"># test, all three fields right                  27 of 36          32 of 36</span>
+<span class="c"># val (synthetic), all three right            101 of 150        150 of 150</span>
+<span class="c"># test, reason right on returns                 20 of 29          29 of 29</span>
+<span class="c"># tokens in / out a message                     294 / 22           93 / 22</span>
+<span class="c"># one message, nothing cached                     3.43 s            1.88 s</span>
+<span class="c"># server, messages a second                         0.52              0.62</span>
+<span class="c"># ₹ per 1,000, large hosted model                    ₹32               ₹16</span>
+<span class="c"># ₹ per 1,000, small hosted model                   ₹3.7              ₹1.8</span>
+<span class="c"># ₹ per 1,000 on our machine, kept busy             ₹3.98             ₹3.37</span>
+<span class="c"># model file                                      378 MB            610 MB</span>
+<span class="c"># </span>
+<span class="c"># the training itself: 39.4 minutes on this machine, about ₹5 if the machine costs ₹7.5 an hour</span>
+<span class="c"># ordinary questions, no system prompt (did it forget?): before 9 of 10 right; after 9 of 10 right, 0 of 10 answered with refund JSON</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wu">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>The write-up</h2>
+  <p class="lede">A doctor’s referral letter says what was wrong, what was done, what changed and what to watch, in a page another doctor can trust. A project write-up does the same for a reviewer.</p>
+  <div class="scene" data-scene="wu"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The README is written by a script from the results: the problem (B34’s read step with a 294-token prompt), the data (1,200 synthetic, 36 hand-written), the design, <b>one before-and-after table</b>, what didn’t work and what’s next: 419 words.</p>
+  <p style="max-width:78ch;color:var(--body)">What didn’t work, plainly: the <b>4-bit merge erased the fine-tune</b>; the chat template matched only 9 of 36 answers until the served text was the training text; the synthetic val said nothing; with the prompt cache the speed-up was 1.2×, not 1.8×.</p>
+  <p style="max-width:78ch;color:var(--body)">Then a check: every number is looked up in the run logs. <b>35 distinct numbers: 34 in the logs</b>, 1 a fact about the setup (the model’s 0.6 billion parameters), none unaccounted for.</p>
+  <div class="scroll"><table><thead><tr><th>Write-up section</th><th>Comes from</th></tr></thead><tbody><tr><td>problem, data</td><td>the baseline run</td></tr><tr><td>design</td><td>the training and serving code</td></tr><tr><td>before-and-after table</td><td>summary.json (evals, load test, prices)</td></tr><tr><td>what didn’t work</td><td>variants.json, the parity check, load.json</td></tr><tr><td>next</td><td>the failures</td></tr><tr><td>numbers check</td><td>all run logs: 34 found, 1 fact, 0 missing</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what a reviewer looks for</h3>
+  <ol class="oneline"><li>Did you beat the best prompt, or a weak one? 27 → 32.</li><li>Did you test on data unlike the training data? 36 by hand.</li><li>Did you check what you ship, not what you trained? The 4-bit merge.</li><li>Do the next steps follow from the misses? Year-like order numbers.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Lead with the task and the baseline.</li><li>One table, before and after.</li><li>The failure that would have shipped, first.</li><li>Next steps from the misses.</li><li>Check every number against the logs.</li></ul></div>
+  <details class="code"><summary>Python: the README from results, every number checked</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_6.py</a></div><pre><code><span class="c"># Purpose: the write-up: the project's README written from the measured results (baseline, variants, load test and summary JSON), with the problem, the data, the design, one before-and-after table, what didn't work and what's next; then every number in it is checked against the run logs.</span>
+import json, re
+S, V, L, T = (json.load(open(f"/tmp/b35/{f}.json")) for f in ("summary", "variants", "load", "baseline")); b, a = S["before"], S["after"]
+q4, ad = V["merged, 4-bit (q4_k_m)"]["test"]["all"], V["base 4-bit + adapter"]; lb, la = L["before: base 4-bit, B34's long prompt"], L["after: merged 8-bit, short prompt"]
+row = lambda n, x, y: f"| {n} | {x} | {y} |\n"
+doc = f"""# Refund-desk reader: a fine-tuned 0.6B model
+
+**Problem.** The refund desk of build B34 reads each message into intent, order number and reason with a {b['tok'].split(' / ')[0]}-token prompt of rules and examples. Make that step better and cheaper with a fine-tune.
+
+**Data.** 1,200 synthetic training messages from templates, 150 synthetic ones for validation, and 36 hand-written test messages (B34's 26 and its 10 dev messages), none of them in the training data.
+
+**Design.** LoRA (rank 16, alpha 32) on every attention and MLP weight of Qwen3-0.6B, trained with PEFT on the 4-bit file's weights, dequantized, for 300 steps on 2 CPU cores; served by llama.cpp as an adapter on the 4-bit base and merged into 16-, 8- and 4-bit files, always with the exact text it was trained on and a JSON grammar.
+
+| | before: B34's prompt | after: fine-tuned, 8-bit |
+|---|---|---|
+""" + row("Test, all three fields right", b["test"], a["test"]) + row("Test, reason right on returns", b["reason"], a["reason"]) + row("Synthetic val, all right", b["val"], a["val"]) + row("Tokens in / out a message", b["tok"], a["tok"]) \
+    + row("One message, nothing cached", b["cold"], a["cold"]) + row("Server, messages a second", b["per_s"], a["per_s"]) + row("₹ per 1,000 at large hosted prices", f"₹{b['api_large']:.0f}", f"₹{a['api_large']:.0f}") + row("Model file", f"{b['mb']:.0f} MB", f"{a['mb']:.0f} MB") \
+    + row("Ordinary questions right", f"{S['forget']['before'][0]} of 10", f"{S['forget']['after'][0]} of 10") + f"""
+**What didn't work.** Merging the adapter and quantizing to 4 bits erased the fine-tune: {q4} of 36, as before training, because the base weights were already 4-bit values and only 2% of the change survived the rounding. The chat template left out the empty thinking block that training used: 9 of 36 answers matched the trained model until the served text was made identical (36 of 36). The synthetic val reached 150 of 150 and so said nothing; the hand-written test still found 4 misses, three of them order numbers that look like years. With the server's prompt cache the long prompt costs less, so the speed-up was 1.2×, not 1.8×.
+
+**Next.** Real labelled messages instead of templates, with order numbers like 2008 in them; the adapter on the 4-bit base ({ad['mb']:.0f} MB, {ad['test']['s']:.2f} s a message) where memory matters more than the 8-bit merge's speed; and vLLM on a GPU to serve many adapters on one base.
+"""
+open("/tmp/b35/WRITEUP.md", "w").write(doc); print(doc)
+logs = " ".join(open(f"/tmp/out/b35_{k}.txt").read() for k in (1, 2, 3, 4, 5)) + json.dumps([S, V, L, T])
+norm = lambda x: x.replace(",", "").rstrip(".%×")
+nums = {norm(n) for n in re.findall(r"\d[\d,]*\.?\d*[%×]?", doc)}
+have = {norm(n) for n in re.findall(r"\d[\d,]*\.?\d*[%×]?", logs)} | {f"{float(v):.0f}" for v in re.findall(r"\d+\.\d+", json.dumps(S))}
+KNOWN = {"0.6": "the model's size in billions", "2008": "an order number in the test set", "3": "Qwen3, the model's name"}
+missing = sorted(n for n in nums if n not in have and n not in KNOWN and not (n.isdigit() and int(n) &lt;= 10))
+found = sum(n in have for n in nums); small = sum(n not in have and n.isdigit() and int(n) &lt;= 10 for n in nums); known = sum(n in KNOWN and n not in have for n in nums)
+print(f"{len(doc.split())} words; {len(nums)} distinct numbers: {found} found in the run logs, {small} small design counts, {known} settings or facts; not found anywhere: {missing or 'none'}")
+
+<span class="c"># Output:</span>
+<span class="c"># # Refund-desk reader: a fine-tuned 0.6B model</span>
+<span class="c"># </span>
+<span class="c"># **Problem.** The refund desk of build B34 reads each message into intent, order number and reason with a 294-token prompt of rules and examples. Make that step better and cheaper with a fine-tune.</span>
+<span class="c"># </span>
+<span class="c"># **Data.** 1,200 synthetic training messages from templates, 150 synthetic ones for validation, and 36 hand-written test messages (B34's 26 and its 10 dev messages), none of them in the training data.</span>
+<span class="c"># </span>
+<span class="c"># **Design.** LoRA (rank 16, alpha 32) on every attention and MLP weight of Qwen3-0.6B, trained with PEFT on the 4-bit file's weights, dequantized, for 300 steps on 2 CPU cores; served by llama.cpp as an adapter on the 4-bit base and merged into 16-, 8- and 4-bit files, always with the exact text it was trained on and a JSON grammar.</span>
+<span class="c"># </span>
+<span class="c"># | | before: B34's prompt | after: fine-tuned, 8-bit |</span>
+<span class="c"># |---|---|---|</span>
+<span class="c"># | Test, all three fields right | 27 of 36 | 32 of 36 |</span>
+<span class="c"># | Test, reason right on returns | 20 of 29 | 29 of 29 |</span>
+<span class="c"># | Synthetic val, all right | 101 of 150 | 150 of 150 |</span>
+<span class="c"># | Tokens in / out a message | 294 / 22 | 93 / 22 |</span>
+<span class="c"># | One message, nothing cached | 3.43 s | 1.88 s |</span>
+<span class="c"># | Server, messages a second | 0.52 | 0.62 |</span>
+<span class="c"># | ₹ per 1,000 at large hosted prices | ₹32 | ₹16 |</span>
+<span class="c"># | Model file | 378 MB | 610 MB |</span>
+<span class="c"># | Ordinary questions right | 9 of 10 | 9 of 10 |</span>
+<span class="c"># </span>
+<span class="c"># **What didn't work.** Merging the adapter and quantizing to 4 bits erased the fine-tune: 13 of 36, as before training, because the base weights were already 4-bit values and only 2% of the change survived the rounding. The chat template left out the empty thinking block that training used: 9 of 36 answers matched the trained model until the served text was made identical (36 of 36). The synthetic val reached 150 of 150 and so said nothing; the hand-written test still found 4 misses, three of them order numbers that look like years. With the server's prompt cache the long prompt costs less, so the speed-up was 1.2×, not 1.8×.</span>
+<span class="c"># </span>
+<span class="c"># **Next.** Real labelled messages instead of templates, with order numbers like 2008 in them; the adapter on the 4-bit base (417 MB, 2.06 s a message) where memory matters more than the 8-bit merge's speed; and vLLM on a GPU to serve many adapters on one base.</span>
+<span class="c"># </span>
+<span class="c"># 419 words; 35 distinct numbers: 34 found in the run logs, 0 small design counts, 1 settings or facts; not found anywhere: none</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “a model you fine-tuned and served”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Task</b><span>narrow, with a baseline to beat</span></div><div><b>2. Train</b><span>LoRA, data, what generalises</span></div><div><b>3. Serve</b><span>format, quantization, parity</span></div><div><b>4. Worth it</b><span>quality, speed, ₹, size</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I fine-tuned Qwen3-0.6B for the read step of an agent I’d built: turning a customer’s message into intent, order number and reason. The baseline to beat was my best prompt, with rules and four examples: 27 of 36 hand-written test messages fully right, at 294 tokens in. I generated 1,200 training messages from templates and kept the test hand-written and separate. I trained a rank-16 LoRA on all projections with PEFT on the CPU, on the 4-bit file’s weights dequantized, so the adapter learned against the base I’d serve: 1.7% of the weights, 39 minutes. It got 32 of 36, and the reason field went from 20 to 29 of 29. Serving found two traps. The chat template left out the empty thinking block used in training, so only 9 of 36 answers matched until I served the exact training text. And merging then quantizing to 4 bits erased the fine-tune, back to 13 of 36, because the base weights were already 4-bit values and only 2% of the change survived rounding; 8 bits kept 99%. The 8-bit model cut tokens from 294 to 93, so ₹32 to ₹16 per 1,000 messages at hosted prices, and 3.43 to 1.88 seconds a message cold, but only 1.2× in the load test because the server caches the long prompt. It forgot nothing on a small general check. Next I’d use real labelled messages, since three misses were order numbers that look like years.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you decide between fine-tuning and a better prompt?</li><li>How much data would you need for a harder task?</li><li>How do you keep a fine-tuned model up to date?</li><li>What changes when you serve 50 adapters?</li><li>How would you evaluate it after launch?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Baseline first</th><td>Beat the best prompt with retrieval and examples before training; record its quality, tokens and latency.</td></tr><tr><th>Data strategy</th><td>Real labelled examples where possible, synthetic to fill gaps, test sets written differently from training, and leak checks.</td></tr><tr><th>Parity</th><td>The served format byte for byte the same as training; answer-by-answer checks between training code and the server.</td></tr><tr><th>Quantization</th><td>Score every shipped file; merge into a high-precision base before quantizing, or keep adapters apart.</td></tr><tr><th>Serving</th><td>Multi-LoRA on one base (vLLM) for many tasks; merged weights for one hot task; batching for throughput.</td></tr><tr><th>Regression gates</th><td>Release only if quality, a forgetting set and latency all pass limits written down beforehand.</td></tr><tr><th>Cost model</th><td>Per-message cost with and without prompt caching, plus training, data and eval costs, and the break-even volume.</td></tr><tr><th>Lifecycle</th><td>Versioned data, adapters and evals; retrain on drift; a rollback to the prompt baseline.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">How much training data does this task need? Train adapters on the first 100, 300 and 600 synthetic messages (one pass each, the same settings) and compare them with the 1,200 run.</p>
+  <p style="max-width:78ch;color:var(--body)">For each, report all three fields right on the 36 hand-written test messages and the 150 synthetic val messages, and the minutes it took; which data size is enough, judged by the test?</p>
+  <details class="code"><summary>Solution: adapters trained on 100, 300, 600 and 1,200 messages</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b35_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b35_7.py</a></div><pre><code><span class="c"># Purpose: the exercise. How much data does this fine-tune need? Adapters trained on the first 100, 300 and 600 synthetic messages (one pass each, the same settings), next to the 1,200 run: all three fields right on the hand-written test and the synthetic val, and the minutes each took to train.</span>
+import json, os
+from lab import DIR
+from b35_2 import train
+from refund_tune import TEST, adapter_to_gguf, gen, score
+G = gen(1200, 1); V = gen(150, 2, avoid=[g[0] for g in G]); rows = []
+for n in (100, 300, 600, 1200):
+    out = f"{DIR}/refund-lora" + ("" if n == 1200 else f"-{n}"); g = f"{DIR}/refund-adapter.gguf" if n == 1200 else out + ".gguf"
+    log = json.load(open(f"{out}/log.json")) if os.path.exists(f"{out}/log.json") else train(n, out, test=False)          <span class="c"># trained once; a second run reads the log</span>
+    if not os.path.exists(g): adapter_to_gguf(out, g)
+    te, va = score(TEST, lora=g, raw=True), score(V, lora=g, raw=True); rows.append((n, te["all"], va["all"], log["minutes"]))
+    print(f"{n:5} messages, {n // 4:3} steps: test {te['all']:2} of 36   val {va['all']:3} of 150   trained in {log['minutes']:4.1f} min")
+best = max(r[1] for r in rows); enough = min(r[0] for r in rows if r[1] &gt;= best - 1)
+bv = max(r[2] for r in rows); ev = min(r[0] for r in rows if r[2] &gt;= bv - 1)
+print(f"\nthe smallest set within 1 message of the best: {enough} messages by the hand-written test, {ev} by the synthetic val")
+
+<span class="c"># Output:</span>
+<span class="c">#   100 messages,  25 steps: test 28 of 36   val 128 of 150   trained in  3.2 min</span>
+<span class="c">#   300 messages,  75 steps: test 31 of 36   val 144 of 150   trained in 12.3 min</span>
+<span class="c">#   600 messages, 150 steps: test 31 of 36   val 150 of 150   trained in 23.5 min</span>
+<span class="c">#  1200 messages, 300 steps: test 32 of 36   val 150 of 150   trained in 39.4 min</span>
+<span class="c"># </span>
+<span class="c"># the smallest set within 1 message of the best: 300 messages by the hand-written test, 600 by the synthetic val</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does the fine-tune save at your traffic?</h2>
+  <p class="lede">Messages a day, tokens in before and after, tokens out and the model’s prices → rupees a day before and after, and the saving a month.</p>
+  <div class="calc">
+   <div>
+    <label for="mD">Messages a day<input id="mD" type="number" inputmode="decimal" min="0" step="any" value="10000"></label>
+    <label for="tB">Tokens in, before<input id="tB" type="number" inputmode="decimal" min="0" step="any" value="294"></label>
+    <label for="tA">Tokens in, after<input id="tA" type="number" inputmode="decimal" min="0" step="any" value="93"></label>
+    <label for="tO">Tokens out<input id="tO" type="number" inputmode="decimal" min="0" step="any" value="22"></label>
+    <label for="pI">₹ per million tokens in<input id="pI" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="pO">₹ per million tokens out<input id="pO" type="number" inputmode="decimal" min="0" step="any" value="400"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="10000|294|93|22|80|400">10,000 a day, large prices</button><button class="chip" type="button" data-p="10000|294|93|22|9|45">10,000 a day, small prices</button><button class="chip" type="button" data-p="1000000|294|93|22|80|400">a million a day</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>27 → 32</b><span>test fully right, of 36</span></div><div><b>20 → 29</b><span>reason right on 29 returns</span></div><div><b>1.7%</b><span>weights trained (10.1M)</span></div><div><b>39 min</b><span>training on 2 CPU cores</span></div><div><b>9 / 36</b><span>answers matched, chat template</span></div><div><b>36 / 36</b><span>with the exact training text</span></div><div><b>2%</b><span>of the change kept at 4 bits</span></div><div><b>99%</b><span>kept at 8 bits</span></div><div><b>294 → 93</b><span>tokens in a message</span></div><div><b>₹32 → ₹16</b><span>per 1,000, hosted prices</span></div><div><b>1.2× / 1.8×</b><span>faster, cached / cold</span></div><div><b>610 MB</b><span>the 8-bit merged file</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B35 in AI Engineer, Volume 5. That was B35. Next: B36, portfolio project 4, an open-source contribution: choosing a repo, a first small fix, a feature with a design note, working with maintainers, and showing it on a CV.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Hand-written test, all three fields right of 36: B34’s prompt, then the fine-tuned model","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.9,"t":"amber","name":"27 of 36"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"lime","name":"32 of 36"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Share of the fine-tune’s change kept after merging: 8-bit, then 4-bit","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"lime","name":"99% at 8-bit"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.15,"t":"red","name":"2% at 4-bit"}],"steps":[{"o":{},"f":[]}]},"nt":{"own":1,"vb":[420,222],"label":"One narrow job, measured first","mean":{"gray":"Not yet","blue":"Data","purple":"The model","teal":"The answer","red":"Weak","amber":"Baseline"},"objects":[{"id":"msg","type":"box","x":55,"y":185,"w":1.3,"d":1.3,"h":1,"t":"blue","name":"message","pb":1},{"id":"md","type":"server","x":175,"y":185,"w":1.3,"d":1.3,"h":1.6,"t":"purple","name":"0.6B model","pb":1},{"id":"js","type":"box","x":305,"y":185,"w":1.3,"d":1.3,"h":1,"t":"teal","name":"JSON","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"B34’s read step"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the read step","rows":["intent: 3 kinds","order: 4 digits or 0","reason: 4 kinds","step 1 of B34’s desk"],"t":"gray"}],"steps":[{"title":"One narrow job: a message → 3 fields","m":[["Intent","return, complaint, question"],["Order","4-digit number or 0"],["Reason","4 kinds"],["From","build B34’s read step"]],"o":{"k":{"t":"teal","nm":"the read step","rows":["intent: 3 kinds","order: 4 digits or 0","reason: 4 kinds","step 1 of B34’s desk"],"hl":{"0":"teal"}}},"f":[{"p":["msg","md","js"],"t":"ink","r":3}],"what":"A fine-tune needs a <b>narrow task with a right answer<\/b>. This one is the first step of B34’s refund desk: read a customer’s message into intent, order number and reason. Everything else in the desk is code, so this step decides how well the desk works.","say":"Choosing the task.","ask":["Why not fine-tune the whole agent?","A narrow task has a clear right answer, so you can measure the gain; a whole agent has many."]},{"title":"Data: 1,200 made, 36 written by hand","m":[["Train","1,200 synthetic"],["Val","150 synthetic"],["Test","36 hand-written"],["Overlap","none"]],"o":{"msg":{"t":"blue"},"k":{"t":"blue","nm":"three sets","rows":["1,200 synthetic: train","150 synthetic: val","36 by hand: test","none in train"],"hl":{"2":"blue"}}},"f":[{"p":["msg","md"],"t":"ink","r":5}],"what":"Training data comes from templates: items, reasons, order numbers in 8 formats, prices as distractors, complaints, questions and pushy messages, 1,200 of them. The <b>test is 36 hand-written messages<\/b>, B34’s 26 and its 10 dev ones, never in training. The templates were written knowing the kinds of message in the test, not its sentences.","say":"Train, val, test.","ask":["Why not test on synthetic messages?","They share the templates’ habits; only messages written another way show whether it generalises."]},{"title":"Short prompt: 13 of 36","m":[["All three right","13 of 36"],["Reason right on returns","9 of 29"],["Tokens in","89"],["Per message","1.69 s"]],"o":{"md":{"t":"red"},"k":{"t":"red","nm":"base, short prompt","rows":["all three right 13","reason 9 of 29","89 tokens in","1.69 s a message"],"hl":{"1":"red"}}},"f":[{"p":["msg","md","js"],"t":"ink","r":3}],"what":"The base model with a short prompt that only names the fields: <b>13 of 36<\/b> all right. Intent and order are mostly fine; the reason is the problem, right for only 9 of 29 returns. That is the zero-shot baseline, with 89 tokens in and 1.69 s a message.","say":"Zero-shot baseline.","ask":["Why measure the short prompt at all?","The fine-tune will use it; this shows what the fine-tune itself adds."]},{"title":"B34’s prompt: 27 of 36, 294 tokens","m":[["All three right","27 of 36"],["Reason right on returns","20 of 29"],["Tokens in","294"],["Per message","3.06 s"]],"o":{"md":{"t":"amber"},"k":{"t":"amber","nm":"base, B34’s prompt","rows":["all three right 27","reason 20 of 29","294 tokens in","3.06 s a message"],"hl":{"0":"amber"}}},"f":[{"p":["msg","md","js"],"t":"ink","r":2}],"what":"B34’s prompt, with rules and 4 examples, is the real baseline to beat: <b>27 of 36<\/b>, reason 20 of 29, but <b>294 tokens in<\/b> and 3.06 s a message. A fine-tune has to beat this, not the weak short prompt.","say":"The baseline to beat.","ask":["What would make the fine-tune not worth it?","If it only matched 27 of 36: then a prompt is cheaper to change than a model."]}]},"lo":{"own":1,"vb":[420,256],"label":"A small adapter on a frozen model","mean":{"gray":"Frozen","lime":"Trained","purple":"Learning","teal":"Checked"},"objects":[{"id":"bs","type":"box","x":105,"y":195,"w":2.2,"d":2.2,"h":2,"t":"gray","name":"base, frozen","pb":1},{"id":"ad","type":"box","x":265,"y":195,"w":0.9,"d":0.9,"h":0.9,"t":"lime","name":"adapter","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"LoRA with PEFT, on CPU"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"what is trained","rows":["r 16, alpha 32","q k v o, gate up down","10.1M of 606M","1.7% of the weights"],"t":"gray"}],"steps":[{"title":"Freeze 596M, train 10M (1.7%)","m":[["Rank, alpha","16, 32"],["On","q, k, v, o, gate, up, down"],["Trained","10,092,544"],["Share","1.7%"]],"o":{"ad":{"t":"lime"},"k":{"t":"lime","nm":"what is trained","rows":["r 16, alpha 32","q k v o, gate up down","10.1M of 606M","1.7% of the weights"],"hl":{"3":"lime"}}},"f":[],"what":"LoRA keeps every base weight frozen and learns two thin matrices per weight matrix, A and B, whose product is added: W + B·A·(alpha/r). With rank 16 on all seven projections of 28 layers, <b>10.1 million weights are trained, 1.7%<\/b> of the model.","say":"LoRA.","ask":["Why all seven projections, not just q and v?","For a new output format the MLP layers matter too; it’s still under 2% of the weights."]},{"title":"QLoRA’s idea: train on 4-bit weights","m":[["Base weights","the 4-bit file’s"],["Held as","32-bit floats, frozen"],["Adapter","32-bit"],["Served base","the same 4-bit file"]],"o":{"bs":{"t":"gray","p":"=4-bit base, frozen"},"k":{"t":"gray","nm":"the base we train on","rows":["the 4-bit file","dequantized, frozen","adapter in 32-bit","same base as served"],"hl":{"0":"gray"}}},"f":[],"what":"QLoRA trains an adapter on top of a 4-bit base. With no GPU there is no bitsandbytes, so the 4-bit file’s weights are <b>dequantized and frozen<\/b>: the adapter learns against exactly the weights the 4-bit server will use. Memory peaked at 4.0 GB.","say":"QLoRA.","ask":["Why does it matter which base it learns on?","An adapter fits the base it was trained with; serve another rounding of the base and it may not fit."]},{"title":"300 steps, 39 minutes on 2 cores","m":[["Steps × batch","300 × 4"],["Time","39.4 min"],["Training loss","0.178 → 0.0"],["Adapter file","38.5 MB"]],"o":{"ad":{"t":"purple"},"k":{"t":"purple","nm":"one pass, 1,200","rows":["300 steps × 4","39.4 min, 4.0 GB","loss 0.178 → 0.0","adapter 38.5 MB"],"hl":{"1":"purple"}}},"f":[],"what":"One pass over the 1,200 messages: 300 steps of 4, learning rate 2e-4 with 15 warm-up steps and a cosine decay, loss on the answer tokens only. It took <b>39.4 minutes on 2 CPU cores<\/b>. The loss fell from 0.178 (first 25 steps) to 0.0; the adapter is a 38.5 MB file.","say":"Training on a budget.","ask":["Why loss on the answer only?","The prompt is the same every time; learning to repeat it would waste the training."]},{"title":"Val says perfect; the test says 32","m":[["Val loss","0.972 → 0.0"],["Test, all right","32 of 36"],["In","PyTorch, no grammar"],["Per message","2.9 s"]],"o":{"ad":{"t":"teal"},"k":{"t":"teal","nm":"after training","rows":["val loss 0.972 → 0","test: 32 of 36","PyTorch, no grammar","2.9 s a message"],"hl":{"1":"teal"}}},"f":[],"what":"The synthetic val loss went from 0.972 to 0.0: the model learned the templates perfectly, which says little. In PyTorch, without a grammar, it got <b>32 of 36 hand-written test messages<\/b> all right, against 27 for B34’s prompt.","say":"Overfitting to templates.","ask":["Then why keep a val set?","It catches broken training early; the test decides."]}]},"qs":{"own":1,"vb":[420,222],"label":"Four ways to serve the adapter","mean":{"gray":"Not yet","lime":"Keeps the fine-tune","red":"Lost it","amber":"Skew"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"adpt","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"f16","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"q8","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"q4","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"test, all right of 36"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"served = trained?","rows":["chat template: 9/36","training text: 36/36","missing: empty think","same text, same model"],"t":"gray"}],"steps":[{"title":"Template skew: 9 of 36 matched","m":[["Chat template","9 of 36 the same"],["Exact training text","36 of 36"],["Missing","the empty thinking block"],["Fix","serve the training text"]],"o":{"k":{"t":"amber","nm":"served = trained?","rows":["chat template: 9/36","training text: 36/36","missing: empty think","same text, same model"],"hl":{"0":"amber"}}},"f":[],"what":"First check: does llama.cpp say what PyTorch said? Through the chat template only <b>9 of 36<\/b> answers matched: training put an empty thinking block before every answer, the template didn’t, so the model wrote it itself and often dropped “&lt;/think&gt;”. With the <b>exact training text, 36 of 36<\/b>.","say":"Train–serve skew.","ask":["How do you catch skew in general?","Run the same inputs through training code and the server and compare answer by answer."]},{"title":"Adapter on the 4-bit base: 32 of 36","m":[["Adapter GGUF","39 MB"],["Base","378 MB, 4-bit"],["Test","32 of 36"],["Per message","2.06 s"]],"o":{"x1":{"t":"lime","h":2.3,"p":"=32"},"k":{"t":"lime","nm":"base + adapter","rows":["adapter GGUF 39 MB","4-bit base 378 MB","test 32 of 36","2.06 s a message"],"hl":{"2":"lime"}}},"f":[],"what":"The adapter, written as a 39 MB GGUF file, loads on the unchanged 4-bit base: <b>32 of 36<\/b>, the same as in training, at 2.06 s a message with the JSON grammar. Base and adapter stay apart, which is how vLLM serves many adapters on one base.","say":"Serving adapters.","ask":["When keep the adapter separate?","Many tasks on one base, or when the base must stay small."]},{"title":"Merged at 16 and 8 bits: still 32","m":[["16-bit file","1,143 MB: 32"],["8-bit (q8_0)","610 MB: 32"],["8-bit speed","1.55 s a message"],["Change kept at 8 bits","99%"]],"o":{"x2":{"t":"lime","h":2.3,"p":"=32"},"x3":{"t":"lime","h":2.3,"p":"=32"},"k":{"t":"lime","nm":"merged into weights","rows":["16-bit 1,143 MB: 32","8-bit 610 MB: 32","8-bit: 1.55 s","99% of change kept"],"hl":{"1":"lime"}}},"f":[],"what":"Merged into the weights (base + B·A·alpha/r) and written as a 16-bit GGUF, then quantized with llama.cpp’s own quantizer: the <b>16-bit and 8-bit files both keep 32 of 36<\/b>. The 8-bit one is the fastest, 1.55 s a message, and keeps 99% of the change.","say":"Merging.","ask":["Why merge at all?","No adapter work at run time, and one file to ship; any server can load it."]},{"title":"Merged at 4 bits: back to 13 of 36","m":[["4-bit (q4_k_m)","378 MB: 13"],["Change kept","2%"],["Why","weights round back"],["Do instead","adapter apart, or 8 bits"]],"o":{"x4":{"t":"red","h":0.9,"p":"=13"},"k":{"t":"red","nm":"4-bit merge","rows":["378 MB: 13 of 36","2% of change kept","weights round back","keep adapter apart"],"hl":{"1":"red"}}},"f":[],"what":"Quantized to 4 bits, the merged model fell to <b>13 of 36<\/b>, exactly the untrained result. The base weights were already 4-bit values and the fine-tune moved them by about 0.00011, too little to reach the next 4-bit value, so rounding put them back: <b>2% of the change kept<\/b>.","say":"Quantization after a fine-tune.","ask":["How would you get a small file that keeps the fine-tune?","Keep the adapter separate on the 4-bit base, merge into a 16-bit base before quantizing, or use 8 bits."]},{"title":"Served: an OpenAI-style server","m":[["Server","llama.cpp, 8-bit merge"],["Started in","1.5 s"],["Sent","the training text + grammar"],["Answer","toaster 4411, faulty"]],"o":{"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"lime"},"x4":{"t":"red"},"k":{"t":"teal","nm":"one request","rows":["llama.cpp server","training text, grammar","4411 → return, faulty","2.17 s, 94 tokens in"],"hl":{"2":"teal"}}},"f":[],"what":"The 8-bit merged file behind llama.cpp’s OpenAI-style server: started in 1.5 s; “The toaster from order 4411 stopped heating…” came back as <b>return, 4411, faulty<\/b> in 2.17 s. On a GPU the same step is vllm serve with the merged folder, or the base with --enable-lora and the adapter.","say":"Serving.","ask":["Why not vLLM here?","It needs a GPU; the commands are in the code, and the checks are the same."]}]},"lt":{"own":1,"vb":[420,222],"label":"24 requests at 1, 2 and 4 at a time","mean":{"gray":"Not yet","amber":"Before","lime":"After","red":"Waiting grows"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"bf1","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"bf4","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"af1","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"af4","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"p95 wait, seconds"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"before, 1 at a time","rows":["0.52 messages a second","p50 1.84, p95 2.07 s","294 tokens in","prompt reused"],"t":"gray"}],"steps":[{"title":"Before: 0.52 messages a second","m":[["1 at a time","0.52 a second"],["Wait p50 / p95","1.84 / 2.07 s"],["Tokens in","294"],["Prompt","reused by the server"]],"o":{"x1":{"t":"amber","h":0.9,"p":"=2.1 s"},"k":{"t":"amber","nm":"before, 1 at a time","rows":["0.52 messages a second","p50 1.84, p95 2.07 s","294 tokens in","prompt reused"],"hl":{"0":"amber"}}},"f":[],"what":"The before system behind llama.cpp’s OpenAI-style server: base 4-bit model, B34’s 294-token prompt. One request at a time: <b>0.52 messages a second<\/b>, p95 2.07 s. The server reuses the shared start of the prompt from the request before, so the long prompt costs less than it would cold.","say":"Load testing.","ask":["Why 24 requests per level?","Enough for a stable rate on this machine; on a real service, minutes per level."]},{"title":"More users only add waiting","m":[["2 at a time","0.52 a second"],["4 at a time","0.50 a second"],["p95 wait","4.16 → 8.20 s"],["Server","one request at a time"]],"o":{"x2":{"t":"red","h":2.4,"p":"=8.2 s"},"k":{"t":"red","nm":"before, more users","rows":["2 at a time: 0.52/s","4 at a time: 0.50/s","p95 4.16 → 8.20 s","one at a time inside"],"hl":{"2":"red"}}},"f":[],"what":"With 2 and 4 users at once, throughput stays at <b>0.50–0.52 a second<\/b> while the p95 wait grows from 2.07 to <b>8.20 s<\/b>: this server answers one request at a time, so extra users queue. Batching servers (vLLM, B19’s mini one) share each step between requests instead.","say":"Queueing.","ask":["What would raise throughput?","Continuous batching, a faster model or prompt, or more servers."]},{"title":"After: 0.62 a second, 1.2×","m":[["1 at a time","0.62 a second"],["Wait p95","1.79 s"],["4 at a time, p95","6.91 s"],["Tokens in","94"]],"o":{"x3":{"t":"lime","h":0.8,"p":"=1.8 s"},"x4":{"t":"lime","h":2,"p":"=6.9 s"},"k":{"t":"lime","nm":"after, 8-bit merge","rows":["1 at a time 0.62/s","p95 1.79 s","4 at a time: 6.91 s","94 tokens in"],"hl":{"0":"lime"}}},"f":[],"what":"After: the 8-bit merged model with the short prompt, 94 tokens in. One at a time, <b>0.62 messages a second<\/b>, p95 1.79 s; at 4 at a time p95 6.91 s instead of 8.20. Only <b>1.2×<\/b> the throughput, because the server already reused most of the long prompt before.","say":"Prompt caching.","ask":["So was the fine-tune pointless for speed?","Not where prompts aren’t cached, or where you pay per token: see the next step."]},{"title":"Nothing cached: 3.43 s against 1.88 s","m":[["Before, cold","3.43 s"],["After, cold","1.88 s"],["Speed-up","1.8×"],["With the cache","1.2×"]],"o":{"k":{"t":"lime","nm":"nothing cached","rows":["before 3.43 s","after 1.88 s","1.8× faster","cached: only 1.2×"],"hl":{"2":"lime"}}},"f":[],"what":"With a different prompt start each time, so nothing can be reused, one request took <b>3.43 s before and 1.88 s after: 1.8×<\/b>. Real traffic sits between: a prompt cache helps while requests share a prefix and a slot, and not at all on a hosted API priced per token.","say":"Measure both ways.","ask":["Which number would you report?","Both, with the conditions; the honest one depends on your traffic."]}]},"ba":{"own":1,"vb":[420,256],"label":"Before and after, side by side","mean":{"amber":"Before: B34’s prompt","lime":"After: fine-tuned, 8-bit"},"objects":[{"id":"b","type":"server","x":120,"y":190,"w":1.4,"d":1.4,"h":1.5,"t":"amber","name":"before","pb":1},{"id":"a","type":"server","x":280,"y":190,"w":1.4,"d":1.4,"h":1.8,"t":"lime","name":"after","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"one table, many costs"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"quality","rows":["test 27 → 32 of 36","reason 20 → 29 of 29","val 101 → 150","ordinary Qs 9 → 9"],"t":"gray"}],"steps":[{"title":"Quality: 27 → 32 of 36","m":[["Test, all right","27 → 32 of 36"],["Reason on returns","20 → 29 of 29"],["Synthetic val","101 → 150 of 150"],["Ordinary questions","9 → 9 of 10"]],"o":{"b":{"h":1.5,"p":"27/36"},"a":{"h":1.8,"p":"32/36"},"k":{"t":"lime","nm":"quality","rows":["test 27 → 32 of 36","reason 20 → 29 of 29","val 101 → 150","ordinary Qs 9 → 9"],"hl":{"0":"lime"}}},"f":[],"what":"Quality: <b>27 → 32 of 36<\/b> on the hand-written test, and the reason, the weak field, <b>20 → 29 of 29<\/b>. It didn’t forget: 9 of 10 ordinary questions right before and after, and none answered with refund JSON. The 4 misses: one question read as a return and three order numbers that look like years (2008–2010) read as 0.","say":"Before-and-after evals.","ask":["Why check ordinary questions?","A fine-tune can wipe out what the model knew; a small check finds it."]},{"title":"Tokens: 294 → 93 a message","m":[["Tokens in","294 → 93"],["Tokens out","22 → 22"],["₹ per 1,000, large prices","₹32 → ₹16"],["Small prices","₹3.7 → ₹1.8"]],"o":{"b":{"h":2.2,"p":"294 in"},"a":{"h":0.8,"p":"93 in"},"k":{"t":"amber","nm":"tokens and rupees","rows":["in 294 → 93","out 22 → 22","₹32 → ₹16 / 1,000","at large hosted prices"],"hl":{"2":"amber"}}},"f":[],"what":"The fine-tune replaced 294 tokens of rules and examples with a 93-token prompt. At this book’s large hosted prices (₹80 per million in, ₹400 out) that is <b>₹32 → ₹16 per 1,000 messages<\/b>; at small-model prices ₹3.7 → ₹1.8. A hosted fine-tune often costs more per token, so check its price.","say":"Cost per message.","ask":["Where does the remaining cost come from?","The answer’s 22 tokens out cost ₹8.8 of the ₹16, since output tokens cost five times more."]},{"title":"Our machine: ₹3.98 → ₹3.37","m":[["Machine","₹7.5 an hour, assumed"],["Messages a second","0.52 → 0.62"],["₹ per 1,000, kept busy","₹3.98 → ₹3.37"],["Training, once","about ₹5"]],"o":{"b":{"h":1.6,"p":"₹3.98"},"a":{"h":1.35,"p":"₹3.37"},"k":{"t":"lime","nm":"self-hosted","rows":["₹7.5 an hour, assumed","0.52 → 0.62 a second","₹3.98 → ₹3.37 / 1,000","training: about ₹5"],"hl":{"2":"lime"}}},"f":[],"what":"On our own 2-core machine at an assumed ₹7.5 an hour, kept busy: <b>₹3.98 → ₹3.37 per 1,000 messages<\/b>, from the load test’s 0.52 and 0.62 messages a second. The training itself took 39.4 minutes, about ₹5 at that price; making the data and evals is the real cost.","say":"Self-hosting cost.","ask":["Why “kept busy”?","An idle server still costs ₹7.5 an hour; at low traffic the cost per message is far higher."]},{"title":"Size: 378 → 610 MB","m":[["8-bit merge","610 MB"],["Adapter on 4-bit base","417 MB"],["4-bit merge","378 MB, lost the fine-tune"],["Before","378 MB"]],"o":{"b":{"h":1.2,"p":"378 MB"},"a":{"h":1.9,"p":"610 MB"},"k":{"t":"amber","nm":"on disk","rows":["8-bit merge 610 MB","adapter way 417 MB","4-bit merge: failed","base 378 MB"],"hl":{"0":"amber"}}},"f":[],"what":"The price of keeping the fine-tune in a merged file: <b>610 MB at 8 bits<\/b> against 378 MB. The adapter on the 4-bit base needs only 417 MB but took 2.06 s a message against 1.55 s. The 4-bit merge was small and useless. Every option is a trade between memory, speed and quality.","say":"Size against speed.","ask":["Which would you ship?","Here the 8-bit merge for speed; the adapter if memory or many tasks matter more."]}]},"wu":{"own":1,"vb":[420,222],"label":"A write-up from the results","mean":{"gray":"Not yet","blue":"Written","lime":"Checked","amber":"Honest failures"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"prob","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"data","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"tbl","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"fail","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"next","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"README from the results"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the write-up","rows":["problem: the read step","1,200 made, 36 written","LoRA on 4-bit weights","8-bit merge served"],"t":"gray"}],"steps":[{"title":"Problem, data, design","m":[["Problem","B34’s read step"],["Data","1,200 synthetic, 36 by hand"],["Design","LoRA on 4-bit weights"],["Served","8-bit merge, llama.cpp"]],"o":{"x1":{"t":"blue","h":1.2},"x2":{"t":"blue","h":1.2},"k":{"t":"blue","nm":"the write-up","rows":["problem: the read step","1,200 made, 36 written","LoRA on 4-bit weights","8-bit merge served"],"hl":{"0":"blue"}}},"f":[],"what":"The README is written by a script from the results. It opens with the problem (B34’s read step with a 294-token prompt, made better and cheaper), the data (<b>1,200 synthetic, 36 hand-written<\/b>, none shared) and the design: LoRA on the 4-bit file’s weights, served with the exact training text.","say":"Writing for reviewers.","ask":["What does a reviewer want first?","What the model is for and how you know it got better."]},{"title":"One before-and-after table","m":[["Test","27 → 32 of 36"],["Tokens in","294 → 93"],["₹ per 1,000, large","32 → 16"],["File","378 → 610 MB"]],"o":{"x3":{"t":"lime","h":1.9},"k":{"t":"lime","nm":"the table","rows":["test 27 → 32","tokens 294 → 93","₹32 → ₹16 / 1,000","610 MB vs 378"],"hl":{"0":"lime"}}},"f":[],"what":"One table, before and after, on the same measures: test and val accuracy, the reason field, tokens, time with and without the cache, server throughput, rupees and file size, plus the forgetting check. <b>Costs that got worse stay in it<\/b>, like the bigger file.","say":"Fair comparison.","ask":["Why include the worse numbers?","A reviewer trusts the gains more when the losses are shown too."]},{"title":"What didn’t work, said plainly","m":[["4-bit merge","13 of 36"],["Template skew","9 of 36 matched"],["Synthetic val","150 of 150, said nothing"],["Speed-up with cache","1.2×, not 1.8×"]],"o":{"x4":{"t":"amber","h":1.6},"k":{"t":"amber","nm":"what didn’t work","rows":["4-bit merge: 13/36","template skew: 9/36","val: 150/150, empty","cache: 1.2×, not 1.8×"],"hl":{"0":"amber"}}},"f":[],"what":"What didn’t work: the <b>4-bit merge erased the fine-tune<\/b> (13 of 36, only 2% of the change kept); the chat template matched only 9 of 36 answers until the served text was the training text; the synthetic val said nothing; with the prompt cache the speed-up was 1.2×. Next steps follow from these.","say":"Honest reporting.","ask":["Which failure matters most?","The 4-bit merge: it would have shipped a model no better than none, with good-looking numbers in training."]},{"title":"35 numbers, all traced to the logs","m":[["Numbers","35"],["In the run logs","34"],["Facts","1 (0.6B model)"],["Unaccounted for","none"]],"o":{"x5":{"t":"lime","h":1.4},"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"lime"},"x4":{"t":"lime"},"k":{"t":"lime","nm":"numbers check","rows":["35 distinct numbers","34 in the logs","1 fact: 0.6B model","0 unaccounted for"],"hl":{"3":"lime"}}},"f":[],"what":"Every number in the write-up is looked up in the run logs: of <b>35 distinct numbers, 34 appear in them<\/b>, and 1 is a fact about the setup, the model’s 0.6 billion parameters. None is unaccounted for.","say":"Claims backed by evidence.","ask":["Why check numbers automatically?","Results change when you rerun; a script keeps the README honest after every run."]}]}};
+const QA=[{"g":"Narrow task","q":"Why fine-tune only the read step?","a":"It is narrow with a right answer, so the gain is measurable; the rest of the desk is code."},{"g":"Narrow task","q":"What baseline did the fine-tune have to beat?","a":"B34’s prompt with rules and 4 examples: 27 of 36 at 294 tokens in, not the short prompt’s 13."},{"g":"Narrow task","q":"Why a hand-written test set?","a":"Synthetic val shares the templates’ habits; it reached 150 of 150 and said nothing."},{"g":"LoRA","q":"What does LoRA train?","a":"Two thin matrices A and B per weight matrix; the change B·A·alpha/r is added to the frozen weight."},{"g":"LoRA","q":"How many weights were trained?","a":"10.1 million of 606 million, 1.7%, with rank 16 on all seven projections."},{"g":"LoRA","q":"What is QLoRA, and what was done here?","a":"An adapter trained on a 4-bit base; here the 4-bit file’s weights were dequantized and frozen, since there’s no GPU."},{"g":"LoRA","q":"Why loss on the answer only?","a":"The prompt never changes; learning to repeat it wastes the training."},{"g":"Quantize, serve","q":"Why did only 9 of 36 answers match at first?","a":"The chat template left out the empty thinking block that training used; serving the exact training text gave 36 of 36."},{"g":"Quantize, serve","q":"Why did the 4-bit merge fail?","a":"The base was already 4-bit; the change was smaller than a 4-bit step, so rounding put the weights back: 2% kept."},{"g":"Quantize, serve","q":"Which served file was chosen, and why?","a":"The 8-bit merge: 32 of 36 and the fastest, 1.55 s a message; 610 MB."},{"g":"Quantize, serve","q":"Where does vLLM fit?","a":"On a GPU: vllm serve with merged weights, or the base with --enable-lora for many adapters."},{"g":"Load test","q":"What did the load test show?","a":"About 0.5–0.6 messages a second whatever the users: one request at a time, so more users only add waiting."},{"g":"Load test","q":"Why was the speed-up only 1.2×?","a":"The server reused the long prompt’s shared start; cold, it was 3.43 against 1.88 s, 1.8×."},{"g":"Before, after","q":"What improved?","a":"Test 27 → 32 of 36, reason 20 → 29 of 29, tokens 294 → 93, ₹32 → ₹16 per 1,000 at hosted prices."},{"g":"Before, after","q":"What got worse?","a":"The model file: 610 MB against 378 MB."},{"g":"Before, after","q":"Did it forget anything?","a":"9 of 10 ordinary questions right before and after, and none answered with refund JSON."},{"g":"Before, after","q":"What were the remaining misses?","a":"A question read as a return, and three year-like order numbers (2008–2010) read as 0."},{"g":"Write-up","q":"What does the write-up lead with?","a":"The task, the baseline to beat and one before-and-after table, then the 4-bit failure."},{"g":"Leading","q":"A team wants to fine-tune for every task. What do you say?","a":"First beat the best prompt on a hand-written test; fine-tune only narrow, high-volume tasks with clear answers."},{"g":"Leading","q":"How would you put this into production?","a":"Shadow it next to the prompt, gate on quality, forgetting and latency, keep the prompt as a rollback."},{"g":"Leading","q":"The base model gets a new version. What happens?","a":"Retrain the adapter on the new base, rerun every eval and parity check, then release behind the same gates."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["mD","tB","tA","tO","pI","pO"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(q,b,a,o,i,u,f)=>{const B=q*(b*i+o*u)/1e6,A=q*(a*i+o*u)/1e6;return ['₹'+f(Math.round((B-A)*30),0),'saved a month','Before: ₹'+f(Math.round(B),0)+' a day; after: ₹'+f(Math.round(A),0)+' a day','The prompt is '+f(Math.round(b*i/(b*i+o*u)*100),0)+'% of the cost before, '+f(Math.round(a*i/(a*i+o*u)*100),0)+'% after','Not counted: making the data, the evals and the training']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
