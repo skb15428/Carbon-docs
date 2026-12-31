@@ -3631,6 +3631,7 @@
   "B5": "pages/b5-gqa-with-a-kv-cache.html",
   "B7": "pages/b7-fix-a-broken-transformer.html",
   "B8": "pages/b8-sampling-and-beam-search.html",
+  "B9": "pages/b9-lora-layer.html",
   "B10": "pages/b10-bm25-and-hybrid-search.html",
   "B11": "pages/b11-mini-vector-index.html",
   "B12": "pages/b12-rag-with-no-framework.html",

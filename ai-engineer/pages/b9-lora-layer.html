@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRA layer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b9">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.1 Code it from scratch / Build B9</p>
+  <h1>LoRA layer</h1>
+  <p class="sub">LoRA by hand on the small GPT from B6: a layer that keeps its weights and learns a thin correction B·A, frozen everywhere else; trained on the shop’s policies and compared with changing every weight; merged back into W; and checked to give the same answers, including what 16-bit storage does.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>0.7%</h3><p>Numbers learned with rank 4.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>5 of 5</h3><p>Same answers after merging.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The base is the 3.27-million-number docstring model trained in B6; the new text is the 31 shop policies used throughout the book (25 to learn, 6 for the exam). All runs on 2 CPU cores.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#wr">1 Wrap a layer</a><a href="#fz">2 Freeze the base</a><a href="#tr">3 Train it</a><a href="#mg">4 Merge</a><a href="#ck">5 Check</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Step</th><th>What to do</th><th>What I measured</th></tr></thead><tbody><tr><th>Wrap</th><td>W x + 2 · B(A x), B = 0</td><td>same answer at the start; 3.1% of W</td></tr><tr><th>Freeze</th><td>only A and B learn</td><td>22,528 of 3.27 million; memory 50 → 12.8 MB</td></tr><tr><th>Train</th><td>LoRA vs all weights</td><td>best 3.77 vs 3.62; forgetting 3.76 vs 4.17</td></tr><tr><th>Merge</th><td>W ← W + 2 · B·A</td><td>change 1.85e-05; 35.4 → 32.2 ms</td></tr><tr><th>Check</th><td>same answers, a test that can fail</td><td>5 of 5; base 0 of 5; 16-bit 0.041</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>W stays; B·A learns, starting from zero.</li><li>Freezing saves gradients and optimiser memory.</li><li>LoRA learns less and forgets less; stop early.</li><li>Merging costs nothing at answer time.</li><li>Check merged against separate, with a control that fails.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Explain LoRA and implement it.”</h3>
+  <div class="frame"><div><b>1. Layer</b><span>W x + s·B A x</span></div><div><b>2. Freeze</b><span>only A, B learn</span></div><div><b>3. Train</b><span>rank, steps, exam</span></div><div><b>4. Ship</b><span>merge, check</span></div></div>
+  <p class="trap"><b>Common trap:</b> Saying a higher rank is always better. Rank 16 overfit more than rank 4 here (4.09 vs 3.86) and forgot the most (4.39). With little data, a small rank and early stopping won.</p>
+ </div>
+</section>
+
+<section class="band topic" id="wr">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Wrap a linear layer</h2>
+  <p class="lede">Instead of repainting a whole wall, you put a thin transparent sheet over it and paint on that. The wall stays as it was; take the sheet off and it’s untouched.</p>
+  <div class="scene" data-scene="wr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Keep W; add A (r × in, small random) and B (out × r, zeros). Output: W x + (alpha ÷ r) · B (A x).</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Rank 4 on a 256 × 256 layer: 2,048 numbers, 3.1%.</b> B = 0 means the layer starts exactly as before.</p>
+  <p style="max-width:78ch;color:var(--body)">B·A is a full-size correction of rank r: it can push in only r directions.</p>
+  <div class="scroll"><table><thead><tr><th>Rank</th><th>Numbers per layer</th><th>Share of W (65,536)</th></tr></thead><tbody><tr><td>1</td><td>512</td><td>0.8%</td></tr><tr><td><b>4</b></td><td><b>2,048</b></td><td>3.1%</td></tr><tr><td>16</td><td>8,192</td><td>12.5%</td></tr><tr><td>64</td><td>32,768</td><td>50%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one layer, rank 4</h3>
+  <ol class="oneline"><li>W: 256 × 256 = 65,536 numbers.</li><li>A: 4 × 256 = 1,024; B: 256 × 4 = 1,024.</li><li>Together 2,048 = 3.1% of W.</li><li>For a 4,096-wide layer at rank 16: 2 × 4,096 × 16 = 131,072 against 16.8 million: 0.8%.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>W frozen; A random, B zero; output starts identical.</li><li>Scale alpha ÷ r; alpha = 2r keeps it at 2.</li><li>Numbers per layer: r × (in + out).</li><li>B·A has rank r: few directions.</li><li>Test: at the start, outputs equal the base exactly.</li></ul></div>
+  <details class="code"><summary>Python: a LoRA layer</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_1.py</a></div><pre><code><span class="c"># Purpose: a LoRA layer by hand: the original weights stay as they are, and two small matrices A and B learn a correction. It starts as an exact copy of the layer, with 3% of its numbers.</span>
+import math, torch
+from torch import nn
+
+class LoRA(nn.Module):
+    """y = W x + (alpha / r) · B (A x). W is frozen; only A (r × in) and B (out × r) learn."""
+    def __init__(s, base: nn.Linear, r=4, alpha=None):
+        super().__init__(); s.base, s.r = base, r; s.scale = (alpha or 2 * r) / r          <span class="c"># many set alpha to twice the rank</span>
+        s.A = nn.Parameter(torch.randn(r, base.in_features) / math.sqrt(base.in_features))   <span class="c"># small random</span>
+        s.B = nn.Parameter(torch.zeros(base.out_features, r))                             <span class="c"># zero: the correction starts at nothing</span>
+        s.merged = False
+    def forward(s, x):
+        y = s.base(x)
+        return y if s.merged else y + s.scale * (x @ s.A.T) @ s.B.T
+    def merge(s):                                                                         <span class="c"># fold the correction into W: no extra work when answering</span>
+        with torch.no_grad(): s.base.weight += s.scale * s.B @ s.A
+        s.merged = True
+    def unmerge(s):
+        with torch.no_grad(): s.base.weight -= s.scale * s.B @ s.A
+        s.merged = False
+
+def wrap(model, r=4, names=("q", "kv", "o")):
+    """Swap every attention layer called q, kv or o for a LoRA copy of itself."""
+    for block in model.blocks:
+        for n in names: setattr(block.att, n, LoRA(getattr(block.att, n), r))
+    return model
+
+if __name__ == "__main__":
+    torch.manual_seed(0); base = nn.Linear(256, 256, bias=False); layer = LoRA(base, r=4); x = torch.randn(8, 256)
+    print(f"weights of the layer: {base.weight.numel():,}; A and B together: {layer.A.numel() + layer.B.numel():,} ({(layer.A.numel() + layer.B.numel()) / base.weight.numel():.1%})")
+    print(f"at the start the LoRA layer gives exactly the old answer: {torch.equal(layer(x), base(x))}")
+    with torch.no_grad(): layer.B.normal_(0, .02)
+    print(f"once B has learned something, the answer moves by {(layer(x) - base(x)).abs().max():.4f}, and the correction B·A has rank {torch.linalg.matrix_rank(layer.B @ layer.A)}")
+    for r in (1, 4, 16, 64): print(f"  rank {r:2}: {r * 512:6,} numbers to learn instead of 65,536")
+
+<span class="c"># Output:</span>
+<span class="c"># weights of the layer: 65,536; A and B together: 2,048 (3.1%)</span>
+<span class="c"># at the start the LoRA layer gives exactly the old answer: True</span>
+<span class="c"># once B has learned something, the answer moves by 0.3438, and the correction B·A has rank 4</span>
+<span class="c">#   rank  1:    512 numbers to learn instead of 65,536</span>
+<span class="c">#   rank  4:  2,048 numbers to learn instead of 65,536</span>
+<span class="c">#   rank 16:  8,192 numbers to learn instead of 65,536</span>
+<span class="c">#   rank 64: 32,768 numbers to learn instead of 65,536</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fz">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Freeze the base</h2>
+  <p class="lede">In an old house you only let the decorator touch the curtains. The walls, wires and pipes stay as they are, so nothing behind them can break and you don’t pay for scaffolding.</p>
+  <div class="scene" data-scene="fz"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Wrap q, kv and o in all 4 blocks; set requires_grad = False for everything else. <b>22,528 of 3,268,864 numbers learn (0.7%).</b></p>
+  <p style="max-width:78ch;color:var(--body)">Gradients reach all 24 small matrices and no frozen weight; at step 1 only B’s are non-zero.</p>
+  <p style="max-width:78ch;color:var(--body)">The saving is the gradients and AdamW’s memories: about 50 MB → 12.8 MB here; 84 GB → about 14.4 GB for 7 billion numbers.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Weights</th><th>Gradients</th><th>AdamW</th><th>Total</th></tr></thead><tbody><tr><td>all weights</td><td>12.5 MB</td><td>12.47 MB</td><td>24.94 MB</td><td>≈ 50 MB</td></tr><tr><td><b>LoRA rank 4</b></td><td>12.5 MB</td><td>0.09 MB</td><td>0.17 MB</td><td><b>≈ 12.8 MB</b></td></tr><tr><td>7 billion, all</td><td>14 GB</td><td>14 GB</td><td>56 GB</td><td>84 GB</td></tr><tr><td>7 billion, LoRA 0.5%</td><td>14 GB</td><td colspan="2">0.42 GB</td><td>≈ 14.4 GB</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the 7-billion bill</h3>
+  <ol class="oneline"><li>Weights in 16 bits: 7 billion × 2 bytes = 14 GB.</li><li>Full: gradients 2 bytes + AdamW two 32-bit memories 8 bytes = 10 more per number: 70 GB. Total 84 GB.</li><li>LoRA learning 0.5% = 35 million numbers × 12 bytes = 0.42 GB.</li><li>14 + 0.42 ≈ 14.4 GB, before activations: one large GPU instead of several.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>requires_grad = False on everything but A and B.</li><li>Pass only the learning numbers to the optimiser.</li><li>Assert: no frozen weight changes after a step.</li><li>Savings: gradients and optimiser memories.</li><li>Activations still cost memory: batch size and length matter.</li></ul></div>
+  <details class="code"><summary>Python: freeze, check the gradients, count the memory</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_2.py</a></div><pre><code><span class="c"># Purpose: freeze the base: wrap the small GPT from B6, switch off learning for everything except A and B, and check that gradients only arrive where they should. Then count what that saves.</span>
+import torch
+from b8_1 import load
+from b9_1 import wrap
+
+m = wrap(load("main_4000"), r=4)
+for n, p in m.named_parameters(): p.requires_grad = n.endswith((".A", ".B"))          <span class="c"># everything else stays exactly as trained</span>
+learn = [p for p in m.parameters() if p.requires_grad]; total = sum(p.numel() for p in m.parameters())
+print(f"numbers in the model: {total:,}; learning: {sum(p.numel() for p in learn):,} ({sum(p.numel() for p in learn) / total:.1%}) in {len(learn)} small matrices")
+
+x = torch.randint(0, 2048, (4, 64)); y = torch.randint(0, 2048, (4, 64)); m.train(); m(x, y)[1].backward()
+print(f"gradients arrived at: {sum(p.grad is not None for p in learn)} of {len(learn)} A and B; at frozen weights: {sum(p.grad is not None for n, p in m.named_parameters() if not p.requires_grad)}")
+print(f"B starts at zero, so only B gets a gradient at step 1: A {sum(float(p.grad.abs().sum()) &gt; 0 for n, p in m.named_parameters() if n.endswith('.A'))} of 12, B {sum(float(p.grad.abs().sum()) &gt; 0 for n, p in m.named_parameters() if n.endswith('.B'))} of 12")
+
+for name, n in (("full fine-tuning", total), ("LoRA rank 4", sum(p.numel() for p in learn))):
+    print(f"{name:17}: weights {total * 4 / 2**20:5.1f} MB + gradients {n * 4 / 2**20:5.2f} MB + AdamW's two memories {n * 8 / 2**20:5.2f} MB")
+N, share = 7e9, .005                      <span class="c"># a 7-billion model in 16 bits, LoRA learning 0.5% of its size; AdamW keeps two 32-bit memories</span>
+print(f"the same rule for 7 billion: full {N * (2 + 2 + 8) / 1e9:.0f} GB; LoRA {N * 2 / 1e9:.0f} GB + {N * share * (2 + 2 + 8) / 1e9:.2f} GB (before activations)")
+
+<span class="c"># Output:</span>
+<span class="c"># numbers in the model: 3,268,864; learning: 22,528 (0.7%) in 24 small matrices</span>
+<span class="c"># gradients arrived at: 24 of 24 A and B; at frozen weights: 0</span>
+<span class="c"># B starts at zero, so only B gets a gradient at step 1: A 0 of 12, B 12 of 12</span>
+<span class="c"># full fine-tuning : weights  12.5 MB + gradients 12.47 MB + AdamW's two memories 24.94 MB</span>
+<span class="c"># LoRA rank 4      : weights  12.5 MB + gradients  0.09 MB + AdamW's two memories  0.17 MB</span>
+<span class="c"># the same rule for 7 billion: full 84 GB; LoRA 14 GB + 0.42 GB (before activations)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tr">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Train it</h2>
+  <p class="lede">A new employee who rewrites every procedure in the first week learns the job fast, and forgets how the company worked. One who only keeps a small notebook learns more slowly and keeps what was there.</p>
+  <div class="scene" data-scene="tr"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Task: teach the docstring model 25 shop policies; exam on 6 others; old exam on docstrings. Before: 4.58 and 2.65.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>All weights: 3.62 after 25 steps, then 4.95 after 300</b>, worse than before, and the old exam 4.17.</p>
+  <p style="max-width:78ch;color:var(--body)">LoRA rank 4: best 3.77, forgets less (3.76; rank 1: 3.19). Rank 16 overfits again: 4.09, old 4.39.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Numbers learned</th><th>Shop exam, step 25 / 50 / 100 / 300</th><th>Docstrings, step 50 / 300</th></tr></thead><tbody><tr><td>all weights</td><td>3,246,336</td><td><b>3.62</b> / 3.65 / 4.02 / <b>4.95</b></td><td>3.09 / <b>4.17</b></td></tr><tr><td>LoRA rank 1</td><td>5,632</td><td>4.20 / 4.09 / 3.94 / 3.88</td><td>2.83 / 3.19</td></tr><tr><td><b>LoRA rank 4</b></td><td>22,528</td><td>3.98 / 3.80 / <b>3.77</b> / 3.86</td><td>3.05 / 3.76</td></tr><tr><td>LoRA rank 16</td><td>90,112</td><td>3.82 / 3.75 / 3.83 / 4.09</td><td>3.33 / 4.39</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why 300 steps was far too many</h3>
+  <ol class="oneline"><li>Text to learn: 5,386 pieces.</li><li>One step: 16 windows × 128 = 2,048 pieces.</li><li>300 steps = 614,400 pieces = the text about 114 times.</li><li>With that much repetition, the model learns the texts, not the style: keep the step with the best exam.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Measure the exam during training, keep the best step.</li><li>Full fine-tuning learns fastest and forgets most.</li><li>LoRA learns less and forgets less.</li><li>Higher rank behaves more like full fine-tuning.</li><li>Higher learning rate for LoRA (here 3e-3 vs 3e-4).</li></ul></div>
+  <details class="code"><summary>Python: all weights against LoRA rank 1, 4 and 16</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_3.py</a></div><pre><code><span class="c"># Purpose: train it: teach the docstring GPT from B6 the shop's policy texts, once by changing every weight and once with LoRA of rank 1, 4 and 16. How well each learns the new text, and how much of the old it forgets.</span>
+import time, torch
+from torch.nn import functional as F
+from b8_1 import load, tok
+from b9_1 import wrap
+from b6_1 import Batches
+import shop
+
+docs = [d[3] for d in shop.DOCS.values()]
+train_ids = torch.tensor(tok.encode("&lt;|end|&gt;".join(docs[:25]), True)); exam_ids = torch.tensor(tok.encode("&lt;|end|&gt;".join(docs[25:]), True))   <span class="c"># 6 policies it never trains on</span>
+def windows(ids, B, T, g): i = torch.randint(0, len(ids) - T - 1, (B,), generator=g); return torch.stack([ids[j:j + T] for j in i]), torch.stack([ids[j + 1:j + T + 1] for j in i])
+@torch.no_grad()
+def exam(m, ids, T=128):
+    m.eval(); x = ids[:len(ids) - 1]; n = (len(x) // T) * T; z = m(x[:n].view(-1, T)); return F.cross_entropy(z.flatten(0, 1), ids[1:n + 1]).item()
+@torch.no_grad()
+def old_exam(m): m.eval(); b = Batches("val", 128, 32, seed=1); return sum(F.cross_entropy(m(x).flatten(0, 1), y.flatten()).item() for x, y in (b() for _ in range(10))) / 10
+
+def train(r=None, steps=300, lr=None):
+    torch.manual_seed(0); m = load("main_4000")
+    if r: m = wrap(m, r)
+    for n, p in m.named_parameters(): p.requires_grad = (not r) or n.endswith((".A", ".B"))
+    learn = [p for p in m.parameters() if p.requires_grad]; o = torch.optim.AdamW(learn, lr or (3e-3 if r else 3e-4), weight_decay=0.); g = torch.Generator().manual_seed(0); t = time.time(); log = {}
+    for k in range(1, steps + 1):
+        m.train(); x, y = windows(train_ids, 16, 128, g); L = m(x, y)[1]; o.zero_grad(); L.backward(); o.step()
+        if k in (25, 50, 100, 300): log[k] = (exam(m, exam_ids), old_exam(m))
+    return m, sum(p.numel() for p in learn), time.time() - t, log
+
+if __name__ == "__main__":
+    print(f"shop policies: {len(train_ids):,} pieces to learn from, {len(exam_ids):,} kept for the exam")
+    base = load("main_4000"); print(f"before training: shop exam {exam(base, exam_ids):.2f}, docstring exam {old_exam(base):.2f}   (300 steps = the shop text about 110 times)")
+    print(f"\n{'':13} | numbers learned | shop exam after 25 / 50 / 100 / 300 steps | docstrings after 50 / 300 | seconds")
+    for name, r in (("all weights", None), ("LoRA rank 1", 1), ("LoRA rank 4", 4), ("LoRA rank 16", 16)):
+        m, n, s, log = train(r); print(f"{name:13} | {n:15,} | {'  '.join(f'{log[k][0]:5.2f}' for k in (25, 50, 100, 300)):&gt;34}       | {log[50][1]:7.2f} / {log[300][1]:4.2f}      | {s:4.0f}")
+        if r == 4: torch.save({k: v for k, v in m.state_dict().items() if k.endswith((".A", ".B"))}, "/tmp/gpt/lora_r4.pt")
+
+<span class="c"># Output:</span>
+<span class="c"># shop policies: 5,386 pieces to learn from, 783 kept for the exam</span>
+<span class="c"># before training: shop exam 4.58, docstring exam 2.65   (300 steps = the shop text about 110 times)</span>
+<span class="c"># </span>
+<span class="c">#               | numbers learned | shop exam after 25 / 50 / 100 / 300 steps | docstrings after 50 / 300 | seconds</span>
+<span class="c"># all weights   |       3,246,336 |          3.62   3.65   4.02   4.95       |    3.09 / 4.17      |  112</span>
+<span class="c"># LoRA rank 1   |           5,632 |          4.20   4.09   3.94   3.88       |    2.83 / 3.19      |   90</span>
+<span class="c"># LoRA rank 4   |          22,528 |          3.98   3.80   3.77   3.86       |    3.05 / 3.76      |   88</span>
+<span class="c"># LoRA rank 16  |          90,112 |          3.82   3.75   3.83   4.09       |    3.33 / 4.39      |   88</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="mg">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Merge the weights</h2>
+  <p class="lede">Once the transparent sheet is right, you can paint the wall the same way and throw the sheet away: the room looks identical, and there’s one layer less to look through.</p>
+  <div class="scene" data-scene="mg"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">B·A is a full table: add it into W once, W ← W + 2 · B·A, in all 12 layers.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Largest change in any score: 1.85e-05</b> (scores about ±22). Speed: 35.4 → 32.2 ms, the base model’s.</p>
+  <p style="max-width:78ch;color:var(--body)">Unmerge: W − 2 · B·A gives the original back to within 6e-08, in 32 bits.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>One pass (8 × 128)</th><th>Extra work</th><th>Serves</th></tr></thead><tbody><tr><td>separate</td><td>35.4 ms</td><td>two thin products per layer</td><td>many adapters on one base</td></tr><tr><td><b>merged</b></td><td><b>32.2 ms</b></td><td>none</td><td>one adapter per copy</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why merging is exact</h3>
+  <ol class="oneline"><li>Separate: y = W x + s · B (A x).</li><li>Matrix products can be regrouped: B (A x) = (B A) x.</li><li>So y = (W + s · B A) x = W′ x.</li><li>The only difference is the order of additions: rounding, here at most 1.85e-05.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Merge for speed and simplicity with one adapter.</li><li>Keep separate to serve many adapters on one base.</li><li>Merge into 16- or 32-bit weights, not 4-bit.</li><li>Unmerge works within rounding.</li><li>Store the adapter file as well as the merged model.</li></ul></div>
+  <details class="code"><summary>Python: merge, time and unmerge</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_4.py</a></div><pre><code><span class="c"># Purpose: merge the weights: fold B·A into W, so answering costs nothing extra; check the answers didn't move, and that unmerging gives back the original exactly enough.</span>
+import time, torch
+from b8_1 import load
+from b9_1 import wrap, LoRA
+
+base = load("main_4000"); W0 = {n: p.clone() for n, p in base.named_parameters()}
+m = wrap(load("main_4000"), r=4); m.load_state_dict(torch.load("/tmp/gpt/lora_r4.pt"), strict=False); m.eval()   <span class="c"># the rank-4 adapter trained on the shop texts</span>
+layers = [l for l in m.modules() if isinstance(l, LoRA)]
+x = torch.randint(0, 2048, (8, 128))
+with torch.no_grad():
+    a = m(x)
+    t = time.perf_counter(); [m(x) for _ in range(20)]; t_sep = (time.perf_counter() - t) / 20
+    for l in layers: l.merge()
+    b = m(x); t = time.perf_counter(); [m(x) for _ in range(20)]; t_mer = (time.perf_counter() - t) / 20
+print(f"{len(layers)} layers merged: W ← W + {layers[0].scale:.0f} · B·A")
+print(f"largest change in any output score: {(a - b).abs().max():.2e} (the scores themselves are about ±{a.abs().max():.0f})")
+print(f"one pass, 8 × 128 pieces: separate {t_sep * 1000:.1f} ms, merged {t_mer * 1000:.1f} ms")
+with torch.no_grad():
+    for l in layers: l.unmerge()
+back = max((p - W0[n.replace(".base", "")]).abs().max().item() for n, p in m.named_parameters() if ".base." in n)
+print(f"unmerged again: the original weights are back to within {back:.1e} (rounding of 32-bit numbers)")
+
+<span class="c"># Output:</span>
+<span class="c"># 12 layers merged: W ← W + 2 · B·A</span>
+<span class="c"># largest change in any output score: 1.85e-05 (the scores themselves are about ±22)</span>
+<span class="c"># one pass, 8 × 128 pieces: separate 35.4 ms, merged 32.2 ms</span>
+<span class="c"># unmerged again: the original weights are back to within 6.0e-08 (rounding of 32-bit numbers)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ck">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Check both give the same answer</h2>
+  <p class="lede">After copying a key you try it in the lock, and you also check that the old key for the wrong door doesn’t open it. Otherwise “it works” proves nothing.</p>
+  <div class="scene" data-scene="ck"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Five shop starts, 25 pieces each, greedy, with the adapter separate (reference), merged in 32 bits, and merged then stored in bfloat16.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Merged 32-bit: difference 1e-05, 5 of 5 the same.</b> 16-bit: difference 0.041, still 5 of 5, but close calls can flip on more questions.</p>
+  <p style="max-width:78ch;color:var(--body)">The base model alone: 0 of 5, so the check can fail.</p>
+  <div class="scroll"><table><thead><tr><th>Model</th><th>Largest score difference</th><th>Same 25 pieces</th></tr></thead><tbody><tr><td>separate adapter</td><td>reference</td><td>5 of 5</td></tr><tr><td>merged, 32-bit</td><td>1.0e-05</td><td><b>5 of 5</b></td></tr><tr><td>merged, bfloat16</td><td><b>4.1e-02</b></td><td>5 of 5</td></tr><tr><td>base alone</td><td>–</td><td><b>0 of 5</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why 16 bits differ</h3>
+  <ol class="oneline"><li>bfloat16 keeps 8 bits of precision: about 3 significant digits.</li><li>A weight of 0.0512 plus a correction of 0.0003 is stored as 0.0513 or 0.0511.</li><li>Thousands of such roundings add up to 0.041 in a score of about 22.</li><li>Harmless for most answers, not for close calls: check on the eval set.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Compare merged against separate on fixed inputs.</li><li>Greedy text: identical; scores: within tolerance.</li><li>Include a control that must fail.</li><li>Check again after any change of precision.</li><li>Run it in CI before a merged model ships.</li></ul></div>
+  <details class="code"><summary>Python: separate, merged 32-bit, merged 16-bit and base</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_5.py</a></div><pre><code><span class="c"># Purpose: check both give the same answer: the same 5 shop questions answered greedily with the adapter kept separate, merged in 32 bits, and merged then stored in 16 bits (bfloat16), as many deployments do.</span>
+import torch
+from b8_1 import load, tok, show
+from b9_1 import wrap, LoRA
+
+@torch.no_grad()
+def greedy(m, text, n=25):
+    out = tok.encode(text)
+    for _ in range(n): out.append(int(m(torch.tensor([out[-128:]]))[0, -1].argmax()))
+    return out[len(tok.encode(text)):]
+def adapted():
+    m = wrap(load("main_4000"), r=4); m.load_state_dict(torch.load("/tmp/gpt/lora_r4.pt"), strict=False); return m.eval()
+Q = ["Kitchen appliances can be sent back within", "Refunds are paid", "If the item is damaged", "Pickup of a return", "Gift cards"]
+base, sep = load("main_4000"), adapted(); mer = adapted(); [l.merge() for l in mer.modules() if isinstance(l, LoRA)]
+half = adapted(); [l.merge() for l in half.modules() if isinstance(l, LoRA)]
+with torch.no_grad():
+    for p in half.parameters(): p.copy_(p.to(torch.bfloat16).float())          <span class="c"># stored in 16 bits, as a merged model often is</span>
+x = torch.tensor([tok.encode(" ".join(Q))])
+with torch.no_grad(): d32, d16 = (sep(x) - mer(x)).abs().max().item(), (sep(x) - half(x)).abs().max().item()
+A = {k: [greedy(mm, q) for q in Q] for k, mm in (("base", base), ("sep", sep), ("mer", mer), ("half", half))}
+print(f"largest score difference from the separate adapter: merged 32-bit {d32:.1e}, merged 16-bit {d16:.1e}")
+print(f"same 25 pieces as the separate adapter: merged 32-bit {sum(a == b for a, b in zip(A['sep'], A['mer']))} of 5, merged 16-bit {sum(a == b for a, b in zip(A['sep'], A['half']))} of 5; base model alone {sum(a == b for a, b in zip(A['sep'], A['base']))} of 5")
+for q, s_, b_ in zip(Q[:2], A["sep"], A["base"]): print(f"\n{q}…\n  with the adapter: {show(s_)}\n  base model:       {show(b_)}")
+
+<span class="c"># Output:</span>
+<span class="c"># largest score difference from the separate adapter: merged 32-bit 1.0e-05, merged 16-bit 4.1e-02</span>
+<span class="c"># same 25 pieces as the separate adapter: merged 32-bit 5 of 5, merged 16-bit 5 of 5; base model alone 0 of 5</span>
+<span class="c"># </span>
+<span class="c"># Kitchen appliances can be sent back within…</span>
+<span class="c">#   with the adapter:  a day. ‖ ## Cleaning and care ⏎ Router and clean the careh is</span>
+<span class="c">#   base model:        the ⏎ same as a single-sided list. ⏎  ⏎ These are the same as the following: ⏎ </span>
+<span class="c"># </span>
+<span class="c"># Refunds are paid…</span>
+<span class="c">#   with the adapter: . ⏎ ## Changing the creds ⏎ We do not do not send the creds</span>
+<span class="c">#   base model:       ed. ⏎  ⏎ Parameters ⏎ ---------- ⏎ x : array_like ⏎     Array of the same shape as `x`. ⏎</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “explain LoRA and implement it”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Layer</b><span>W x + s·B A x</span></div><div><b>2. Freeze</b><span>only A, B learn</span></div><div><b>3. Train</b><span>rank, steps, exam</span></div><div><b>4. Ship</b><span>merge, check</span></div></div>
+  <div class="say"><b>Say it in the interview</b>LoRA keeps the pretrained weight W frozen and learns a low-rank correction: two thin matrices, A from the input size down to rank r and B back up, so the layer computes W x plus alpha over r times B A x. B starts at zero, so training starts from exactly the original model. Only A and B get gradients, so the optimiser state shrinks from the whole model to well under 1%: that’s where the memory saving comes from. On a small model I compared it with full fine-tuning on a few thousand pieces of new text: full fine-tuning learned fastest but overfit and forgot the old domain, while rank 4 was a bit slower, reached a similar exam score and forgot less; rank 16 behaved more like full fine-tuning. So I sweep rank and steps on an eval and keep the best checkpoint. For serving, B A can be added into W once, giving an ordinary model with no extra latency; I verify the merged model against the unmerged one on fixed inputs, greedy text identical, with a control that must fail, and I check again if the weights are stored in 16 bits.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>Why initialise B to zero and not A?</li><li>What does alpha do, and why divide by r?</li><li>Which layers would you put LoRA on in a 7B model?</li><li>How does QLoRA differ from LoRA?</li><li>How would you serve 100 customers with their own adapters?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Recipe</th><td>Start with rank 8–16, alpha 2r, attention plus MLP, learning rate about 10× full fine-tuning; sweep on the eval.</td></tr><tr><th>Data</th><td>Quality and variety of examples matter more than rank; deduplicate and hold out an exam.</td></tr><tr><th>Forgetting</th><td>Always measure the old abilities too (a general eval), not only the new task.</td></tr><tr><th>Checkpoints</th><td>Evaluate during training and keep the best; the last step is rarely the best with small data.</td></tr><tr><th>Serving</th><td>One base with many adapters (multi-LoRA) for tenants; merge for a single high-traffic adapter.</td></tr><tr><th>Precision</th><td>Merge into 16-bit weights, verify on the eval set; don’t merge into 4-bit.</td></tr><tr><th>Versioning</th><td>Adapter, base model version and tokenizer are one release; an adapter on the wrong base is a silent bug.</td></tr><tr><th>When not</th><td>If prompting or retrieval reaches the target, skip fine-tuning (topic 127).</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Train a second adapter on the shop’s customer questions, and keep the policy adapter from subtopic 3.</p>
+  <p style="max-width:78ch;color:var(--body)">Serve both from one base model: switch without reloading, measure the switch, show each adapter is best at its own text, and check each against its own merged copy.</p>
+  <details class="code"><summary>Solution: two adapters, one base</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b9_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b9_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: two adapters on one base model, the shop policies and the customers' questions. Switch between them without reloading the model, and check each against its own merged copy.</span>
+import time, torch
+from torch.nn import functional as F
+from b8_1 import load, tok
+from b9_1 import wrap, LoRA
+from b9_3 import windows, exam, train_ids as policy_train, exam_ids as policy_exam
+import shop
+
+Q = [q for q, *_ in shop.Q]; q_train = torch.tensor(tok.encode("&lt;|end|&gt;".join(Q[:48]), True)); q_exam = torch.tensor(tok.encode("&lt;|end|&gt;".join(Q[48:]), True))
+def adapter(ids, steps=150, r=4):
+    torch.manual_seed(0); m = wrap(load("main_4000"), r)
+    for n, p in m.named_parameters(): p.requires_grad = n.endswith((".A", ".B"))
+    o = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], 3e-3, weight_decay=0.); g = torch.Generator().manual_seed(0)
+    for _ in range(steps): m.train(); x, y = windows(ids, 16, 64, g); L = m(x, y)[1]; o.zero_grad(); L.backward(); o.step()
+    return {k: v.clone() for k, v in m.state_dict().items() if k.endswith((".A", ".B"))}
+
+ad = {"policies": torch.load("/tmp/gpt/lora_r4.pt"), "questions": adapter(q_train)}
+m = wrap(load("main_4000"), 4).eval()                              <span class="c"># ONE base model in memory</span>
+def use(name):
+    if name == "none":
+        with torch.no_grad(): [l.B.zero_() for l in m.modules() if isinstance(l, LoRA)]
+    else: m.load_state_dict(ad[name], strict=False)
+print(f"{'adapter':10} | policy exam | question exam")
+R = {}
+for name in ("none", "policies", "questions"):
+    use(name); R[name] = (exam(m, policy_exam), exam(m, q_exam, T=64)); print(f"{name:10} | {R[name][0]:9.2f}   | {R[name][1]:9.2f}")
+t = time.perf_counter(); use("policies"); use("questions"); switch = (time.perf_counter() - t) / 2
+t = time.perf_counter(); load("main_4000"); reload = time.perf_counter() - t
+print(f"switching adapter: {switch * 1000:.1f} ms ({sum(v.numel() for v in ad['questions'].values()) * 4 / 1024:.0f} KB); loading the whole model again: {reload * 1000:.0f} ms")
+x = torch.tensor([tok.encode("Can I return a kettle after 40 days?")]); worst = 0
+for name in ("policies", "questions"):
+    use(name)
+    with torch.no_grad():
+        a = m(x); mm = wrap(load("main_4000"), 4); mm.load_state_dict(ad[name], strict=False); [l.merge() for l in mm.modules() if isinstance(l, LoRA)]; worst = max(worst, (a - mm.eval()(x)).abs().max().item())
+print(f"each adapter against its own merged copy: largest difference {worst:.1e}")
+assert R["policies"][0] &lt; R["questions"][0] and R["questions"][1] &lt; R["policies"][1]      <span class="c"># each adapter is best at its own text</span>
+assert R["policies"][0] &lt; R["none"][0] and R["questions"][1] &lt; R["none"][1] and worst &lt; 1e-3 and switch &lt; reload
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># adapter    | policy exam | question exam</span>
+<span class="c"># none       |      4.58   |      5.23</span>
+<span class="c"># policies   |      3.86   |      4.82</span>
+<span class="c"># questions  |      5.38   |      4.31</span>
+<span class="c"># switching adapter: 0.3 ms (88 KB); loading the whole model again: 26 ms</span>
+<span class="c"># each adapter against its own merged copy: largest difference 1.0e-05</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How big is a LoRA adapter, and what does training need?</h2>
+  <p class="lede">Model size, layers, width, rank and wrapped matrices → adapter size and training memory.</p>
+  <div class="calc">
+   <div>
+    <label for="pB">Model size, billions of numbers<input id="pB" type="number" inputmode="decimal" min="0" step="any" value="7"></label>
+    <label for="lY">Layers<input id="lY" type="number" inputmode="decimal" min="0" step="any" value="32"></label>
+    <label for="dW">Width (hidden size)<input id="dW" type="number" inputmode="decimal" min="0" step="any" value="4096"></label>
+    <label for="rK">Rank<input id="rK" type="number" inputmode="decimal" min="0" step="any" value="16"></label>
+    <label for="mX">Matrices wrapped per layer<input id="mX" type="number" inputmode="decimal" min="0" step="any" value="4"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="7|32|4096|16|4">7B, attention only</button><button class="chip" type="button" data-p="7|32|4096|16|7">7B, attention and MLP</button><button class="chip" type="button" data-p="70|80|8192|16|4">70B, attention only</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>3.1%</b><span>rank 4 on 256 × 256</span></div><div><b>B = 0</b><span>starts identical</span></div><div><b>0.7%</b><span>numbers learned</span></div><div><b>50 → 12.8 MB</b><span>training memory</span></div><div><b>84 → 14.4 GB</b><span>7 billion numbers</span></div><div><b>3.62 → 4.95</b><span>all weights, 25 → 300 steps</span></div><div><b>3.77</b><span>LoRA rank 4, best</span></div><div><b>4.39</b><span>rank 16 forgets most</span></div><div><b>1.85e-05</b><span>merge change</span></div><div><b>35.4 → 32.2 ms</b><span>separate → merged</span></div><div><b>0.041</b><span>bfloat16 difference</span></div><div><b>0.3 ms</b><span>adapter switch</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B9 in AI Engineer, Volume 5. That was B9, the last of the builds on the small GPT. Next: B10, BM25 and hybrid search: an inverted index, BM25 scoring, cosine search in NumPy, reciprocal rank fusion and recall@k on a labelled set.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"W plus a thin side road","objects":[{"id":"W","type":"box","x":120,"y":110,"w":2,"d":2,"h":1.2,"t":"gray","name":"W"},{"id":"A","type":"box","x":90,"y":140,"w":1.2,"d":1.2,"h":0.3,"t":"amber","name":""},{"id":"B","type":"box","x":190,"y":140,"w":0.5,"d":0.5,"h":1,"t":"amber","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"All weights vs LoRA","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2,"t":"red","name":"4.95"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":1.4,"t":"lime","name":"3.77"}],"steps":[{"o":{},"f":[]}]},"wr":{"own":1,"vb":[420,256],"label":"A side road next to the layer","mean":{"blue":"Input and output","gray":"Frozen weights","amber":"A and B","lime":"Learned"},"objects":[{"id":"x","type":"box","x":40,"y":150,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"x","pb":1},{"id":"W","type":"box","x":180,"y":140,"w":2.2,"d":2.2,"h":1.4,"t":"gray","name":"W 256×256","pb":1},{"id":"A","type":"box","x":130,"y":196,"w":1.4,"d":1.4,"h":0.35,"t":"amber","name":"A 4×256","pb":1,"off":1},{"id":"B","type":"box","x":240,"y":196,"w":0.6,"d":0.6,"h":1.2,"t":"amber","name":"B 256×4","pb":1,"off":1},{"id":"y","type":"box","x":340,"y":150,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"y","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"y = W x + 2 · B (A x)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one attention layer","rows":["W   65,536 numbers","A    1,024","B    1,024","A+B  3.1% of W"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"A layer: 65,536 numbers","m":[["Layer","256 in, 256 out"],["Numbers","65,536"],["In the model","12 like it"],["To change all","65,536 per layer"]],"o":{"n":{"p":"=y = W x"},"z":{"p":"=the road everyone uses","pt":"gray"}},"f":[{"p":["x","W","y"],"t":"blue","r":3}],"what":"One attention layer of the B6 model: a 256 × 256 table of weights W, <b>65,536 numbers<\/b>, turning 256 numbers in into 256 out. Fine-tuning the usual way changes every one of them, in every layer.","say":"Dense linear layer.","ask":["Why focus on these layers?","They hold most of the model’s numbers; attention and MLP layers are where adaptation happens."]},{"title":"Add A and B: 2,048, same answer","m":[["A","4 × 256, small random"],["B","256 × 4, zeros"],["Together","2,048 (3.1%)"],["Answer","!exactly the same"]],"o":{"A":{"off":0},"B":{"off":0,"t":"gray","g":1},"n":{"p":"=y = W x + 2 · B (A x)"},"z":{"p":"=a side road, closed so far","pt":"amber"}},"f":[{"p":["x","W","y"],"t":"blue","r":3},{"p":["x","A","B","y"],"t":"amber","r":1}],"what":"Next to W go two thin tables: A squeezes 256 numbers into 4, B spreads 4 back to 256. <b>2,048 numbers, 3.1% of W<\/b>. B starts at zero, so B·A is zero and the layer gives exactly the old answer: checked, equal to the last digit. Training starts from the model as it was.","say":"LoRA initialisation.","ask":["Why B zero and not A?","If both were zero no gradient would reach either. B zero, A random: the correction starts at zero and can still learn."]},{"title":"B learns: the answer moves","m":[["Correction","2 · B · A"],["Change in y","0.34 at most"],["Rank of B·A","4"],["W","never touched"]],"o":{"A":{"off":0,"t":"lime"},"B":{"off":0,"t":"lime","g":0},"z":{"p":"=the side road opens","pt":"lime"}},"f":[{"p":["x","W","y"],"t":"blue","r":3},{"p":["x","A","B","y"],"t":"lime","r":3}],"what":"Once B has learned something, the side road adds <b>2 · B·A·x<\/b> to W·x: here the answer moved by up to 0.34. The correction B·A is a full 256 × 256 table, but of rank 4: it can only push in 4 directions. The bet of LoRA: adapting a model needs only a few directions.","say":"Low-rank update.","ask":["What is the 2 in front?","alpha ÷ rank, a fixed scale. With alpha = 2 × rank it stays 2 whatever rank you pick."]},{"title":"Rank decides the size: 512 to 32,768","m":[["Rank 1","512 numbers"],["Rank 4","2,048"],["Rank 16","8,192"],["Rank 64","32,768 (half of W)"]],"o":{"A":{"off":0,"t":"lime"},"B":{"off":0,"t":"lime","g":0},"k":{"t":"amber","nm":"numbers per layer","rows":["rank 1      512","rank 4    2,048","rank 16   8,192","rank 64  32,768"],"hl":{"1":"amber"}},"z":{"p":"=rank: how many directions","pt":"amber"}},"f":[{"p":["x","A","B","y"],"t":"lime","r":3}],"what":"The rank r sets how many directions the correction has, and its size: <b>2 × 256 × r numbers<\/b>. Rank 1 is 512; rank 64 is already half of W. Subtopic 3 shows that more isn’t automatically better.","say":"LoRA rank and parameter count.","ask":["How do you choose the rank?","Start at 8 or 16 for large models, sweep a few values on your eval, keep the smallest that’s as good."]}]},"fz":{"own":1,"vb":[420,256],"label":"Freeze everything but A and B","mean":{"blue":"Learning","gray":"Frozen","lime":"A and B","amber":"Memory"},"objects":[{"id":"b0","type":"box","x":58,"y":160,"w":1.6,"d":1.6,"h":1.2,"t":"blue","name":"block 1","pb":1},{"id":"b1","type":"box","x":142,"y":160,"w":1.6,"d":1.6,"h":1.2,"t":"blue","name":"block 2","pb":1},{"id":"b2","type":"box","x":226,"y":160,"w":1.6,"d":1.6,"h":1.2,"t":"blue","name":"block 3","pb":1},{"id":"b3","type":"box","x":310,"y":160,"w":1.6,"d":1.6,"h":1.2,"t":"blue","name":"block 4","pb":1},{"id":"a0","type":"box","x":58,"y":122,"w":1,"d":1,"h":0.35,"t":"lime","name":"","off":1},{"id":"a1","type":"box","x":142,"y":122,"w":1,"d":1,"h":0.35,"t":"lime","name":"","off":1},{"id":"a2","type":"box","x":226,"y":122,"w":1,"d":1,"h":0.35,"t":"lime","name":"","off":1},{"id":"a3","type":"box","x":310,"y":122,"w":1,"d":1,"h":0.35,"t":"lime","name":"","off":1},{"id":"n","type":"tag","x":122,"y":30,"name":"4 blocks; on top: A, B × 3"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"numbers","rows":["model    3,268,864","A and B     22,528","share         0.7%","in 24 matrices"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Normally all 3.27 million learn","m":[["Numbers","3,268,864"],["Learning","all"],["Gradients","for every one"],["AdamW","2 memories each"]],"o":{"z":{"p":"=everyone moves","pt":"blue"}},"f":[],"what":"Full fine-tuning: all <b>3,268,864 numbers<\/b> learn, each needs a gradient and two AdamW memories, and every training run produces a whole new copy of the model.","say":"Full fine-tuning.","ask":["What’s wrong with that?","Nothing, if you can afford it. For billions of numbers the memory and the copies get expensive."]},{"title":"Frozen: 22,528 learn (0.7%)","m":[["Wrapped","q, kv, o in 4 blocks"],["Learning","22,528 numbers"],["Share","0.7%"],["Frozen","requires_grad = False"]],"o":{"b0":{"t":"gray"},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"a0":{"off":0},"a1":{"off":0},"a2":{"off":0},"a3":{"off":0},"z":{"p":"=only the side roads move","pt":"lime"}},"f":[],"what":"Wrap q, kv and o in each of the 4 blocks, then switch learning off for every number except A and B. <b>22,528 numbers learn, 0.7%<\/b>, in 24 small matrices. Everything else stays exactly as trained in B6.","say":"Parameter-efficient fine-tuning.","ask":["Which layers would you wrap in a big model?","Attention q, k, v, o is the classic choice; adding the MLP layers often helps a bit more."]},{"title":"Gradients: only A and B; step 1 only B","m":[["Reached A and B","24 of 24"],["Reached frozen","0"],["Step 1, non-zero","B 12 of 12, A 0 of 12"],["Why","B = 0 blocks A"]],"o":{"b0":{"t":"gray"},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"a0":{"off":0},"a1":{"off":0},"a2":{"off":0},"a3":{"off":0},"k":{"t":"lime","nm":"after one backward","rows":["A,B with grad  24/24","frozen with grad   0","B non-zero    12/12","A non-zero     0/12"],"hl":{"3":"lime"}},"z":{"p":"=check it, don’t assume","pt":"lime"}},"f":[],"what":"One backward pass: gradients arrive at all 24 small matrices and <b>at none of the frozen weights<\/b>. And at step 1 only B gets a non-zero gradient: A’s gradient passes through B, which is still zero. From step 2 both learn.","say":"Gradient flow in LoRA.","ask":["How would you test freezing in a unit test?","Run one step and assert every frozen weight is bitwise unchanged and has no gradient."]},{"title":"Memory: 50 MB → 12.8 MB","m":[["Full","12.5 + 12.5 + 24.9 MB"],["LoRA","12.5 + 0.09 + 0.17 MB"],["7 billion, full","!84 GB"],["7 billion, LoRA","14 GB + 0.42 GB"]],"o":{"b0":{"t":"gray"},"b1":{"t":"gray"},"b2":{"t":"gray"},"b3":{"t":"gray"},"a0":{"off":0},"a1":{"off":0},"a2":{"off":0},"a3":{"off":0},"k":{"t":"amber","nm":"7 billion, 16-bit","rows":["full   84 GB","  2+2+8 bytes each","LoRA   14 + 0.42 GB","(before activations)"],"hl":{"2":"amber"}},"z":{"p":"=the saving is the memories","pt":"amber"}},"f":[],"what":"Weights stay; what disappears is the gradients and AdamW’s two memories for the frozen numbers: <b>about 50 MB becomes 12.8 MB<\/b> here. For 7 billion numbers in 16 bits, full fine-tuning needs about 84 GB before activations; LoRA about 14.4 GB, one GPU.","say":"Memory savings from freezing.","ask":["And QLoRA?","Store the frozen weights in 4 bits too: 7 billion then take about 3.5 GB (topic 130)."]}]},"tr":{"own":1,"vb":[420,222],"label":"New text learned, old text forgotten","mean":{"blue":"Shop exam","lime":"Best","red":"Overfits or forgets","gray":"Before"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"all","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"r 1","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"r 4","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"r 16","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"shop exam (before: 4.58)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the task","rows":["learn 25 shop policies","exam on 6 others","old exam: docstrings","before: 4.58 / 2.65"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"All weights: 3.62 after 25 steps","m":[["Learning","3,246,336 numbers"],["Shop exam, step 25","3.62 (from 4.58)"],["Step 50","3.65"],["Fastest","yes"]],"o":{"x1":{"t":"lime","h":1.3,"p":"=3.62"},"z":{"p":"=learns fast","pt":"lime"}},"f":[],"what":"Teach the docstring model the shop’s policy texts: 25 policies to learn, 6 for the exam. Changing all weights learns fastest: <b>exam 3.62 after 25 steps<\/b>, from 4.58. The model has 3.2 million numbers to fit 5,386 pieces of text.","say":"Domain adaptation by fine-tuning.","ask":["Is 5,386 pieces a realistic dataset?","For a style or domain adapter, a few thousand examples is typical; that’s why overfitting is the main risk."]},{"title":"All weights, 300 steps: 4.95, forgets","m":[["Shop exam","!4.95 (worse than before)"],["Docstrings","2.65 → !4.17"],["Text seen","110 times"],["Lesson","stop early"]],"o":{"x1":{"t":"red","h":2,"p":"=4.95"},"k":{"t":"red","nm":"all weights","rows":["step  25  3.62","step 100  4.02","step 300  4.95","old  2.65 → 4.17"],"hl":{"2":"red"}},"z":{"p":"=learned it by heart","pt":"red"}},"f":[],"what":"Keep going and it learns the 25 policies by heart: after 300 steps (each text seen about 110 times) the exam is <b>4.95, worse than before training<\/b>, and the old docstring exam went from 2.65 to 4.17. It forgot what it knew and didn’t gain anything general.","say":"Overfitting and catastrophic forgetting.","ask":["What would you do in practice?","Stop on the exam (here around step 25–50), lower the rate, or use more varied data."]},{"title":"LoRA rank 4: 3.77, forgets less","m":[["Rank 1","3.88, docstrings 3.19"],["Rank 4","best 3.77 at step 100"],["Rank 4, step 300","3.86, docstrings 3.76"],["Learning","22,528 numbers"]],"o":{"x1":{"t":"red","h":2,"p":"=4.95"},"x2":{"t":"blue","h":1.4,"p":"=3.88"},"x3":{"t":"lime","h":1.38,"p":"=3.77"},"k":{"t":"lime","nm":"shop exam by step","rows":["r 1  4.20 … 3.88","r 4  3.98 … 3.77","  then 3.86","old: 3.19 / 3.76"],"hl":{"1":"lime"}},"z":{"p":"=slower, steadier","pt":"lime"}},"f":[],"what":"LoRA learns more slowly (rank 4: 3.98 after 25 steps) but holds up: <b>best 3.77 at step 100<\/b>, 3.86 at 300, and the old exam falls less (3.76; rank 1 only 3.19). With 0.7% of the numbers it can’t memorise as much, which here is the point.","say":"LoRA as regularisation.","ask":["Is LoRA always worse than full fine-tuning at its best?","Often slightly, on large new skills. For style and domain adaptation it’s usually close, and it forgets less."]},{"title":"Rank 16: worse than rank 4","m":[["Rank 16","4.09 at step 300"],["Docstrings","!4.39"],["Learning","90,112 numbers"],["More rank","more memorising"]],"o":{"x1":{"t":"red","h":2,"p":"=4.95"},"x2":{"t":"blue","h":1.4,"p":"=3.88"},"x3":{"t":"lime","h":1.38,"p":"=3.77"},"x4":{"t":"red","h":1.6,"p":"=4.09"},"k":{"t":"red","nm":"rank 16","rows":["step  50  3.75","step 300  4.09","old      4.39","90,112 numbers"],"hl":{"1":"red"}},"z":{"p":"=more rank isn’t better","pt":"red"}},"f":[],"what":"Rank 16 learns faster (3.75 at step 50) and then overfits like full fine-tuning: <b>4.09 at step 300, docstrings 4.39<\/b>, the most forgetting of the LoRAs. With little data, a small rank and early stopping beat a big rank. Measure, don’t assume.","say":"Choosing rank and steps.","ask":["How do you pick steps and rank in practice?","A small sweep with the exam measured during training; keep the best checkpoint, not the last."]}]},"mg":{"own":1,"vb":[420,256],"label":"Fold B·A into W","mean":{"gray":"W","amber":"A and B","lime":"Merged","blue":"Input and output"},"objects":[{"id":"x","type":"box","x":40,"y":150,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"x","pb":1},{"id":"W","type":"box","x":180,"y":140,"w":2.2,"d":2.2,"h":1.4,"t":"gray","name":"W","pb":1},{"id":"A","type":"box","x":130,"y":196,"w":1.4,"d":1.4,"h":0.35,"t":"amber","name":"A","pb":1},{"id":"B","type":"box","x":240,"y":196,"w":0.6,"d":0.6,"h":1.2,"t":"amber","name":"B","pb":1},{"id":"y","type":"box","x":340,"y":150,"w":0.9,"d":0.9,"h":0.6,"t":"blue","name":"y","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"W ← W + 2 · B·A"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"12 layers","rows":["separate  35.4 ms","merged    32.2 ms","change  1.85e-05","back    6.0e-08"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Separate: two roads, 35.4 ms","m":[["Path","W x + 2 · B (A x)"],["One pass","35.4 ms (8 × 128)"],["Extra work","two thin products"],["Adapter file","88 KB"]],"o":{"z":{"p":"=two roads every time","pt":"amber"}},"f":[{"p":["x","W","y"],"t":"blue","r":3},{"p":["x","A","B","y"],"t":"amber","r":3}],"what":"Kept separate, every answer takes both roads: W·x and the thin side road through A and B. One pass over 8 × 128 pieces: <b>35.4 ms<\/b>. The adapter itself is tiny, 88 KB here, and can be swapped.","say":"Unmerged LoRA inference.","ask":["When is separate the right choice?","When one base serves many adapters, swapped per request (topic 116)."]},{"title":"Merge: W + 2 · B·A","m":[["New W","W + 2 · B·A"],["Layers","12"],["Largest change","1.85e-05"],["Scores","about ±22"]],"o":{"A":{"g":1},"B":{"g":1},"W":{"t":"lime","p":"=W + 2·B·A"},"z":{"p":"=one table again","pt":"lime"}},"f":[{"p":["A","W"],"t":"amber","r":2},{"p":["B","W"],"t":"amber","r":2}],"what":"B·A is a full 256 × 256 table, so it can be added into W once: <b>W ← W + 2 · B·A<\/b>, in all 12 layers. The largest change in any output score: 0.0000185, against scores of about ±22: rounding of 32-bit numbers, nothing else.","say":"Merging LoRA weights.","ask":["Why is it exactly the same model?","W x + s·B(A x) = (W + s·B A) x: the same sum in a different order, up to rounding."]},{"title":"Merged: 32.2 ms, one road","m":[["Path","W′ x"],["One pass","32.2 ms"],["Separate","35.4 ms"],["Extra cost","none"]],"o":{"A":false,"B":false,"W":{"t":"lime","p":"=W′"},"z":{"p":"=as fast as the original","pt":"lime"}},"f":[{"p":["x","W","y"],"t":"lime","r":4}],"what":"The merged model is an ordinary model: <b>32.2 ms<\/b> instead of 35.4, exactly the speed of the original, and it can be served by any engine that knows nothing about LoRA. The price: one adapter per copy of the model.","say":"Zero-overhead merged inference.","ask":["Can you serve several merged adapters cheaply?","No: each is a full copy. Separate adapters on one base are cheaper for many tenants."]},{"title":"Unmerge: back within 6e-08","m":[["Unmerge","W ← W − 2 · B·A"],["Back to the original","within 6.0e-08"],["Cause","32-bit rounding"],["In 16 bits","not exact (next)"]],"o":{"A":{"g":0},"B":{"g":0},"W":{"t":"gray","p":"=W"},"z":{"p":"=and back again","pt":"gray"}},"f":[{"p":["x","W","y"],"t":"blue","r":3},{"p":["x","A","B","y"],"t":"amber","r":3}],"what":"Subtract it again and the original weights are back <b>to within 0.00000006<\/b>: 32-bit rounding. So a server can merge for speed and unmerge to switch, if the weights stay in 32 bits; in 16 bits the round trip loses more.","say":"Unmerging adapters.","ask":["Why not merge into 4-bit weights?","The sum must be rounded to 4 bits again: the adapter’s small corrections are partly lost. Merge into 16-bit weights."]}]},"ck":{"own":1,"vb":[420,222],"label":"Same answers?","mean":{"lime":"Same","amber":"Close","gray":"Reference","red":"Different"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"sep","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"m32","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"m16","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"base","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"same 25 pieces as separate (of 5)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"5 shop starts, greedy","rows":["separate: reference","merged 32-bit","merged, 16-bit","base model alone"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Separate adapter: the reference","m":[["Questions","5 shop starts"],["Answer","25 pieces, greedy"],["Example","“## Cleaning and care”"],["Base model","docstrings"]],"o":{"x1":{"t":"gray","h":1.4,"p":"=5"},"z":{"p":"=what “right” means here","pt":"gray"}},"f":[],"what":"Five shop starts (“Refunds are paid”, “Gift cards” …), 25 pieces each, greedy so that the comparison is exact. The separate adapter is the reference. It writes like the shop’s pages (“## Cleaning and care”); the base model writes docstrings (“Parameters ---------- x : array_like”).","say":"Golden reference outputs.","ask":["Why greedy for the comparison?","Sampling would differ by chance; greedy shows any real difference."]},{"title":"Merged, 32 bits: 1e-05, 5 of 5","m":[["Largest difference","1.0e-05"],["Same answers","5 of 5"],["Speed","as the base"],["Verdict","the same model"]],"o":{"x1":{"t":"gray","h":1.4,"p":"=5"},"x2":{"t":"lime","h":1.4,"p":"=5"},"k":{"t":"lime","nm":"merged, 32-bit","rows":["difference 1.0e-05","same text   5 of 5","",""],"hl":{"1":"lime"}},"z":{"p":"=identical","pt":"lime"}},"f":[],"what":"Merged in 32 bits: scores differ by at most 0.00001 and <b>all 5 answers are the same<\/b>, piece for piece. That’s the check to run before shipping a merged model: same inputs, same outputs, automatically.","say":"Merge verification.","ask":["What tolerance would you use?","On scores, about 1e-4 in 32 bits; on greedy text, identical. Anything more means a bug in the merge."]},{"title":"Stored in 16 bits: 0.041, still 5 of 5","m":[["Largest difference","!4.1e-02"],["Same answers","5 of 5"],["Size","half"],["Risk","close calls can flip"]],"o":{"x1":{"t":"gray","h":1.4,"p":"=5"},"x2":{"t":"lime","h":1.4,"p":"=5"},"x3":{"t":"amber","h":1.4,"p":"=5"},"k":{"t":"amber","nm":"merged, then bfloat16","rows":["difference 4.1e-02","same text   5 of 5","4,000× more than","32-bit, still same"],"hl":{"0":"amber"}},"z":{"p":"=close, not identical","pt":"amber"}},"f":[],"what":"Merged and stored in bfloat16, as many deployments do: scores differ by up to <b>0.041, 4,000 times more<\/b>, from rounding the weights. All 5 answers still match here; on many more questions, a few close calls would flip. Check on your eval set, not on five examples.","say":"Precision loss after merging.","ask":["Why does 16-bit change more?","bfloat16 keeps about 3 significant digits; small corrections added to big weights get rounded away."]},{"title":"Base alone: 0 of 5","m":[["Base model","0 of 5 the same"],["Writes","“Parameters ⏎ x : array_like”"],["So","the adapter matters"],["Checked","both directions"]],"o":{"x1":{"t":"gray","h":1.4,"p":"=5"},"x2":{"t":"lime","h":1.4,"p":"=5"},"x3":{"t":"amber","h":1.4,"p":"=5"},"x4":{"t":"red","h":0.1,"p":"=0"},"z":{"p":"=a check that can fail","pt":"red"}},"f":[],"what":"And a check that can fail: the base model alone gives <b>none of the 5 answers<\/b>. Without it, “5 of 5” could also mean the adapter does nothing. A good test passes for the right model and fails for the wrong one.","say":"Negative controls in testing.","ask":["What’s a negative control?","A case where the test must fail; it proves the test can see a difference at all."]}]}};
+const QA=[{"g":"Wrap a layer","q":"What does a LoRA layer compute?","a":"W x + (alpha ÷ r) · B (A x), with W frozen."},{"g":"Wrap a layer","q":"Why is B initialised to zero?","a":"So the layer starts exactly as before; A random so gradients can flow."},{"g":"Wrap a layer","q":"How many numbers at rank 4 on 256 × 256?","a":"2,048: 3.1% of the layer."},{"g":"Wrap a layer","q":"What does the rank mean?","a":"How many directions the correction B·A can push in."},{"g":"Freeze the base","q":"How do you freeze the base?","a":"requires_grad = False on everything but A and B; give only those to the optimiser."},{"g":"Freeze the base","q":"Where does the memory saving come from?","a":"No gradients or optimiser memories for frozen weights: 50 MB → 12.8 MB here."},{"g":"Freeze the base","q":"Why does only B get a gradient at step 1?","a":"A’s gradient passes through B, which is zero at the start."},{"g":"Train it","q":"What happened with full fine-tuning?","a":"Best at step 25 (3.62), then 4.95 at 300 and the old exam 2.65 → 4.17."},{"g":"Train it","q":"And with LoRA rank 4?","a":"Best 3.77 at step 100, and less forgetting (3.76)."},{"g":"Train it","q":"Is a higher rank better?","a":"Not here: rank 16 overfit and forgot the most."},{"g":"Train it","q":"How do you choose the steps?","a":"Watch the exam during training and keep the best checkpoint."},{"g":"Merge","q":"How do you merge?","a":"W ← W + (alpha ÷ r) · B A, in every wrapped layer."},{"g":"Merge","q":"Does merging change the answers?","a":"Only by rounding: 1.85e-05 in 32 bits."},{"g":"Merge","q":"When not merge?","a":"When one base serves many adapters; separate adapters swap in 0.3 ms."},{"g":"Check","q":"How do you verify a merged model?","a":"Same fixed inputs: scores within tolerance, greedy text identical."},{"g":"Check","q":"Why include the base model in the check?","a":"As a control: it must fail (0 of 5), proving the test can see a difference."},{"g":"Check","q":"What did 16-bit storage do?","a":"Score differences of 0.041; answers still matched on 5, close calls could flip."},{"g":"Merge","q":"Why not merge into 4-bit weights?","a":"Rounding to 4 bits loses much of the small correction."},{"g":"Leading","q":"A team wants rank 128 “to be safe”. What do you say?","a":"Measure: higher ranks overfit and forget more with small data; sweep and pick the smallest that’s as good."},{"g":"Leading","q":"How do you ship 50 customer adapters?","a":"One base, adapters loaded per request, each versioned with the base and tokenizer."},{"g":"Leading","q":"What would make you skip fine-tuning altogether?","a":"Prompting or retrieval reaching the target on the eval (topic 127)."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["pB","lY","dW","rK","mX"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(p,l,d,r,m,f)=>{const n=l*m*2*d*r,full=p*1e9*12/1e9,lora=p*1e9*2/1e9+n*12/1e9;return [f(Math.round(n/1e5)/10,1)+' million','numbers in the adapter (treating every matrix as width × width)','Adapter file in 16 bits: '+f(Math.round(n*2/1e6),0)+' MB; '+(p>0?f(Math.round(n/(p*1e9)*1e4)/100,2)+'% of the model':''),'Training memory before activations: all weights '+f(Math.round(full),0)+' GB, LoRA <b>'+f(Math.round(lora*10)/10,1)+' GB</b>','(16-bit weights; gradients 2 bytes and AdamW 8 bytes per learning number)']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
