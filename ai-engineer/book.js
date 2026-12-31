@@ -3643,6 +3643,7 @@
   "B18": "pages/b18-classic-ml-project-end-to-end.html",
   "B19": "pages/b19-serve-and-load-test-an-open-model.html",
   "B20": "pages/b20-mini-llm-gateway.html",
-  "B21": "pages/b21-trace-and-monitor-an-llm-app.html"
+  "B21": "pages/b21-trace-and-monitor-an-llm-app.html",
+  "B22": "pages/b22-attack-and-defend-your-own-agent.html"
  }
 };
