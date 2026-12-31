@@ -3660,6 +3660,7 @@
   "B34": "pages/b34-project-2-agent-with-guardrails.html",
   "B35": "pages/b35-project-3-fine-tune-and-serve-a-model.html",
   "B36": "pages/b36-project-4-an-open-source-contribution.html",
-  "B37": "pages/b37-the-interview-rounds.html"
+  "B37": "pages/b37-the-interview-rounds.html",
+  "B38": "pages/b38-concept-drills.html"
  }
 };
