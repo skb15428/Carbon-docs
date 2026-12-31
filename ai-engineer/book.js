@@ -3662,6 +3662,7 @@
   "B36": "pages/b36-project-4-an-open-source-contribution.html",
   "B37": "pages/b37-the-interview-rounds.html",
   "B38": "pages/b38-concept-drills.html",
-  "B39": "pages/b39-project-deep-dive.html"
+  "B39": "pages/b39-project-deep-dive.html",
+  "B40": "pages/b40-take-home-and-live-builds.html"
  }
 };
