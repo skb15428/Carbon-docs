@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Train on more than one GPU</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b25">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B25</p>
+  <h1>Train on more than one GPU</h1>
+  <p class="sub">The small model from B6 trained on two devices: DDP keeping two identical copies, FSDP halving the memory per process, the speed-up of each with the share spent sending, and a run that loses a process at step 50 and resumes to exactly the same weights.</p>
+  <div class="chips"><span class="c1">5 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>15.3 → 7.6 MB</h3><p>Memory per process: DDP, then FSDP.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>1.73× / 1.34×</h3><p>Speed-up on two devices: DDP, FSDP.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The two “GPUs” are the two CPU cores of this machine, talking through gloo; on GPUs the same code uses NCCL. The model is the small GPT from B6, 1 million numbers. Times show the method, not GPU speeds; the losses, memory and identical weights carry over.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#dd">1 DDP</a><a href="#fs">2 FSDP</a><a href="#sp">3 Speed-up</a><a href="#rs">4 Resume</a><a href="#kit">5 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Step</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>DDP</th><td>two processes, half a batch each</td><td>same loss 6.417; weights 0.0e+00 apart; 3.8 MB a step</td></tr><tr><th>FSDP</th><td>each keeps half of everything</td><td>15.3 → 7.6 MB a process; loss within 1.6e-05</td></tr><tr><th>Speed-up</th><td>1 core, 2 cores, DDP, FSDP</td><td>1.84×, 1.73×, 1.34×; sending 3% of a DDP step</td></tr><tr><th>Resume</th><td>save every 20 steps, kill at 50</td><td>resumed from 40; final weights identical</td></tr><tr><th>Exercise</th><td>how often to save</td><td>rule: 31 min; simulation: 30 min</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>DDP: every GPU holds the whole model, trains on its slice, averages gradients.</li><li>FSDP: every GPU holds a slice of everything and gathers a block only to run it.</li><li>Measure the speed-up and the share of each step spent sending.</li><li>A checkpoint holds weights, optimiser, step, data position and random state.</li><li>Save about every √(2 × save time × time between failures).</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you train a model that is too slow, or too big, for one GPU?”</h3>
+  <div class="frame"><div><b>1. Fit</b><span>does it fit one GPU?</span></div><div><b>2. Split</b><span>DDP if yes, FSDP if not</span></div><div><b>3. Measure</b><span>speed-up, time sending</span></div><div><b>4. Survive</b><span>checkpoint, restart, resume</span></div></div>
+  <p class="trap"><b>Common trap:</b> Treating FSDP as a better DDP. It saves memory but sends more: 1.34× against DDP’s 1.73× here. Use it when the model, gradients and optimiser don’t fit on one GPU, not by default.</p>
+ </div>
+</section>
+
+<section class="band topic" id="dd">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 5</p>
+  <h2>The same small model with DDP</h2>
+  <p class="lede">Two cooks share one recipe book. Each cooks half the orders, then they compare notes and both make the same correction to the recipe, so their books never drift apart.</p>
+  <div class="scene" data-scene="dd"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The B6 GPT (1 million numbers), batches of 32 windows. One process trains on all 32; with DDP, two processes take 16 each. Here the two “GPUs” are two CPU cores and the messages go through gloo; on GPUs it’s NCCL.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>During backward(), DDP adds up the two sets of gradients and divides by two</b> (an all-reduce, 3.8 MB a step), so both processes take the same step: after 30 steps their weights differ by exactly 0.</p>
+  <p style="max-width:78ch;color:var(--body)">Both reach loss 6.417, like one process. The weights differ from the one-process run by at most 2.2e-04: rounding from adding numbers in another order.</p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>Windows each</th><th>Loss after 30 steps</th><th>Weights</th></tr></thead><tbody><tr><td>one process</td><td>32</td><td>7.635 → 6.417</td><td>the reference</td></tr><tr><td>DDP, process 0 and 1</td><td>16</td><td>7.635 → 6.417</td><td><b>0.0e+00 apart</b></td></tr><tr><td>DDP against one process</td><td>—</td><td>same</td><td>at most 2.2e-04 apart</td></tr><tr><td>sent each step</td><td>—</td><td>—</td><td>3.8 MB of gradients (buckets of 25 MB)</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the average of two halves is the gradient of the whole</h3>
+  <ol class="oneline"><li>The loss of a batch is the average over its 32 windows.</li><li>Process 0’s gradient is the average over windows 1–16, process 1’s over 17–32.</li><li>(g0 + g1) ÷ 2 is the average over all 32: the gradient one process would get.</li><li>Same start (same seed), same gradient, same optimiser: same weights, step after step.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Same seed everywhere: same starting weights.</li><li>Each process takes its own slice of the batch.</li><li>DDP averages gradients during backward().</li><li>Global batch = batch per GPU × GPUs.</li><li>Launch with torchrun, one process per GPU.</li></ul></div>
+  <details class="code"><summary>Python: one process against two with DDP</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b25_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b25_1.py</a></div><pre><code><span class="c"># Purpose: the same small model with DDP: two processes (here 2 CPU cores, normally 2 GPUs) each train on half of every batch; DDP adds up their gradients so both keep identical weights. Checked against one process that sees the whole batch.</span>
+import json, os, subprocess, sys, time
+import torch, torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from b6_1 import Batches
+from b6_2 import GPT, Config
+C = dict(D=128, H=4, G=2, L=4, T=64, drop=0.); B, STEPS = 32, 30            <span class="c"># 1 million numbers; a global batch of 32 windows</span>
+
+def train(world=1, rank=0, steps=STEPS):
+    torch.manual_seed(0); m = GPT(Config(**C))                                 <span class="c"># same seed: every process starts from the same weights</span>
+    if world &gt; 1: m = DDP(m)
+    o = torch.optim.AdamW(m.parameters(), 3e-3); data = Batches("train", C["T"], B, seed=1); losses = []; t0 = time.perf_counter()
+    for _ in range(steps):
+        x, y = data(); x, y = x[rank * B // world:(rank + 1) * B // world], y[rank * B // world:(rank + 1) * B // world]   <span class="c"># my half of the same global batch</span>
+        _, L = m(x, y); o.zero_grad(); L.backward(); o.step()                <span class="c"># backward() also averages the gradients across processes</span>
+        if world &gt; 1: L = L.detach(); dist.all_reduce(L); L /= world
+        losses.append(L.item())
+    return (m.module if world &gt; 1 else m), losses, time.perf_counter() - t0
+
+if __name__ == "__main__" and "RANK" not in os.environ:                       <span class="c"># the launcher: one plain run, then two processes with torchrun</span>
+    torch.set_num_threads(1); one, l1, s1 = train()
+    out = subprocess.run(["torchrun", "--nproc_per_node", "2", "--master_addr", "127.0.0.1", "--master_port", "29511", __file__], capture_output=True, text=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    w1 = torch.cat([p.detach().flatten() for p in one.parameters()]); w2 = torch.load("/tmp/b25_ddp.pt")
+    print(f"one process, batch 32:       loss {l1[0]:.3f} → {l1[-1]:.3f}")
+    print(f"two processes, 16 each, DDP: loss {r['loss'][0]:.3f} → {r['loss'][-1]:.3f}")
+    print(f"after {STEPS} steps the weights of the two processes differ by {r['between']:.1e}: DDP keeps them identical")
+    print(f"and the DDP weights differ from the one-process run by at most {(w1 - w2).abs().max():.1e} (rounding in the sums)")
+    print(f"gradients sent between processes each step: {r['grad_mb']:.1f} MB (all of them, in buckets of 25 MB)")
+elif __name__ == "__main__":                                                   <span class="c"># each worker, started by torchrun</span>
+    dist.init_process_group("gloo"); rank, world = dist.get_rank(), dist.get_world_size()
+    m, losses, s = train(world, rank)
+    w = torch.cat([p.detach().flatten() for p in m.parameters()]); other = w.clone(); dist.broadcast(other, 1)
+    if rank == 0:
+        torch.save(w, "/tmp/b25_ddp.pt")
+        print(json.dumps({"loss": losses, "between": (w - other).abs().max().item(), "grad_mb": sum(p.numel() for p in m.parameters()) * 4 / 2**20}))
+    dist.destroy_process_group()
+
+<span class="c"># Output:</span>
+<span class="c"># one process, batch 32:       loss 7.635 → 6.417</span>
+<span class="c"># two processes, 16 each, DDP: loss 7.635 → 6.417</span>
+<span class="c"># after 30 steps the weights of the two processes differ by 0.0e+00: DDP keeps them identical</span>
+<span class="c"># and the DDP weights differ from the one-process run by at most 2.2e-04 (rounding in the sums)</span>
+<span class="c"># gradients sent between processes each step: 3.8 MB (all of them, in buckets of 25 MB)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fs">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 5</p>
+  <h2>Then FSDP</h2>
+  <p class="lede">Two students share a heavy set of textbooks. Each carries half the volumes and hands one over just when the other needs it. Each bag is half as heavy, at the cost of more handing over.</p>
+  <div class="scene" data-scene="fs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">DDP keeps a full copy of everything on every GPU: weights, gradients and AdamW’s two memories, 16 bytes a number. <b>15.3 MB on each process here; for 7 billion numbers, 112 GB per GPU: more than an 80 GB H100.</b></p>
+  <p style="max-width:78ch;color:var(--body)">FSDP splits all of it: each process keeps half (7.6 MB). Before a block runs, the processes swap their halves of that block (all-gather), use it, and drop the borrowed half; after backward, each keeps only the gradients of its own half (reduce-scatter).</p>
+  <p style="max-width:78ch;color:var(--body)">Same training: the loss matches the one-process run to within 1.6e-05 at every step. On 8 GPUs, a 7-billion model needs 14 GB per GPU before activations.</p>
+  <div class="scroll"><table><thead><tr><th>Kept by each process</th><th>DDP</th><th>FSDP, 2 processes</th></tr></thead><tbody><tr><td>weights</td><td>3.8 MB</td><td>1.9 MB</td></tr><tr><td>gradients</td><td>3.8 MB</td><td>1.9 MB</td></tr><tr><td>AdamW’s two memories</td><td>7.6 MB</td><td>3.8 MB</td></tr><tr><td><b>together</b></td><td><b>15.3 MB</b></td><td><b>7.6 MB</b></td></tr><tr><td>7 billion numbers on 8 GPUs</td><td>112 GB on each</td><td>14 GB on each</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where 16 bytes a number comes from</h3>
+  <ol class="oneline"><li>Weights in 32 bits: 4 bytes.</li><li>Their gradients: 4 bytes.</li><li>AdamW keeps two running averages per number: 8 bytes.</li><li>16 × 7 billion = 112 GB; split over 8 GPUs by FSDP, 14 GB each.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>DDP: a full copy of everything on every GPU.</li><li>FSDP: a slice of weights, gradients and optimiser on each.</li><li>A block is gathered just before it runs, then freed.</li><li>Wrap each block, then the whole model.</li><li>Activations still need room on top.</li></ul></div>
+  <details class="code"><summary>Python: FSDP, the same loss with half the memory</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b25_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b25_2.py</a></div><pre><code><span class="c"># Purpose: then FSDP: each process keeps only half of the weights, gradients and optimiser memories, and fetches the other half just when a block needs it. Same training as DDP, half the memory per process.</span>
+import json, os, subprocess
+import torch, torch.distributed as dist
+from torch.distributed.fsdp import fully_shard
+from b6_1 import Batches
+from b6_2 import GPT, Config
+from b25_1 import C, B, STEPS, train
+
+if __name__ == "__main__" and "RANK" not in os.environ:
+    torch.set_num_threads(1); _, l1, _ = train()
+    out = subprocess.run(["torchrun", "--nproc_per_node", "2", "--master_addr", "127.0.0.1", "--master_port", "29512", __file__], capture_output=True, text=True, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    print(f"one process:          loss {l1[0]:.3f} → {l1[-1]:.4f}")
+    print(f"two processes, FSDP:  loss {r['loss'][0]:.3f} → {r['loss'][-1]:.4f}  (largest step-by-step difference {max(abs(a - b) for a, b in zip(l1, r['loss'])):.1e})")
+    print(f"\nnumbers kept by each process:   {'':10}DDP          FSDP")
+    full = r["total"]
+    for what, mult in (("weights", 1), ("gradients", 1), ("AdamW’s two memories", 2)):
+        print(f"  {what:28} {full * mult * 4 / 2**20:8.1f} MB  {r['mine'] * mult * 4 / 2**20:8.1f} MB")
+    print(f"  together                     {full * 16 / 2**20:8.1f} MB  {r['mine'] * 16 / 2**20:8.1f} MB   (each process holds {r['mine'] / full:.0%})")
+    n = 7e9; print(f"\nfor 7 billion numbers in 32 bits on 8 GPUs: DDP needs {n * 16 / 1e9:.0f} GB on every GPU, FSDP {n * 16 / 8 / 1e9:.0f} GB (before activations)")
+elif __name__ == "__main__":
+    dist.init_process_group("gloo"); rank, world = dist.get_rank(), dist.get_world_size()
+    torch.manual_seed(0); m = GPT(Config(**C)); total = sum(p.numel() for p in m.parameters())
+    for b in m.blocks: fully_shard(b)                                          <span class="c"># each block in its own shard group: gathered just before it runs</span>
+    fully_shard(m)
+    mine = sum(p.to_local().numel() for p in m.parameters())
+    o = torch.optim.AdamW(m.parameters(), 3e-3); data = Batches("train", C["T"], B, seed=1); losses = []
+    for _ in range(STEPS):
+        x, y = data(); x, y = x[rank * B // world:(rank + 1) * B // world], y[rank * B // world:(rank + 1) * B // world]
+        _, L = m(x, y); o.zero_grad(); L.backward(); o.step(); L = L.detach(); dist.all_reduce(L); losses.append((L / world).item())
+    if rank == 0: print(json.dumps({"loss": losses, "total": total, "mine": mine}))
+    dist.destroy_process_group()
+
+<span class="c"># Output:</span>
+<span class="c"># one process:          loss 7.635 → 6.4171</span>
+<span class="c"># two processes, FSDP:  loss 7.635 → 6.4171  (largest step-by-step difference 1.6e-05)</span>
+<span class="c"># </span>
+<span class="c"># numbers kept by each process:             DDP          FSDP</span>
+<span class="c">#   weights                           3.8 MB       1.9 MB</span>
+<span class="c">#   gradients                         3.8 MB       1.9 MB</span>
+<span class="c">#   AdamW’s two memories              7.6 MB       3.8 MB</span>
+<span class="c">#   together                         15.3 MB       7.6 MB   (each process holds 50%)</span>
+<span class="c"># </span>
+<span class="c"># for 7 billion numbers in 32 bits on 8 GPUs: DDP needs 112 GB on every GPU, FSDP 14 GB (before activations)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="sp">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 5</p>
+  <h2>Measure the speed-up</h2>
+  <p class="lede">Two people carrying bricks get more done than one, but not twice as much if they keep stopping to talk. Time the talking as well as the carrying.</p>
+  <div class="scene" data-scene="sp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The same 30 steps, after 5 warm-up steps, four ways on this 2-core machine. One core: <b>171 ms a step</b>, 11,962 pieces a second.</p>
+  <p style="max-width:78ch;color:var(--body)">Two cores in one process: 93 ms (1.84×). Two processes with DDP: 99 ms (1.73×); sending the 3.8 MB of gradients takes 3 ms, 3% of a step, at about 2.5 GB/s.</p>
+  <p style="max-width:78ch;color:var(--body)">FSDP: 128 ms (1.34×). It sends each block’s weights before the forward pass and again before the backward pass, plus the gradients: memory bought with messages.</p>
+  <div class="scroll"><table><thead><tr><th>Setup</th><th>One step</th><th>Pieces/s</th><th>Speed-up</th></tr></thead><tbody><tr><td>1 process, 1 core</td><td>171 ms</td><td>11,962</td><td>1.00×</td></tr><tr><td>1 process, 2 cores</td><td>93 ms</td><td>21,962</td><td>1.84×</td></tr><tr><td>2 processes, DDP</td><td>99 ms</td><td>20,729</td><td><b>1.73×</b></td></tr><tr><td>2 processes, FSDP</td><td>128 ms</td><td>16,050</td><td><b>1.34×</b></td></tr><tr><td>all-reduce of 3.8 MB</td><td>3 ms</td><td>—</td><td>3% of a DDP step</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what to expect on real GPUs</h3>
+  <ol class="oneline"><li>Scaling efficiency = speed-up ÷ devices: 1.73 ÷ 2 = 87% for DDP here.</li><li>The loss of efficiency is mostly the share of each step spent sending: 3 ms of 99.</li><li>GPUs compute far faster, so that share grows unless the link is fast too: NVLink moves hundreds of GB/s inside a machine.</li><li>Between machines the link is slower, so DDP sends bucket by bucket while backward is still running.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Warm up before timing.</li><li>Report speed-up and efficiency (speed-up ÷ devices).</li><li>Measure the share of a step spent sending.</li><li>FSDP sends more than DDP.</li><li>CPU cores show the method, not GPU speeds.</li></ul></div>
+  <details class="code"><summary>Python: time 1 core, 2 cores, DDP and FSDP</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b25_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b25_3.py</a></div><pre><code><span class="c"># Purpose: measure the speed-up: the same 30 steps on one core, on two cores in one process, and on two processes with DDP and FSDP, plus how long sending the gradients takes. Here the “devices” are CPU cores, so the numbers show the method, not GPU speeds.</span>
+import json, os, subprocess, time
+import torch, torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.distributed.fsdp import fully_shard
+from b6_1 import Batches
+from b6_2 import GPT, Config
+from b25_1 import C, B
+STEPS = 30
+def timed(m, rank=0, world=1):
+    o = torch.optim.AdamW(m.parameters(), 3e-3); data = Batches("train", C["T"], B, seed=1)
+    for k in range(STEPS + 5):
+        if k == 5: t0 = time.perf_counter()                                    <span class="c"># 5 warm-up steps first</span>
+        x, y = data(); x, y = x[rank * B // world:(rank + 1) * B // world], y[rank * B // world:(rank + 1) * B // world]
+        _, L = m(x, y); o.zero_grad(); L.backward(); o.step()
+    return (time.perf_counter() - t0) / STEPS
+if __name__ == "__main__" and "RANK" not in os.environ:
+    res = {}
+    for threads in (1, 2): torch.set_num_threads(threads); torch.manual_seed(0); res[f"1 process, {threads} core{'s' if threads &gt; 1 else ''}"] = timed(GPT(Config(**C)))
+    for mode in ("ddp", "fsdp"):
+        out = subprocess.run(["torchrun", "--nproc_per_node", "2", "--master_addr", "127.0.0.1", "--master_port", "29513", __file__], capture_output=True, text=True, env={**os.environ, "OMP_NUM_THREADS": "1", "MODE": mode})
+        r = json.loads(out.stdout.strip().splitlines()[-1]); res[f"2 processes, {mode.upper()}"] = r["step"]; comm = r["comm"]
+    base = res["1 process, 1 core"]
+    print(f"{'':24} | one step | pieces/s | speed-up vs 1 core")
+    for k, s in res.items(): print(f"{k:24} | {s * 1000:6.0f} ms | {B * C['T'] / s:8,.0f} | {base / s:5.2f}×")
+    print(f"\nsending 3.8 MB of gradients between the two processes (all-reduce): {comm * 1000:.0f} ms a step, {comm / res['2 processes, DDP']:.0%} of a DDP step")
+    print(f"between these two processes about {3.8 * 2 / 1024 / comm:.1f} GB/s; GPUs joined by NVLink move hundreds of GB/s")
+elif __name__ == "__main__":
+    dist.init_process_group("gloo"); rank, world = dist.get_rank(), dist.get_world_size(); torch.manual_seed(0); m = GPT(Config(**C))
+    if os.environ["MODE"] == "ddp": m = DDP(m)
+    else:
+        for b in m.blocks: fully_shard(b)
+        fully_shard(m)
+    step = timed(m, rank, world)
+    g = torch.zeros(sum(p.numel() for p in GPT(Config(**C)).parameters())); dist.all_reduce(g); t0 = time.perf_counter()
+    for _ in range(10): dist.all_reduce(g)
+    comm = (time.perf_counter() - t0) / 10
+    if rank == 0: print(json.dumps({"step": step, "comm": comm}))
+    dist.destroy_process_group()
+
+<span class="c"># Output:</span>
+<span class="c">#                          | one step | pieces/s | speed-up vs 1 core</span>
+<span class="c"># 1 process, 1 core        |    171 ms |   11,962 |  1.00×</span>
+<span class="c"># 1 process, 2 cores       |     93 ms |   21,962 |  1.84×</span>
+<span class="c"># 2 processes, DDP         |     99 ms |   20,729 |  1.73×</span>
+<span class="c"># 2 processes, FSDP        |    128 ms |   16,050 |  1.34×</span>
+<span class="c"># </span>
+<span class="c"># sending 3.8 MB of gradients between the two processes (all-reduce): 3 ms a step, 3% of a DDP step</span>
+<span class="c"># between these two processes about 2.5 GB/s; GPUs joined by NVLink move hundreds of GB/s</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rs">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 5</p>
+  <h2>Save, kill and resume a run</h2>
+  <p class="lede">On a long road trip you mark the map every hour. If the car breaks down you don’t start again from home: you go back to the last mark and lose at most an hour.</p>
+  <div class="scene" data-scene="rs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Every 20 steps process 0 saves a checkpoint: weights, AdamW’s memories, the step, the place in the data stream and the random state, 11.5 MB. It writes a temporary file and renames it, so a crash can’t leave half a checkpoint.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>At step 50, process 1 is killed.</b> Process 0 fails at once (“connection closed by peer”) and the whole job stops: one lost process stops them all. The job is started again, as a cluster scheduler would.</p>
+  <p style="max-width:78ch;color:var(--body)">It finds the checkpoint of step 40, redoes 10 steps and finishes step 100. <b>The final weights equal those of a run that was never stopped: difference 0.0e+00.</b> torchrun’s own restart flag reconnected only 2 times in 5 here; starting the job again was reliable.</p>
+  <div class="scroll"><table><thead><tr><th>What</th><th>Value</th></tr></thead><tbody><tr><td>checkpoint</td><td>every 20 steps, 11.5 MB</td></tr><tr><td>killed</td><td>process 1 at step 50</td></tr><tr><td>job 1</td><td>exit code 1: the whole job stopped</td></tr><tr><td>job 2</td><td>resumed from step 40, finished step 100</td></tr><tr><td>steps done twice</td><td>10</td></tr><tr><td>final weights against a run never stopped</td><td><b>0.0e+00</b></td></tr><tr><td>wall time</td><td>14 s uninterrupted, 18 s with the crash</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the resumed run matches exactly</h3>
+  <ol class="oneline"><li>Weights alone aren’t enough: AdamW’s two memories change every step too.</li><li>The data stream must carry on at the batch after step 40, not start again.</li><li>The random state too, for dropout and anything sampled.</li><li>Restore all four and step 41 is computed exactly as it would have been.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Save weights, optimiser, step, data position, random state.</li><li>Write a temporary file, then rename it.</li><li>One lost process stops the whole job.</li><li>Restart the job; resume from the latest checkpoint.</li><li>Test resume against an unbroken run.</li></ul></div>
+  <details class="code"><summary>Python: kill a process at step 50, resume from step 40</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b25_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b25_4.py</a></div><pre><code><span class="c"># Purpose: save, kill and resume a run: two DDP processes save a checkpoint every 20 steps; at step 50 one of them is killed, which stops the whole job. The job is started again (as a cluster scheduler would), carries on from step 40, and is compared with a run that was never interrupted.</span>
+import json, os, signal, subprocess, time
+import torch, torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from b6_1 import Batches
+from b6_2 import GPT, Config
+from b25_1 import C, B
+STEPS, EVERY, CK = 100, 20, "/tmp/b25_ck.pt"
+def launch(kill, tries=3):
+    """Start the job; if it dies, start it again, up to 3 times: what Slurm or Kubernetes does with a failed job."""
+    if os.path.exists(CK): os.remove(CK)
+    t0, lines, codes = time.time(), [], []
+    for attempt in range(tries):
+        out = subprocess.run(["torchrun", "--nproc_per_node", "2", "--master_addr", "127.0.0.1", "--master_port", str(29540 + 10 * kill + attempt), __file__],
+                             capture_output=True, text=True, env={**os.environ, "OMP_NUM_THREADS": "1", "KILL": "1" if kill else "0", "ATTEMPT": str(attempt)})
+        lines += [json.loads(l) for l in out.stdout.splitlines() if l.startswith("{")]; codes.append(out.returncode)
+        if out.returncode == 0: break
+    return lines, time.time() - t0, codes
+if __name__ == "__main__" and "RANK" not in os.environ:
+    ref, t_ref, _ = launch(kill=False); w_ref = torch.load("/tmp/b25_final.pt")
+    got, t_kill, codes = launch(kill=True); w = torch.load("/tmp/b25_final.pt")
+    for e in got: print(f"  job {e['attempt'] + 1}: {e['what']}")
+    print(f"exit codes of the jobs: {codes}  (1: one process died, so the whole job stopped)")
+    print(f"final weights compared with the run that was never stopped: largest difference {(w - w_ref).abs().max():.1e}")
+    print(f"steps done twice: {50 - 40}; wall time {t_ref:.0f} s uninterrupted, {t_kill:.0f} s with the crash and the new start")
+elif __name__ == "__main__":
+    dist.init_process_group("gloo"); rank, world = dist.get_rank(), dist.get_world_size(); attempt = int(os.environ["ATTEMPT"])
+    torch.manual_seed(0); m = DDP(GPT(Config(**C))); o = torch.optim.AdamW(m.parameters(), 3e-3); data = Batches("train", C["T"], B, seed=1); start = 0
+    if os.path.exists(CK):                                                       <span class="c"># resume: weights, optimiser, step, and where the data stream was</span>
+        ck = torch.load(CK, weights_only=False); m.module.load_state_dict(ck["model"]); o.load_state_dict(ck["opt"]); data.g.set_state(ck["data"]); torch.set_rng_state(ck["rng"]); start = ck["step"]
+        if rank == 0: print(json.dumps({"attempt": attempt, "what": f"found the checkpoint of step {start}, carrying on"}), flush=True)
+    for k in range(start, STEPS):
+        if os.environ["KILL"] == "1" and attempt == 0 and k == 50 and rank == 1:
+            print(json.dumps({"attempt": attempt, "what": "process 1 killed at step 50"}), flush=True); os.kill(os.getpid(), signal.SIGKILL)
+        x, y = data(); x, y = x[rank * B // world:(rank + 1) * B // world], y[rank * B // world:(rank + 1) * B // world]
+        _, L = m(x, y); o.zero_grad(); L.backward(); o.step()
+        if (k + 1) % EVERY == 0 and rank == 0:                                   <span class="c"># one process writes; to a new file first, then renamed, so a crash can't leave half a file</span>
+            torch.save({"model": m.module.state_dict(), "opt": o.state_dict(), "data": data.g.get_state(), "rng": torch.get_rng_state(), "step": k + 1}, CK + ".tmp"); os.replace(CK + ".tmp", CK)
+        if (k + 1) % EVERY == 0: dist.barrier()
+    if rank == 0:
+        torch.save(torch.cat([p.detach().flatten() for p in m.module.parameters()]), "/tmp/b25_final.pt"); print(json.dumps({"attempt": attempt, "what": f"finished step {STEPS}"}), flush=True)
+    dist.destroy_process_group()
+
+<span class="c"># Output:</span>
+<span class="c">#   job 1: process 1 killed at step 50</span>
+<span class="c">#   job 2: found the checkpoint of step 40, carrying on</span>
+<span class="c">#   job 2: finished step 100</span>
+<span class="c"># exit codes of the jobs: [1, 0]  (1: one process died, so the whole job stopped)</span>
+<span class="c"># final weights compared with the run that was never stopped: largest difference 0.0e+00</span>
+<span class="c"># steps done twice: 10; wall time 14 s uninterrupted, 18 s with the crash and the new start</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 5</p>
+  <h2>Interview kit: “train a model that is too slow or too big for one GPU”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Fit</b><span>does it fit one GPU?</span></div><div><b>2. Split</b><span>DDP if yes, FSDP if not</span></div><div><b>3. Measure</b><span>speed-up, time sending</span></div><div><b>4. Survive</b><span>checkpoint, restart, resume</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I check whether the weights, gradients and optimiser state fit on one GPU: about 16 bytes a parameter with AdamW, so 112 GB for 7 billion parameters. If they fit, I use DDP: every GPU holds the whole model and trains on its own slice of each batch, and the gradients are averaged with an all-reduce during backward. In my build, two processes ended with identical weights and the same loss as one process. If they don’t fit, I use FSDP: each GPU keeps only its slice and gathers a block just before running it. That halved the memory per process, but it sent more, so the speed-up on two devices was 1.34× against DDP’s 1.73×. I measure the speed-up and the share of each step spent sending. And I plan for failures, because one lost process stops the whole job. I checkpoint the weights, optimiser, data position and random state, write each checkpoint atomically, and save about every √(2 × save time × time between failures). Then I test that a resumed run matches an unbroken one; mine matched exactly.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>What is the difference between data, tensor and pipeline parallelism?</li><li>How does DDP overlap sending with computing?</li><li>What changes with mixed precision?</li><li>How do you keep training stable when the global batch grows with the number of GPUs?</li><li>What if one GPU in a 1,000-GPU job is slow rather than dead?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Choose the split</th><td>DDP while the model fits; FSDP or ZeRO when it doesn’t; tensor and pipeline parallelism added for the largest models.</td></tr><tr><th>Communication</th><td>Measure the share of each step spent sending; overlap it with backward; keep the GPUs that talk most on NVLink.</td></tr><tr><th>Batch and learning rate</th><td>More GPUs make a bigger global batch: scale the learning rate with warm-up, or accumulate gradients to keep the batch fixed.</td></tr><tr><th>Memory</th><td>Mixed precision, then activation checkpointing, then sharding, in that order of effort.</td></tr><tr><th>Failures</th><td>On large clusters hardware fails every few hours: automatic restarts, spare nodes, health checks before each job.</td></tr><tr><th>Checkpoints</th><td>Sharded and asynchronous so saving doesn’t pause training; the resume path tested in CI.</td></tr><tr><th>Stragglers</th><td>One slow GPU slows every step: watch step time per process and replace bad nodes.</td></tr><tr><th>Cost</th><td>GPU-hours lost to restarts, redone steps and waiting; the save interval trades saving time against lost work.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">A long run saves a checkpoint every so often. Saving takes time; a crash loses everything since the last save, plus the time to start again.</p>
+  <p style="max-width:78ch;color:var(--body)">Measure one save of this run. Then simulate a 100-hour job (a crash every 4 hours on average, 2-minute saves, 10-minute restarts) and find the best interval. Compare it with √(2 × save time × time between failures).</p>
+  <details class="code"><summary>Solution: how often to save</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b25_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b25_5.py</a></div><pre><code><span class="c"># Purpose: exercise solution: how often to save? Saving costs time, a crash costs everything since the last save. Measure what one save costs here, then find the best interval by simulating crashes, and compare with the rule of thumb √(2 × save time × time between failures).</span>
+import math, os, time
+import numpy as np, torch
+from b6_2 import GPT, Config
+from b25_1 import C
+m = GPT(Config(**C)); o = torch.optim.AdamW(m.parameters()); m(torch.zeros(1, 8, dtype=torch.long)).sum().backward(); o.step()
+t0 = time.perf_counter()
+for _ in range(5): torch.save({"model": m.state_dict(), "opt": o.state_dict()}, "/tmp/b25_x.pt")
+save = (time.perf_counter() - t0) / 5; mb = os.path.getsize("/tmp/b25_x.pt") / 2**20
+print(f"one save of this run: {mb:.0f} MB in {save * 1000:.0f} ms")
+def simulate(work, every, save, mtbf, restart, rng, runs=400):
+    total = []
+    for _ in range(runs):
+        t, done = 0., 0.
+        while done &lt; work:
+            chunk = min(every, work - done); need = chunk + save; fail = rng.exponential(mtbf)
+            if fail &gt;= need: t += need; done += chunk
+            else: t += fail + restart                                         <span class="c"># lose the unsaved part, pay for starting again</span>
+        total.append(t)
+    return np.mean(total)
+<span class="c"># a large job: 100 hours of work, a crash every 4 hours on average across 1,000 GPUs, a save takes 2 minutes, a restart 10 minutes</span>
+W, S, MTBF, R = 100., 2 / 60, 4., 10 / 60; rng = np.random.default_rng(0)
+rule = math.sqrt(2 * S * MTBF)
+print(f"\nlarge job: 100 h of work, a crash every {MTBF:.0f} h on average, a save {S * 60:.0f} min, a restart {R * 60:.0f} min")
+print(f"rule of thumb: save every √(2 × {S * 60:.0f} min × {MTBF:.0f} h) = {rule * 60:.0f} minutes")
+grid = [5, 10, 15, 20, 30, 45, 60, 120]
+res = {g: simulate(W, g / 60, S, MTBF, R, rng) for g in grid}
+for g, t in res.items(): print(f"  save every {g:3} min: finishes after {t:6.1f} h ({(t - W) / W:+.0%})")
+best = min(res, key=res.get); print(f"best in the simulation: every {best} min; the rule said {rule * 60:.0f}")
+assert abs(best - rule * 60) / (rule * 60) &lt; .5 and res[best] &lt; res[120] and res[best] &lt; res[5]
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># one save of this run: 11 MB in 13 ms</span>
+<span class="c"># </span>
+<span class="c"># large job: 100 h of work, a crash every 4 h on average, a save 2 min, a restart 10 min</span>
+<span class="c"># rule of thumb: save every √(2 × 2 min × 4 h) = 31 minutes</span>
+<span class="c">#   save every   5 min: finishes after  148.0 h (+48%)</span>
+<span class="c">#   save every  10 min: finishes after  128.3 h (+28%)</span>
+<span class="c">#   save every  15 min: finishes after  122.5 h (+22%)</span>
+<span class="c">#   save every  20 min: finishes after  119.9 h (+20%)</span>
+<span class="c">#   save every  30 min: finishes after  119.0 h (+19%)</span>
+<span class="c">#   save every  45 min: finishes after  120.1 h (+20%)</span>
+<span class="c">#   save every  60 min: finishes after  122.8 h (+23%)</span>
+<span class="c">#   save every 120 min: finishes after  138.9 h (+39%)</span>
+<span class="c"># best in the simulation: every 30 min; the rule said 31</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>Will it fit? Memory per GPU</h2>
+  <p class="lede">Parameters, GPUs, bytes per parameter (16 with AdamW) and GPU memory → what every GPU must hold before activations, with DDP and with FSDP.</p>
+  <div class="calc">
+   <div>
+    <label for="pB">Parameters, billions<input id="pB" type="number" inputmode="decimal" min="0" step="any" value="7"></label>
+    <label for="nG">GPUs<input id="nG" type="number" inputmode="decimal" min="0" step="any" value="8"></label>
+    <label for="bY">Bytes per parameter<input id="bY" type="number" inputmode="decimal" min="0" step="any" value="16"></label>
+    <label for="gM">GPU memory, GB<input id="gM" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="7|8|16|80">7B on 8 H100s</button><button class="chip" type="button" data-p="70|8|16|80">70B on 8 H100s</button><button class="chip" type="button" data-p="70|64|16|80">70B on 64 H100s</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>1 M</b><span>numbers in the model</span></div><div><b>3.8 MB</b><span>gradients sent a step</span></div><div><b>0.0e+00</b><span>two DDP copies apart</span></div><div><b>2.2e-04</b><span>DDP vs one process</span></div><div><b>15.3 → 7.6 MB</b><span>DDP → FSDP per process</span></div><div><b>16 bytes</b><span>a parameter with AdamW</span></div><div><b>112 / 14 GB</b><span>7B: DDP vs FSDP on 8</span></div><div><b>1.84×</b><span>2 cores, one process</span></div><div><b>1.73×</b><span>DDP on 2</span></div><div><b>1.34×</b><span>FSDP on 2</span></div><div><b>3%</b><span>of a DDP step sending</span></div><div><b>31 min</b><span>save interval, rule of thumb</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B25 in AI Engineer, Volume 5. That was B25. Next: B26, practical coding rounds: a key-value store with transactions, a credit ledger with expiring grants, an LRU cache, duplicate files, spreadsheet cycles, and an image pipeline driven by instruction files.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Memory per process: DDP, then FSDP","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"blue","name":"15.3 MB"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":1.15,"t":"lime","name":"7.6 MB"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Speed-up on two devices: DDP and FSDP","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.16,"t":"lime","name":"1.73×"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":1.68,"t":"amber","name":"1.34×"}],"steps":[{"o":{},"f":[]}]},"dd":{"own":1,"vb":[420,256],"label":"Two copies of one model","mean":{"gray":"Data","blue":"GPU (here a CPU core)","purple":"All-reduce","amber":"Gradients","lime":"Identical"},"objects":[{"id":"b","type":"box","x":44,"y":175,"w":1.1,"d":1.1,"h":0.7,"t":"gray","name":"batch 32","pb":1},{"id":"g0","type":"server","x":140,"y":135,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"GPU 0","pa":"r"},{"id":"g1","type":"server","x":140,"y":215,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"GPU 1","pa":"r"},{"id":"ar","type":"lb","x":300,"y":165,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"all-reduce","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"one model, two copies"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one process","rows":["batch   32 windows","loss 7.635 → 6.417","model   1 M numbers","30 steps"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"One process: all 32 windows","m":[["Processes","1"],["Windows each","32"],["Loss","7.635 → 6.417"],["Sent","nothing"]],"o":{"g1":{"g":1},"ar":{"g":1},"k":{"t":"gray","nm":"one process","rows":["batch   32 windows","loss 7.635 → 6.417","model   1 M numbers","30 steps"],"hl":{"1":"gray"}},"z":{"p":"=the result to match","pt":"gray"}},"f":[{"p":["b","g0"],"t":"blue","r":3}],"what":"The small GPT from B6, 1 million numbers, trained for 30 steps on batches of 32 windows of 64 pieces. One process does it all: <b>loss 7.635 → 6.417<\/b>. That is the result two processes have to reproduce.","say":"The single-device baseline.","ask":["Why start from one process?","So there is something exact to compare with: two processes doing the same maths must land in the same place."]},{"title":"Two copies, 16 windows each","m":[["Processes","2"],["Windows each","16"],["Start","same seed"],["Weights","identical"]],"o":{"g1":{"g":0},"k":{"t":"blue","nm":"each process","rows":["GPU 0  windows 1–16","GPU 1  windows 17–32","same seed","same weights"],"hl":{"0":"blue","1":"blue"}},"z":{"p":"=split the batch","pt":"blue"}},"f":[{"p":["b","g0"],"t":"blue","r":3},{"p":["b","g1"],"t":"blue","r":3}],"what":"torchrun starts two processes, one per device. Both build the model from <b>the same seed<\/b>, so they start with the same weights (DDP also copies process 0’s weights to the others to be sure). Each takes its own half of the same batch: windows 1–16 and 17–32.","say":"Data parallelism.","ask":["What is the global batch?","Batch per device × devices: 16 × 2 = 32, the same as the one-process run."]},{"title":"All-reduce: average the gradients","m":[["Sent a step","3.8 MB"],["What","every gradient"],["Grouped in","buckets of 25 MB"],["When","during backward()"]],"o":{"ar":{"g":0,"t":"purple"},"k":{"t":"amber","nm":"during backward()","rows":["g0: windows 1–16","g1: windows 17–32","(g0 + g1) ÷ 2","= the full batch"],"hl":{"3":"amber"}},"z":{"p":"=compare notes, same fix","pt":"amber"}},"f":[{"p":["g0","ar","g1"],"t":"amber","r":3},{"p":["g1","ar","g0"],"t":"amber","r":3}],"what":"Each process works out the gradients of its half. While backward() runs, DDP <b>adds the two sets together and divides by two<\/b> (an all-reduce): all 3.8 MB of gradients, every step. The average of the two halves is exactly the gradient of the whole batch.","say":"All-reduce of gradients.","ask":["Why during backward and not after?","DDP sends each bucket as soon as its gradients are ready, so sending overlaps with the rest of backward."]},{"title":"Same weights, same loss","m":[["Loss, DDP","7.635 → 6.417"],["GPU 0 vs GPU 1","0.0e+00"],["vs one process","2.2e-04"],["Why not 0","sums in another order"]],"o":{"g0":{"t":"lime"},"g1":{"t":"lime"},"k":{"t":"lime","nm":"after 30 steps","rows":["loss       6.417","GPU 0 vs 1  0.0e+00","vs 1 process 2.2e-04","= rounding"],"hl":{"1":"lime"}},"z":{"p":"=two books, never apart","pt":"lime"}},"f":[{"p":["b","g0"],"t":"blue","r":2},{"p":["b","g1"],"t":"blue","r":2}],"what":"Same start, same averaged gradient, same optimiser: after 30 steps <b>the two processes’ weights differ by exactly 0<\/b>, and the loss is 6.417 as with one process. Against the one-process run the weights differ by at most 2.2e-04: adding numbers in a different order rounds differently.","say":"DDP correctness check.","ask":["Would 2.2e-04 grow over a long run?","The runs drift apart slowly, like two runs with different seeds would; that is rounding, not a bug. A bug shows up as a different loss curve."]}]},"fs":{"own":1,"vb":[420,256],"label":"Who keeps what","mean":{"blue":"GPU (here a CPU core)","purple":"Gather and scatter","lime":"Fits"},"objects":[{"id":"g0","type":"server","x":75,"y":170,"w":1.4,"d":1.4,"h":2.2,"t":"blue","name":"GPU 0","pb":1},{"id":"g1","type":"server","x":215,"y":170,"w":1.4,"d":1.4,"h":2.2,"t":"blue","name":"GPU 1","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"memory per process"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"each process, DDP","rows":["weights     3.8 MB","gradients   3.8 MB","AdamW       7.6 MB","total      15.3 MB"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"DDP: everything on every GPU","m":[["Weights","3.8 MB each"],["Gradients","3.8 MB each"],["AdamW","7.6 MB each"],["Per process","15.3 MB"]],"o":{"g0":{"h":2.2,"p":"15.3 MB"},"g1":{"h":2.2,"p":"15.3 MB"},"k":{"t":"blue","nm":"each process, DDP","rows":["weights     3.8 MB","gradients   3.8 MB","AdamW       7.6 MB","total      15.3 MB"],"hl":{"3":"blue"}},"z":{"p":"=two full copies","pt":"blue"}},"f":[],"what":"With DDP every process keeps <b>a full copy of everything<\/b>: the weights (4 bytes a number), their gradients (4 more) and AdamW’s two running averages (8 more): 16 bytes a number, 15.3 MB each here. Adding GPUs makes training faster but never makes the model fit.","say":"Memory of data-parallel training.","ask":["Where do the 16 bytes come from?","Weights 4, gradients 4, AdamW’s two averages 8. With mixed precision it is 2 + 2 + a 4-byte master copy + 8: still 16."]},{"title":"FSDP: half of everything each","m":[["Weights","1.9 MB each"],["Gradients","1.9 MB each"],["AdamW","3.8 MB each"],["Per process","7.6 MB"]],"o":{"g0":{"h":1.1,"p":"7.6 MB"},"g1":{"h":1.1,"p":"7.6 MB"},"k":{"t":"lime","nm":"each process, FSDP","rows":["weights     1.9 MB","gradients   1.9 MB","AdamW       3.8 MB","total       7.6 MB"],"hl":{"3":"lime"}},"z":{"p":"=each carries half","pt":"lime"}},"f":[],"what":"FSDP (fully sharded data parallel) cuts every weight, gradient and optimiser memory into slices: <b>each process keeps only its own half, 7.6 MB<\/b>. On 8 GPUs each would keep an eighth. Wrapping each block separately lets it fetch one block at a time.","say":"Sharding (FSDP, ZeRO-3).","ask":["Is this the same as ZeRO?","FSDP is PyTorch’s version of ZeRO stage 3: optimiser state, gradients and weights all sharded."]},{"title":"Gather a block just before it runs","m":[["Before forward","all-gather"],["Before backward","all-gather"],["After backward","reduce-scatter"],["Then","free the borrowed half"]],"o":{"k":{"t":"purple","nm":"block 2 of 4","rows":["gather the other half","run block 2","free it again","gradients: my half"],"hl":{"0":"purple"}},"z":{"p":"=pass the volume over","pt":"purple"}},"f":[{"p":["g0","g1"],"t":"purple","r":3},{"p":["g1","g0"],"t":"purple","r":3}],"what":"A block can’t run on half its weights. Just before block 2 runs, the processes <b>swap their halves of it<\/b> (all-gather), run it, and drop the borrowed half again; the same before backward. After backward, each keeps only the summed gradients of its own half (reduce-scatter).","say":"All-gather and reduce-scatter.","ask":["Doesn’t that use as much memory at the peak?","Only one block is whole at a time, so the peak is your slice plus one block, not the whole model."]},{"title":"Same loss; 7B fits on 8 GPUs","m":[["Loss","within 1.6e-05"],["7B, DDP","112 GB a GPU"],["7B, FSDP on 8","14 GB a GPU"],["An H100","80 GB"]],"o":{"g0":{"t":"lime"},"g1":{"t":"lime"},"k":{"t":"lime","nm":"7 billion numbers","rows":["16 bytes each","DDP   112 GB a GPU","FSDP   14 GB on 8","H100   80 GB"],"hl":{"2":"lime"}},"z":{"p":"=memory bought with messages","pt":"lime"}},"f":[],"what":"The training is the same: the loss matches the one-process run to <b>within 1.6e-05 at every step<\/b>. Scaled up, 7 billion numbers need 112 GB on every GPU with DDP, more than an 80 GB H100; with FSDP on 8 GPUs, 14 GB each, leaving room for activations.","say":"When FSDP is needed.","ask":["What else takes memory?","Activations, which grow with batch and length: activation checkpointing recomputes them instead of keeping them."]}]},"sp":{"own":1,"vb":[420,222],"label":"What two devices buy","mean":{"gray":"Not yet","blue":"One process","lime":"DDP","amber":"FSDP","purple":"Messages"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"1 core","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"both","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"DDP","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"FSDP","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"speed-up, 2 CPU cores"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one process, 1 core","rows":["step      171 ms","pieces/s  11,962","5 warm-up steps first","then 30 timed"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One core: 171 ms a step","m":[["One step","171 ms"],["Pieces/s","11,962"],["Batch","32 × 64 pieces"],["Speed-up","1.00×"]],"o":{"x1":{"t":"blue","h":1.25,"p":"=1.0×"},"k":{"t":"blue","nm":"one process, 1 core","rows":["step      171 ms","pieces/s  11,962","5 warm-up steps first","then 30 timed"],"hl":{"0":"blue"}},"z":{"p":"=the baseline","pt":"blue"}},"f":[],"what":"The same 30 steps, timed after 5 warm-up steps. One process on one core: <b>171 ms a step<\/b>, 11,962 pieces a second. Every speed-up below is against this.","say":"Benchmarking a training step.","ask":["Why warm up first?","The first steps allocate memory and choose kernels; timing them would make every setup look slower."]},{"title":"Both cores, one process: 1.84×","m":[["One step","93 ms"],["Pieces/s","21,962"],["Speed-up","1.84×"],["Messages","none"]],"o":{"x2":{"t":"blue","h":2.3,"p":"=1.84×"},"k":{"t":"blue","nm":"one process, 2 cores","rows":["step       93 ms","pieces/s  21,962","speed-up  1.84×","no messages"],"hl":{"2":"blue"}},"z":{"p":"=threads share the work","pt":"blue"}},"f":[],"what":"One process using both cores: <b>93 ms, 1.84×<\/b>. On a CPU, threads already share the work with no messages. GPUs don’t offer this: one process can’t use two GPUs for one layer without model parallelism, which is why data parallelism exists.","say":"Intra-device parallelism.","ask":["So why use DDP on CPUs at all?","You wouldn’t, for speed; here the cores stand in for GPUs to show the method."]},{"title":"DDP: 1.73×, 3% spent sending","m":[["One step","99 ms"],["Speed-up","1.73×"],["All-reduce","3 ms (3%)"],["Link","about 2.5 GB/s"]],"o":{"x3":{"t":"lime","h":2.16,"p":"=1.73×"},"k":{"t":"lime","nm":"two processes, DDP","rows":["step       99 ms","sending     3 ms","efficiency  87%","link  ~2.5 GB/s"],"hl":{"1":"purple"}},"z":{"p":"=little time talking","pt":"lime"}},"f":[],"what":"Two processes with DDP: <b>99 ms, 1.73×<\/b>, an efficiency of 87% (speed-up ÷ devices). Sending the 3.8 MB of gradients takes 3 ms, 3% of a step, at about 2.5 GB/s; the rest is two processes each doing half the work.","say":"Scaling efficiency.","ask":["What happens with more devices?","Each one’s share of the work shrinks but the gradients sent stay the same size, so the sending share grows."]},{"title":"FSDP: 1.34×, more messages","m":[["One step","128 ms"],["Speed-up","1.34×"],["Sends","weights twice + grads"],["Buys","half the memory"]],"o":{"x4":{"t":"amber","h":1.68,"p":"=1.34×"},"k":{"t":"purple","nm":"two processes, FSDP","rows":["step      128 ms","gather before fwd","gather before bwd","scatter the grads"],"hl":{"0":"purple"}},"z":{"p":"=memory costs messages","pt":"amber"}},"f":[],"what":"FSDP: <b>128 ms, 1.34×<\/b>. It sends each block’s weights before the forward pass and again before the backward pass, plus the gradients, in many small messages. It buys half the memory with time: use it when the model doesn’t fit, not by default.","say":"DDP vs FSDP trade-off.","ask":["Would GPUs show the same gap?","Smaller with NVLink at hundreds of GB/s and good overlap, but FSDP still sends about 1.5 times as much as DDP."]}]},"rs":{"own":1,"vb":[420,256],"label":"A crash in the middle","mean":{"blue":"GPU (here a CPU core)","teal":"Checkpoint","red":"Killed","lime":"Same result"},"objects":[{"id":"g0","type":"server","x":100,"y":140,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"GPU 0","pa":"r"},{"id":"g1","type":"server","x":100,"y":215,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"GPU 1","pa":"r"},{"id":"ck","type":"cyl","x":300,"y":175,"r":1,"h":1,"t":"teal","name":"checkpoint","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"100 steps, save every 20"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"in the checkpoint","rows":["weights","AdamW’s 2 memories","step, data position","random state"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"Save every 20 steps: 11.5 MB","m":[["Every","20 steps"],["Size","11.5 MB"],["Holds","weights, AdamW, step"],["Also","data position, RNG"]],"o":{"ck":{"t":"teal","p":"step 40"},"k":{"t":"teal","nm":"in the checkpoint","rows":["weights","AdamW’s 2 memories","step, data position","random state"],"hl":{"0":"teal"}},"z":{"p":"=mark the map","pt":"teal"}},"f":[{"p":["g0","ck"],"t":"teal","r":2}],"what":"Every 20 steps process 0 saves <b>weights, AdamW’s memories, the step, the place in the data stream and the random state<\/b>: 11.5 MB. It writes a temporary file and then renames it, so a crash while writing can’t leave half a checkpoint behind.","say":"What a checkpoint must hold.","ask":["Why only process 0?","With DDP all copies are identical, so one writes; with FSDP each writes its own slice."]},{"title":"Step 50: process 1 killed","m":[["Killed","process 1, step 50"],["Process 0","connection closed"],["Job","exit code 1"],["Lost","steps 41–50"]],"o":{"g1":{"dead":1},"g0":{"t":"red"},"k":{"t":"red","nm":"job 1","rows":["step 50: GPU 1 killed","GPU 0: connection","  closed by peer","job stops: exit 1"],"hl":{"0":"red"}},"z":{"p":"=one down, all stop","pt":"red"}},"f":[],"what":"At step 50 process 1 is killed outright. Process 0 is waiting for its gradients and fails at once (“connection closed by peer”): <b>one lost process stops the whole job<\/b>. Steps 41–50 are lost.","say":"Failure in collective training.","ask":["Why can’t process 0 carry on alone?","Every step needs everyone’s gradients; the group has a fixed size, so it stops."]},{"title":"Start again from step 40","m":[["Job 2","found step 40"],["Loaded","weights, AdamW, data, RNG"],["Redone","10 steps"],["Finished","step 100"]],"o":{"g1":{"dead":0,"t":"blue"},"g0":{"t":"blue"},"ck":{"p":"step 40"},"k":{"t":"blue","nm":"job 2","rows":["found the checkpoint","of step 40","redo steps 41–50","finish step 100"],"hl":{"0":"blue"}},"z":{"p":"=back to the last mark","pt":"blue"}},"f":[{"p":["ck","g0"],"t":"teal","r":2},{"p":["ck","g1"],"t":"teal","r":2}],"what":"The job is started again, as a cluster scheduler would. It <b>finds the checkpoint of step 40<\/b>, loads all of it, redoes steps 41–50 and finishes step 100. torchrun’s own restart flag reconnected only 2 times in 5 on this machine; starting the job again worked every time.","say":"Resume from checkpoint.","ask":["Who restarts the job in production?","Slurm, Kubernetes or the training platform, often on a spare node in place of the broken one."]},{"title":"Same weights as never stopped","m":[["Difference","0.0e+00"],["Uninterrupted","14 s"],["With crash","18 s"],["Steps redone","10"]],"o":{"g0":{"t":"lime"},"g1":{"t":"lime"},"ck":{"p":"step 100"},"k":{"t":"lime","nm":"compared","rows":["never stopped vs","crashed + resumed","largest diff 0.0e+00","14 s vs 18 s"],"hl":{"2":"lime"}},"z":{"p":"=resume, tested","pt":"lime"}},"f":[],"what":"The final weights equal those of a run that was never stopped: <b>largest difference 0.0e+00<\/b>. The crash cost 4 seconds: the restart plus 10 steps done twice. Without the data position and random state, the resumed run would quietly differ.","say":"Testing checkpoint/resume.","ask":["How do you test this in a real project?","Kill a short run on purpose in CI and compare it with an unbroken one, as here."]}]}};
+const QA=[{"g":"DDP","q":"What does DDP do?","a":"Every GPU holds the whole model and trains on its own slice of each batch; the gradients are averaged with an all-reduce so all copies take the same step."},{"g":"DDP","q":"Why do the copies stay identical?","a":"Same starting weights (same seed, and DDP copies process 0’s) and the same averaged gradient: 0.0e+00 apart after 30 steps."},{"g":"DDP","q":"Why does DDP match one process?","a":"The average of the half-batch gradients is the full-batch gradient; the weights differed by at most 2.2e-04, from rounding."},{"g":"DDP","q":"How much is sent each step?","a":"All the gradients: 3.8 MB for 1 million numbers in 32 bits."},{"g":"DDP","q":"What is the global batch?","a":"Batch per GPU × GPUs: 16 × 2 = 32 here."},{"g":"FSDP","q":"What does FSDP split?","a":"Weights, gradients and optimiser state: each process keeps only its slice."},{"g":"FSDP","q":"How does a block run if its weights are split?","a":"All-gather it just before it runs, then free the borrowed part; after backward, reduce-scatter the gradients."},{"g":"FSDP","q":"What was the memory per process?","a":"15.3 MB with DDP, 7.6 MB with FSDP on two processes."},{"g":"FSDP","q":"Why 16 bytes a parameter?","a":"Weights 4, gradients 4, AdamW’s two averages 8."},{"g":"FSDP","q":"7 billion parameters on 8 GPUs?","a":"DDP needs 112 GB on each, more than an 80 GB GPU; FSDP 14 GB each before activations."},{"g":"Speed-up","q":"What speed-ups did you measure?","a":"Two cores in one process 1.84×, DDP 1.73×, FSDP 1.34×."},{"g":"Speed-up","q":"Why was FSDP slower than DDP?","a":"It sends each block’s weights before forward and before backward, plus the gradients: more messages for less memory."},{"g":"Speed-up","q":"How much of a DDP step was sending?","a":"3 ms of 99, about 3%."},{"g":"Speed-up","q":"What is scaling efficiency?","a":"Speed-up ÷ devices: 1.73 ÷ 2 = 87% for DDP here."},{"g":"Resume","q":"What goes in a checkpoint?","a":"Weights, optimiser state, step, data position and random state."},{"g":"Resume","q":"Why write a temporary file first?","a":"A crash while writing would leave half a checkpoint; renaming is atomic."},{"g":"Resume","q":"What happened when one process was killed?","a":"The other failed at once and the whole job stopped; started again, it resumed from step 40."},{"g":"Resume","q":"How do you know resume works?","a":"Compare with an unbroken run: the final weights matched exactly."},{"g":"Leading","q":"A 2,000-GPU run fails every few hours. What do you put in place?","a":"Asynchronous sharded checkpoints about every √(2 × save time × time between failures), automatic restarts, spare nodes and health checks."},{"g":"Leading","q":"More GPUs gave less speed-up than expected. How do you find out why?","a":"Step time per process (stragglers), the share spent sending, the network between machines, the data loader, and a batch per GPU that got too small."},{"g":"Leading","q":"8 GPUs for a month, or 64 for four days?","a":"About the same GPU-hours; 64 finishes sooner only if efficiency holds and the bigger batch still trains well. Measure efficiency at 8, 16 and 32 first."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["pB","nG","bY","gM"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(p,n,b,g,f)=>{const ddp=p*b,fs=ddp/Math.max(n,1),fit=x=>x<=g?'fits':'doesn’t fit';return [f(Math.round(fs*10)/10,1),'GB per GPU with FSDP ('+fit(fs)+')','DDP: <b>'+f(Math.round(ddp),0)+' GB</b> on every GPU ('+fit(ddp)+')','Left for activations with FSDP: '+f(Math.max(0,Math.round((g-fs)*10)/10),1)+' GB a GPU','Fewest GPUs for FSDP, before activations: '+f(Math.ceil(ddp/g),0)]};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
