@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini LLM gateway</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b20">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B20</p>
+  <h1>Mini LLM gateway</h1>
+  <p class="sub">A small LLM gateway, built and measured: one API in front of two providers with different formats, fallback when one fails (and when it must not), a token budget per user that holds under a burst, an exact-match cache with its traps, and a cost log that adds up to the providers’ bills.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>70% → 100%</h3><p>Answered when north fails 30%.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>+810 → −266</h3><p>Burst over budget: check vs reserve.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The two providers are pretend services on this machine (providers.py), with the formats, keys and faults of real ones and this book’s prices: north ₹80/₹400 per million pieces, south ₹9/₹45. The gateway is gateway.py, about 90 lines.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#one">1 One API</a><a href="#fb">2 Fallback</a><a href="#bu">3 Budget per user</a><a href="#ca">4 Exact-match cache</a><a href="#lg">5 Cost log</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What it does</th><th>What I measured</th></tr></thead><tbody><tr><th>One API</th><td>translate both ways, one shape back</td><td>+1.6 ms; usual OpenAI client works</td></tr><tr><th>Fallback</th><td>retry, then another provider</td><td>70% → 100%; never on 401</td></tr><tr><th>Budget</th><td>reserve, then settle per user</td><td>loop stopped; burst +810 vs never over</td></tr><tr><th>Cache</th><td>hash of everything that changes the answer</td><td>94% hits; 498 stale after a change</td></tr><tr><th>Cost log</th><td>one line per request</td><td>user 93% of spend; matches the bill</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Apps call one API; the gateway speaks each provider’s.</li><li>Fall back on 429, 5xx and timeouts, never on your own 4xx.</li><li>Reserve the most a request can cost, settle after.</li><li>Cache only what would be the same again, and expire it.</li><li>Log every request with the provider’s own usage.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Design the layer between our apps and the model providers.”</h3>
+  <div class="frame"><div><b>1. Route</b><span>one API, adapters</span></div><div><b>2. Survive</b><span>retry, fallback, breaker</span></div><div><b>3. Limit</b><span>budgets, rate limits</span></div><div><b>4. Save and see</b><span>cache, cost log</span></div></div>
+  <p class="trap"><b>Common trap:</b> Falling back on every error. An expired key (401) then moves all traffic silently to the other provider, at another price and quality, and the broken key is never noticed. Fall back on their failures, not on your own mistakes.</p>
+ </div>
+</section>
+
+<section class="band topic" id="one">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>One API over two providers</h2>
+  <p class="lede">A travel adapter lets every plug fit every socket. The traveller doesn’t learn each country’s sockets; the adapter does, once.</p>
+  <div class="scene" data-scene="one"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">North answers OpenAI style, south Anthropic style: different fields, headers, and rules (south needs max_tokens, keeps the system text apart).</p>
+  <p style="max-width:78ch;color:var(--body)"><b>The gateway takes one format, translates per provider, and returns one shape</b>: text, pieces, ₹, provider, cached, fallback, ms.</p>
+  <p style="max-width:78ch;color:var(--body)">The ordinary OpenAI client works against it with only base_url changed; the hop adds 1.6 ms.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>North (OpenAI style)</th><th>South (Anthropic style)</th></tr></thead><tbody><tr><td>key</td><td>Authorization: Bearer …</td><td>x-api-key</td></tr><tr><td>system text</td><td>a message with role system</td><td>a field “system”</td></tr><tr><td>max_tokens</td><td>optional</td><td><b>required (400 without)</b></td></tr><tr><td>text</td><td>choices[0].message.content</td><td>content[0].text</td></tr><tr><td>pieces</td><td>usage.prompt_tokens / completion_tokens</td><td>usage.input_tokens / output_tokens</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what one answer costs</h3>
+  <ol class="oneline"><li>North (large): 26 pieces in, 30 out.</li><li>26 × ₹80 + 30 × ₹400 = ₹2,080 + ₹12,000 per million answers = ₹0.0141 each.</li><li>South (small): 22 × ₹9 + 30 × ₹45 = ₹0.00155 each.</li><li>Per thousand answers: ₹14.08 against ₹1.55; the gateway shows it with every answer.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Apps name a model; the gateway picks the provider.</li><li>One adapter per provider: request out, answer back.</li><li>Return usage and cost with every answer.</li><li>Speak a common format so standard clients work.</li><li>The hop is cheap (1.6 ms); keep it close to the apps.</li></ul></div>
+  <details class="code"><summary>Python: two formats, one gateway, the usual client</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_1.py</a></div><pre><code><span class="c"># Purpose: one API over two providers: the two speak different formats; the gateway translates both ways, so the app always sends and gets the same shape, and the usual OpenAI client works against it.</span>
+import asyncio, threading, time, httpx, uvicorn
+from openai import OpenAI
+from providers import start_both
+from gateway import Gateway, two_routes, app
+
+north, south = start_both()
+msgs = [{"role": "system", "content": "You answer for Kaveri Home."}, {"role": "user", "content": "Can I return a kettle after 40 days?"}]
+raw = httpx.post(north.url, json={"model": "north-large", "messages": msgs, "max_tokens": 30}, headers={"authorization": "Bearer key-n"}).json()
+print("north answers with:", sorted(raw), "→ text in choices[0].message.content, pieces in usage.prompt_tokens")
+raw = httpx.post(south.url, json={"model": "south-small", "system": msgs[0]["content"], "messages": msgs[1:], "max_tokens": 30}, headers={"x-api-key": "key-s"}).json()
+print("south answers with:", sorted(raw), "→ text in content[0].text, pieces in usage.input_tokens")
+r = httpx.post(south.url, json={"model": "south-small", "messages": msgs, "max_tokens": 30}, headers={"authorization": "Bearer key-s"})
+print(f"north's request sent to south: {r.status_code} {r.json()['error']['message']}")
+r = httpx.post(south.url, json={"model": "south-small", "messages": msgs[1:]}, headers={"x-api-key": "key-s"})
+print(f"south without max_tokens: {r.status_code} {r.json()['error']['message']}")
+
+gw = Gateway(two_routes(north, south))
+async def both(): return [await gw.chat("asha", m, msgs, 30) for m in ("large", "small")]
+for r in asyncio.run(both()):
+    print(f"gateway, {r['model']:11}: same shape {sorted(r)}; {r['input']} in, {r['output']} out, ₹{r['cost'] * 1000:.2f} per thousand such answers")
+
+server = uvicorn.Server(uvicorn.Config(app(Gateway(two_routes(north, south))), host="127.0.0.1", port=8703, log_level="error", lifespan="off"))
+threading.Thread(target=server.run, daemon=True).start()
+while not server.started: time.sleep(.02)
+client = OpenAI(base_url="http://127.0.0.1:8703/v1", api_key="ours", default_headers={"x-user": "asha"})
+for m in ("large", "small"):
+    c = client.chat.completions.create(model=m, messages=msgs, max_tokens=12)
+    print(f"OpenAI client → gateway → {m}: “{c.choices[0].message.content}” ({c.usage.prompt_tokens} in, {c.usage.completion_tokens} out)")
+
+north.reset(ms=0, token_ms=0)                                     <span class="c"># time only the gateway's own work</span>
+def timed(f, n=100): t = time.perf_counter(); [f() for _ in range(n)]; return (time.perf_counter() - t) / n * 1000
+direct = httpx.Client()                                            <span class="c"># both sides keep their connections open</span>
+d = timed(lambda: direct.post(north.url, json={"model": "north-large", "messages": msgs, "max_tokens": 12}, headers={"authorization": "Bearer key-n"}))
+g = timed(lambda: client.chat.completions.create(model="large", messages=msgs, max_tokens=12))
+print(f"one request straight to north {d:.1f} ms, through the gateway {g:.1f} ms: the gateway adds {g - d:.1f} ms")
+
+<span class="c"># Output:</span>
+<span class="c"># north answers with: ['choices', 'model', 'usage'] → text in choices[0].message.content, pieces in usage.prompt_tokens</span>
+<span class="c"># south answers with: ['content', 'model', 'stop_reason', 'usage'] → text in content[0].text, pieces in usage.input_tokens</span>
+<span class="c"># north's request sent to south: 401 invalid key</span>
+<span class="c"># south without max_tokens: 400 max_tokens is required</span>
+<span class="c"># gateway, north-large: same shape ['cached', 'cost', 'fallback', 'input', 'model', 'ms', 'output', 'provider', 'text']; 26 in, 30 out, ₹14.08 per thousand such answers</span>
+<span class="c"># gateway, south-small: same shape ['cached', 'cost', 'fallback', 'input', 'model', 'ms', 'output', 'provider', 'text']; 22 in, 30 out, ₹1.55 per thousand such answers</span>
+<span class="c"># OpenAI client → gateway → large: “[north] About “Can I return a kettle after ” (26 in, 12 out)</span>
+<span class="c"># OpenAI client → gateway → small: “[south] About “Can I return a kettle after ” (22 in, 12 out)</span>
+<span class="c"># one request straight to north 1.1 ms, through the gateway 2.7 ms: the gateway adds 1.6 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="fb">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Fallback on failure</h2>
+  <p class="lede">When the usual taxi company doesn’t answer, you call another one. You don’t call another one because you gave the first the wrong address.</p>
+  <div class="scene" data-scene="fb"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">North failing 30%: alone 70% answered; one retry 93%; falling back to south <b>100%</b>, with 30% from south.</p>
+  <p style="max-width:78ch;color:var(--body)">An outage: retries hit the same outage (50%); fallback still 100%. A hanging north costs the timeout first: 1 s, the slowest 5% at 1.47 s.</p>
+  <p style="max-width:78ch;color:var(--body)">An expired key (401) is not retried or moved: south was asked 0 times. Falling back on it would hide the bug.</p>
+  <div class="scroll"><table><thead><tr><th>Situation</th><th>North only</th><th>1 retry</th><th>Then south</th></tr></thead><tbody><tr><td>north fails 30%</td><td>70%</td><td>93%</td><td><b>100%</b> (30% south)</td></tr><tr><td>north down 2 of 4 s</td><td>50%</td><td><b>50%</b></td><td>100% (50% south)</td></tr><tr><td>north hangs, 1 s timeout</td><td>–</td><td>–</td><td>100%, slowest 5% 1.47 s</td></tr><tr><td>north key expired (401)</td><td colspan="3">401 to the app; south asked 0 times</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why one retry gives 93%, not 100%</h3>
+  <ol class="oneline"><li>Each try fails with chance 0.3, independently.</li><li>Both tries fail: 0.3 × 0.3 = 0.09: 91% answered expected.</li><li>Measured 93% on 200 requests.</li><li>In an outage the failures aren’t independent: the retry fails too, so it stays at 50%.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Fall back on 429, 500–504 and timeouts.</li><li>Never on 400 or 401: those are your bugs.</li><li>Short timeouts make fallback quick.</li><li>Fallback answers come from another model: evaluate it.</li><li>Log every fallback; alert when the share jumps.</li></ul></div>
+  <details class="code"><summary>Python: retries, fallback, outage, hang and a wrong key</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_2.py</a></div><pre><code><span class="c"># Purpose: fallback on failure: when north fails, the gateway retries once or moves to south. What each saves, what it costs, and the two cases where it must NOT fall back.</span>
+import asyncio, time, numpy as np
+from providers import start_both
+from gateway import Gateway, GatewayError, two_routes, Adapter
+
+north, south = start_both()
+R = two_routes(north, south); only_north = {"large": R["large"][:1]}
+msgs = lambda i: [{"role": "user", "content": f"Question {i}: can I return a kettle?"}]
+async def run(gw, n=200, every=0.02):                                  <span class="c"># 200 requests over 4 seconds</span>
+    async def one(i):
+        await asyncio.sleep(i * every)
+        try: return await gw.chat("asha", "large", msgs(i), 30)
+        except GatewayError as e: return e
+    out = await asyncio.gather(*[one(i) for i in range(n)]); ok = [r for r in out if isinstance(r, dict)]
+    return dict(ok=len(ok) / n, south=sum(r["provider"] == "south" for r in ok) / max(len(ok), 1),
+                p95=np.percentile([r["ms"] for r in ok], 95) if ok else 0, cost=sum(r["cost"] for r in ok) / max(len(ok), 1) * 1000)
+def table(title, setups, before=lambda: None):
+    print(f"\n{title}\n {'':24}| answered | by south | slowest 5% | ₹ per 1,000 answers")
+    for name, gw in setups:
+        south.reset(); before(); r = asyncio.run(run(gw))
+        print(f" {name:24}| {r['ok']:7.0%}  | {r['south']:7.0%}  | {r['p95']:6.0f} ms  | ₹{r['cost']:5.2f}")
+
+north.reset(fail=.3)
+table("north fails 30% of requests at random (503)", [("north only", Gateway(only_north)), ("north, 1 retry", Gateway(only_north, retries=1)), ("north, then south", Gateway(R))])
+north.reset()
+def outage(): t = time.monotonic(); north.cfg["down"] = (t + 1, t + 3)
+table("north down from second 1 to second 3", [("north only", Gateway(only_north)), ("north, 1 retry", Gateway(only_north, retries=1)), ("north, then south", Gateway(R))], before=outage)
+
+north.reset(ms=8000)                                                    <span class="c"># north hangs: answers after 8 s</span>
+table("north hangs for 8 s; the gateway gives up after 1 s", [("timeout 1 s, then south", Gateway(R, timeout=1.))])
+
+north.reset(); wrong = {"large": [Adapter("north", north.url, "north-large", "key-expired", "openai"), R["large"][1]]}   <span class="c"># an old key: our own mistake</span>
+gw = Gateway(wrong); south.reset()
+try: asyncio.run(gw.chat("asha", "large", msgs(0), 30))
+except GatewayError as e: print(f"\nwrong key for north: the app gets {e.status} “{e}”; south was asked {south.bill['requests']} times")
+gw = Gateway(wrong, fallback_on=(401, 429, 500, 502, 503, 504)); south.reset()
+asyncio.run(gw.chat("asha", "large", msgs(0), 30)); print(f"if 401 also falls back: the app gets an answer, south was asked {south.bill['requests']} time, and nobody notices the broken key")
+
+<span class="c"># Output:</span>
+<span class="c"># </span>
+<span class="c"># north fails 30% of requests at random (503)</span>
+<span class="c">#                          | answered | by south | slowest 5% | ₹ per 1,000 answers</span>
+<span class="c">#  north only              |     70%  |      0%  |    591 ms  | ₹13.12</span>
+<span class="c">#  north, 1 retry          |     93%  |      0%  |    617 ms  | ₹13.12</span>
+<span class="c">#  north, then south       |    100%  |     30%  |    597 ms  | ₹ 9.57</span>
+<span class="c"># </span>
+<span class="c"># north down from second 1 to second 3</span>
+<span class="c">#                          | answered | by south | slowest 5% | ₹ per 1,000 answers</span>
+<span class="c">#  north only              |     50%  |      0%  |    546 ms  | ₹13.12</span>
+<span class="c">#  north, 1 retry          |     50%  |      0%  |    608 ms  | ₹13.12</span>
+<span class="c">#  north, then south       |    100%  |     50%  |    608 ms  | ₹ 7.30</span>
+<span class="c"># </span>
+<span class="c"># north hangs for 8 s; the gateway gives up after 1 s</span>
+<span class="c">#                          | answered | by south | slowest 5% | ₹ per 1,000 answers</span>
+<span class="c">#  timeout 1 s, then south |    100%  |    100%  |   1473 ms  | ₹ 1.48</span>
+<span class="c"># </span>
+<span class="c"># wrong key for north: the app gets 401 “north: invalid key”; south was asked 0 times</span>
+<span class="c"># if 401 also falls back: the app gets an answer, south was asked 1 time, and nobody notices the broken key</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bu">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Token budget per user</h2>
+  <p class="lede">A prepaid phone card stops the call when the credit runs out. If two calls could start at once on the same last ₹10, the operator would block the credit before connecting, and give back what wasn’t used.</p>
+  <div class="scene" data-scene="bu"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">2,000 pieces a day per user. A request may go out only if its worst case (question + max_tokens) still fits.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Ravi’s loop: 29 answered, 71 refused with “60 pieces left today”</b>; the others untouched.</p>
+  <p style="max-width:78ch;color:var(--body)">20 at once with 500 left: check-then-count lets all 20 through (+810); reserve-then-settle admits 4 and never goes over (266 unused).</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Answered</th><th>Refused</th><th>Used of 2,000</th></tr></thead><tbody><tr><td>Asha (8 requests)</td><td>8</td><td>0</td><td>484</td></tr><tr><td>Meera (12)</td><td>12</td><td>0</td><td>746</td></tr><tr><td>Ravi (100, a loop)</td><td>29</td><td><b>71</b></td><td>1,940</td></tr><tr><td>burst, check then count</td><td>20</td><td>0</td><td><b>2,810 (+810)</b></td></tr><tr><td>burst, reserve then settle</td><td>4</td><td>16</td><td>1,734 (−266)</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reserve and settle one request</h3>
+  <ol class="oneline"><li>Question 15 pieces, max_tokens 100: reserve 115.</li><li>Used before: 1,500 → 1,615 while it runs.</li><li>The answer really used 15 + 58 = 73: settle 73 − 115 = −42.</li><li>Used after: 1,573. Others arriving meanwhile saw 1,615, never too little.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Budget in pieces, per user (and per team or feature).</li><li>Check the worst case before calling.</li><li>Reserve atomically, settle after, refund on failure.</li><li>Answer 429 with what’s left.</li><li>Across machines: an atomic counter (Redis), not memory.</li></ul></div>
+  <details class="code"><summary>Python: budgets, a loop, and a burst with and without reservation</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_3.py</a></div><pre><code><span class="c"># Purpose: a token budget per user: refuse early when a request could go over, reserve the most it can cost while it runs, and settle the real amount afterwards. With and without the reservation, when 20 requests arrive at once.</span>
+import asyncio
+from providers import start_both
+from gateway import Gateway, GatewayError, two_routes, estimate
+
+north, south = start_both(); north.reset(ms=50, token_ms=1)
+ask = lambda i: [{"role": "user", "content": f"Question {i} about returns, please answer in detail."}]
+async def day():
+    gw = Gateway(two_routes(north, south), budget=2000); stats = {}
+    async def user(name, n, gap):
+        for i in range(n):
+            try: await gw.chat(name, "large", ask(i), 100); stats.setdefault(name, [0, 0])[0] += 1
+            except GatewayError as e: stats.setdefault(name, [0, 0])[1] += 1; last = str(e)
+            await asyncio.sleep(gap)
+        return name, (last if stats[name][1] else "")
+    out = await asyncio.gather(user("asha", 8, .05), user("meera", 12, .04), user("ravi", 100, .005))     <span class="c"># ravi's app has a loop</span>
+    real = [e["input"] + e["output"] for e in gw.log if e["status"] == 200]
+    print(f"budget 2,000 pieces a day each; a request reserves {estimate(ask(0), 100)} (question + max_tokens 100) and really uses {min(real)}–{max(real)}")
+    for name, msg in out: print(f"  {name:6}: {stats[name][0]:3} answered, {stats[name][1]:3} refused, used {gw.used[name]:5,}{'   last refusal: ' + msg if msg else ''}")
+asyncio.run(day())
+
+async def burst(reserve):
+    gw = Gateway(two_routes(north, south), budget=2000, reserve=reserve); gw.used["ravi"] = 1500          <span class="c"># 500 pieces left</span>
+    R = await asyncio.gather(*[gw.chat("ravi", "large", ask(i), 100) for i in range(20)], return_exceptions=True)
+    return sum(isinstance(r, dict) for r in R), gw.used["ravi"]
+print("\n20 requests at the same moment, 500 pieces left:")
+for reserve in (False, True):
+    n, used = asyncio.run(burst(reserve))
+    print(f"  {'check, then count afterwards' if not reserve else 'reserve first, settle after':29}: {n:2} answered, used {used:,} of 2,000 ({used - 2000:+,})")
+
+<span class="c"># Output:</span>
+<span class="c"># budget 2,000 pieces a day each; a request reserves 115 (question + max_tokens 100) and really uses 57–74</span>
+<span class="c">#   asha  :   8 answered,   0 refused, used   484</span>
+<span class="c">#   meera :  12 answered,   0 refused, used   746</span>
+<span class="c">#   ravi  :  29 answered,  71 refused, used 1,940   last refusal: budget: 60 pieces left today</span>
+<span class="c"># </span>
+<span class="c"># 20 requests at the same moment, 500 pieces left:</span>
+<span class="c">#   check, then count afterwards : 20 answered, used 2,810 of 2,000 (+810)</span>
+<span class="c">#   reserve first, settle after  :  4 answered, used 1,734 of 2,000 (-266)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ca">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Exact-match cache</h2>
+  <p class="lede">A help desk keeps a folder of answers to questions asked before. It saves hours, until the policy changes and someone keeps handing out last year’s sheet.</p>
+  <div class="scene" data-scene="ca"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Key: a hash of the model, every message (system included) and max_tokens; only temperature 0.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>94% hits on 60 popular questions, 6% of the cost.</b> Temperature 0.7 is never cached (76%); different typing lowers it (72%); light normalisation brings it back (94%).</p>
+  <p style="max-width:78ch;color:var(--body)">A policy change: a cache kept for ever served 498 old answers; a 2 s life 17, with fewer hits. Put versions in the key.</p>
+  <div class="scroll"><table><thead><tr><th>Traffic</th><th>Hits</th><th>Cost vs no cache</th></tr></thead><tbody><tr><td>exact text, temperature 0</td><td><b>94%</b></td><td>6%</td></tr><tr><td>20% at temperature 0.7</td><td>76%</td><td>25%</td></tr><tr><td>typed differently</td><td>72%</td><td>29%</td></tr><tr><td>… normalised before the key</td><td>94%</td><td>6%</td></tr><tr><td>policy changes, kept for ever</td><td>94%</td><td><b>498 stale answers</b></td></tr><tr><td>policy changes, 2 s life</td><td>62%</td><td>17 stale</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what the cache saves in a day</h3>
+  <ol class="oneline"><li>100,000 requests a day at ₹0.12 each: ₹12,000.</li><li>30% exact repeats at temperature 0 (an FAQ bot might reach more).</li><li>Saved: 30,000 × ₹0.12 = ₹3,600 a day, ₹1.08 lakh a month.</li><li>And those 30,000 answers come back in milliseconds instead of seconds.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Key = everything that changes the answer.</li><li>Only temperature 0 (or a guaranteed seed).</li><li>Normalise only what can’t change meaning.</li><li>Versions of prompt, model and documents in the key.</li><li>Separate caches per tenant when prompts hold private data.</li></ul></div>
+  <details class="code"><summary>Python: hit rate, what lowers it, and stale answers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_4.py</a></div><pre><code><span class="c"># Purpose: an exact-match cache: the same question with the same settings gets the stored answer, free and at once. Hit rate on a realistic stream, what lowers it, and the answers that go stale when the policy changes.</span>
+import asyncio, random, time, numpy as np
+from providers import start_both
+from gateway import Gateway, two_routes
+import shop
+
+north, south = start_both(); north.reset(ms=40, token_ms=1)
+Q = [q for q, *_ in shop.Q]; P = np.array([1 / (k + 1) for k in range(len(Q))]); P /= P.sum()     <span class="c"># a few questions are asked very often</span>
+SYSTEM = {"role": "system", "content": "You answer for Kaveri Home."}
+def typed(q, r):                                                     <span class="c"># how people really type the same question</span>
+    if r.random() &lt; .5: q = q.lower()
+    if r.random() &lt; .5: q = q.rstrip("?")
+    if r.random() &lt; .3: q = q.replace(" ", "  ", 1)
+    return q
+norm = lambda q: " ".join(q.lower().rstrip("?").split())
+async def run(variants=False, normalise=False, warm=0., n=1000, change_at=None, ttl=None, cache=True):
+    gw = Gateway(two_routes(north, south), cache=cache, ttl=ttl); r = random.Random(1); north.reset(ms=40, token_ms=1); hit, cost, stale, ms = 0, 0., 0, {True: [], False: []}; t0 = time.time()
+    for i in range(n):
+        if i == change_at: north.cfg["version"] = 2                  <span class="c"># the returns policy is rewritten; answers change</span>
+        q = Q[r.choices(range(len(Q)), P)[0]]; q = typed(q, r) if variants else q; q = norm(q) if normalise else q
+        res = await gw.chat(f"user{r.randrange(50)}", "large", [SYSTEM, {"role": "user", "content": q}], 60, .7 if r.random() &lt; warm else 0.)
+        hit += res["cached"]; cost += res["cost"]; ms[res["cached"]].append(res["ms"])
+        stale += change_at is not None and i &gt;= change_at and not res["text"].startswith("[north v2]")
+    return hit / n, cost, np.median(ms[True]) if ms[True] else 0, np.median(ms[False]), stale, time.time() - t0
+async def main():
+    _, full_cost, *_ = await run(cache=False)
+    print(f"1,000 requests, 60 questions, a few very popular; without a cache ₹{full_cost:.2f}")
+    print(f"{'':36} | hits | cost vs none | answer: from cache / asked")
+    for name, k in (("exact text, temperature 0", {}), ("20% sent with temperature 0.7", dict(warm=.2)), ("people type it differently", dict(variants=True)),
+                    ("… normalised before the key", dict(variants=True, normalise=True))):
+        h, c, mh, mm, *_ = await run(**k); print(f"{name:36} | {h:4.0%} | {c / full_cost:8.0%}    | {mh:4.1f} ms / {mm:4.0f} ms")
+    print("\nthe policy changes after request 500:")
+    for name, ttl in (("cache kept for ever", None), ("cache entries live 2 seconds", 2.)):
+        h, c, _, _, s, t = await run(change_at=500, ttl=ttl)
+        print(f"  {name:28}: hits {h:.0%}, {s} old answers served after the change (run took {t:.0f} s)")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># 1,000 requests, 60 questions, a few very popular; without a cache ₹22.68</span>
+<span class="c">#                                      | hits | cost vs none | answer: from cache / asked</span>
+<span class="c"># exact text, temperature 0            |  94% |       6%    |  0.0 ms /  102 ms</span>
+<span class="c"># 20% sent with temperature 0.7        |  76% |      25%    |  0.0 ms /   96 ms</span>
+<span class="c"># people type it differently           |  72% |      29%    |  0.0 ms /  101 ms</span>
+<span class="c"># … normalised before the key          |  94% |       6%    |  0.0 ms /   97 ms</span>
+<span class="c"># </span>
+<span class="c"># the policy changes after request 500:</span>
+<span class="c">#   cache kept for ever         : hits 94%, 498 old answers served after the change (run took 6 s)</span>
+<span class="c">#   cache entries live 2 seconds: hits 62%, 17 old answers served after the change (run took 38 s)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lg">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Cost log per request</h2>
+  <p class="lede">A company card statement lists every purchase with who, what and how much. At the end of the month the totals must match the bank’s, or someone has a problem.</p>
+  <div class="scene" data-scene="lg"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One line per request: user, model, provider, pieces in and out, ₹, ms, cached, fallback, status.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Ravi: 30% of the requests, 93% of the money</b>, long summaries on the large model. North: 96% of the cost.</p>
+  <p style="max-width:78ch;color:var(--body)">The log’s pieces equal each provider’s bill exactly, because it records the provider’s own usage numbers.</p>
+  <div class="scroll"><table><thead><tr><th></th><th>Requests</th><th>₹ spent</th><th>Share</th><th>From cache</th><th>Fell back</th></tr></thead><tbody><tr><td>ravi</td><td>60</td><td>₹2.048</td><td><b>93%</b></td><td>0</td><td>5</td></tr><tr><td>meera</td><td>40</td><td>₹0.093</td><td>4%</td><td>35</td><td>1</td></tr><tr><td>asha</td><td>100</td><td>₹0.066</td><td>3%</td><td>65</td><td>0</td></tr><tr><td>north</td><td>59</td><td>₹2.118</td><td>96%</td><td>–</td><td>–</td></tr><tr><td>south</td><td>41</td><td>₹0.090</td><td>4%</td><td>–</td><td>6</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one of Ravi’s lines</h3>
+  <ol class="oneline"><li>132 pieces in, 71 out, on north (large).</li><li>132 × ₹80 + 71 × ₹400 = ₹10,560 + ₹28,400 per million.</li><li>= ₹0.039 for this request; 60 such: about ₹2.05.</li><li>Asha’s small-model answers: about ₹0.0007 each, 55 times cheaper.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Log every request, including refusals and errors.</li><li>Use the provider’s usage numbers, not your own count.</li><li>Group by user, feature, model and provider.</li><li>Reconcile with the bills every month.</li><li>Keep prompts out of the cost log; store them separately if at all.</li></ul></div>
+  <details class="code"><summary>Python: the log, grouped and reconciled</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_5.py</a></div><pre><code><span class="c"># Purpose: a cost log line for every request, then the questions it answers: who spent what, on which model and provider, how fast; and a check that the log adds up to exactly what the providers will bill.</span>
+import asyncio, json, random, numpy as np
+from collections import defaultdict
+from providers import start_both
+from gateway import Gateway, GatewayError, two_routes, PRICES
+
+north, south = start_both(); north.reset(ms=60, token_ms=1, fail=.1); south.reset(ms=40, token_ms=1)
+gw = Gateway(two_routes(north, south), cache=True)
+async def traffic():
+    r = random.Random(0); jobs = []
+    for i in range(100): jobs.append(("asha", "small", f"Short question {r.randrange(40)} about delivery?", 40))
+    for i in range(60): jobs.append(("ravi", "large", "Summarise this complaint: " + "the blender arrived broken and support never called back. " * 12 + str(i), 200))
+    for i in range(40): jobs.append(("meera", "large", f"What is the return window for item {i % 5}?", 60))
+    r.shuffle(jobs)
+    for user, model, q, n in jobs:
+        try: await gw.chat(user, model, [{"role": "user", "content": q}], n)
+        except GatewayError: pass
+asyncio.run(traffic())
+with open("/tmp/gateway_log.jsonl", "w") as f:
+    for e in gw.log: f.write(json.dumps(e) + "\n")
+print("one line of the log:", open("/tmp/gateway_log.jsonl").readline().strip())
+
+L = [json.loads(l) for l in open("/tmp/gateway_log.jsonl")]
+by = defaultdict(lambda: dict(n=0, cost=0., pin=0, pout=0, ms=[], cached=0, fallback=0))
+for e in L:
+    for k in (("user", e["user"]), ("provider", e["provider"])):
+        b = by[k]; b["n"] += 1; b["cost"] += e["cost"]; b["pin"] += e["input"]; b["pout"] += e["output"]; b["ms"].append(e["ms"]); b["cached"] += e["cached"]; b["fallback"] += e["fallback"]
+total = sum(e["cost"] for e in L)
+print(f"\n{'':16} | requests | ₹ spent | share | pieces in / out | slowest 5% | from cache | fell back")
+for key in sorted(by, key=lambda k: (k[0], -by[k]["cost"])):
+    b = by[key]; print(f"{key[0][:4]} {key[1]:11} | {b['n']:8} | ₹{b['cost']:6.3f} | {b['cost'] / total:4.0%}  | {b['pin']:6,} / {b['pout']:6,} | {np.percentile(b['ms'], 95):6.0f} ms  | {b['cached']:6}     | {b['fallback']:4}")
+for p in (north, south):
+    mine = [e for e in L if e["provider"] == p.name]; pin, pout = sum(e["input"] for e in mine), sum(e["output"] for e in mine)
+    price = PRICES["north-large" if p.name == "north" else "south-small"]
+    print(f"{p.name} bills {p.bill['input']:,} in, {p.bill['output']:,} out = ₹{(p.bill['input'] * price[0] + p.bill['output'] * price[1]) / 1e6:.3f}; "
+          f"our log says {pin:,} / {pout:,}: {'the same' if (pin, pout) == (p.bill['input'], p.bill['output']) else 'DIFFERENT'}")
+
+<span class="c"># Output:</span>
+<span class="c"># one line of the log: {"t": 1798682918.143, "user": "ravi", "model": "large", "provider": "north", "input": 132, "output": 71, "cost": 0.03896, "ms": 150.8, "cached": false, "fallback": false, "status": 200}</span>
+<span class="c"># </span>
+<span class="c">#                  | requests | ₹ spent | share | pieces in / out | slowest 5% | from cache | fell back</span>
+<span class="c"># prov north       |       59 | ₹ 2.118 |  96%  |  7,316 /  3,832 |    160 ms  |      0     |    0</span>
+<span class="c"># prov south       |       41 | ₹ 0.090 |   4%  |  1,059 /  1,788 |    119 ms  |      0     |    6</span>
+<span class="c"># prov cache       |      100 | ₹ 0.000 |   0%  |      0 /      0 |      0 ms  |    100     |    0</span>
+<span class="c"># user ravi        |       60 | ₹ 2.048 |  93%  |  7,920 /  3,950 |    160 ms  |      0     |    5</span>
+<span class="c"># user meera       |       40 | ₹ 0.093 |   4%  |     70 /    270 |    107 ms  |     35     |    1</span>
+<span class="c"># user asha        |      100 | ₹ 0.066 |   3%  |    385 /  1,400 |     97 ms  |     65     |    0</span>
+<span class="c"># north bills 7,316 in, 3,832 out = ₹2.118; our log says 7,316 / 3,832: the same</span>
+<span class="c"># south bills 1,059 in, 1,788 out = ₹0.090; our log says 1,059 / 1,788: the same</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “design the layer between our apps and the model providers”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Route</b><span>one API, adapters</span></div><div><b>2. Survive</b><span>retry, fallback, breaker</span></div><div><b>3. Limit</b><span>budgets, rate limits</span></div><div><b>4. Save and see</b><span>cache, cost log</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d put a gateway between all apps and providers. Apps call one OpenAI-compatible API with a model name; the gateway maps it to a route of providers and translates requests and responses per provider, returning one shape with usage and cost; in my build that hop cost under 2 ms. For reliability it retries once and falls back on 429, 5xx and timeouts, with short timeouts and a circuit breaker, but never on 400 or 401, which are our own bugs and must fail loudly. Each user or feature has a token budget: the gateway reserves the worst case, question plus max_tokens, atomically before calling and settles the real usage after, otherwise a burst of parallel requests overspends; in my test check-then-count went 40% over. An exact-match cache keyed on everything that changes the answer, only for temperature 0 and with model and prompt versions in the key, cut cost to 6% on FAQ-like traffic, but without invalidation it served hundreds of stale answers after a policy change. Every request writes a cost line with the provider’s own usage numbers, so spend can be attributed to users and features and reconciled with the bills exactly.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you run the budget counter on 10 gateway machines?</li><li>How do you stream responses through the gateway and still log usage?</li><li>A provider’s price changes tomorrow. What changes in the gateway?</li><li>How would you route cheap questions to the small model automatically?</li><li>What do you put in the cache key for a multi-tenant product?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Build or buy</th><td>Open-source or managed gateways exist; build only what’s specific (budgets by your org chart, your evals).</td></tr><tr><th>Error classes</th><td>Classify every error: ours (4xx, fail loudly), theirs (429, 5xx, timeouts: retry or fall back), and unknown.</td></tr><tr><th>Shared state</th><td>Budgets, rate limits and breakers live in Redis or similar, atomic, so every gateway machine agrees.</td></tr><tr><th>Fallback policy</th><td>Which model may stand in for which is a product decision, evaluated and versioned.</td></tr><tr><th>Streaming</th><td>Pass streams through; count usage from the final event, and still enforce budgets with reservations.</td></tr><tr><th>Keys and secrets</th><td>Provider keys live only in the gateway; apps get their own keys, which can be revoked per app.</td></tr><tr><th>Observability</th><td>Cost, latency, errors and fallback share per provider, model, user and feature, with alerts.</td></tr><tr><th>Data rules</th><td>Per-tenant caches, prompt logging only where allowed, regional routing for data residency.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Add a circuit breaker to the gateway: after 3 failures in a row skip north for 2 s, then let one request try it again.</p>
+  <p style="max-width:78ch;color:var(--body)">Compare with plain fallback while north hangs for 3 s: how many requests wait for the 1 s timeout, and how many go to north.</p>
+  <details class="code"><summary>Solution: a circuit breaker on top of fallback</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b20_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b20_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: a circuit breaker in the gateway. After 3 failures in a row north is skipped for 2 s, then one request tries it again. Compared with plain fallback while north hangs for 3 s.</span>
+import asyncio, time, numpy as np
+from providers import start_both
+from gateway import Gateway, two_routes
+
+class Breaker(Gateway):
+    def __init__(s, *a, fails=3, rest=2., **k): super().__init__(*a, **k); s.fails, s.rest, s.state = fails, rest, {}
+    def usable(s, a):
+        st = s.state.setdefault(a.name, dict(bad=0, until=0., trial=False))
+        if st["bad"] &lt; s.fails: return True                       <span class="c"># closed: everything goes through</span>
+        if time.monotonic() &lt; st["until"] or st["trial"]: return False   <span class="c"># open: skip it (or one trial is already on its way)</span>
+        st["trial"] = True; return True                            <span class="c"># half open: let exactly one request try</span>
+    def report(s, a, ok):
+        st = s.state.setdefault(a.name, dict(bad=0, until=0., trial=False)); st["trial"] = False
+        if ok: st["bad"] = 0
+        else: st["bad"] += 1; st["until"] = time.monotonic() + s.rest if st["bad"] &gt;= s.fails else st["until"]
+
+north, south = start_both(); north.reset(ms=60, token_ms=1); south.reset(ms=60, token_ms=1)
+async def run(gw, n=300, every=.02):                                <span class="c"># 300 requests over 6 s; north hangs from second 1 to 4</span>
+    t = time.monotonic(); north.cfg["hang"] = (t + 1, t + 4); north.bill["requests"] = 0
+    async def one(i): await asyncio.sleep(i * every); return await gw.chat("asha", "large", [{"role": "user", "content": f"q{i}"}], 30)
+    R = await asyncio.gather(*[one(i) for i in range(n)]); ms = [r["ms"] for r in R]
+    return np.percentile(ms, 50), np.percentile(ms, 95), sum(r["ms"] &gt; 900 for r in R), north.bill["requests"]
+print(f"{'':28} | half wait under | slowest 5% | waited &gt; 0.9 s | sent to north")
+res = {}
+for name, gw in (("fallback after a 1 s timeout", Gateway(two_routes(north, south), timeout=1.)), ("… plus a circuit breaker", Breaker(two_routes(north, south), timeout=1.))):
+    res[name] = asyncio.run(run(gw)); p50, p95, slow, sent = res[name]
+    print(f"{name:28} | {p50:8.0f} ms     | {p95:6.0f} ms  | {slow:6}         | {sent:5}")
+a, b = res.values()
+print(f"50 requests arrive each second; the first 3 timeouts only come back after 1 s, so about 50 were already waiting when the breaker opened")
+assert b[2] &lt; a[2] / 2, "the breaker should spare most requests the 1 s wait"
+assert b[3] &lt; a[3], "and send fewer requests to the hanging provider"
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c">#                              | half wait under | slowest 5% | waited &gt; 0.9 s | sent to north</span>
+<span class="c"># fallback after a 1 s timeout |      614 ms     |   1120 ms  |    150         |   300</span>
+<span class="c"># … plus a circuit breaker     |       97 ms     |   1103 ms  |     53         |   146</span>
+<span class="c"># 50 requests arrive each second; the first 3 timeouts only come back after 1 s, so about 50 were already waiting when the breaker opened</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does the cache save?</h2>
+  <p class="lede">Traffic, sizes, prices and hit rate → the daily bill with and without the cache.</p>
+  <div class="calc">
+   <div>
+    <label for="rQ">Requests a day<input id="rQ" type="number" inputmode="decimal" min="0" step="any" value="100000"></label>
+    <label for="pI">Pieces in per request<input id="pI" type="number" inputmode="decimal" min="0" step="any" value="500"></label>
+    <label for="pO">Pieces out per request<input id="pO" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <label for="iP">₹ per million in<input id="iP" type="number" inputmode="decimal" min="0" step="any" value="80"></label>
+    <label for="oP">₹ per million out<input id="oP" type="number" inputmode="decimal" min="0" step="any" value="400"></label>
+    <label for="hR">Cache hits, %<input id="hR" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100000|500|200|80|400|30">an assistant</button><button class="chip" type="button" data-p="100000|300|100|80|400|90">an FAQ bot</button><button class="chip" type="button" data-p="100000|500|200|9|45|30">the small model</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>1.6 ms</b><span>gateway hop</span></div><div><b>401 / 400</b><span>wrong format to south</span></div><div><b>70% → 100%</b><span>fallback, north failing 30%</span></div><div><b>50%</b><span>retries in an outage</span></div><div><b>1.47 s</b><span>hang, 1 s timeout</span></div><div><b>0</b><span>south calls on a 401</span></div><div><b>71</b><span>ravi’s refused requests</span></div><div><b>+810</b><span>burst, check then count</span></div><div><b>94%</b><span>cache hits, FAQ traffic</span></div><div><b>498</b><span>stale answers, no expiry</span></div><div><b>93%</b><span>one user’s share</span></div><div><b>= bill</b><span>log reconciled</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B20 in AI Engineer, Volume 5. That was B20. Next: B21, tracing and monitoring an LLM app: spans for each step, tokens, cost and time, judging a sample of answers, one useful alert, and turning a bad trace into an eval case.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"One gateway, two providers","objects":[{"id":"g","type":"lb","x":90,"y":110,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"","pb":1},{"id":"n","type":"box","x":200,"y":80,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":""},{"id":"s","type":"box","x":200,"y":140,"w":1.2,"d":1.2,"h":1.2,"t":"teal","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Answered: north only vs with fallback","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.4,"t":"red","name":"70%"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2,"t":"lime","name":"100%"}],"steps":[{"o":{},"f":[]}]},"one":{"own":1,"vb":[420,256],"label":"One door, two providers","mean":{"purple":"Gateway","blue":"North (OpenAI style)","teal":"South (Anthropic style)","red":"Refused","lime":"Same shape back"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"app","who":1},{"id":"g","type":"lb","x":150,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"gateway","pb":1},{"id":"n","type":"server","x":262,"y":140,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"north","pa":"r"},{"id":"s","type":"server","x":262,"y":205,"w":1.2,"d":1.2,"h":1.3,"t":"teal","name":"south","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"one API in front of two"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"north answers with","rows":["choices[0].message","usage.prompt_tokens","south answers with","content[0].text"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Two providers, two formats","m":[["North","choices, prompt_tokens"],["South","content, input_tokens"],["South","system text apart"],["South","max_tokens required"]],"o":{"z":{"p":"=two plugs, two sockets","pt":"gray"}},"f":[{"p":["u","n"],"t":"blue","r":2},{"p":["u","s"],"t":"teal","r":2}],"what":"Two pretend providers run on this machine, like two real ones: <b>north<\/b> answers OpenAI style (text in choices, pieces in usage.prompt_tokens), <b>south<\/b> Anthropic style (text in content, usage.input_tokens; the system text is a field of its own, max_tokens required, the key in another header). Without a gateway every app learns both.","say":"Provider API differences.","ask":["Why not just pick one provider?","Prices, limits, outages and models change; switching later means changing every app."]},{"title":"North’s request to south: 401","m":[["Wrong header","401 invalid key"],["No max_tokens","400 required"],["Each app","would have to know"],["Fix","translate in one place"]],"o":{"s":{"t":"red"},"k":{"t":"red","nm":"sent the wrong way","rows":["north’s shape → south","  401 invalid key","no max_tokens","  400 required"],"hl":{"1":"red","3":"red"}},"z":{"p":"=right words, wrong language","pt":"red"}},"f":[{"p":["u","s"],"t":"red","r":2}],"what":"Send north’s request to south and it’s refused: <b>401<\/b>, because the key goes in a different header; leave out max_tokens and it’s <b>400<\/b>. Small differences, each a bug in some app. The gateway keeps one translator per provider, in one place.","say":"Adapter pattern.","ask":["What else differs between providers?","Tool-call formats, streaming events, error shapes, stop reasons, token counting, rate-limit headers."]},{"title":"Through the gateway: one shape","m":[["Request","OpenAI style, always"],["Answer","text, pieces, ₹, provider"],["large","₹14.08 per 1,000"],["small","₹1.55 per 1,000"]],"o":{"u":{"t":"blue"},"g":{"t":"purple"},"s":{"t":"teal"},"k":{"t":"lime","nm":"the gateway’s answer","rows":["text, input, output","cost, provider","cached, fallback, ms","same for both"],"hl":{"0":"lime"}},"z":{"p":"=one socket for every plug","pt":"lime"}},"f":[{"p":["u","g","n"],"t":"blue","r":2},{"p":["u","g","s"],"t":"teal","r":2}],"what":"The app asks the gateway for a model name, “large” or “small”, in one format. It translates, calls, translates back, and adds what it knows: <b>the provider used, pieces, cost<\/b>. The same question costs ₹14.08 per thousand answers on large, ₹1.55 on small.","say":"Unified LLM API.","ask":["Who chooses north or south?","The gateway, from a route per model name; apps only name the model."]},{"title":"The usual OpenAI client, +1.6 ms","m":[["Client","OpenAI library"],["base_url","the gateway"],["Straight to north","1.1 ms"],["Through the gateway","2.7 ms"]],"o":{"u":{"t":"blue"},"g":{"t":"purple"},"k":{"t":"purple","nm":"cost of the hop","rows":["straight  1.1 ms","gateway   2.7 ms","adds      1.6 ms","model   200–600 ms"],"hl":{"2":"purple"}},"z":{"p":"=a door costs almost nothing","pt":"purple"}},"f":[{"p":["u","g","n"],"t":"blue","r":3}],"what":"The gateway speaks OpenAI style, so the ordinary OpenAI library works with only base_url changed, for both models. The extra hop costs <b>1.6 ms<\/b> (provider delay set to zero to measure it), against model answers of hundreds of milliseconds.","say":"Gateway latency overhead.","ask":["When would the overhead matter?","For thousands of tiny calls; then run the gateway close to the apps, or as a library."]}]},"fb":{"own":1,"vb":[420,256],"label":"When north fails","mean":{"blue":"North","teal":"South","red":"Failed","purple":"Gateway","lime":"Answered"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"app","who":1},{"id":"g","type":"lb","x":150,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"gateway","pb":1},{"id":"n","type":"server","x":262,"y":140,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"north","pa":"r"},{"id":"s","type":"server","x":262,"y":205,"w":1.2,"d":1.2,"h":1.3,"t":"teal","name":"south","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"200 requests in 4 s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"north fails 30%","rows":["north only    70%","1 retry       93%","then south   100%","  30% by south"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"North fails 30%: 70% answered","m":[["North errors","30% (503)"],["Answered","!70%"],["Users see","an error in 3 of 10"],["Cost","₹13.12 per 1,000"]],"o":{"n":{"t":"red"},"z":{"p":"=one provider, its bad day","pt":"red"}},"f":[{"p":["u","g","n"],"t":"blue","r":3,"x":0.3}],"what":"North fails 30% of requests at random with 503. With only north, <b>70% are answered<\/b>; three users in ten see an error. That’s the baseline the gateway has to improve.","say":"Provider failures.","ask":["How often do real providers fail?","Mostly they don’t; but rate limits, overloads and outages come in bursts, usually when you’re busy."]},{"title":"1 retry 93%; then south 100%","m":[["1 retry on north","93%"],["Then south","!100%"],["By south","30%"],["Cost","₹9.57 per 1,000"]],"o":{"n":{"t":"red"},"s":{"t":"lime"},"k":{"t":"lime","nm":"north fails 30%","rows":["north only    70%","1 retry       93%","then south   100%","₹13.12 → ₹9.57"],"hl":{"2":"lime"}},"z":{"p":"=a second door","pt":"lime"}},"f":[{"p":["u","g","n"],"t":"blue","r":3,"x":0.3},{"p":["g","s"],"t":"teal","r":1}],"what":"One retry on north: 93% (two failures in a row are rarer). Falling back to south: <b>100%<\/b>, south answering 30%. The cost even falls to ₹9.57 per thousand, because south is cheaper; but those answers come from a different model, which the log has to show.","say":"Retry and fallback.","ask":["Is a fallback answer as good?","Not necessarily: another model, maybe weaker. Measure it on your evals and decide which models may stand in."]},{"title":"An outage: retries don’t help","m":[["North down","second 1 to 3"],["1 retry","50%"],["Then south","100%"],["Hangs instead","1 s timeout, 1.47 s"]],"o":{"n":{"t":"red","dead":1},"s":{"t":"lime"},"k":{"t":"red","nm":"north down 2 s of 4","rows":["north only    50%","1 retry       50%","then south   100%","hang: 1.47 s p95"],"hl":{"1":"red"}},"z":{"p":"=retrying a closed shop","pt":"red"}},"f":[{"p":["u","g","s"],"t":"teal","r":3}],"what":"North down for 2 of the 4 seconds: a retry hits the same outage, <b>still 50%<\/b>; fallback gives 100%. If north hangs instead of failing, the gateway waits out its 1 s timeout first: everyone gets an answer, the slowest 5% after 1.47 s. Short timeouts make fallback fast.","say":"Outages and timeouts.","ask":["How would you avoid even the 1 s wait?","A circuit breaker: after a few failures skip north for a while (the exercise)."]},{"title":"Never on 401: south asked 0 times","m":[["Old key on north","401"],["Fallback","!no"],["South asked","0 times"],["If 401 fell back","nobody notices"]],"o":{"n":{"t":"red","dead":0},"s":{"t":"gray"},"u":{"t":"red"},"k":{"t":"red","nm":"our own mistake","rows":["old key: 401","south asked 0 times","with fallback on 401:","  answers, no alarm"],"hl":{"1":"red"}},"z":{"p":"=fail loudly on our bugs","pt":"red"}},"f":[{"p":["u","g","n"],"t":"red","r":2}],"what":"An expired key on north is <b>our<\/b> mistake: the gateway returns 401 and asks south 0 times. If 401 also fell back, every answer would quietly come from south, at another price and quality, and nobody would notice the broken key. Fall back on 429, 5xx and timeouts; not on 400 or 401.","say":"Which errors to fail over.","ask":["What about 429 (rate limit)?","Fall back, or wait as Retry-After says; it’s the provider’s limit, not our bug."]}]},"bu":{"own":1,"vb":[420,222],"label":"A daily allowance per user","mean":{"blue":"Answered","red":"Refused","amber":"Reserved","purple":"Gateway","lime":"Within budget"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"users"},{"id":"g","type":"lb","x":150,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"gateway","pb":1},{"id":"n","type":"server","x":262,"y":140,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"north","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"2,000 pieces a day each"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one request","rows":["question      15","max_tokens   100","reserves     115","really uses 57–74"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"2,000 pieces a day each","m":[["Budget","2,000 pieces a day"],["Asha","8 asked, 484 used"],["Meera","12 asked, 746 used"],["Refused","0"]],"o":{"z":{"p":"=an allowance, not a wall","pt":"lime"}},"f":[{"p":["u","g","n"],"t":"blue","r":2}],"what":"Each user gets <b>2,000 pieces a day<\/b>. Before a request goes out, the gateway checks the most it can cost: the question plus max_tokens, 115 here. Asha and Meera stay far inside: 484 and 746 used, nothing refused.","say":"Per-user token quotas.","ask":["Why count pieces, not requests?","A request can cost 50 pieces or 50,000; pieces are what the bill counts."]},{"title":"Ravi’s loop: stopped at 1,940","m":[["Ravi","100 requests (a loop)"],["Answered","29"],["Refused","!71"],["Last refusal","“60 pieces left today”"]],"o":{"u":{"t":"red"},"g":{"t":"red"},"k":{"t":"red","nm":"ravi","rows":["answered      29","refused       71","used       1,940","429: 60 left"],"hl":{"1":"red"}},"z":{"p":"=one loop can’t eat the bill","pt":"red"}},"f":[{"p":["u","g"],"t":"red","r":4}],"what":"Ravi’s app has a loop: 100 requests in half a second. After 29 the next one could go over, and the gateway answers <b>429 with “60 pieces left today”<\/b>, without calling north. Asha and Meera aren’t affected. One broken client can’t spend everyone’s money.","say":"Budget enforcement.","ask":["Why 429 and not 403?","It’s a limit that resets; 429 tells the client to back off, and the message says why."]},{"title":"20 at once: +810 over budget","m":[["Left","500 pieces"],["Rule","check, count afterwards"],["Answered","20"],["Used","!2,810 of 2,000"]],"o":{"u":{"t":"red"},"g":{"t":"red"},"n":{"t":"red"},"k":{"t":"red","nm":"check, then count","rows":["500 left","20 pass the check","used 2,810","810 over"],"hl":{"3":"red"}},"z":{"p":"=everyone saw the same 500","pt":"red"}},"f":[{"p":["u","g","n"],"t":"red","r":8}],"what":"Now 20 requests arrive at the same moment with 500 pieces left. If the gateway only checks, and counts after the answer, <b>all 20 see “500 left”<\/b> and pass: 2,810 used, 810 over. A race: the check and the counting are seconds apart.","say":"Race conditions in quota checks.","ask":["Where else does this race appear?","Any check-then-act on shared counters: stock, seats, rate limits. Reserve atomically."]},{"title":"Reserve first: never over","m":[["Reserve","115 per request"],["Answered","4"],["Used","1,734 of 2,000"],["Unused","266: the price of safety"]],"o":{"u":{"t":"lime"},"g":{"t":"purple"},"n":{"t":"blue"},"k":{"t":"amber","nm":"reserve, then settle","rows":["reserve 115 each","4 fit in 500","settle: real 57–74","266 left unused"],"hl":{"1":"amber"}},"z":{"p":"=reserve, then settle","pt":"amber"}},"f":[{"p":["u","g","n"],"t":"blue","r":3}],"what":"Reserving the most it can cost before calling, and settling the real amount after, <b>never goes over<\/b>: 4 requests fit in 500, 1,734 used. The price: answers used only 57–74 pieces, so 266 stay unused. A lower max_tokens reserves less and fits more.","say":"Reservation pattern.","ask":["How do you do this across several gateway machines?","An atomic counter in Redis (INCRBY with a check, or a Lua script), not a dict in memory."]}]},"ca":{"own":1,"vb":[420,222],"label":"The same question twice","mean":{"blue":"Asked","lime":"From the cache","amber":"Not cachable","red":"Stale","purple":"Gateway"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"users"},{"id":"g","type":"lb","x":150,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"gateway","pb":1},{"id":"c","type":"box","x":150,"y":96,"w":1.1,"d":1.1,"h":0.8,"t":"amber","name":"cache","pa":"r"},{"id":"n","type":"server","x":262,"y":140,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"north","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"1,000 requests, 60 questions"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the key","rows":["model + all messages","+ max_tokens","temperature 0 only","sha256 of all that"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Same text, temperature 0: 94% hits","m":[["Hits","94%"],["Cost","6% of no cache"],["From the cache","0.0 ms"],["Asked","102 ms"]],"o":{"c":{"t":"lime"},"z":{"p":"=answer once, serve many","pt":"lime"}},"f":[{"p":["u","g","c"],"t":"lime","r":4},{"p":["g","n"],"t":"blue","r":1}],"what":"1,000 requests from 50 users, 60 shop questions, a few very popular. Key: a hash of the model, every message and max_tokens. <b>94% are answered from the cache<\/b>, at 6% of the cost and in no time instead of 102 ms. Real traffic with free text repeats far less; FAQ-like traffic repeats a lot.","say":"Exact-match response caching.","ask":["Why must the system text be in the key?","It changes the answer: two apps with different instructions must not share answers."]},{"title":"Temperature 0.7: never cached","m":[["20% at 0.7","not cachable"],["Hits","!76%"],["Cost","25%"],["Why","a varied answer is wanted"]],"o":{"c":{"t":"lime"},"k":{"t":"amber","nm":"not in the cache","rows":["temperature > 0","the user wants a","different answer","each time"],"hl":{"0":"amber"}},"z":{"p":"=variety can’t be stored","pt":"amber"}},"f":[{"p":["u","g","c"],"t":"lime","r":3},{"p":["g","n"],"t":"amber","r":2}],"what":"Requests with temperature 0.7 ask for a different answer each time, so they’re <b>never served from the cache<\/b>: with 20% of them, hits fall to 76% and cost rises to 25%. Caching them would silently turn variety off.","say":"Cacheability rules.","ask":["Would you cache with a fixed seed?","Only if the provider guarantees the same output for the same seed, which most don’t promise."]},{"title":"Typed differently 72%, normalised 94%","m":[["“kettle?” vs “Kettle”","different keys"],["Hits","!72%"],["Lower case, no “?”","94% again"],["Risk","merging what differs"]],"o":{"c":{"t":"lime"},"k":{"t":"lime","nm":"normalise first","rows":["as typed      72%","lower case, trim,","no final “?”  94%","meaning kept?"],"hl":{"2":"lime"}},"z":{"p":"=one exact letter apart","pt":"amber"}},"f":[{"p":["u","g","c"],"t":"lime","r":3},{"p":["g","n"],"t":"blue","r":2}],"what":"People type the same question differently: capitals, a missing “?”, a double space. Exact match sees new keys: <b>72%<\/b>. Lower-casing, trimming and dropping a final “?” before the key brings it back to 94%. Normalise only what can’t change the meaning; anything smarter is a semantic cache (topic 119).","say":"Key normalisation.","ask":["What normalisation would be dangerous?","Removing numbers, negations or names: “not refundable” must never match “refundable”."]},{"title":"The policy changes: 498 stale answers","m":[["After request 500","answers change"],["Kept for ever","!498 old answers"],["Live 2 s","17 old, hits 62%"],["Also","clear on change"]],"o":{"c":{"t":"red"},"k":{"t":"red","nm":"after the change","rows":["for ever   498 old","2 s life    17 old","  hits 94% → 62%","or: clear on change"],"hl":{"0":"red"}},"z":{"p":"=fast and wrong","pt":"red"}},"f":[{"p":["u","g","c"],"t":"red","r":4}],"what":"The returns policy is rewritten after request 500 and the model’s answers change. A cache kept for ever serves <b>498 old answers<\/b>. Entries that live 2 seconds: 17 old, but hits fall to 62%. Best of both: clear the affected entries when the policy, prompt or model version changes.","say":"Cache invalidation.","ask":["How do you clear “the affected entries”?","Put the prompt version, model version and document versions in the key; a change makes new keys."]}]},"lg":{"own":1,"vb":[420,222],"label":"One line per request","mean":{"blue":"North","teal":"South","lime":"Cache","red":"Most of the bill","gray":"Log"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"ravi","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"meera","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"asha","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"N","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"S","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"share of ₹ (N north, S south)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one log line","rows":["user, model, provider","pieces in and out","₹, ms, cached,","fallback, status"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"One line for every request","m":[["Fields","user, model, provider"],["Also","pieces, ₹, ms"],["And","cached, fallback, status"],["Requests","200"]],"o":{"z":{"p":"=write it down every time","pt":"gray"}},"f":[],"what":"Every request writes one line: <b>user, model name, provider, pieces in and out, ₹, milliseconds, from cache, fell back, status<\/b>. Refusals and errors too. 200 requests from 3 users, north failing 10% and falling back, a cache on.","say":"Structured request logging.","ask":["What must never be in the log?","The prompts and answers themselves, unless allowed and protected: they may hold personal data (topic 140)."]},{"title":"Ravi: 93% of the money","m":[["Ravi","₹2.048 (93%)"],["Meera","₹0.093 (4%)"],["Asha","₹0.066 (3%)"],["Ravi’s requests","60 of 200"]],"o":{"x1":{"t":"red","h":2.4,"p":"=93%"},"x2":{"t":"gray","h":0.15,"p":"=4%"},"x3":{"t":"gray","h":0.12,"p":"=3%"},"k":{"t":"red","nm":"per user","rows":["ravi   60  ₹2.048","meera  40  ₹0.093","asha  100  ₹0.066","ravi: long questions"],"hl":{"0":"red"}},"z":{"p":"=one user, most of the bill","pt":"red"}},"f":[],"what":"Grouped by user: Ravi sends 30% of the requests and spends <b>93% of the money<\/b>: long complaints to summarise, on the large model, never repeated. Asha sends half the requests for 3%. Without per-user lines nobody could say who the bill is for.","say":"Cost attribution.","ask":["What would you do about Ravi?","Look at the use case: a smaller model for summaries, shorter inputs, or a budget for that feature."]},{"title":"North: 96% of the cost","m":[["North","59 answers, ₹2.118"],["South","41, ₹0.090 (6 fallbacks)"],["Cache","100, ₹0"],["Slowest 5%","160 / 119 ms"]],"o":{"x1":{"t":"red","h":2.4,"p":"=93%"},"x2":{"t":"gray","h":0.15,"p":"=4%"},"x3":{"t":"gray","h":0.12,"p":"=3%"},"x4":{"t":"blue","h":2.45,"p":"=96%"},"x5":{"t":"teal","h":0.14,"p":"=4%"},"k":{"t":"blue","nm":"per provider","rows":["north   59  ₹2.118","south   41  ₹0.090","cache  100  ₹0","6 fell back to south"],"hl":{"0":"blue"}},"z":{"p":"=where the money goes","pt":"blue"}},"f":[],"what":"Grouped by provider: north answered 59 and cost <b>₹2.118, 96%<\/b>; south 41, of them 6 fallbacks; the cache 100, for nothing. The same lines give speed per provider (slowest 5%: 160 and 119 ms) and how often fallback happened.","say":"Provider-level metrics.","ask":["Which number would you alert on?","Fallback share and error rate per provider; a jump means an outage or a broken key."]},{"title":"Adds up to the bill exactly","m":[["North bills","7,316 in, 3,832 out"],["Our log","7,316 / 3,832"],["South","1,059 / 1,788: the same"],["Verdict","reconciled"]],"o":{"x1":{"t":"red","h":2.4,"p":"=93%"},"x2":{"t":"gray","h":0.15,"p":"=4%"},"x3":{"t":"gray","h":0.12,"p":"=3%"},"x4":{"t":"lime","h":2.45,"p":"=96%"},"x5":{"t":"lime","h":0.14,"p":"=4%"},"k":{"t":"lime","nm":"log vs bill","rows":["north 7,316 / 3,832","  same","south 1,059 / 1,788","  same"],"hl":{"1":"lime","3":"lime"}},"z":{"p":"=check it against the bill","pt":"lime"}},"f":[],"what":"Finally the check: the pieces in the log add up to <b>exactly what each provider will bill<\/b>, north 7,316 in and 3,832 out, south 1,059 and 1,788. Because the log takes the provider’s own usage numbers, not an estimate. Reconcile every month; a difference means lost lines or wrong counting.","say":"Billing reconciliation.","ask":["Why use the provider’s numbers, not your own count?","Tokenizers differ between providers; only their count matches their bill."]}]}};
+const QA=[{"g":"One API","q":"Why put a gateway in front of providers?","a":"One API for all apps; keys, routing, limits, caching and logging in one place."},{"g":"One API","q":"What does an adapter do?","a":"Translates the common request to one provider’s format and its answer back."},{"g":"One API","q":"Name two differences between the two formats.","a":"Where the system text goes and where the text and usage come back; south needs max_tokens."},{"g":"One API","q":"What does the hop cost?","a":"1.6 ms here."},{"g":"Fallback","q":"When do you fall back?","a":"On 429, 5xx and timeouts."},{"g":"Fallback","q":"When must you not fall back?","a":"On 400 or 401: your own bug; falling back hides it."},{"g":"Fallback","q":"Why didn’t a retry help in the outage?","a":"The retry hit the same outage: failures weren’t independent."},{"g":"Fallback","q":"What does a hanging provider cost?","a":"The timeout first: here 1 s, the slowest 5% at 1.47 s."},{"g":"Budget per user","q":"How do you enforce a token budget?","a":"Check the worst case (question + max_tokens) before calling."},{"g":"Budget per user","q":"What went wrong with 20 requests at once?","a":"Check-then-count let all 20 through: 810 over."},{"g":"Budget per user","q":"How does reservation fix it?","a":"Reserve the worst case atomically, settle the real usage after."},{"g":"Budget per user","q":"What does reservation cost?","a":"Conservative: 266 pieces left unused in the burst."},{"g":"Exact-match cache","q":"What goes in the cache key?","a":"Model, every message including system, max_tokens, and versions."},{"g":"Exact-match cache","q":"Why not cache temperature 0.7?","a":"The user wants a different answer each time."},{"g":"Exact-match cache","q":"What happened after the policy changed?","a":"A cache kept for ever served 498 old answers."},{"g":"Cost log","q":"What goes in a cost log line?","a":"User, model, provider, pieces in/out, ₹, ms, cached, fallback, status."},{"g":"Cost log","q":"Why use the provider’s usage numbers?","a":"They match the bill; your own count may use another tokenizer."},{"g":"Cost log","q":"What did the log reveal?","a":"One user spent 93% of the money."},{"g":"Leading","q":"Finance asks which team spent ₹4 lakh last month. Can you answer?","a":"Yes, if every request is logged with user, feature and team; otherwise not."},{"g":"Leading","q":"A provider has an outage during your launch. What should already be in place?","a":"Fallback routes evaluated in advance, short timeouts, a breaker, alerts on fallback share."},{"g":"Leading","q":"Build our own gateway or use an existing one?","a":"Use an existing one for the basics; build the parts specific to your org (budgets, evals, data rules)."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["rQ","pI","pO","iP","oP","hR"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(r,i,o,ip,op,h,f)=>{const per=(i*ip+o*op)/1e6,day=r*per,withc=day*(1-Math.min(h,100)/100);return ['₹'+f(Math.round(withc),0),'a day with the cache','Without it: ₹'+f(Math.round(day),0)+' a day (₹'+f(Math.round(per*1000)/1000,3)+' a request)','Saved: <b>₹'+f(Math.round((day-withc)*30),0)+'</b> a month','Hits come back in milliseconds; the rest at the model’s speed']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>

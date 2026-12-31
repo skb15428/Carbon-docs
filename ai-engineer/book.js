@@ -3641,6 +3641,7 @@
   "B16": "pages/b16-dynamic-batching-server.html",
   "B17": "pages/b17-eval-harness-with-an-llm-judge.html",
   "B18": "pages/b18-classic-ml-project-end-to-end.html",
-  "B19": "pages/b19-serve-and-load-test-an-open-model.html"
+  "B19": "pages/b19-serve-and-load-test-an-open-model.html",
+  "B20": "pages/b20-mini-llm-gateway.html"
  }
 };
