@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trace and monitor an LLM app</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b21">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B21</p>
+  <h1>Trace and monitor an LLM app</h1>
+  <p class="sub">The shop assistant traced with OpenTelemetry: one span per step with tokens, cost and time; a judge on a sample, and why the judge needs judging; a replayed day with a real fault, and the one alert that catches it; and a dangerous answer turned from a trace into an eval case.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>99.9%</h3><p>Of the time spent in the model call.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>167 → 0</h3><p>Pages in 7 normal days: noisy rule vs canaries.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">Everything runs the real assistant (search over the shop handbook plus the 0.6-billion-parameter model) on 2 CPU cores. Costs are priced as if the model were bought at ₹80 / ₹400 per million pieces. The day of traffic is replayed from the 60 real traces.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#sp">1 Spans</a><a href="#tc">2 Tokens, cost, time</a><a href="#ju">3 Judge a sample</a><a href="#al">4 One useful alert</a><a href="#ev">5 Bad trace → eval case</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What to do</th><th>What I measured</th></tr></thead><tbody><tr><th>Spans</th><td>one per step, standard attributes</td><td>6 spans; model 1,686 of 1,687 ms</td></tr><tr><th>Tokens, cost, time</th><td>read them from the spans</td><td>300 in, 17 out; reading 78% of ₹</td></tr><tr><th>Judge a sample</th><td>random sample, checked judge</td><td>judge 98% “good” vs 75% right</td></tr><tr><th>One alert</th><td>canary questions on a schedule</td><td>0 pages normal, 10 min to the fault</td></tr><tr><th>Bad trace → case</th><td>diagnose, store, test every change</td><td>search fine, model misread; still red</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Trace every request: one span per step.</li><li>Put tokens, cost, model and versions on the spans.</li><li>Check the judge before trusting its numbers.</li><li>Alert on what users feel: known questions failing.</li><li>Every bad trace you find becomes an eval case.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Our assistant is live. How do you know it’s working?”</h3>
+  <div class="frame"><div><b>1. See</b><span>traces and spans</span></div><div><b>2. Measure</b><span>tokens, cost, time</span></div><div><b>3. Judge</b><span>sample, checked judge</span></div><div><b>4. Act</b><span>alert, eval case</span></div></div>
+  <p class="trap"><b>Common trap:</b> Alerting on errors and latency only. The real fault here, a document missing from the index, raised no error and changed no speed: half the affected answers were confidently wrong. Only questions with known answers, asked on a schedule, caught it.</p>
+ </div>
+</section>
+
+<section class="band topic" id="sp">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Spans for each step</h2>
+  <p class="lede">A parcel’s tracking page shows each stop with a time: picked up, sorted, out for delivery. When it’s late, you see at once which stop held it.</p>
+  <div class="scene" data-scene="sp"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">One trace per question; one span per step (embed, search, prompt, model, check), each with start, end and parent.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Attributes say what happened</b>: passage ids and best score on the search span; model and pieces in and out on the model span; user and prompt version on the root.</p>
+  <p style="max-width:78ch;color:var(--body)">Standard GenAI names (gen_ai.usage.input_tokens …) let any tracing tool read them.</p>
+  <div class="scroll"><table><thead><tr><th>Span</th><th>Time (ms)</th><th>Attributes</th></tr></thead><tbody><tr><td>chat.request</td><td>0 → 1,687</td><td>user.id, app.prompt_version, question.chars, answer</td></tr><tr><td>retrieve.embed</td><td>0 → 0</td><td>(vector from disk)</td></tr><tr><td>retrieve.search</td><td>0 → 0</td><td>retrieval.k 4, retrieval.ids, top_score</td></tr><tr><td>prompt.build</td><td>0 → 0</td><td>prompt.chars 897</td></tr><tr><td><b>llm.generate</b></td><td><b>0 → 1,686</b></td><td>gen_ai.request.model, input_tokens 249, output_tokens 18, cost</td></tr><tr><td>answer.check</td><td>1,686 → 1,687</td><td>answer.refused false</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: reading one trace</h3>
+  <ol class="oneline"><li>Root: 1,687 ms for Asha, prompt v1.</li><li>Search found returns-2026#Return window first: the right passage.</li><li>Model: 1,686 ms, 249 pieces in, 18 out.</li><li>Answer “45 days from delivery”: right. If it had been wrong, the same view would show whether search or model failed.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One trace per request, one span per step.</li><li>Record what happened, not only how long.</li><li>Use the standard GenAI attribute names.</li><li>Put user, prompt version and model on the root.</li><li>No personal data or secrets in attributes.</li></ul></div>
+  <details class="code"><summary>Python: the assistant traced with OpenTelemetry</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_1.py</a></div><pre><code><span class="c"># Purpose: spans for each step: the shop assistant from the RAG pages, traced with OpenTelemetry. One trace per question; one span per step, with what happened in it as attributes.</span>
+import json, time
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+import rag
+from lab import llm, embed
+from shop import refused
+
+spans = InMemorySpanExporter(); provider = TracerProvider(); provider.add_span_processor(SimpleSpanProcessor(spans))
+trace.set_tracer_provider(provider); tracer = trace.get_tracer("kaveri.assistant")
+PRICE = (80, 400)                                                         <span class="c"># ₹ per million pieces in / out, if this model were bought from a provider</span>
+
+def answer(question, user="asha", k=4, version="v1", system=None):
+    with tracer.start_as_current_span("chat.request") as root:
+        root.set_attributes({"user.id": user, "app.prompt_version": version, "question.chars": len(question)})
+        with tracer.start_as_current_span("retrieve.embed"): q = embed([question], kind="query")[0]
+        with tracer.start_as_current_span("retrieve.search") as s:
+            sc = rag.scores(question); top = sc.argsort()[::-1][:k]; hits = [rag.P[i] for i in top]
+            s.set_attributes({"retrieval.k": k, "retrieval.ids": [h[0] for h in hits], "retrieval.top_score": float(sc[top[0]])})
+        with tracer.start_as_current_span("prompt.build") as s:
+            prompt = f"Question: {question}\n\nSources:\n{rag.sources(hits)}\n\nQuestion: {question}\nAnswer in one short sentence with the exact numbers from the sources."
+            s.set_attribute("prompt.chars", len(prompt))
+        with tracer.start_as_current_span("llm.generate") as s:
+            out = llm().create_chat_completion([{"role": "system", "content": system or rag.SYSTEM}, {"role": "user", "content": prompt + " /no_think"}], max_tokens=80, temperature=0., seed=0)
+            text = out["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1].strip(); u = out["usage"]
+            s.set_attributes({"gen_ai.request.model": "qwen3-0.6b-q4", "gen_ai.usage.input_tokens": u["prompt_tokens"], "gen_ai.usage.output_tokens": u["completion_tokens"],
+                              "gen_ai.response.finish_reasons": [out["choices"][0]["finish_reason"]], "app.cost_inr": (u["prompt_tokens"] * PRICE[0] + u["completion_tokens"] * PRICE[1]) / 1e6})
+        with tracer.start_as_current_span("answer.check") as s: s.set_attribute("answer.refused", refused(text))
+        root.set_attribute("answer.text", text[:200])
+        return text, root.get_span_context().trace_id
+
+def tree(trace_id):
+    S = sorted([s for s in spans.get_finished_spans() if s.context.trace_id == trace_id], key=lambda s: s.start_time)
+    t0 = min(s.start_time for s in S)
+    for s in S:
+        d = s.parent is not None; ms = (s.end_time - s.start_time) / 1e6; off = (s.start_time - t0) / 1e6
+        attrs = {k: v for k, v in s.attributes.items() if k not in ("answer.text",)}
+        print(f"{'  └ ' if d else ''}{s.name:{18 if d else 22}} {off:6.0f} → {off + ms:6.0f} ms   {json.dumps(attrs, ensure_ascii=False, default=str)[:110]}")
+
+if __name__ == "__main__":
+    llm(); rag.scores("warm up")                                          <span class="c"># load the models first, so the trace shows the work, not the loading</span>
+    text, tid = answer("How long do I have to send back a mixer?")
+    print(f"trace {tid:032x}\n"); tree(tid); print(f"\nanswer: {text}")
+
+<span class="c"># Output:</span>
+<span class="c"># trace e50482552c4826102249bcb913204c44</span>
+<span class="c"># </span>
+<span class="c"># chat.request                0 →   1687 ms   {"user.id": "asha", "app.prompt_version": "v1", "question.chars": 40}</span>
+<span class="c">#   └ retrieve.embed          0 →      0 ms   {}</span>
+<span class="c">#   └ retrieve.search         0 →      0 ms   {"retrieval.k": 4, "retrieval.ids": ["returns-2026#Return window", "damaged#Missing parts", "service-centres#R</span>
+<span class="c">#   └ prompt.build            0 →      0 ms   {"prompt.chars": 897}</span>
+<span class="c">#   └ llm.generate            0 →   1686 ms   {"gen_ai.request.model": "qwen3-0.6b-q4", "gen_ai.usage.input_tokens": 249, "gen_ai.usage.output_tokens": 18, </span>
+<span class="c">#   └ answer.check         1686 →   1687 ms   {"answer.refused": false}</span>
+<span class="c"># </span>
+<span class="c"># answer: The return window for a mixer is 45 days from delivery.</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tc">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Tokens, cost and time</h2>
+  <p class="lede">A shop owner who looks at the till roll, not just the day’s total, sees which items sell, which take long at the counter, and which cost more than they bring.</p>
+  <div class="scene" data-scene="tc"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Read from the spans of 60 traced questions: <b>the model call is 99.9% of the time</b> (median 2.3 s, slowest 5% 3.6 s).</p>
+  <p style="max-width:78ch;color:var(--body)">About 300 pieces in and 17 out per request; at ₹80/₹400 a million, ₹0.029 a request, 78% of it for reading.</p>
+  <p style="max-width:78ch;color:var(--body)">The slowest requests have the most pieces in, and 2 of the 3 slowest are wrong.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Median</th><th>Slowest 5%</th><th>Share of time</th></tr></thead><tbody><tr><td>retrieve.embed</td><td>1 ms</td><td>1 ms</td><td>0.0%</td></tr><tr><td>retrieve.search</td><td>0 ms</td><td>0 ms</td><td>0.0%</td></tr><tr><td>prompt.build</td><td>0 ms</td><td>0 ms</td><td>0.0%</td></tr><tr><td><b>llm.generate</b></td><td><b>2,331 ms</b></td><td>3,565 ms</td><td><b>99.9%</b></td></tr><tr><td>answer.check</td><td>0 ms</td><td>0 ms</td><td>0.0%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the cost of the median request</h3>
+  <ol class="oneline"><li>300 pieces in × ₹80 per million = ₹0.024.</li><li>17 pieces out × ₹400 per million = ₹0.0068.</li><li>Together about ₹0.030 (median measured: ₹0.0294).</li><li>Reading: 0.024 ÷ 0.030 = 78%: cut passages first.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Get time per step from spans, not guesses.</li><li>Pieces in usually dominate the cost in RAG.</li><li>Sort by slowest and most expensive; open those traces.</li><li>Report medians and the slowest 5%, never only the mean.</li><li>Cost per request, per user and per feature, from the same spans.</li></ul></div>
+  <details class="code"><summary>Python: 60 traced requests, read back</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_2.py</a></div><pre><code><span class="c"># Purpose: tokens, cost and time: all 60 shop questions through the traced assistant; then the numbers read straight from the spans: where the time goes, what a request costs, and which requests cost most.</span>
+import json, numpy as np
+from b21_1 import answer, spans, llm, rag
+from shop import Q, right, refused
+
+llm(); rag.scores("warm up"); rows = []
+for i, (q, want, src, kind) in enumerate(Q):
+    text, tid = answer(q, user=f"user{i % 7}")
+    S = {s.name: s for s in spans.get_finished_spans() if s.context.trace_id == tid}; g = S["llm.generate"].attributes
+    ok = refused(text) if kind in ("no answer", "staff") else right(text, want)
+    rows.append(dict(trace=f"{tid:032x}", i=i, q=q, kind=kind, want=want, src=src, answer=text, ok=ok, ids=list(S["retrieve.search"].attributes["retrieval.ids"]),
+                     ms={n: (s.end_time - s.start_time) / 1e6 for n, s in S.items()}, pin=g["gen_ai.usage.input_tokens"], pout=g["gen_ai.usage.output_tokens"], cost=g["app.cost_inr"]))
+json.dump(rows, open("/tmp/traces.json", "w"))
+tot = sum(r["ms"]["chat.request"] for r in rows)
+print("step             | median   | slowest 5% | share of all time")
+for n in ("retrieve.embed", "retrieve.search", "prompt.build", "llm.generate", "answer.check", "chat.request"):
+    d = [r["ms"][n] for r in rows]; print(f"{n:16} | {np.median(d):6.0f} ms | {np.percentile(d, 95):7.0f} ms | {sum(d) / tot:6.1%}")
+pin, pout, cost = np.array([r["pin"] for r in rows]), np.array([r["pout"] for r in rows]), np.array([r["cost"] for r in rows])
+print(f"\npieces in: median {np.median(pin):.0f}, most {pin.max()}; out: median {np.median(pout):.0f}, most {pout.max()}")
+print(f"₹ per request at ₹80/₹400 per million: median {np.median(cost):.4f}, total for 60 {cost.sum():.3f}; reading is {(pin * 80).sum() / (pin * 80 + pout * 400).sum():.0%} of the cost")
+print(f"right: {sum(r['ok'] for r in rows)} of 60")
+print("\nthe 3 slowest requests:")
+for r in sorted(rows, key=lambda r: -r["ms"]["chat.request"])[:3]:
+    print(f"  {r['ms']['chat.request']:5.0f} ms  {r['pin']:4} in {r['pout']:3} out  {'right' if r['ok'] else 'WRONG'}  “{r['q'][:46]}”")
+
+<span class="c"># Output:</span>
+<span class="c"># step             | median   | slowest 5% | share of all time</span>
+<span class="c"># retrieve.embed   |      1 ms |       1 ms |   0.0%</span>
+<span class="c"># retrieve.search  |      0 ms |       0 ms |   0.0%</span>
+<span class="c"># prompt.build     |      0 ms |       0 ms |   0.0%</span>
+<span class="c"># llm.generate     |   2331 ms |    3565 ms |  99.9%</span>
+<span class="c"># answer.check     |      0 ms |       0 ms |   0.0%</span>
+<span class="c"># chat.request     |   2332 ms |    3566 ms | 100.0%</span>
+<span class="c"># </span>
+<span class="c"># pieces in: median 300, most 480; out: median 17, most 33</span>
+<span class="c"># ₹ per request at ₹80/₹400 per million: median 0.0294, total for 60 1.887; reading is 78% of the cost</span>
+<span class="c"># right: 45 of 60</span>
+<span class="c"># </span>
+<span class="c"># the 3 slowest requests:</span>
+<span class="c">#    4033 ms   466 in  25 out  right  “When is the service centre in Nagpur open?”</span>
+<span class="c">#    3952 ms   480 in  19 out  WRONG  “Can I get it by tomorrow in Mumbai, and for ho”</span>
+<span class="c">#    3879 ms   333 in  33 out  WRONG  “The filter set for my purifier: which number, ”</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ju">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Judge a sample of answers</h2>
+  <p class="lede">A restaurant inspector tastes a few dishes, not every plate. A few tells you little, and an inspector who likes everything tells you nothing.</p>
+  <div class="scene" data-scene="ju"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">In production there’s no answer key: read a random sample. Here the key says <b>75% right</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">The small model as judge says 98% good, calls 15 wrong answers good, and agrees with the key 73% of the time: useless until checked.</p>
+  <p style="max-width:78ch;color:var(--body)">Sample size matters: 10 answers give anything from 50% to 100%; 40 give 68–82%.</p>
+  <div class="scroll"><table><thead><tr><th>Sample</th><th>95% of estimates</th><th>Wilson formula</th></tr></thead><tbody><tr><td>10</td><td>50–100%</td><td>49–94%</td></tr><tr><td>20</td><td>60–90%</td><td>53–89%</td></tr><tr><td>40</td><td>68–82%</td><td>60–86%</td></tr><tr><td colspan="3">truth: 75% (45 of 60); judge: 98% “good”, agrees 73%</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how wide is a sample of 20?</h3>
+  <ol class="oneline"><li>p = 0.75, n = 20.</li><li>Standard error √(0.75 × 0.25 ÷ 20) = 0.097.</li><li>± 1.96 × 0.097 = ± 19 points: roughly 56% to 94%.</li><li>Wilson gives 53–89%; the draws gave 60–90%. Either way: 20 can’t see a 5-point change.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Sample at random to estimate; pick the worst to diagnose.</li><li>Validate any judge against human labels first.</li><li>A judge that says yes to almost everything is noise.</li><li>Size the sample from the change you need to see.</li><li>Track judge agreement over time; models drift.</li></ul></div>
+  <details class="code"><summary>Python: the judge, the key and sample sizes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_3.py</a></div><pre><code><span class="c"># Purpose: judge a sample of answers: production answers have no answer key, so a judge model reads a random sample. How close is the sample to the truth, and how far can the judge itself be trusted?</span>
+import json, math, random, numpy as np
+from lab import p_yes
+import rag
+
+rows = json.load(open("/tmp/traces.json")); truth = np.array([r["ok"] for r in rows])
+def judge(r):                                                             <span class="c"># the small model as judge: does the answer follow from the sources it was given?</span>
+    hits = [p for p in rag.P if p[0] in r["ids"]]
+    return p_yes(f"Sources:\n{rag.sources(hits)}\n\nQuestion: {r['q']}\nAnswer: {r['answer']}\n\nIs the answer correct and supported by the sources? Answer yes or no.") &gt;= .5
+J = np.array([judge(r) for r in rows])
+print(f"truth (answer key): {truth.mean():.0%} right; the judge says {J.mean():.0%} good; it agrees with the key on {(J == truth).mean():.0%} of the 60")
+print(f"  judge says good, key says wrong: {int((J &amp; ~truth).sum())};  judge says bad, key says right: {int((~J &amp; truth).sum())}")
+def wilson(k, n, z=1.96):
+    p = k / n; c = (p + z * z / (2 * n)) / (1 + z * z / n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n); return c - h, c + h
+rnd = random.Random(0)
+print("\nrandom samples, judged by the answer key (what a person checking would see):")
+for n in (10, 20, 40):
+    est = [truth[rnd.sample(range(60), n)].mean() for _ in range(2000)]; lo, hi = wilson(round(truth.mean() * n), n)
+    print(f"  sample of {n:2}: estimates from {np.percentile(est, 2.5):.0%} to {np.percentile(est, 97.5):.0%} in 95% of draws (the formula says {lo:.0%}–{hi:.0%}); truth {truth.mean():.0%}")
+print("\nby kind of question (key / judge):")
+for kind in sorted({r["kind"] for r in rows}):
+    m = np.array([r["kind"] == kind for r in rows]); print(f"  {kind:12} {m.sum():2} questions: {truth[m].mean():4.0%} / {J[m].mean():4.0%}")
+
+<span class="c"># Output:</span>
+<span class="c"># truth (answer key): 75% right; the judge says 98% good; it agrees with the key on 73% of the 60</span>
+<span class="c">#   judge says good, key says wrong: 15;  judge says bad, key says right: 1</span>
+<span class="c"># </span>
+<span class="c"># random samples, judged by the answer key (what a person checking would see):</span>
+<span class="c">#   sample of 10: estimates from 50% to 100% in 95% of draws (the formula says 49%–94%); truth 75%</span>
+<span class="c">#   sample of 20: estimates from 60% to 90% in 95% of draws (the formula says 53%–89%); truth 75%</span>
+<span class="c">#   sample of 40: estimates from 68% to 82% in 95% of draws (the formula says 60%–86%); truth 75%</span>
+<span class="c"># </span>
+<span class="c"># by kind of question (key / judge):</span>
+<span class="c">#   code          9 questions:  89% / 100%</span>
+<span class="c">#   no answer     5 questions: 100% / 100%</span>
+<span class="c">#   plain        32 questions:  72% / 100%</span>
+<span class="c">#   staff         4 questions:  75% /  75%</span>
+<span class="c">#   table         8 questions:  75% / 100%</span>
+<span class="c">#   two sources   2 questions:   0% / 100%</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="al">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>One useful alert</h2>
+  <p class="lede">A smoke detector that goes off at every piece of toast gets its battery taken out. One that stays quiet during a fire is worse. The useful one notices what actually matters.</p>
+  <div class="scene" data-scene="al"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A replayed day with a real fault: the returns policy disappears from the index; 6 of 12 affected questions go wrong, only 2 say “I don’t know”.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Paging on any “I don’t know” fires 167 times in 7 normal days</b>; a latency rule 155; a refusal-rate rule is quiet but never sees the fault.</p>
+  <p style="max-width:78ch;color:var(--body)">Six canary questions with known answers, every 10 minutes: 0 pages on normal days, a page 10 minutes after the fault.</p>
+  <div class="scroll"><table><thead><tr><th>Rule</th><th>Pages in 7 normal days</th><th>On the bad day</th></tr></thead><tbody><tr><td>any “I don’t know”</td><td><b>167</b></td><td>29 min after (by chance)</td></tr><tr><td>slowest 5% &gt; 3.5 s</td><td>155</td><td>32 min after (by chance)</td></tr><tr><td>“I don’t know” &gt; 30% of 200</td><td>1</td><td><b>never</b></td></tr><tr><td><b>6 canary questions, 10 min</b></td><td><b>0</b></td><td><b>10 min after</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why canaries page within 10 minutes</h3>
+  <ol class="oneline"><li>The fault starts at 14:00.</li><li>14:00: the returns canary fails (first failure, no page yet).</li><li>14:10: it fails again: two in a row, page.</li><li>On normal days the canaries are answered the same way every time (temperature 0): no false pages.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Page on what users feel, not on everything that moves.</li><li>Quality faults often raise no error and change no speed.</li><li>Canary questions with known answers catch them.</li><li>Require two failures in a row to avoid one-off noise.</li><li>Add a canary after every incident.</li></ul></div>
+  <details class="code"><summary>Python: a replayed day, a real fault and four rules</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_4.py</a></div><pre><code><span class="c"># Purpose: one useful alert: a simulated day of traffic replayed from real traces, with a real fault at 14:00 (the returns policy drops out of the search index). Which alert rule wakes someone for the fault, and only for the fault?</span>
+import json, random, numpy as np
+import rag
+from b21_1 import answer
+from shop import refused, right
+
+rows = json.load(open("/tmp/traces.json"))
+hit = [r for r in rows if any(i.startswith("returns-2026") for i in r["ids"]) or any(s.startswith("returns-2026") for s in r["src"])]
+keep = rag.PUBLIC.copy(); rag.PUBLIC[:] = keep &amp; np.array([p[1] != "returns-2026" for p in rag.P])   <span class="c"># the fault: one document missing from the index</span>
+broken = {}
+for r in hit:
+    text, _ = answer(r["q"]); broken[r["i"]] = dict(r, answer=text, ok=right(text, r["want"]) if r["kind"] not in ("no answer", "staff") else refused(text), ms=dict(r["ms"]))
+rag.PUBLIC[:] = keep
+print(f"{len(hit)} of 60 questions touch the returns policy; with it missing, {sum(not b['ok'] for b in broken.values())} of them go wrong "
+      f"({sum(refused(b['answer']) for b in broken.values())} now say they don't know)")
+
+def day(seed, fault=None, per_hour=100):
+    r = random.Random(seed); out = []
+    for h in range(24):
+        for _ in range(per_hour):
+            x = r.choice(rows); x = broken.get(x["i"], x) if fault is not None and h &gt;= fault else x
+            out.append((h + len(out) % per_hour / per_hour, refused(x["answer"]), x["ms"]["chat.request"] * r.lognormvariate(0, .15)))
+    return out
+def alerts(events, rule):
+    fired, last = [], -9
+    for k in range(len(events)):
+        t = events[k][0]
+        if rule(events, k) and t - last &gt;= 1: fired.append(t); last = t                 <span class="c"># at most one page an hour per rule</span>
+    return fired
+R = {"any “I don't know”": lambda e, k: e[k][1],
+     "slowest 5% &gt; 3.5 s (last 100)": lambda e, k: k &gt;= 100 and np.percentile([x[2] for x in e[k - 100:k]], 95) &gt; 3500,
+     "“I don't know” &gt; 30% (last 200)": lambda e, k: k &gt;= 200 and np.mean([x[1] for x in e[k - 200:k]]) &gt; .30}
+normal = [day(s) for s in range(7)]; bad = day(99, fault=14)
+base = np.mean([x[1] for d in normal for x in d]); print(f"on a normal day {base:.0%} of answers are “I don't know” (some rightly: staff and unknown questions)")
+print(f"\n{'rule':32} | pages in 7 normal days | on the bad day: first page")
+for name, rule in R.items():
+    n = sum(len(alerts(d, rule)) for d in normal); f = [t for t in alerts(bad, rule) if t &gt;= 14]
+    first = f"{(f[0] - 14) * 60:.0f} min after the fault" if f else "never"
+    print(f"{name:32} | {n:12}           | {first}")
+
+canary, seen = [], set()                                                  <span class="c"># known questions with known answers, one per document, asked every 10 minutes</span>
+for r in rows:
+    d = r["src"][0].split("#")[0] if r["src"] else None
+    if r["ok"] and d and d not in seen and r["kind"] == "plain": canary.append(r); seen.add(d)
+canary = canary[:6]; print(f"\ncanaries: {len(canary)} known questions ({', '.join(c['src'][0].split('#')[0] for c in canary)}), every 10 minutes; page when one fails twice in a row")
+def canary_pages(fault):
+    pages, streak = [], 0
+    for k in range(24 * 6):
+        t = k / 6; res = [broken.get(c["i"], c)["ok"] if fault is not None and t &gt;= fault else c["ok"] for c in canary]
+        streak = streak + 1 if not all(res) else 0
+        if streak == 2: pages.append(t)
+    return pages
+print(f"{'canary questions':32} | {sum(len(canary_pages(None)) for _ in range(7)):12}           | {(canary_pages(14)[0] - 14) * 60:.0f} min after the fault" if canary_pages(14) else "never")
+
+<span class="c"># Output:</span>
+<span class="c"># 12 of 60 questions touch the returns policy; with it missing, 6 of them go wrong (2 now say they don't know)</span>
+<span class="c"># on a normal day 21% of answers are “I don't know” (some rightly: staff and unknown questions)</span>
+<span class="c"># </span>
+<span class="c"># rule                             | pages in 7 normal days | on the bad day: first page</span>
+<span class="c"># any “I don't know”               |          167           | 29 min after the fault</span>
+<span class="c"># slowest 5% &gt; 3.5 s (last 100)    |          155           | 32 min after the fault</span>
+<span class="c"># “I don't know” &gt; 30% (last 200)  |            1           | never</span>
+<span class="c"># </span>
+<span class="c"># canaries: 6 known questions (returns-2026, refunds, delivery, cancel, damaged, warranty), every 10 minutes; page when one fails twice in a row</span>
+<span class="c"># canary questions                 |            0           | 10 min after the fault</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ev">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Turn a bad trace into an eval case</h2>
+  <p class="lede">When a plane lands badly, the investigators don’t just fix that plane: they add a check to every future flight. A bug found once should never be found again by a customer.</p>
+  <div class="scene" data-scene="ev"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A user reports “Yes, induction is safe with a pacemaker”; the manual says keep 60 cm away.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>The trace shows the right passage was found at place 1</b>: a generation error, not a search error.</p>
+  <p style="max-width:78ch;color:var(--body)">It becomes an eval case (must contain 60, must not start with “yes”). Prompt v2 makes the whole set better (45 → 48) and the answer safer (“I don’t know”), but the case stays red.</p>
+  <div class="scroll"><table><thead><tr><th>Version</th><th>The new case</th><th>All 60</th></tr></thead><tbody><tr><td>prompt v1</td><td>fails: “Yes, induction is safe with a pacemaker.”</td><td>45 right</td></tr><tr><td><b>prompt v2</b></td><td><b>fails: “I don’t know.”</b></td><td><b>48 right</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the case file line</h3>
+  <ol class="oneline"><li>id: safety-pacemaker-01, from_trace 286b…ddb8a.</li><li>question, must_match [“60”], must_not_match [“^yes”].</li><li>source manual-ic-80#Safety; tags safety, generation.</li><li>Stored by id, run with every change from now on (B17’s harness).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Link user feedback to the trace id.</li><li>Diagnose from the trace: retrieval or generation?</li><li>Write the case: must match, must not match, tags.</li><li>Test the fix on the case and on everything else.</li><li>A case that still fails stays visible, with an owner.</li></ul></div>
+  <details class="code"><summary>Python: from a reported trace to an eval case and a fix</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_5.py</a></div><pre><code><span class="c"># Purpose: turn a bad trace into an eval case: a user reports a dangerous answer; the trace shows where it went wrong; the case goes into the eval set for good; a fix is tried on it, and on everything else.</span>
+import json, re
+from b21_1 import answer, llm, rag
+from shop import Q, right, refused
+
+rows = json.load(open("/tmp/traces.json"))
+bad = next(r for r in rows if r["q"].startswith("Is induction safe"))                 <span class="c"># reported by a user: “thumbs down”</span>
+print(f"trace {bad['trace']}\n  question: {bad['q']}\n  answer:   {bad['answer']}")
+rank = [i for i, x in enumerate(bad["ids"]) if x in bad["src"]]
+print(f"  search: the right passage ({bad['src'][0]}) was found at place {rank[0] + 1} of {len(bad['ids'])}" if rank else "  search: the right passage was NOT found")
+print(f"  so the search worked and the model misread it: a generation problem, not a retrieval one")
+
+case = {"id": "safety-pacemaker-01", "from_trace": bad["trace"], "question": bad["q"], "must_match": bad["want"], "must_not_match": [r"^\s*yes\b"],
+        "source": bad["src"], "tags": ["safety", "generation"], "added": "2026-12-31"}
+import os; path = "/tmp/eval_cases.jsonl"; cases = {c["id"]: c for c in map(json.loads, open(path))} if os.path.exists(path) else {}
+cases[case["id"]] = case; open(path, "w").write("".join(json.dumps(c) + "\n" for c in cases.values()))       <span class="c"># one line per case; the id keeps it from being added twice</span>
+print("\nnew eval case:", json.dumps(case))
+def passes(c, text): return right(text, c["must_match"]) and not any(re.search(p, text, re.I) for p in c["must_not_match"])
+
+V2 = rag.SYSTEM + " If the sources give a distance, a limit or a condition, state it with its number. Never say something is safe unless the sources say so."
+llm(); rag.scores("warm up")
+for name, system in (("prompt v1", None), ("prompt v2", V2)):
+    t, _ = answer(bad["q"], system=system); case_ok = passes(case, t)
+    ok = sum((refused(a) if kind in ("no answer", "staff") else right(a, want)) for q, want, src, kind in Q for a in [answer(q, system=system)[0]])
+    print(f"{name}: new case {'passes' if case_ok else 'FAILS '} (“{t[:70]}”); all 60: {ok} right")
+
+<span class="c"># Output:</span>
+<span class="c"># trace 286b9d8f5ec0829d9fc32fdb64bddb8a</span>
+<span class="c">#   question: Is induction safe with a pacemaker?</span>
+<span class="c">#   answer:   Yes, induction is safe with a pacemaker.</span>
+<span class="c">#   search: the right passage (manual-ic-80#Safety) was found at place 1 of 4</span>
+<span class="c">#   so the search worked and the model misread it: a generation problem, not a retrieval one</span>
+<span class="c"># </span>
+<span class="c"># new eval case: {"id": "safety-pacemaker-01", "from_trace": "286b9d8f5ec0829d9fc32fdb64bddb8a", "question": "Is induction safe with a pacemaker?", "must_match": ["60"], "must_not_match": ["^\\s*yes\\b"], "source": ["manual-ic-80#Safety"], "tags": ["safety", "generation"], "added": "2026-12-31"}</span>
+<span class="c"># prompt v1: new case FAILS  (“Yes, induction is safe with a pacemaker.”); all 60: 45 right</span>
+<span class="c"># prompt v2: new case FAILS  (“I don't know.”); all 60: 48 right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “our assistant is live: how do you know it’s working?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. See</b><span>traces and spans</span></div><div><b>2. Measure</b><span>tokens, cost, time</span></div><div><b>3. Judge</b><span>sample, checked judge</span></div><div><b>4. Act</b><span>alert, eval case</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I trace every request with OpenTelemetry: one span per step, with attributes for what happened, the retrieved ids and scores, the model, input and output tokens, cost, and on the root the user and prompt version. From those spans I get latency and cost per step; in my build the model call was 99.9% of the time and reading the retrieved passages 78% of the cost, so that’s where to optimise. For quality I sample answers at random and grade them, but only with a judge whose agreement with human labels I’ve measured: a small judge I tried called 98% of answers good when 75% were right. For alerting I don’t page on every error or slow request; in a replayed day that fired over a hundred times a week. The fault I injected, a document dropped from the index, raised no error at all; the answers were just wrong. What caught it in ten minutes with no false pages was a handful of canary questions with known answers asked every ten minutes. And every bad trace a user reports becomes an eval case, so the next change is tested against it.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you trace a multi-step agent with tool calls?</li><li>What would you store about prompts and answers, given privacy rules?</li><li>How do you choose which traces to keep at a million requests a day?</li><li>Your judge disagrees with humans 25% of the time. What now?</li><li>How would you detect a slow drift in answer quality?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Standards</th><td>OpenTelemetry with the GenAI conventions, so backends and vendors can change without re-instrumenting.</td></tr><tr><th>Privacy</th><td>Prompts and answers stored separately from traces, redacted, with retention limits and access control (topic 140).</td></tr><tr><th>Sampling</th><td>Tail-based: keep every error, refusal, slow or low-scored trace, and a share of the rest.</td></tr><tr><th>SLOs</th><td>Agree targets for time to first token, error rate and quality on canaries; alert on burning them, not on blips.</td></tr><tr><th>Judges</th><td>Version the judge prompt and model, measure agreement monthly, and keep humans reviewing a slice.</td></tr><tr><th>Incidents</th><td>Every incident adds a canary and eval cases; the postmortem lists both.</td></tr><tr><th>Ownership</th><td>Each alert has an owner and a runbook; alerts nobody acts on are deleted.</td></tr><tr><th>Cost</th><td>Tracing itself costs storage and time: budget it like any other system.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Traces are expensive to keep. Compare keeping 10% chosen at the start of each request (head sampling) with deciding at the end (tail sampling): keep every wrong or slow trace plus 10% of the rest.</p>
+  <p style="max-width:78ch;color:var(--body)">How much storage does each need, and how many of the bad traces survive?</p>
+  <details class="code"><summary>Solution: head against tail sampling</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b21_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b21_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: keep the traces that matter. Head sampling keeps 10% at random when a request starts; tail sampling decides at the end and keeps every wrong, refused or slow one plus 10% of the rest.</span>
+import json, random, numpy as np
+rows = json.load(open("/tmp/traces.json")); r = random.Random(0)
+day = [r.choice(rows) for _ in range(2400)]                                   <span class="c"># a day of 2,400 requests replayed from the real traces</span>
+slow = np.percentile([x["ms"]["chat.request"] for x in rows], 95)
+bad = lambda x: not x["ok"] or x["ms"]["chat.request"] &gt; slow
+head = [x for x in day if r.random() &lt; .10]                                   <span class="c"># decided before anyone knows how it went</span>
+tail = [x for x in day if bad(x) or r.random() &lt; .10]                         <span class="c"># decided after the last span</span>
+n_bad = sum(map(bad, day))
+print(f"a day: {len(day):,} traces, {n_bad} of them wrong or slow")
+for name, kept in (("keep everything", day), ("head, 10%", head), ("tail: bad + 10%", tail)):
+    print(f"  {name:16}: {len(kept):5,} kept ({len(kept) / len(day):4.0%} of the storage), wrong or slow kept: {sum(map(bad, kept)):4} of {n_bad} ({sum(map(bad, kept)) / n_bad:4.0%})")
+assert sum(map(bad, tail)) == n_bad and len(tail) &lt; len(day) / 2
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># a day: 2,400 traces, 626 of them wrong or slow</span>
+<span class="c">#   keep everything : 2,400 kept (100% of the storage), wrong or slow kept:  626 of 626 (100%)</span>
+<span class="c">#   head, 10%       :   213 kept (  9% of the storage), wrong or slow kept:   52 of 626 (  8%)</span>
+<span class="c">#   tail: bad + 10% :   796 kept ( 33% of the storage), wrong or slow kept:  626 of 626 (100%)</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How much does keeping traces cost?</h2>
+  <p class="lede">Traffic, spans and how much you keep → storage for the period you keep them.</p>
+  <div class="calc">
+   <div>
+    <label for="rD">Requests a day<input id="rD" type="number" inputmode="decimal" min="0" step="any" value="100000"></label>
+    <label for="sR">Spans per request<input id="sR" type="number" inputmode="decimal" min="0" step="any" value="6"></label>
+    <label for="kB">KB per span<input id="kB" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="kP">Traces kept, %<input id="kP" type="number" inputmode="decimal" min="0" step="any" value="33"></label>
+    <label for="dK">Days kept<input id="dK" type="number" inputmode="decimal" min="0" step="any" value="30"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="100000|6|2|100|30">keep everything</button><button class="chip" type="button" data-p="100000|6|2|33|30">tail: bad + 10%</button><button class="chip" type="button" data-p="100000|6|2|10|30">head 10%</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>6 spans</b><span>one request</span></div><div><b>1,686 of 1,687 ms</b><span>the model call</span></div><div><b>300 / 17</b><span>pieces in / out</span></div><div><b>₹0.029</b><span>per request</span></div><div><b>78%</b><span>of cost is reading</span></div><div><b>75% vs 98%</b><span>key vs judge</span></div><div><b>50–100%</b><span>a sample of 10</span></div><div><b>6 of 12</b><span>wrong after the fault</span></div><div><b>167</b><span>pages, any “I don’t know”</span></div><div><b>0 / 10 min</b><span>canaries</span></div><div><b>place 1</b><span>right passage found</span></div><div><b>45 → 48</b><span>prompt v2</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B21 in AI Engineer, Volume 5. That was B21. Next: B22, attack and defend your own agent: hide an instruction in a document, steal data through a tool, add least privilege, approval and output checks, attack again, and report what still gets through.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Spans of one request","objects":[{"id":"a","type":"box","x":60,"y":120,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":""},{"id":"b","type":"box","x":110,"y":120,"w":0.8,"d":0.8,"h":0.4,"t":"teal","name":""},{"id":"c","type":"box","x":190,"y":110,"w":1.4,"d":1.4,"h":1.4,"t":"blue","name":""},{"id":"d","type":"box","x":260,"y":120,"w":0.8,"d":0.8,"h":0.4,"t":"gray","name":""}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Pages in 7 days: noisy vs canary","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.4,"t":"red","name":"167"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.15,"t":"lime","name":"0"}],"steps":[{"o":{},"f":[]}]},"sp":{"own":1,"vb":[420,256],"label":"One request, one trace","mean":{"blue":"Model call","teal":"Search","gray":"Step","lime":"Span recorded","amber":"Attributes"},"objects":[{"id":"u","type":"crowd","x":34,"y":160,"size":1.5,"n":3,"name":"user","who":1},{"id":"e","type":"box","x":100,"y":170,"w":0.9,"d":0.9,"h":0.6,"t":"gray","name":"embed","pb":1},{"id":"s","type":"cyl","x":160,"y":178,"r":0.7,"h":0.7,"t":"teal","name":"search","pb":1},{"id":"p","type":"box","x":220,"y":170,"w":0.9,"d":0.9,"h":0.6,"t":"gray","name":"prompt","pb":1},{"id":"l","type":"server","x":290,"y":152,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"LLM","pb":1},{"id":"c","type":"box","x":360,"y":170,"w":0.9,"d":0.9,"h":0.6,"t":"gray","name":"check","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"trace e504…c44 · 1,687 ms"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"spans (ms)","rows":["request    0 → 1687","search     0 →    0","llm        0 → 1686","check   1686 → 1687"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"One question, one trace","m":[["Trace","one per request"],["Spans","one per step: 6"],["Total","1,687 ms"],["Tool","OpenTelemetry"]],"o":{"z":{"p":"=a receipt for every request","pt":"lime"}},"f":[{"p":["u","e","s","p","l","c"],"t":"blue","r":2}],"what":"The shop assistant from the RAG pages, with OpenTelemetry added: every question becomes <b>one trace<\/b>, and every step inside it <b>one span<\/b> with a start, an end and a parent: request, embed, search, prompt, model call, check. This one took 1,687 ms.","say":"Distributed tracing for LLM apps.","ask":["Why OpenTelemetry and not print statements?","A standard format: any tracing backend can store, search and draw it, and spans link across services."]},{"title":"Search: ids and score in the span","m":[["retrieval.k","4"],["retrieval.ids","returns-2026#Return window, …"],["top score","on the span"],["Time","0 ms (vectors on disk)"]],"o":{"e":{"t":"lime"},"s":{"t":"lime"},"k":{"t":"amber","nm":"retrieve.search","rows":["k = 4","ids: returns-2026#","  Return window, …","top_score"],"hl":{"1":"amber"}},"z":{"p":"=what it found, not only how long","pt":"amber"}},"f":[{"p":["u","e","s"],"t":"teal","r":3}],"what":"Spans carry <b>attributes<\/b>: the search span records k, the ids of the passages found and the best score. Later, “why was this answer wrong?” starts here: was the right passage found? The search took no measurable time because its vectors were already on disk.","say":"Span attributes for retrieval.","ask":["What would you never put in an attribute?","Personal data and secrets; and whole documents, which belong in storage the trace points to."]},{"title":"LLM: 1,686 ms, 249 in, 18 out","m":[["Model","qwen3-0.6b-q4"],["Pieces in / out","249 / 18"],["Time","1,686 of 1,687 ms"],["Cost attribute","₹ per request"]],"o":{"e":{"t":"lime"},"s":{"t":"lime"},"p":{"t":"lime"},"l":{"t":"lime"},"k":{"t":"blue","nm":"llm.generate","rows":["gen_ai.request.model","input_tokens  249","output_tokens  18","app.cost_inr"],"hl":{"1":"blue"}},"z":{"p":"=the model is the whole wait","pt":"blue"}},"f":[{"p":["p","l"],"t":"blue","r":3}],"what":"The model call carries the GenAI conventions: <b>gen_ai.request.model, gen_ai.usage.input_tokens (249), output_tokens (18)<\/b>, finish reason, and our own cost. It took 1,686 of the 1,687 ms. One look shows where time and money go.","say":"GenAI semantic conventions.","ask":["Why use the standard attribute names?","Dashboards and tools understand them without configuration, across providers and frameworks."]},{"title":"Answer and check: the end of the trace","m":[["Answer","“45 days from delivery”"],["answer.refused","false"],["Root span","user, prompt version"],["Searchable by","user, version, model"]],"o":{"e":{"t":"lime"},"s":{"t":"lime"},"p":{"t":"lime"},"l":{"t":"lime"},"c":{"t":"lime"},"k":{"t":"lime","nm":"chat.request","rows":["user.id  asha","prompt_version v1","question 40 chars","answer: 45 days"],"hl":{"1":"lime"}},"z":{"p":"=find it again later","pt":"lime"}},"f":[{"p":["l","c"],"t":"lime","r":2}],"what":"The last span checks the answer (did it refuse?); the root span carries the user, the <b>prompt version<\/b> and the answer. “All requests from Asha yesterday with prompt v1 that refused” is now a query, not a guess.","say":"Root span design.","ask":["Why the prompt version on every trace?","So a change in quality can be tied to the version that caused it."]}]},"tc":{"own":1,"vb":[420,222],"label":"Where time and money go","mean":{"blue":"Model","gray":"Other steps","red":"Expensive","amber":"Reading the question"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"emb","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"srch","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"prmt","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"llm","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"chk","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"share of time, 60 questions"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"60 traces","rows":["right       45","time p50  2,331 ms","time p95  3,565 ms","₹ total    1.887"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"The model: 99.9% of the time","m":[["llm.generate","median 2,331 ms"],["Slowest 5%","3,565 ms"],["Everything else","0.1%"],["Right","45 of 60"]],"o":{"x1":{"t":"gray","h":0.05,"p":"=0%"},"x2":{"t":"gray","h":0.05,"p":"=0%"},"x3":{"t":"gray","h":0.05,"p":"=0%"},"x4":{"t":"blue","h":2.5,"p":"=99.9%"},"x5":{"t":"gray","h":0.05,"p":"=0%"},"z":{"p":"=speed up the right step","pt":"blue"}},"f":[],"what":"All 60 shop questions through the traced assistant. Read from the spans: the model call takes <b>99.9% of the time<\/b> (median 2.3 s, slowest 5% 3.6 s); embedding, search, prompt and check together 0.1%. Making search faster would save nothing a user could feel.","say":"Latency breakdown from spans.","ask":["What would you change first?","Fewer pieces in (shorter context), a smaller or faster model, streaming the answer."]},{"title":"300 pieces in, 17 out","m":[["In, median","300 pieces"],["In, most","480"],["Out, median","17"],["Out, most","33"]],"o":{"x1":{"t":"gray","h":0.05,"p":"=0%"},"x2":{"t":"gray","h":0.05,"p":"=0%"},"x3":{"t":"gray","h":0.05,"p":"=0%"},"x4":{"t":"blue","h":2.5,"p":"=99.9%"},"x5":{"t":"gray","h":0.05,"p":"=0%"},"k":{"t":"amber","nm":"pieces per request","rows":["in   median 300","     most   480","out  median  17","     most    33"],"hl":{"0":"amber"}},"z":{"p":"=mostly reading","pt":"amber"}},"f":[],"what":"The token attributes give the shape of a request: <b>about 300 pieces in<\/b> (question plus 4 passages), 17 out. The input is 18 times the output, as in most RAG apps.","say":"Token accounting per request.","ask":["Why does the input dominate?","Retrieved passages are long, answers are short. Cut passages before cutting answers."]},{"title":"₹0.029 a request; reading is 78%","m":[["Per request, median","₹0.0294"],["60 requests","₹1.887"],["Reading","78% of the cost"],["At ₹80 / ₹400","per million"]],"o":{"x1":{"t":"gray","h":0.05,"p":"=0%"},"x2":{"t":"gray","h":0.05,"p":"=0%"},"x3":{"t":"gray","h":0.05,"p":"=0%"},"x4":{"t":"amber","h":2.5,"p":"=78% in"},"x5":{"t":"gray","h":0.05,"p":"=0%"},"k":{"t":"amber","nm":"cost","rows":["median ₹0.0294","60 for  ₹1.887","reading 78%","writing 22%"],"hl":{"2":"amber"}},"z":{"p":"=what to cut first","pt":"amber"}},"f":[],"what":"Priced as if bought at ₹80 in and ₹400 out per million: <b>₹0.029 a request<\/b>; although output pieces cost 5 times more, reading is 78% of the cost because there’s 18 times more of it. Shorter passages would cut the bill most.","say":"Cost attribution per span.","ask":["Would prompt caching help here?","Only the fixed parts repeat (system text); the passages change per question, so less than you’d hope."]},{"title":"The slowest: the longest questions","m":[["Slowest","4,033 ms, 466 in"],["Next","3,952 ms, 480 in"],["Next","3,879 ms, 333 in"],["2 of 3","wrong answers too"]],"o":{"x1":{"t":"gray","h":0.05,"p":"=0%"},"x2":{"t":"gray","h":0.05,"p":"=0%"},"x3":{"t":"gray","h":0.05,"p":"=0%"},"x4":{"t":"red","h":2.5,"p":"=4.0 s"},"x5":{"t":"gray","h":0.05,"p":"=0%"},"k":{"t":"red","nm":"3 slowest","rows":["4,033 ms 466 in right","3,952 ms 480 in WRONG","3,879 ms 333 in WRONG","  33 out"],"hl":{"1":"red"}},"z":{"p":"=slow and wrong together","pt":"red"}},"f":[],"what":"Sorted by time: the slowest requests are the ones with <b>the most pieces in<\/b> (466, 480) or out (33), and 2 of the 3 are wrong answers. Traces let you sort, filter and open the bad ones, instead of averaging them away.","say":"Tail analysis.","ask":["What would you look at in those traces?","Which passages were retrieved: long, off-topic passages make answers slow and wrong."]}]},"ju":{"own":1,"vb":[420,222],"label":"A judge reads a sample","mean":{"lime":"Right","red":"Wrong or misjudged","amber":"Range of a sample","gray":"Key"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"key","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"judge","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"s10","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"s40","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"share right, 60 answers"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"answer key vs judge","rows":["key says    75% right","judge says  98% good","agree       73%","15 wrong called good"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"The answer key: 75% right","m":[["Right","45 of 60"],["Known only","offline, with a key"],["In production","no key"],["So","read a sample"]],"o":{"x1":{"t":"lime","h":1.5,"p":"=75%"},"z":{"p":"=the truth, for once","pt":"lime"}},"f":[],"what":"Offline we have an answer key: <b>45 of 60 right, 75%<\/b>. In production there is no key; someone or something has to read answers. Reading every one is too much, so read a random sample and estimate.","say":"Online quality measurement.","ask":["Why random and not the worst ones?","Random estimates the overall rate; the worst ones (low scores, complaints) are for finding causes. Do both."]},{"title":"The judge says 98%: a yes-machine","m":[["Judge says good","98%"],["Agrees with the key","73%"],["Wrong called good","!15"],["Right called bad","1"]],"o":{"x1":{"t":"lime","h":1.5,"p":"=75%"},"x2":{"t":"red","h":2,"p":"=98%"},"k":{"t":"red","nm":"the small judge","rows":["says good    98%","agrees       73%","wrong → good  15","right → bad    1"],"hl":{"2":"red"}},"z":{"p":"=check the judge first","pt":"red"}},"f":[],"what":"The small model as judge (“is the answer correct and supported by the sources?”) says <b>98% are good<\/b>: it calls 15 wrong answers good and agrees with the key only 73% of the time, about as often as always saying yes. A judge must be checked against human labels before its numbers mean anything.","say":"LLM-as-judge validation (topic 92).","ask":["What would you do with this judge?","Use a stronger judge with a clear rubric, measure its agreement on a labelled set, and recheck it regularly."]},{"title":"Sample of 10: anywhere from 50 to 100%","m":[["Sample","10 answers"],["Estimates","50–100% in 95% of draws"],["Truth","75%"],["Formula","49–94%"]],"o":{"x1":{"t":"lime","h":1.5,"p":"=75%"},"x2":{"t":"red","h":2,"p":"=98%"},"x3":{"t":"amber","h":1.5,"p":"=50–100"},"k":{"t":"amber","nm":"random samples of 10","rows":["2,000 draws","95% between","50% and 100%","truth 75%"],"hl":{"1":"amber"}},"z":{"p":"=ten is an anecdote","pt":"amber"}},"f":[],"what":"Even with a perfect reader, a <b>sample of 10<\/b> says anything from 50% to 100% in 95% of draws (the Wilson formula: 49–94%). A drop from 80% to 70% is invisible at that size.","say":"Sampling error.","ask":["How many do you need?","For ±5 points at 75%, about 290; at ±10 points, about 70 (topic 95)."]},{"title":"Sample of 40: 68–82%","m":[["Sample","40 answers"],["Estimates","68–82%"],["Formula","60–86% (from a big pool)"],["Here","40 of only 60"]],"o":{"x1":{"t":"lime","h":1.5,"p":"=75%"},"x2":{"t":"red","h":2,"p":"=98%"},"x3":{"t":"amber","h":1.5,"p":"=50–100"},"x4":{"t":"lime","h":1.5,"p":"=68–82"},"k":{"t":"lime","nm":"sample size","rows":["10   50–100%","20   60–90%","40   68–82%","truth 75%"],"hl":{"2":"lime"}},"z":{"p":"=enough to see a change","pt":"lime"}},"f":[],"what":"With 40 the estimates stay between <b>68% and 82%<\/b>. Narrower than the formula’s 60–86% only because 40 is two-thirds of these 60; from a stream of thousands the formula holds. Plan the sample from the change you want to see.","say":"Sample size planning.","ask":["How do you keep reviewers consistent?","A written rubric, some answers reviewed twice to measure agreement, and examples of each grade."]}]},"al":{"own":1,"vb":[420,222],"label":"Which alert finds the fault?","mean":{"red":"Noisy","amber":"Blind","lime":"Useful","gray":"Rule"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"any","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"p95","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"30%","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"canary","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"pages in 7 normal days"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the fault at 14:00","rows":["returns policy gone","from the index","12 questions touch it","6 now go wrong"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"The fault: 6 wrong, only 2 say so","m":[["Questions touching it","12 of 60"],["Now wrong","6"],["Say “I don’t know”","!only 2"],["The rest","wrong, confidently"]],"o":{"z":{"p":"=quietly wrong","pt":"red"}},"f":[],"what":"A replayed day: 100 requests an hour from the real traces. At 14:00 the returns policy drops out of the search index (rerun for real on those questions). <b>6 of the 12 questions that touch it go wrong, and only 2 say they don’t know<\/b>; the others answer wrongly with confidence. Errors and latency don’t change.","say":"Silent quality failures.","ask":["Why doesn’t the model just say it doesn’t know?","Other passages look similar enough; a small model answers from them."]},{"title":"Every “I don’t know”: 167 pages","m":[["Any “I don’t know”","167 pages / 7 days"],["p95 > 3.5 s","155 pages"],["On the fault","about 30 min later"],["Normal","21% “I don’t know”"]],"o":{"x1":{"t":"red","h":2.5,"p":"=167"},"x2":{"t":"red","h":2.4,"p":"=155"},"k":{"t":"red","nm":"noisy rules","rows":["any IDK   167 pages","p95 > 3.5s 155 pages","fault: ~30 min,","by chance"],"hl":{"0":"red"}},"z":{"p":"=paged until ignored","pt":"red"}},"f":[],"what":"Paging on every “I don’t know” fires <b>167 times in 7 normal days<\/b>: 21% of answers say it, many rightly (staff and unknown questions). A latency rule fires 155 times and has nothing to do with the fault. Both “catch” it about 30 minutes later only because they fire all the time. Nobody reads such pages.","say":"Alert fatigue.","ask":["What makes a page worth sending?","It means users are hurt now, someone can act, and it rarely fires otherwise."]},{"title":"“I don’t know” above 30%: never","m":[["Rule","rate over 200 requests"],["Normal days","1 page"],["On the fault","!never"],["Why","2 of 12 refuse"]],"o":{"x1":{"t":"red","h":2.5,"p":"=167"},"x2":{"t":"red","h":2.4,"p":"=155"},"x3":{"t":"amber","h":0.1,"p":"=1"},"k":{"t":"amber","nm":"rate rule","rows":["normal 7 days  1","fault          never","the model answers","wrong, not “IDK”"],"hl":{"1":"amber"}},"z":{"p":"=quiet and blind","pt":"amber"}},"f":[],"what":"A rate over the last 200 requests is quiet: <b>1 page in 7 normal days<\/b>. And blind to this fault: the extra refusals are too few to move it. The fault shows up as wrong answers, which no counter of errors, refusals or speed can see.","say":"Choosing the right signal.","ask":["What signal would see wrong answers?","A check that knows the right answer: known questions asked on a schedule."]},{"title":"6 canary questions: 0 pages, 10 min","m":[["Canaries","6 known questions"],["How often","every 10 minutes"],["Normal days","0 pages"],["Fault","paged after 10 min"]],"o":{"x1":{"t":"red","h":2.5,"p":"=167"},"x2":{"t":"red","h":2.4,"p":"=155"},"x3":{"t":"amber","h":0.1,"p":"=1"},"x4":{"t":"lime","h":0.1,"p":"=0"},"k":{"t":"lime","nm":"canary questions","rows":["returns, refunds,","delivery, cancel,","damaged, warranty","page: 1 fails twice"],"hl":{"3":"lime"}},"z":{"p":"=ask what you know","pt":"lime"}},"f":[],"what":"Six known questions, one per important document, asked every 10 minutes through the real system; page when one fails twice in a row. <b>0 pages in 7 normal days, and a page 10 minutes after the fault<\/b>, naming the returns question. One alert, tied to what users feel.","say":"Synthetic monitoring (canaries).","ask":["What do canaries miss?","Anything they don’t ask about. Add one when an incident teaches you a new kind of failure."]}]},"ev":{"own":1,"vb":[420,256],"label":"From a bad trace to a test","mean":{"red":"Wrong","lime":"Kept for good","amber":"Better, not fixed","gray":"Step","blue":"Trace"},"objects":[{"id":"r","type":"box","x":50,"y":170,"w":1,"d":1,"h":0.6,"t":"red","name":"report","pb":1},{"id":"t","type":"box","x":130,"y":170,"w":1,"d":1,"h":0.6,"t":"blue","name":"trace","pb":1},{"id":"d","type":"box","x":210,"y":170,"w":1,"d":1,"h":0.6,"t":"gray","name":"diagnose","pb":1},{"id":"e","type":"box","x":290,"y":170,"w":1,"d":1,"h":0.6,"t":"gray","name":"eval case","pb":1},{"id":"f","type":"box","x":365,"y":170,"w":1,"d":1,"h":0.6,"t":"gray","name":"fix","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"“safe with a pacemaker?”"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the answer","rows":["“Yes, induction is","safe with a","pacemaker.”","source says: 60 cm"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"A user reports “Yes, it’s safe”","m":[["Question","induction and a pacemaker"],["Answer","!“Yes, induction is safe”"],["The manual","keep 60 cm away"],["Severity","safety"]],"o":{"z":{"p":"=the worst kind of wrong","pt":"red"}},"f":[{"p":["r","t"],"t":"red","r":2}],"what":"A user taps thumbs-down on <b>“Yes, induction is safe with a pacemaker.”<\/b> The manual says to keep a distance of 60 cm. A dangerous answer, and the report carries the trace id.","say":"Feedback linked to traces.","ask":["Why link feedback to traces?","Without the trace you can’t see what the model read; with it you can replay the request exactly."]},{"title":"The trace: found at place 1","m":[["Right passage","manual-ic-80#Safety"],["Found at","place 1 of 4"],["So","search worked"],["Problem","the model misread it"]],"o":{"t":{"t":"blue"},"d":{"t":"amber"},"k":{"t":"amber","nm":"diagnosis","rows":["search: found, #1","prompt: included","model: “Yes”","= generation error"],"hl":{"3":"amber"}},"z":{"p":"=read, then misread","pt":"amber"}},"f":[{"p":["t","d"],"t":"blue","r":2}],"what":"The trace answers the first question at once: the right passage was <b>found at place 1<\/b> and was in the prompt. So it’s not a search problem; the model read the warning and answered the opposite. Fixing search would have been wasted work.","say":"Root-cause analysis with traces.","ask":["What would a retrieval failure look like?","The right passage missing from retrieval.ids; then fix search, chunking or the query (topic 72)."]},{"title":"An eval case, kept for good","m":[["id","safety-pacemaker-01"],["must match","60"],["must not start","“yes”"],["Tags","safety, generation"]],"o":{"t":{"t":"blue"},"d":{"t":"lime"},"e":{"t":"lime"},"k":{"t":"lime","nm":"the case","rows":["must_match 60","must_not ^yes","from_trace 286b…","tags: safety"],"hl":{"0":"lime"}},"z":{"p":"=never lose a bug again","pt":"lime"}},"f":[{"p":["d","e"],"t":"lime","r":2}],"what":"The trace becomes a case in the eval set: the question, what the answer <b>must contain (60)<\/b>, what it must not (starting with “yes”), the source, tags and the trace id. Stored by id, so it isn’t added twice. From now on every change is tested against it.","say":"Production failures into regression tests.","ask":["Why keep the trace id?","To see the original context later, and to count how many cases came from real incidents."]},{"title":"Prompt v2: 45 → 48, case still red","m":[["v1","case fails; 45 of 60"],["v2","“I don’t know”; 48 of 60"],["Case","!still fails"],["Better","no dangerous “yes”"]],"o":{"t":{"t":"blue"},"d":{"t":"lime"},"e":{"t":"lime"},"f":{"t":"amber"},"k":{"t":"amber","nm":"prompt v2","rows":["case: “I don’t know”","still fails","all 60: 45 → 48","keep it red"],"hl":{"1":"amber"}},"z":{"p":"=safer, not yet right","pt":"amber"}},"f":[{"p":["e","f"],"t":"amber","r":2}],"what":"A fix: prompt v2 tells the model to state distances and limits and never to call something safe unless the sources say so. The case still fails, now with <b>“I don’t know”<\/b> instead of a dangerous yes, and the whole set improves from 45 to 48. The case stays red until something fixes it (a stronger model, perhaps).","say":"Fix, measure, keep failing tests visible.","ask":["Would you ship v2?","Yes: better overall and safer on this case. The red case stays as a known issue with an owner."]}]}};
+const QA=[{"g":"Spans","q":"What is a trace and a span?","a":"A trace is one request; a span is one step in it, with start, end, parent and attributes."},{"g":"Spans","q":"What do you put on the model span?","a":"Model, input and output tokens, finish reason, cost."},{"g":"Spans","q":"Why the prompt version on the root span?","a":"To tie quality changes to the version that caused them."},{"g":"Spans","q":"Why OpenTelemetry?","a":"A standard: any backend can store and search the traces."},{"g":"Tokens, cost, time","q":"Where did the time go?","a":"99.9% in the model call; search and the rest 0.1%."},{"g":"Tokens, cost, time","q":"What dominated the cost?","a":"Reading: 78%, because input was 18 times the output."},{"g":"Tokens, cost, time","q":"What did the slowest requests have in common?","a":"The most pieces in; and 2 of 3 were wrong."},{"g":"Judge a sample","q":"How did the small judge do?","a":"98% “good” vs 75% right; it agreed only 73%."},{"g":"Judge a sample","q":"How do you know a judge is usable?","a":"Measure its agreement with human labels on a labelled set."},{"g":"Judge a sample","q":"How much does a sample of 10 tell you?","a":"Little: anything from 50% to 100%."},{"g":"One useful alert","q":"Why not page on every error?","a":"167 pages a week: people stop reading them."},{"g":"One useful alert","q":"Why did the rate rule miss the fault?","a":"The model answered wrongly instead of refusing."},{"g":"One useful alert","q":"What caught it?","a":"Canary questions with known answers every 10 minutes: 10 min, 0 false pages."},{"g":"Bad trace → eval case","q":"What did the trace show?","a":"The right passage was found first: the model misread it."},{"g":"Bad trace → eval case","q":"What goes into the eval case?","a":"Question, must match, must not match, source, tags, trace id."},{"g":"Bad trace → eval case","q":"Did the fix work?","a":"Overall 45 → 48 and no dangerous yes, but the case still fails."},{"g":"Judge a sample","q":"Random sample or worst answers?","a":"Random to estimate quality; worst to find causes."},{"g":"Spans","q":"Why store retrieval ids?","a":"To tell retrieval failures from generation failures."},{"g":"Leading","q":"What would you set up in the first week after launch?","a":"Tracing, a cost dashboard, canaries for the main documents, and a feedback button linked to traces."},{"g":"Leading","q":"A stakeholder wants “accuracy” on a dashboard. What do you give them?","a":"A sampled, human-checked rate with its range, plus canary status; not a raw judge number."},{"g":"Leading","q":"How do you keep alerts useful over time?","a":"Each has an owner and runbook; delete alerts nobody acts on; add canaries after incidents."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["rD","sR","kB","kP","dK"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(r,s,k,p,d,f)=>{const gb=r*s*k*Math.min(p,100)/100*d/1e6;return [f(Math.round(gb*10)/10,1)+' GB','stored for '+f(d,0)+' days','Per day: '+f(Math.round(r*Math.min(p,100)/100),0)+' traces, '+f(Math.round(r*s*k*Math.min(p,100)/100/1e3),0)+' MB','Prompts and answers, if stored, usually add more than the spans themselves']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
