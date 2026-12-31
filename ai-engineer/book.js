@@ -3649,6 +3649,7 @@
   "B23": "pages/b23-deploy-an-llm-app-to-the-cloud.html",
   "B24": "pages/b24-voice-or-document-vision-mini-app.html",
   "B25": "pages/b25-train-on-more-than-one-gpu.html",
-  "B26": "pages/b26-practical-coding-rounds.html"
+  "B26": "pages/b26-practical-coding-rounds.html",
+  "B27": "pages/b27-sql-and-data-cleaning-round.html"
  }
 };

@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL and data cleaning round</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b27">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.3 Coding rounds / Build B27</p>
+  <h1>SQL and data cleaning round</h1>
+  <p class="sub">The SQL and data-cleaning round on an invented shop database with real-world mess: the join and NULL traps, a point-in-time pull with parameters and an index, logged cleaning in pandas, duplicates and three kinds of leakage measured by test AUC, and every choice explained by switching it off.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>0.69 / 0.90</h3><p>Test AUC: honest features, then one leaky one.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>446 → 7 ms</h3><p>2,000 lookups, without and with an index.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The database is invented by a small program (2,058 customer accounts, 12,215 orders, 3,601 returns) with mess planted on purpose. SQLite 3.55 and pandas 3.0; the model is LightGBM; times on 2 CPU cores.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#sq">1 SQL</a><a href="#pl">2 Pull</a><a href="#cl">3 Clean</a><a href="#lk">4 Leakage</a><a href="#wh">5 Explain</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>SQL</th><td>joins, NULLs, fan-out, window functions</td><td>inner join −230 customers; fan-out +6.6% revenue</td></tr><tr><th>Pull</th><td>parameters, index, one query per cut-off</td><td>446 → 7 ms; 121 future returns kept out</td></tr><tr><th>Clean</th><td>logged steps in pandas, checks at the end</td><td>17 → 6 cities; 5,167 test rows; 214 dates saved</td></tr><tr><th>Duplicates and leakage</th><td>dedupe, one id per person, time split</td><td>AUC 0.693 honest; 0.900 with a leak</td></tr><tr><th>Explain</th><td>switch each step off and measure</td><td>revenue up to +76.8%; AUC ≤ 0.006</td></tr><tr><th>Exercise</th><td>window functions in SQL and pandas</td><td>both agree on 12 + 1,525 rows</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Say whether you want an inner or a left join, and why.</li><li>Add up each table before joining totals; watch row counts at every join.</li><li>Features only from before the cut-off; the label only from after.</li><li>Clean in logged, testable steps; check the result at the end.</li><li>A sudden AUC jump is a leak until proven otherwise.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Here’s our database. Build a dataset to predict which customers will return something, and explain every choice.”</h3>
+  <div class="frame"><div><b>1. Question</b><span>label, cut-off, horizon</span></div><div><b>2. Pull</b><span>parameters, point in time</span></div><div><b>3. Clean</b><span>logged steps, checks</span></div><div><b>4. Guard</b><span>duplicates, leaks, splits</span></div></div>
+  <p class="trap"><b>Common trap:</b> Celebrating a big jump in AUC. Here one feature took it from 0.69 to 0.90, and it contained the very returns being predicted. Ask of every feature: on the cut-off date, could I have known this?</p>
+ </div>
+</section>
+
+<section class="band topic" id="sq">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Joins, grouping and window functions</h2>
+  <p class="lede">Four filing cabinets for the same shop: customers, orders, order items and payments. Every question pulls folders from several of them, and the ways folders get lost or counted twice are the same every time.</p>
+  <div class="scene" data-scene="sq"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">An invented database for Kaveri Home with mess planted on purpose. An inner join of customers to orders keeps 1,828 of 2,058 customers: <b>the 230 who never ordered vanish</b>; a left join keeps them.</p>
+  <p style="max-width:78ch;color:var(--body)">Join items and payments to the same orders and the items of every split payment appear twice: <b>revenue 6.6% too high</b> (₹18.96 crore against ₹17.79). Part of one day was also imported twice: +0.9% more from the raw orders table. A filter channel != 'app' quietly drops the 636 orders whose channel is NULL.</p>
+  <p style="max-width:78ch;color:var(--body)">GROUP BY city gives 17 groups as typed, 6 after cleaning. Window functions add values without collapsing rows: DENSE_RANK for the best product per category, LAG for the days since the previous order (median 27), SUM OVER for running totals, ROW_NUMBER for each customer’s first order.</p>
+  <div class="scroll"><table><thead><tr><th>Query</th><th>Answer</th><th>The trap</th></tr></thead><tbody><tr><td>customers, inner join to orders</td><td>1,828 of 2,058</td><td>230 who never ordered vanish</td></tr><tr><td>order rows / distinct ids</td><td>12,322 / 12,215</td><td>107 rows imported twice</td></tr><tr><td>revenue, items only</td><td>₹17.79 crore</td><td>—</td></tr><tr><td>revenue, items joined to payments</td><td>₹18.96 crore (+6.6%)</td><td>fan-out on split payments</td></tr><tr><td>channel = / != 'app'</td><td>3,544 / 8,035</td><td>636 NULLs in neither</td></tr><tr><td>GROUP BY city</td><td>17 groups → 6</td><td>Bengaluru split four ways</td></tr><tr><td>LAG: days between orders</td><td>mean 48, median 27</td><td>—</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: add up first, then join</h3>
+  <ol class="oneline"><li>Wrong: orders ⋈ items ⋈ payments, then SUM(qty × price): an order with 2 payments counts its items twice.</li><li>Right: items summed per order, payments summed per order, then join the two totals on order id.</li><li>Check: rows after each join; an order-level join must not grow the row count.</li><li>Result: ₹17.79 crore, the same as items alone.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Inner join drops unmatched rows; say if that’s wanted.</li><li>Aggregate each table before joining totals.</li><li>NULL is neither equal nor unequal.</li><li>Window functions keep rows; filter them outside.</li><li>COUNT(*) counts rows; COUNT(col) skips NULLs.</li></ul></div>
+  <details class="code"><summary>Python + SQL: joins, NULLs, fan-out and window functions</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_1.py</a></div><pre><code><span class="c"># Purpose: joins, grouping and window functions on an invented shop database, with the traps interviewers set: an inner join that drops customers, a join that counts split payments twice, NULLs that vanish from a filter, rows imported twice, and city names spelt five ways. Then window functions: ranks, running totals and the days between orders.</span>
+import sqlite3
+from kaveri_db import make
+con = make(); q = lambda sql, *a: con.execute(sql, a).fetchall()
+one = lambda sql, *a: q(sql, *a)[0][0]
+
+print("1. inner or left join: how many customers?")
+print(f"   customers {one('SELECT COUNT(*) FROM customers')},  inner join with orders {one('SELECT COUNT(DISTINCT c.id) FROM customers c JOIN orders o ON o.customer_id = c.id')},"
+      f"  left join {one('SELECT COUNT(DISTINCT c.id) FROM customers c LEFT JOIN orders o ON o.customer_id = c.id')}  (customers with no orders vanish from the inner join)")
+
+print("\n2. rows imported twice")
+print(f"   order rows {one('SELECT COUNT(*) FROM orders')}, distinct order ids {one('SELECT COUNT(DISTINCT id) FROM orders')}")
+q("CREATE TEMP TABLE o AS SELECT DISTINCT * FROM orders")                     <span class="c"># one row per order from here on</span>
+
+print("\n3. revenue: join items and payments together, or add each up first")
+items = one("SELECT SUM(i.qty * i.unit_price) FROM o JOIN order_items i ON i.order_id = o.id WHERE o.status = 'delivered' AND i.qty BETWEEN 1 AND 50")
+fan = one("SELECT SUM(i.qty * i.unit_price) FROM o JOIN order_items i ON i.order_id = o.id JOIN payments p ON p.order_id = o.id WHERE o.status = 'delivered' AND i.qty BETWEEN 1 AND 50")
+dup = one("SELECT SUM(i.qty * i.unit_price) FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.status = 'delivered' AND i.qty BETWEEN 1 AND 50")
+print(f"   items only:                  ₹{items:,.0f}\n   items joined to payments:    ₹{fan:,.0f}  ({fan / items - 1:+.1%}: a split payment repeats every item of its order)")
+print(f"   items joined to the raw orders table: ₹{dup:,.0f}  ({dup / items - 1:+.1%}: the rows imported twice)")
+
+print("\n4. NULL: a filter that quietly drops rows")
+n_all, n_app, n_not, n_null = (one(f"SELECT COUNT(*) FROM o {w}") for w in ("", "WHERE channel = 'app'", "WHERE channel != 'app'", "WHERE channel IS NULL"))
+print(f"   orders {n_all}: channel = 'app' {n_app}, channel != 'app' {n_not}; the {n_null} orders with no channel are in neither (NULL != 'app' is not true)")
+print(f"   COUNT(*) {n_all} vs COUNT(channel) {one('SELECT COUNT(channel) FROM o')}")
+
+print("\n5. GROUP BY city, before and after cleaning the names")
+raw = q("SELECT city, COUNT(*) FROM customers GROUP BY city ORDER BY 2 DESC")
+print(f"   {len(raw)} groups as typed, e.g. " + ", ".join(f"{c!r} {n}" for c, n in raw if c.strip().lower() in ('bengaluru', 'bangalore', 'blr')))
+clean = q("""SELECT CASE LOWER(TRIM(city)) WHEN 'bangalore' THEN 'Bengaluru' WHEN 'blr' THEN 'Bengaluru' WHEN 'bombay' THEN 'Mumbai' WHEN 'poona' THEN 'Pune'
+                WHEN 'new delhi' THEN 'Delhi' WHEN 'madras' THEN 'Chennai' ELSE UPPER(SUBSTR(TRIM(city), 1, 1)) || LOWER(SUBSTR(TRIM(city), 2)) END AS c, COUNT(*)
+             FROM customers WHERE email NOT LIKE '%.test' GROUP BY c HAVING COUNT(*) &gt; 100 ORDER BY 2 DESC""")
+print(f"   {len(clean)} cities after cleaning (HAVING more than 100 customers): " + ", ".join(f"{c} {n}" for c, n in clean))
+
+print("\n6. window functions")
+top = q("""SELECT category, name, rev, rk FROM (
+             SELECT p.category, p.name, SUM(i.qty * i.unit_price) AS rev, DENSE_RANK() OVER (PARTITION BY p.category ORDER BY SUM(i.qty * i.unit_price) DESC) AS rk
+             FROM o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id
+             WHERE o.status = 'delivered' AND i.qty BETWEEN 1 AND 50 GROUP BY p.id) WHERE rk = 1 ORDER BY rev DESC""")
+print("   best product in each category (DENSE_RANK in a subquery): " + "; ".join(f"{c} {n.split()[-1]} ₹{r / 1e5:.0f} lakh" for c, n, r, _ in top[:3]) + " …")
+gap = q("""SELECT AVG(g), COUNT(g) FROM (SELECT julianday(order_date) - julianday(LAG(order_date) OVER (PARTITION BY customer_id ORDER BY order_date)) AS g FROM o) WHERE g IS NOT NULL""")[0]
+med = q("""SELECT g FROM (SELECT julianday(order_date) - julianday(LAG(order_date) OVER (PARTITION BY customer_id ORDER BY order_date)) AS g FROM o) WHERE g IS NOT NULL ORDER BY g LIMIT 1 OFFSET ?""", gap[1] // 2)[0][0]
+print(f"   days between a customer’s orders (LAG): mean {gap[0]:.0f}, median {med:.0f}, over {gap[1]:,} gaps")
+run = q("""SELECT order_date, total, SUM(total) OVER (PARTITION BY customer_id ORDER BY order_date ROWS UNBOUNDED PRECEDING) FROM (
+             SELECT o.customer_id, o.order_date, SUM(i.qty * i.unit_price) AS total FROM o JOIN order_items i ON i.order_id = o.id
+             WHERE o.customer_id = 7 AND o.status = 'delivered' GROUP BY o.id) ORDER BY order_date LIMIT 4""")
+print("   customer 7, running total (SUM … OVER): " + ", ".join(f"{d[:10]} ₹{t:,.0f} → ₹{s:,.0f}" for d, t, s in run))
+first = q("""SELECT channel, COUNT(*) FROM (SELECT channel, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date) AS n FROM o) WHERE n = 1 GROUP BY channel ORDER BY 2 DESC""")
+print("   channel of each customer’s first order (ROW_NUMBER = 1): " + ", ".join(f"{c or 'NULL'} {n}" for c, n in first))
+
+<span class="c"># Output:</span>
+<span class="c"># 1. inner or left join: how many customers?</span>
+<span class="c">#    customers 2058,  inner join with orders 1828,  left join 2058  (customers with no orders vanish from the inner join)</span>
+<span class="c"># </span>
+<span class="c"># 2. rows imported twice</span>
+<span class="c">#    order rows 12322, distinct order ids 12215</span>
+<span class="c"># </span>
+<span class="c"># 3. revenue: join items and payments together, or add each up first</span>
+<span class="c">#    items only:                  ₹177,857,790</span>
+<span class="c">#    items joined to payments:    ₹189,557,680  (+6.6%: a split payment repeats every item of its order)</span>
+<span class="c">#    items joined to the raw orders table: ₹179,524,500  (+0.9%: the rows imported twice)</span>
+<span class="c"># </span>
+<span class="c"># 4. NULL: a filter that quietly drops rows</span>
+<span class="c">#    orders 12215: channel = 'app' 3544, channel != 'app' 8035; the 636 orders with no channel are in neither (NULL != 'app' is not true)</span>
+<span class="c">#    COUNT(*) 12215 vs COUNT(channel) 11579</span>
+<span class="c"># </span>
+<span class="c"># 5. GROUP BY city, before and after cleaning the names</span>
+<span class="c">#    17 groups as typed, e.g. 'Bengaluru' 108, 'BLR' 80, 'bangalore ' 72, 'Bangalore' 71</span>
+<span class="c">#    6 cities after cleaning (HAVING more than 100 customers): Hyderabad 359, Delhi 358, Chennai 346, Bengaluru 331, Pune 325, Mumbai 324</span>
+<span class="c"># </span>
+<span class="c"># 6. window functions</span>
+<span class="c">#    best product in each category (DENSE_RANK in a subquery): furniture 10 ₹218 lakh; outdoor 3 ₹67 lakh; lighting 8 ₹31 lakh …</span>
+<span class="c">#    days between a customer’s orders (LAG): mean 48, median 27, over 10,387 gaps</span>
+<span class="c">#    customer 7, running total (SUM … OVER): 2026-08-22 ₹2,090 → ₹2,090, 2026-09-09 ₹86,610 → ₹88,700, 2026-09-10 ₹600 → ₹89,300, 2026-12-26 ₹4,400 → ₹93,700</span>
+<span class="c">#    channel of each customer’s first order (ROW_NUMBER = 1): web 860, app 515, store 354, NULL 99</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="pl">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Pulling a dataset from a demo database</h2>
+  <p class="lede">Asking the archive clerk for “every letter about this customer written before 30 June”, not the whole archive to sort through at home. The clerk is faster with a good index card, and must never take your note as an instruction.</p>
+  <div class="scene" data-scene="pl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The question: as of each cut-off date, will this customer return something in the next 90 days? <b>Features use only what happened before the cut-off; the label only what happened after.</b> Joining returns by order date alone would let 121 returns made after 30 June (₹20.1 lakh) into the features.</p>
+  <p style="max-width:78ch;color:var(--body)">Every lookup is “this customer’s orders before this date”. Without an index the plan is SCAN orders: 446 ms for 2,000 customers; <b>with an index on (customer_id, order_date) it is SEARCH: 7 ms</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Values go in as ? parameters: a name typed as x' OR '1'='1 matched all 2,058 customers when pasted into the SQL, none as a parameter. Four cut-offs, three months apart, pulled as stored into four files: 680 KB in 274 ms.</p>
+  <div class="scroll"><table><thead><tr><th>Cut-off</th><th>Item rows before it</th><th>Past returns</th><th>Customers returning in the next 90 days</th></tr></thead><tbody><tr><td>2025-12-31</td><td>5,867</td><td>1,086</td><td>311</td></tr><tr><td>2026-03-31</td><td>8,876</td><td>1,618</td><td>356</td></tr><tr><td>2026-06-30</td><td>12,515</td><td>2,226</td><td>403</td></tr><tr><td>2026-09-30</td><td>16,532</td><td>2,910</td><td>418</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the three queries for one cut-off</h3>
+  <ol class="oneline"><li>Items: orders ⋈ items ⋈ products WHERE order_date < :cut.</li><li>Past returns: returns WHERE return_date ≤ :cut (by when the return happened, not the order).</li><li>Label: returns WHERE return_date > :cut AND ≤ :cut + 90 days, counted per customer.</li><li>Run all three for each cut-off with the same parameters; ISO dates compare correctly as text.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Name the cut-off and horizon first.</li><li>Features before the cut-off, label after.</li><li>Read the query plan; index what you filter on.</li><li>Values as parameters, never pasted in.</li><li>Pull raw; clean where it can be logged.</li></ul></div>
+  <details class="code"><summary>Python + SQL: a point-in-time pull with parameters and an index</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_2.py</a></div><pre><code><span class="c"># Purpose: pulling a dataset for “will this customer return something in the next 90 days?”: one parameterised query per cut-off date, so features only see what was known on that day and the label only what came after. Shows what an index does to the query plan and the time, what string-built SQL lets through, and how many future returns a careless join would let into the features.</span>
+import os, sqlite3, time
+import pandas as pd
+from kaveri_db import make
+con = make(); os.makedirs("/tmp/b27", exist_ok=True)
+CUTS = ["2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]; HORIZON = 90
+
+ITEMS = """SELECT :cut AS cut, o.id AS order_id, o.customer_id, o.order_date, o.status, o.channel, i.product_id, p.category, i.qty, i.unit_price
+           FROM orders o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id
+           WHERE o.order_date &lt; :cut"""                                         # only orders placed before the cut-off
+PAST = """SELECT :cut AS cut, o.customer_id, r.order_id, r.return_date, r.refund_amount FROM returns r JOIN (SELECT DISTINCT id, customer_id FROM orders) o ON o.id = r.order_id
+          WHERE r.return_date &lt;= :cut"""                                         # returns already made by the cut-off
+LABEL = """SELECT :cut AS cut, o.customer_id, COUNT(*) AS returns_next FROM returns r JOIN (SELECT DISTINCT id, customer_id FROM orders) o ON o.id = r.order_id
+           WHERE r.return_date &gt; :cut AND r.return_date &lt;= date(:cut, '+' || :h || ' days') GROUP BY o.customer_id"""
+
+lookup = "SELECT COUNT(*) FROM orders WHERE customer_id = ? AND order_date &lt; ?"
+for label in ("no index", "index on (customer_id, order_date)"):
+    if label != "no index": con.execute("CREATE INDEX ix_orders ON orders (customer_id, order_date)")
+    plan = con.execute("EXPLAIN QUERY PLAN " + lookup, (7, CUTS[2])).fetchall()[0][-1]
+    t0 = time.perf_counter()
+    for c in range(1, 2001): con.execute(lookup, (c, CUTS[2])).fetchone()
+    print(f"{label:34}: plan “{plan}”, 2,000 customers looked up in {(time.perf_counter() - t0) * 1e3:.0f} ms")
+
+name = "x' OR '1'='1"
+built = con.execute(f"SELECT COUNT(*) FROM customers WHERE name = '{name}'").fetchone()[0]
+param = con.execute("SELECT COUNT(*) FROM customers WHERE name = ?", (name,)).fetchone()[0]
+print(f"\na name typed as {name!r}: SQL built with an f-string matches {built:,} customers, with a ? parameter {param}")
+
+leak = con.execute("""SELECT COUNT(*), SUM(r.refund_amount) FROM returns r JOIN (SELECT DISTINCT id, order_date FROM orders) o ON o.id = r.order_id
+                      WHERE o.order_date &lt; :cut AND r.return_date &gt; :cut""", {"cut": CUTS[2]}).fetchone()
+print(f"returns of orders placed before {CUTS[2]} but made after it: {leak[0]} (₹{leak[1]:,.0f}); joined on the order date alone they would sit in the features")
+
+frames = {"items": [], "past": [], "label": []}; t0 = time.perf_counter()
+print(f"\n{'cut-off':11} {'item rows':&gt;9} {'past returns':&gt;12} {'customers with a return in the next 90 days':&gt;44}")
+for cut in CUTS:
+    for k, sql in (("items", ITEMS), ("past", PAST), ("label", LABEL)): frames[k].append(pd.read_sql_query(sql, con, params={"cut": cut, "h": HORIZON}))
+    print(f"{cut:11} {len(frames['items'][-1]):9,} {len(frames['past'][-1]):12,} {len(frames['label'][-1]):44,}")
+for k, v in frames.items(): pd.concat(v).to_parquet(f"/tmp/b27/{k}.parquet")
+pd.read_sql_query("SELECT * FROM customers", con).to_parquet("/tmp/b27/customers.parquet")
+size = sum(os.path.getsize(f"/tmp/b27/{f}") for f in os.listdir("/tmp/b27"))
+print(f"pulled in {(time.perf_counter() - t0) * 1e3:.0f} ms; 4 files, {size / 1024:.0f} KB, the customers table as it is (cleaning comes next)")
+
+<span class="c"># Output:</span>
+<span class="c"># no index                          : plan “SCAN orders”, 2,000 customers looked up in 446 ms</span>
+<span class="c"># index on (customer_id, order_date): plan “SEARCH orders USING COVERING INDEX ix_orders (customer_id=? AND order_date&lt;?)”, 2,000 customers looked up in 7 ms</span>
+<span class="c"># </span>
+<span class="c"># a name typed as "x' OR '1'='1": SQL built with an f-string matches 2,058 customers, with a ? parameter 0</span>
+<span class="c"># returns of orders placed before 2026-06-30 but made after it: 121 (₹2,012,670); joined on the order date alone they would sit in the features</span>
+<span class="c"># </span>
+<span class="c"># cut-off     item rows past returns  customers with a return in the next 90 days</span>
+<span class="c"># 2025-12-31      5,867        1,086                                          311</span>
+<span class="c"># 2026-03-31      8,876        1,618                                          356</span>
+<span class="c"># 2026-06-30     12,515        2,226                                          403</span>
+<span class="c"># 2026-09-30     16,532        2,910                                          418</span>
+<span class="c"># pulled in 274 ms; 4 files, 680 KB, the customers table as it is (cleaning comes next)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cl">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Cleaning it in pandas</h2>
+  <p class="lede">Tidying a shared kitchen: you don’t throw out everything that looks odd. You decide what each odd thing is, deal with it, and leave a note saying what you did, so nobody wonders where the cheese went.</p>
+  <div class="scene" data-scene="cl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Dates came from three systems: 1,162 like 2025-03-04, 549 like 04/03/2025, 347 like 4 Mar 2025. <b>Each format is named and parsed explicitly</b>; a month-first guess would put 214 of them on the wrong day without any error.</p>
+  <p style="max-width:78ch;color:var(--body)">Cities: 17 spellings → 6 cities (1,220 rows changed). <b>15 staff test accounts placed 5,167 rows, 12% of everything</b>: removed with their orders. Quantity 0 (151 rows) and 999 (75 rows) dropped as typos; 3,150 cancelled rows left out; 1,884 missing channels kept as “unknown”.</p>
+  <p style="max-width:78ch;color:var(--body)">Checks at the end prove the steps: all dates parsed, 6 known cities, no test accounts, quantities 1–50, no order on or after its cut-off. One trap caught while building: a cut-off stored as text compared with a real date matched nothing, so every label came out 0.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Rows touched</th><th>Rows left</th></tr></thead><tbody><tr><td>signup dates: 3 formats parsed explicitly</td><td>2,058</td><td>2,058 customers</td></tr><tr><td>city: 17 spellings → 6 cities</td><td>1,220</td><td>2,058</td></tr><tr><td>staff test accounts removed</td><td>15 (and 5,167 order rows)</td><td>2,043 / 38,623 rows</td></tr><tr><td>quantity 0 or 999 dropped</td><td>226</td><td>38,397</td></tr><tr><td>cancelled orders left out</td><td>3,150</td><td>35,247</td></tr><tr><td>missing channel → “unknown”</td><td>1,884 (kept)</td><td>35,247</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why 04/03/2025 needs a named format</h3>
+  <ol class="oneline"><li>In India 04/03/2025 is 4 March; a month-first reader takes it as 3 April.</li><li>Both are valid dates, so nothing fails: 214 signups shift by up to 11 months.</li><li>The other 335 have a “month” above 12: a guess fails on them or flips its rule mid-column.</li><li>Name the format: %d/%m/%Y. Then check no date is in the future.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Name every date format; never let it guess.</li><li>Map category spellings, then check the set.</li><li>Remove test accounts and their rows.</li><li>Drop invalid values; keep missing ones as “unknown”.</li><li>Same types everywhere; checks at the end.</li></ul></div>
+  <details class="code"><summary>Python: cleaning in logged steps, checked at the end</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_3.py</a></div><pre><code><span class="c"># Purpose: cleaning the pulled data in pandas, one logged step at a time: dates typed in three formats, city names spelt seventeen ways, staff test accounts, impossible quantities, cancelled orders and missing channels. Each step records how many rows it touched, and checks at the end make sure the result is what the steps promised.</span>
+import pandas as pd
+cust, items = pd.read_parquet("/tmp/b27/customers.parquet"), pd.read_parquet("/tmp/b27/items.parquet")
+log = []
+def step(what, n, left): log.append((what, n, left))
+
+FORMATS = {"2025-03-04": "%Y-%m-%d", "04/03/2025": "%d/%m/%Y", "4 Mar 2025": "%d %b %Y"}
+d, seen = pd.Series(pd.NaT, index=cust.index, dtype="datetime64[us]"), {}
+for example, f in FORMATS.items():                                             <span class="c"># each format named explicitly: no guessing</span>
+    p = pd.to_datetime(cust.signup_date, format=f, errors="coerce"); new = d.isna() &amp; p.notna(); seen[example] = int(new.sum()); d = d.where(~new, p)
+guess = pd.to_datetime(cust.signup_date, format="%m/%d/%Y", errors="coerce")       <span class="c"># what a month-first guess does to 04/03/2025</span>
+wrong = int((guess.notna() &amp; cust.signup_date.str.contains("/") &amp; (guess != d)).sum())
+print("signup dates as typed: " + ", ".join(f"{n:,} like {ex}" for ex, n in seen.items()) + f"; read month-first, {wrong} of the second kind land on the wrong day")
+cust["signup_date"] = d; step("signup dates: 3 formats parsed explicitly", int(d.notna().sum()), len(cust))
+
+CITY = {"bangalore": "Bengaluru", "blr": "Bengaluru", "bombay": "Mumbai", "poona": "Pune", "new delhi": "Delhi", "madras": "Chennai"}
+raw = cust.city.copy(); key = cust.city.str.strip().str.lower()
+cust["city"] = key.map(CITY).fillna(key.str.title())
+step(f"city: {raw.nunique()} spellings → {cust.city.nunique()} cities", int((raw != cust.city).sum()), len(cust))
+
+test = cust.email.str.endswith(".test")
+cust = cust[~test]; step("staff test accounts removed", int(test.sum()), len(cust))
+before = len(items); items = items[items.customer_id.isin(cust.id)]; step("  … and their order rows", before - len(items), len(items))
+
+bad = ~items.qty.between(1, 50)
+print(f"quantities outside 1–50: {bad.sum()} rows: {items.qty[bad].value_counts().to_dict()}")
+items = items[~bad]; step("quantity 0 or 999 (typos at the till) dropped", int(bad.sum()), len(items))
+canc = items.status.eq("cancelled"); items = items[~canc]; step("cancelled orders left out", int(canc.sum()), len(items))
+nul = items.channel.isna(); items = items.assign(channel=items.channel.fillna("unknown")); step("missing channel → “unknown” (kept)", int(nul.sum()), len(items))
+items = items.assign(order_date=pd.to_datetime(items.order_date), cut=pd.to_datetime(items.cut), spend=items.qty * items.unit_price)
+step("types: dates, numbers; spend = qty × price", 0, len(items))
+
+print(f"\n{'step':48} {'touched':&gt;8} {'rows left':&gt;10}")
+for what, n, left in log: print(f"{what:48} {n:8,} {left:10,}")
+assert cust.signup_date.notna().all() and set(cust.city) == {"Bengaluru", "Mumbai", "Pune", "Delhi", "Chennai", "Hyderabad"}
+assert not cust.email.str.endswith(".test").any() and items.qty.between(1, 50).all() and (items.unit_price &gt; 0).all()
+assert items.order_date.lt(items.cut).all() and items.channel.notna().all()
+print("checks after cleaning: dates all parsed, 6 cities, no test accounts, quantities 1–50, prices &gt; 0, no order on or after its cut-off: all true")
+cust.to_parquet("/tmp/b27/customers_clean.parquet"); items.to_parquet("/tmp/b27/items_clean.parquet")
+
+<span class="c"># Output:</span>
+<span class="c"># signup dates as typed: 1,162 like 2025-03-04, 549 like 04/03/2025, 347 like 4 Mar 2025; read month-first, 214 of the second kind land on the wrong day</span>
+<span class="c"># quantities outside 1–50: 226 rows: {0: 151, 999: 75}</span>
+<span class="c"># </span>
+<span class="c"># step                                              touched  rows left</span>
+<span class="c"># signup dates: 3 formats parsed explicitly           2,058      2,058</span>
+<span class="c"># city: 17 spellings → 6 cities                       1,220      2,058</span>
+<span class="c"># staff test accounts removed                            15      2,043</span>
+<span class="c">#   … and their order rows                            5,167     38,623</span>
+<span class="c"># quantity 0 or 999 (typos at the till) dropped         226     38,397</span>
+<span class="c"># cancelled orders left out                           3,150     35,247</span>
+<span class="c"># missing channel → “unknown” (kept)                  1,884     35,247</span>
+<span class="c"># types: dates, numbers; spend = qty × price              0     35,247</span>
+<span class="c"># checks after cleaning: dates all parsed, 6 cities, no test accounts, quantities 1–50, prices &gt; 0, no order on or after its cut-off: all true</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="lk">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Removing duplicates and leakage</h2>
+  <p class="lede">A practice exam where the answer sheet was stapled to the back of the paper: the marks are wonderful and tell you nothing. Leakage is any way the answer reaches the model before the exam.</p>
+  <div class="scene" data-scene="lk"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Duplicates: <b>690 item rows imported twice</b> (spend 1.5% too high), and <b>43 people with two accounts</b> under the same email in different capitals, merged under one id. Then one row per customer and cut-off: 5,264 rows, 23% positive.</p>
+  <p style="max-width:78ch;color:var(--body)">Honest features, trained on three cut-offs and tested on the last: <b>test AUC 0.693</b>. Three leaks, each looking like an improvement: returns counted by order date 0.713, orders counted past the cut-off 0.754, <b>refunds from all time 0.900</b>, with refunds_total the top feature because it contains the label.</p>
+  <p style="max-width:78ch;color:var(--body)">A random split of rows scored 0.672, lower here, but still wrong: 909 customers had rows on both sides, which lets a model that memorises customers look good. Split by time, and by person where needed.</p>
+  <div class="scroll"><table><thead><tr><th>Features and split</th><th>Test AUC</th><th>Most useful feature</th></tr></thead><tbody><tr><td>honest, time split</td><td><b>0.693</b></td><td>days since last order</td></tr><tr><td>returns joined by order date</td><td>0.713</td><td>days since last order</td></tr><tr><td>orders counted past the cut-off</td><td>0.754</td><td>orders</td></tr><tr><td>refunds from all time</td><td><b>0.900</b></td><td>refunds_total</td></tr><tr><td>honest, random split</td><td>0.672</td><td>days since last order (909 customers on both sides)</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: how “orders counted past the cut-off” leaks</h3>
+  <ol class="oneline"><li>The label: a return in the 90 days after the cut-off.</li><li>Many of those returns are of orders placed in the same 90 days.</li><li>Count orders over all time and those future orders are in the feature.</li><li>So “more orders” partly means “bought something they will return”: 0.693 → 0.754.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Drop exact duplicates; merge people with two accounts.</li><li>For each feature: could I have known it then?</li><li>A sudden AUC jump is a leak until proven otherwise.</li><li>Split by time, the way the model is used.</li><li>Split by person when people repeat.</li></ul></div>
+  <details class="code"><summary>Python: duplicates, three leaks and two splits</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_4.py</a></div><pre><code><span class="c"># Purpose: removing duplicates and leakage before training: rows imported twice, people with two accounts, and three ways the future gets into features (returns joined by order date, refunds from all time, orders counted past the cut-off). A small model is trained each way; the leaky versions look far better and are worthless.</span>
+import numpy as np, pandas as pd, lightgbm as lgb
+from sklearn.metrics import roc_auc_score
+from kaveri_db import make
+items, cust = pd.read_parquet("/tmp/b27/items_clean.parquet"), pd.read_parquet("/tmp/b27/customers_clean.parquet")
+past, label = pd.read_parquet("/tmp/b27/past.parquet"), pd.read_parquet("/tmp/b27/label.parquet")
+con = make()
+allret = pd.read_sql_query("SELECT o.customer_id, o.order_date, r.return_date, r.refund_amount FROM returns r JOIN (SELECT DISTINCT id, customer_id, order_date FROM orders) o ON o.id = r.order_id", con)
+allord = pd.read_sql_query("SELECT DISTINCT id, customer_id, order_date FROM orders", con)
+for t in (past, label): t["cut"] = pd.to_datetime(t.cut)                                   <span class="c"># the same type everywhere, or == quietly matches nothing</span>
+allret["order_date"], allord["order_date"] = pd.to_datetime(allret.order_date), pd.to_datetime(allord.order_date)
+
+n = len(items); spend0 = items.spend.sum(); items = items.drop_duplicates()
+print(f"rows imported twice: {n - len(items):,} of {n:,} item rows; spend was overstated by {spend0 / items.spend.sum() - 1:.1%}")
+key = cust.email.str.lower(); person = cust.groupby(key).id.transform("min")                <span class="c"># one id per person: the first account</span>
+two = int((cust.id != person).sum()); to_person = dict(zip(cust.id, person))
+print(f"people with two accounts (same email, different capitals): {two}; their rows now count as one customer")
+items = items.assign(customer_id=items.customer_id.map(to_person))
+for t in (past, label, allret, allord): t["customer_id"] = t.customer_id.map(to_person)
+signup = cust.assign(customer_id=person).groupby("customer_id").signup_date.min()
+
+def features(cut, leak=None):
+    c = pd.Timestamp(cut); it = items[items.cut == cut]
+    g = it.groupby("customer_id")
+    f = pd.DataFrame({"orders": g.order_id.nunique(), "items": g.size(), "spend": g.spend.sum(), "avg_price": g.unit_price.mean(),
+                      "days_since_last": (c - g.order_date.max()).dt.days, "share_app": g.channel.apply(lambda s: (s == "app").mean()),
+                      "share_furniture": g.category.apply(lambda s: (s == "furniture").mean()), "share_textiles": g.category.apply(lambda s: (s == "textiles").mean())})
+    f["days_as_customer"] = (c - signup.reindex(f.index)).dt.days
+    p = past[past.cut == cut].groupby("customer_id").size(); f["past_returns"] = p.reindex(f.index).fillna(0); f["past_return_rate"] = f.past_returns / f["items"]
+    if leak == "returns joined by order date":                                              <span class="c"># every return of an order placed before the cut, whenever it was made</span>
+        r = allret[allret.order_date &lt; cut].groupby("customer_id").size(); f["past_returns"] = r.reindex(f.index).fillna(0); f["past_return_rate"] = f.past_returns / f["items"]
+    if leak == "refunds from all time": f["refunds_total"] = allret.groupby("customer_id").refund_amount.sum().reindex(f.index).fillna(0)
+    if leak == "orders counted past the cut-off": f["orders"] = allord.groupby("customer_id").size().reindex(f.index).fillna(0)
+    y = label[label.cut == cut].groupby("customer_id").returns_next.sum().reindex(f.index).fillna(0) &gt; 0
+    return f.assign(cut=cut, person=f.index, y=y.astype(int)).reset_index(drop=True)
+CUTS = sorted(items.cut.unique())
+def run(leak=None, split="time"):
+    d = pd.concat([features(c, leak) for c in CUTS], ignore_index=True); X = d.drop(columns=["cut", "person", "y"])
+    if split == "time": tr, te = d.cut &lt; CUTS[-1], d.cut == CUTS[-1]                     <span class="c"># train on the past, test on the latest cut-off</span>
+    else: r = np.random.default_rng(0).random(len(d)); tr, te = r &lt; .75, r &gt;= .75
+    m = lgb.LGBMClassifier(n_estimators=200, learning_rate=.05, num_leaves=15, min_child_samples=20, verbose=-1).fit(X[tr], d.y[tr])
+    auc = roc_auc_score(d.y[te], m.predict_proba(X[te])[:, 1]); top = X.columns[np.argmax(m.booster_.feature_importance("gain"))]
+    return auc, top, d, tr, te
+auc, top, d, tr, te = run()
+print(f"\n{len(d):,} rows (customer × cut-off), {d.y.mean():.0%} return something in the next 90 days; test = the last cut-off, {te.sum():,} rows")
+print(f"\n{'features':36} {'test AUC':&gt;8}   most useful feature")
+print(f"{'honest: only what was known':36} {auc:8.3f}   {top}")
+for leak in ("returns joined by order date", "orders counted past the cut-off", "refunds from all time"):
+    a, t, *_ = run(leak); print(f"{'leak: ' + leak:36} {a:8.3f}   {t}")
+a, t, d2, tr2, te2 = run(split="random")
+both = len(set(d2.person[tr2]) &amp; set(d2.person[te2]))
+print(f"{'honest, but a random split':36} {a:8.3f}   {t}  ({both:,} customers on both sides)")
+
+<span class="c"># Output:</span>
+<span class="c"># rows imported twice: 690 of 35,247 item rows; spend was overstated by 1.5%</span>
+<span class="c"># people with two accounts (same email, different capitals): 43; their rows now count as one customer</span>
+<span class="c"># </span>
+<span class="c"># 5,264 rows (customer × cut-off), 23% return something in the next 90 days; test = the last cut-off, 1,685 rows</span>
+<span class="c"># </span>
+<span class="c"># features                             test AUC   most useful feature</span>
+<span class="c"># honest: only what was known             0.693   days_since_last</span>
+<span class="c"># leak: returns joined by order date      0.713   days_since_last</span>
+<span class="c"># leak: orders counted past the cut-off    0.754   orders</span>
+<span class="c"># leak: refunds from all time             0.900   refunds_total</span>
+<span class="c"># honest, but a random split              0.672   days_since_last  (909 customers on both sides)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="wh">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Explaining each choice</h2>
+  <p class="lede">A chef asked why each ingredient is in the dish can say “it’s traditional”, or can make it once without it and let you taste. The second answer ends the argument.</p>
+  <div class="scene" data-scene="wh"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Every cleaning step is a function with its reason written next to it. To explain a choice with numbers, <b>run the pipeline again with that one step switched off</b> and compare rows, customers, the revenue a report would show, the share labelled and test AUC.</p>
+  <p style="max-width:78ch;color:var(--body)">The revenue moves a lot: without dropping quantity typos it rises <b>76.8%</b> from only 209 rows; test accounts add 7.2%, cancelled orders 9.2%, rows imported twice 1.7%; without one id per person, 19 people count twice.</p>
+  <p style="max-width:78ch;color:var(--body)">Test AUC barely moves: <b>no cleaning step changed it by more than 0.006</b>, while one leaky feature changed it by 0.207. Cleaning protects the numbers people read; leakage decides whether the model is real. Say which each choice is for.</p>
+  <div class="scroll"><table><thead><tr><th>Step switched off</th><th>Item rows</th><th>Customers</th><th>Revenue</th><th>Labelled</th><th>AUC</th></tr></thead><tbody><tr><td>drop test accounts</td><td>+4,635</td><td>+15</td><td>+7.2%</td><td>+0.7%</td><td>+0.005</td></tr><tr><td>drop impossible quantities</td><td>+209</td><td>+1</td><td><b>+76.8%</b></td><td>0.0%</td><td>−0.006</td></tr><tr><td>leave out cancelled</td><td>+3,097</td><td>+20</td><td>+9.2%</td><td>0.0%</td><td>−0.006</td></tr><tr><td>drop rows imported twice</td><td>+690</td><td>0</td><td>+1.7%</td><td>0.0%</td><td>−0.005</td></tr><tr><td>one id per person</td><td>0</td><td>+19</td><td>0.0%</td><td>−0.4%</td><td>−0.002</td></tr><tr><td>parse dates explicitly</td><td>0</td><td>0</td><td>0.0%</td><td>0.0%</td><td>+0.004</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one line of the decision log, as you’d say it</h3>
+  <ol class="oneline"><li>What: dropped item rows with quantity 0 or 999.</li><li>Why: they are typos at the till; the real quantity is unknown.</li><li>How many: 209 rows at the last cut-off.</li><li>Effect: revenue would be 76.8% too high; model AUC unchanged (−0.006).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Write each step with its reason.</li><li>Switch steps off one at a time and measure.</li><li>Report effects on the numbers people read.</li><li>Expect cleaning to move AUC little; leaks a lot.</li><li>Keep the log with the dataset.</li></ul></div>
+  <details class="code"><summary>Python: every step switched off in turn</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_5.py</a></div><pre><code><span class="c"># Purpose: explaining each choice with numbers: every cleaning step is written down with its reason, and then switched off one at a time to see what it protects: the rows it touches, the revenue a report would show, the share of customers labelled, and the test AUC. Prints the decision log an interviewer (or a reviewer) would want to read.</span>
+import numpy as np, pandas as pd, lightgbm as lgb
+from sklearn.metrics import roc_auc_score
+RAW = {k: pd.read_parquet(f"/tmp/b27/{k}.parquet") for k in ("customers", "items", "past", "label")}
+STEPS = []
+def step(why):
+    def add(fn): STEPS.append((fn.__name__.replace("_", " "), why, fn)); return fn
+    return add
+@step("staff test accounts are not customers")
+def drop_test_accounts(t): keep = ~t["customers"].email.str.endswith(".test"); t["customers"] = t["customers"][keep]; t["items"] = t["items"][t["items"].customer_id.isin(t["customers"].id)]
+@step("0 and 999 are typos at the till; 999 sofas would swamp the spend")
+def drop_impossible_quantities(t): t["items"] = t["items"][t["items"].qty.between(1, 50)]
+@step("nothing was bought or delivered")
+def leave_out_cancelled(t): t["items"] = t["items"][t["items"].status != "cancelled"]
+@step("part of one day’s import ran twice")
+def drop_rows_imported_twice(t): t["items"] = t["items"].drop_duplicates()
+@step("two accounts split one person’s history")
+def one_id_per_person(t):
+    c = t["customers"]; m = dict(zip(c.id, c.groupby(c.email.str.lower()).id.transform("min")))
+    for k in ("items", "past", "label"): t[k] = t[k].assign(customer_id=t[k].customer_id.map(m).fillna(t[k].customer_id))
+@step("04/03/2025 means 4 March here; a guess reads it as 3 April")
+def parse_dates_explicitly(t):
+    s = t["customers"].signup_date; d = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
+    for f in ("%d/%m/%Y", "%d %b %Y"): d = d.fillna(pd.to_datetime(s, format=f, errors="coerce"))
+    t["customers"] = t["customers"].assign(signup_date=d)
+def build(skip=None):
+    t = {k: v.copy() for k, v in RAW.items()}
+    for name, _, fn in STEPS:
+        if name != skip: fn(t)
+    c = t["customers"]
+    if not pd.api.types.is_datetime64_any_dtype(c.signup_date): c = c.assign(signup_date=pd.to_datetime(c.signup_date, format="mixed", errors="coerce"))
+    it = t["items"].assign(order_date=lambda x: pd.to_datetime(x.order_date), spend=lambda x: x.qty * x.unit_price)
+    signup = c.assign(p=c.id).set_index("id").signup_date
+    rows = []
+    for cut in sorted(it.cut.unique()):
+        k = pd.Timestamp(cut); g = it[it.cut == cut].groupby("customer_id")
+        f = pd.DataFrame({"orders": g.order_id.nunique(), "items": g.size(), "spend": g.spend.sum(), "avg_price": g.unit_price.mean(), "days_since_last": (k - g.order_date.max()).dt.days,
+                          "share_app": g.channel.apply(lambda s: (s == "app").mean()), "share_furniture": g.category.apply(lambda s: (s == "furniture").mean())})
+        f["days_as_customer"] = (k - signup.groupby(level=0).min().reindex(f.index)).dt.days
+        f["past_return_rate"] = t["past"][t["past"].cut == cut].groupby("customer_id").size().reindex(f.index).fillna(0) / f["items"]
+        f["y"] = (t["label"][t["label"].cut == cut].groupby("customer_id").returns_next.sum().reindex(f.index).fillna(0) &gt; 0).astype(int)
+        rows.append(f.assign(cut=cut))
+    d = pd.concat(rows); last = d.cut == d.cut.max(); X = d.drop(columns=["y", "cut"])
+    m = lgb.LGBMClassifier(n_estimators=200, learning_rate=.05, num_leaves=15, min_child_samples=20, verbose=-1).fit(X[~last], d.y[~last])
+    auc = roc_auc_score(d.y[last], m.predict_proba(X[last])[:, 1])
+    return {"item rows": len(it), "customers": int(last.sum()), "revenue": it[it.cut == it.cut.max()].spend.sum(), "labelled": d.y[last].mean(), "auc": auc}
+base = build()
+print(f"all steps on: {base['customers']:,} customers at the last cut-off, revenue so far ₹{base['revenue'] / 1e7:.2f} crore, {base['labelled']:.1%} labelled, test AUC {base['auc']:.3f}\n")
+print(f"{'switch off one step':28} {'item rows':&gt;9} {'customers':&gt;9} {'revenue':&gt;14} {'labelled':&gt;8} {'AUC':&gt;6}   why the step is there")
+for name, why, _ in STEPS:
+    r = build(skip=name)
+    print(f"{name:28} {r['item rows'] - base['item rows']:+9,} {r['customers'] - base['customers']:+9,} {r['revenue'] / base['revenue'] - 1:+14.1%} {r['labelled'] - base['labelled']:+8.1%} {r['auc'] - base['auc']:+6.3f}   {why}")
+
+<span class="c"># Output:</span>
+<span class="c"># all steps on: 1,685 customers at the last cut-off, revenue so far ₹13.26 crore, 22.4% labelled, test AUC 0.698</span>
+<span class="c"># </span>
+<span class="c"># switch off one step          item rows customers        revenue labelled    AUC   why the step is there</span>
+<span class="c"># drop test accounts              +4,635       +15          +7.2%    +0.7% +0.005   staff test accounts are not customers</span>
+<span class="c"># drop impossible quantities        +209        +1         +76.8%    -0.0% -0.006   0 and 999 are typos at the till; 999 sofas would swamp the spend</span>
+<span class="c"># leave out cancelled             +3,097       +20          +9.2%    -0.0% -0.006   nothing was bought or delivered</span>
+<span class="c"># drop rows imported twice          +690        +0          +1.7%    +0.0% -0.005   part of one day’s import ran twice</span>
+<span class="c"># one id per person                   +0       +19          +0.0%    -0.4% -0.002   two accounts split one person’s history</span>
+<span class="c"># parse dates explicitly              +0        +0          +0.0%    +0.0% +0.004   04/03/2025 means 4 March here; a guess reads it as 3 April</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “build a dataset from our database and explain every choice”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Question</b><span>label, cut-off, horizon</span></div><div><b>2. Pull</b><span>parameters, point in time</span></div><div><b>3. Clean</b><span>logged steps, checks</span></div><div><b>4. Guard</b><span>duplicates, leaks, splits</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I start from the question and the moment of prediction: as of each cut-off date, will this customer return something in the next 90 days. In SQL I watch for three traps: an inner join silently drops customers with no orders, joining items to payments repeats every item of a split payment (it overstated revenue by 6.6%), and a filter like channel != app drops the NULLs. I pull with parameters, one query per cut-off: features strictly before it, the label strictly after, with an index on customer and date, which took 2,000 lookups from 446 ms to 7. In pandas I clean in logged steps, each with its reason and the rows it touches: explicit date formats, city names mapped, test accounts and their orders removed, impossible quantities and cancelled orders left out. Then duplicates: rows imported twice and people with two accounts. Leakage is the big one: refunds summed over all time took AUC from 0.69 to 0.90, which is a warning sign, not a result. I split by time, the way the model will be used. And I explain each choice with a number: switching steps off one at a time barely moved AUC, but changed the revenue a report would show by up to 77%.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>When is a LEFT JOIN wrong?</li><li>How would you write “second-highest order per customer” in SQL?</li><li>How would you check a pipeline’s output every day?</li><li>How do you merge people whose emails differ?</li><li>What’s the difference between target leakage and train-test contamination?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Point in time</th><td>Every feature as of its cut-off, the label strictly after; a feature store with event times does this by design.</td></tr><tr><th>Data contracts</th><td>Types, ranges and allowed values agreed with the owners of the source tables; the pipeline fails loudly when they change.</td></tr><tr><th>Tests on data</th><td>Checks after every step: row counts, ranges, uniqueness, no future dates; run in the pipeline, not by hand.</td></tr><tr><th>Identity</th><td>Decide who a customer is (account, email, person) before counting anything.</td></tr><tr><th>Leakage review</th><td>Any feature that makes AUC jump is questioned: when exactly is this value written?</td></tr><tr><th>Splits</th><td>By time, and by person when the same person appears more than once.</td></tr><tr><th>Reproducibility</th><td>Queries, parameters and cleaning code in version control; the dataset rebuilt from them, never edited by hand.</td></tr><tr><th>Communication</th><td>A decision log the business can read: what was removed, why, and what it changes in the numbers they use.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Answer two questions with window functions in SQL: the top 2 products of each category by revenue, with each one’s share of its category (ties share a rank); and, for each customer, the days between their first and second order.</p>
+  <p style="max-width:78ch;color:var(--body)">Answer both again in pandas and check that the answers agree.</p>
+  <details class="code"><summary>Solution: window functions in SQL, checked in pandas</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b27_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b27_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: two window-function questions answered in SQL and again in pandas, and the answers compared: the top 2 products of each category by revenue with their share of the category (ties share a rank), and for each customer the days between their first and second order.</span>
+import pandas as pd
+from kaveri_db import make
+con = make(); con.execute("CREATE TEMP TABLE o AS SELECT DISTINCT * FROM orders WHERE status = 'delivered'")
+top_sql = pd.read_sql_query("""
+    WITH rev AS (SELECT p.category, p.id AS product_id, SUM(i.qty * i.unit_price) AS revenue
+                 FROM o JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id WHERE i.qty BETWEEN 1 AND 50 GROUP BY p.id)
+    SELECT category, product_id, revenue, ROUND(100.0 * revenue / SUM(revenue) OVER (PARTITION BY category), 1) AS share,
+           DENSE_RANK() OVER (PARTITION BY category ORDER BY revenue DESC) AS rk
+    FROM rev ORDER BY category, rk""", con).query("rk &lt;= 2").reset_index(drop=True)          # rank in the inner query, filter outside it
+gap_sql = pd.read_sql_query("""
+    SELECT customer_id, julianday(d2) - julianday(d1) AS days FROM (
+      SELECT customer_id, order_date AS d2, LAG(order_date) OVER w AS d1, ROW_NUMBER() OVER w AS n FROM o WINDOW w AS (PARTITION BY customer_id ORDER BY order_date))
+    WHERE n = 2 ORDER BY customer_id""", con)
+
+o = pd.read_sql_query("SELECT * FROM o", con); it = pd.read_sql_query("SELECT * FROM order_items", con); pr = pd.read_sql_query("SELECT * FROM products", con)
+x = it[it.qty.between(1, 50) &amp; it.order_id.isin(o.id)].merge(pr, left_on="product_id", right_on="id")
+rev = x.assign(revenue=x.qty * x.unit_price).groupby(["category", "product_id"], as_index=False).revenue.sum()
+rev["share"] = (100 * rev.revenue / rev.groupby("category").revenue.transform("sum")).round(1)
+rev["rk"] = rev.groupby("category").revenue.rank(method="dense", ascending=False).astype(int)
+top_pd = rev[rev.rk &lt;= 2].sort_values(["category", "rk"]).reset_index(drop=True)
+o["order_date"] = pd.to_datetime(o.order_date); o = o.sort_values(["customer_id", "order_date"])
+o["n"] = o.groupby("customer_id").cumcount() + 1; o["gap"] = o.groupby("customer_id").order_date.diff().dt.total_seconds() / 86400
+gap_pd = o[o.n == 2][["customer_id", "gap"]].rename(columns={"gap": "days"}).reset_index(drop=True)
+
+print(top_sql.head(4).to_string(index=False))
+same_top = top_sql[["category", "product_id", "rk"]].equals(top_pd[["category", "product_id", "rk"]]) and (top_sql.share - top_pd.share).abs().max() &lt; 0.05
+same_gap = gap_sql.customer_id.equals(gap_pd.customer_id) and abs(gap_sql.days - gap_pd.days).max() &lt; 1e-4   <span class="c"># compare unrounded: rounding each side can differ by 0.01</span>
+print(f"\ntop 2 per category: {len(top_sql)} rows, SQL and pandas agree: {same_top}")
+print(f"first to second order: {len(gap_sql):,} customers, median {gap_sql.days.median():.0f} days, SQL and pandas agree: {same_gap}")
+assert same_top and same_gap
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c">#  category  product_id    revenue  share  rk</span>
+<span class="c">#     decor          17  1360720.0   19.4   1</span>
+<span class="c">#     decor          13  1252800.0   17.8   2</span>
+<span class="c"># furniture          10 21792960.0   19.4   1</span>
+<span class="c"># furniture           6 19226060.0   17.1   2</span>
+<span class="c"># </span>
+<span class="c"># top 2 per category: 12 rows, SQL and pandas agree: True</span>
+<span class="c"># first to second order: 1,525 customers, median 53 days, SQL and pandas agree: True</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How far does a join overstate revenue?</h2>
+  <p class="lede">Real revenue, how many orders are paid in parts, payments per such order, and rows imported twice → the revenue a careless join reports.</p>
+  <div class="calc">
+   <div>
+    <label for="rV">Real revenue, ₹ crore<input id="rV" type="number" inputmode="decimal" min="0" step="any" value="17.79"></label>
+    <label for="sP">Orders paid in parts, %<input id="sP" type="number" inputmode="decimal" min="0" step="any" value="6"></label>
+    <label for="kP">Payments per split order<input id="kP" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="dI">Rows imported twice, %<input id="dI" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="17.79|6|2|1">this database</button><button class="chip" type="button" data-p="100|20|3|0">many instalment plans</button><button class="chip" type="button" data-p="100|0|1|5">a bad import only</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>230</b><span>customers an inner join drops</span></div><div><b>+6.6%</b><span>revenue joined to payments</span></div><div><b>636</b><span>orders with no channel</span></div><div><b>446 → 7 ms</b><span>an index on customer, date</span></div><div><b>2,058 vs 0</b><span>f-string vs ? parameter</span></div><div><b>121</b><span>future returns a join would leak</span></div><div><b>17 → 6</b><span>city spellings</span></div><div><b>214</b><span>dates a guess gets wrong</span></div><div><b>690 / 43</b><span>rows twice / people twice</span></div><div><b>0.69 → 0.90</b><span>AUC with a leaky feature</span></div><div><b>+76.8%</b><span>revenue with quantity typos</span></div><div><b>≤ 0.006</b><span>AUC change from any cleaning step</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B27 in AI Engineer, Volume 5. That was B27. Next: B28, data structures and algorithms patterns: hash maps, two pointers and sliding windows; stacks, queues and heaps; trees and graphs; binary search; dynamic programming; intervals and scheduling; and talking while coding.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Test AUC: honest, then with a leaky feature","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.7,"t":"lime","name":"0.69"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"red","name":"0.90"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"2,000 lookups without and with an index","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"red","name":"446 ms"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.15,"t":"lime","name":"7 ms"}],"steps":[{"o":{},"f":[]}]},"sq":{"own":1,"vb":[420,256],"label":"Four tables, one question","mean":{"teal":"A table","blue":"A join","red":"Wrong count","amber":"NULL","lime":"Window function"},"objects":[{"id":"cu","type":"cyl","x":55,"y":135,"r":1,"h":0.9,"t":"teal","name":"customers","pb":1},{"id":"or","type":"cyl","x":150,"y":190,"r":1,"h":0.9,"t":"teal","name":"orders","pb":1},{"id":"it","type":"cyl","x":250,"y":150,"r":1,"h":0.9,"t":"teal","name":"items","pb":1},{"id":"pa","type":"cyl","x":330,"y":215,"r":1,"h":0.9,"t":"teal","name":"payments","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"Kaveri Home’s shop database"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"customers counted","rows":["all          2,058","inner join   1,828","left join    2,058","230 never ordered"],"t":"gray"}],"steps":[{"title":"Inner join: 230 customers vanish","m":[["Customers","2,058"],["Inner join","1,828"],["Left join","2,058"],["Never ordered","230"]],"o":{"cu":{"p":"2,058"},"it":{"g":1},"pa":{"g":1},"k":{"t":"red","nm":"customers counted","rows":["all          2,058","inner join   1,828","left join    2,058","230 never ordered"],"hl":{"1":"red"}}},"f":[{"p":["cu","or"],"t":"blue","r":3}],"what":"An invented shop database: customers, products, orders, order items, payments, returns. Join customers to orders with an inner join and <b>the 230 customers who never ordered vanish<\/b>; a left join keeps them with NULLs. Which one is right depends on the question: say which, out loud.","say":"INNER vs LEFT JOIN.","ask":["How would you list customers who never ordered?","LEFT JOIN orders and keep rows WHERE o.id IS NULL, or NOT EXISTS; avoid NOT IN when the subquery can contain NULL."]},{"title":"Split payments: revenue +6.6%","m":[["Items only","₹17.79 crore"],["Joined to payments","₹18.96 crore"],["Too high by","6.6%"],["Raw orders table","+0.9% more"]],"o":{"cu":{"p":""},"it":{"g":0},"pa":{"g":0,"t":"red","p":"split"},"k":{"t":"red","nm":"revenue","rows":["items only ₹17.79 cr","+ payments ₹18.96 cr","+6.6%: fan-out","raw orders    +0.9%"],"hl":{"1":"red"}}},"f":[{"p":["or","it"],"t":"blue","r":2},{"p":["or","pa"],"t":"red","r":2}],"what":"Join items and payments to the same orders and every item of an order paid in two parts appears twice: <b>revenue 6.6% too high<\/b>. The fix is to add up each table on its own, then join the totals. The raw orders table adds 0.9% more, because part of one day was imported twice.","say":"Join fan-out.","ask":["How do you spot fan-out?","Count rows before and after each join; a join that should keep one row per order but grows the count is fanning out."]},{"title":"NULL: 636 orders in neither group","m":[["= 'app'","3,544"],["!= 'app'","8,035"],["No channel","636"],["COUNT(channel)","11,579 of 12,215"]],"o":{"pa":{"t":"teal","p":""},"or":{"t":"amber","p":"636 NULL"},"k":{"t":"amber","nm":"channel","rows":["= 'app'       3,544","!= 'app'      8,035","IS NULL         636","3,544 + 8,035 ≠ 12,215"],"hl":{"2":"amber"}}},"f":[],"what":"Orders where channel = 'app': 3,544; where channel != 'app': 8,035. Together they miss <b>636 orders whose channel is NULL<\/b>, because NULL compared with anything is neither true nor false. COUNT(*) counts rows; COUNT(channel) skips NULLs.","say":"Three-valued logic.","ask":["How do you include the NULLs?","WHERE channel IS NULL OR channel != 'app', or COALESCE(channel, 'unknown') first."]},{"title":"Window functions keep every row","m":[["DENSE_RANK","best per category"],["LAG","median gap 27 days"],["SUM … OVER","running total"],["ROW_NUMBER","first order: web 860"]],"o":{"or":{"t":"lime","p":""},"it":{"t":"lime"},"k":{"t":"lime","nm":"window functions","rows":["DENSE_RANK top 1","LAG gap median 27 d","SUM OVER running","ROW_NUMBER = 1 first"],"hl":{"1":"lime"}}},"f":[{"p":["or","it"],"t":"lime","r":2}],"what":"A window function adds a value to each row from the rows around it, without collapsing them as GROUP BY does. DENSE_RANK finds the best product per category; <b>LAG gives the days since a customer’s previous order (median 27)<\/b>; SUM OVER a running total; ROW_NUMBER = 1 each customer’s first order.","say":"Window functions.","ask":["Why can’t you write WHERE rk = 1 next to the DENSE_RANK?","Window functions are computed after WHERE; rank in a subquery or CTE, then filter outside it."]}]},"pl":{"own":1,"vb":[420,256],"label":"Ask for exactly this","mean":{"teal":"Database","purple":"Query","gray":"Files","red":"Risk","lime":"Safe"},"objects":[{"id":"db","type":"cyl","x":60,"y":185,"r":1.2,"h":1.1,"t":"teal","name":"shop db","pb":1},{"id":"q","type":"lb","x":175,"y":185,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"query","pb":1},{"id":"f","type":"box","x":295,"y":185,"w":1.3,"d":1.3,"h":0.9,"t":"gray","name":"files","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"one query per cut-off date"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"2,000 lookups","rows":["no index      446 ms","SCAN orders","index           7 ms","SEARCH … USING INDEX"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"An index: 446 ms → 7 ms","m":[["Lookups","2,000 customers"],["No index","446 ms, SCAN"],["Index","7 ms, SEARCH"],["On","customer_id, order_date"]],"o":{"db":{"t":"teal"},"q":{"t":"purple"},"f":{"g":1},"k":{"t":"teal","nm":"2,000 lookups","rows":["no index     446 ms","  SCAN orders","index          7 ms","  SEARCH … INDEX"],"hl":{"2":"teal"}},"z":{"p":"=read the query plan","pt":"teal"}},"f":[{"p":["q","db"],"t":"purple","r":3}],"what":"Every feature query asks “this customer’s orders before this date”. Without an index the plan is <b>SCAN orders<\/b>: the whole table each time, 446 ms for 2,000 customers. An index on (customer_id, order_date) turns it into SEARCH: 7 ms. EXPLAIN QUERY PLAN shows which you’ll get.","say":"Indexes and query plans.","ask":["Why both columns in that order?","Equality on customer_id first, then a range on order_date: the index can go straight to the customer and read only the dates needed."]},{"title":"A ? parameter, not an f-string","m":[["Name typed","x' OR '1'='1"],["Built with f-string","2,058 matched"],["With ?","0 matched"],["Also","no quoting bugs"]],"o":{"q":{"t":"red"},"k":{"t":"red","nm":"name = x' OR '1'='1","rows":["f-string  2,058 rows","? param       0 rows","the value stays","  a value"],"hl":{"0":"red"}},"z":{"p":"=values are not SQL","pt":"red"}},"f":[{"p":["q","db"],"t":"red","r":3}],"what":"Build SQL by pasting a value into a string and the value becomes SQL: a name typed as x' OR '1'='1 <b>matched all 2,058 customers<\/b>. Passed as a ? parameter it is only a value: 0 matches. Parameters also handle quotes, dates and types for you.","say":"SQL injection and parameters.","ask":["Can table names be parameters?","No; only values. Choose table or column names from a fixed list in code."]},{"title":"Features before, label after","m":[["Features","orders before 30 Jun"],["Label","returns 1 Jul – 28 Sep"],["Would leak","121 returns, ₹20.1 lakh"],["If joined on","the order date alone"]],"o":{"q":{"t":"lime"},"k":{"t":"lime","nm":"cut-off 2026-06-30","rows":["orders   < cut-off","returns ≤ cut-off","label: next 90 days","121 future returns"],"hl":{"3":"red"}},"z":{"p":"=what was known that day","pt":"lime"}},"f":[{"p":["db","q"],"t":"lime","r":3}],"what":"The question is “as of each cut-off date, will this customer return something in the next 90 days?”. Features use only orders and returns <b>up to the cut-off<\/b>; the label only returns after it. Join returns to orders by order date alone and 121 returns made after 30 June (₹20.1 lakh) would slip into the features.","say":"Point-in-time correctness.","ask":["Why several cut-offs, not one?","More training rows, and the last cut-off can be the test set, the way the model will be used: trained on the past, used on the future."]},{"title":"Four cut-offs, four files, 680 KB","m":[["Cut-offs","4, three months apart"],["Item rows","5,867 → 16,532"],["Positives","311 → 418 customers"],["Pulled in","274 ms"]],"o":{"f":{"g":0,"t":"gray","p":"=4 files, 680 KB"},"k":{"t":"gray","nm":"per cut-off","rows":["2025-12-31  5,867","2026-03-31  8,876","2026-06-30 12,515","2026-09-30 16,532"],"hl":{"3":"gray"}},"z":{"p":"=raw, as stored","pt":"gray"}},"f":[{"p":["db","q","f"],"t":"blue","r":3}],"what":"The same three queries run once per cut-off: items before it, returns up to it, and the label after it, <b>pulled as stored, mess included<\/b>, into four files (680 KB, 274 ms). Cleaning comes next, in pandas, where every step can be logged and tested.","say":"Extract, then transform.","ask":["Why not clean in SQL?","Simple fixes can be; but pandas makes each step easy to log, test and switch off, which the next sections need."]}]},"cl":{"own":1,"vb":[420,222],"label":"Clean in logged steps","mean":{"gray":"Not yet","amber":"Fixed","red":"Removed","lime":"Checked"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"date","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"city","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"test","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"qty","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"canc","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"rows each step touches"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"signup dates","rows":["1,162  2025-03-04","  549  04/03/2025","  347  4 Mar 2025","214 misread as US"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Dates: three formats, named","m":[["ISO","1,162"],["04/03/2025","549"],["4 Mar 2025","347"],["A month-first guess","214 wrong days"]],"o":{"x1":{"t":"amber","h":1.4,"p":"=549"},"k":{"t":"amber","nm":"signup dates","rows":["1,162  2025-03-04","  549  04/03/2025","  347  4 Mar 2025","214 misread as US"],"hl":{"3":"red"}},"z":{"p":"=never let it guess","pt":"amber"}},"f":[],"what":"Signup dates came from three systems: 2025-03-04, 04/03/2025 and 4 Mar 2025. Each format is <b>named explicitly<\/b> and parsed in turn. A month-first guess would put 214 of the 549 slashed dates on the wrong day without any error, and fail on the rest.","say":"Explicit date parsing.","ask":["How do you know which way round 04/03 is?","Ask the source system; check that no “month” is above 12 and no date falls after the data was pulled."]},{"title":"Cities: 17 spellings, 6 cities","m":[["As typed","17 spellings"],["After","6 cities"],["Rows changed","1,220"],["e.g.","BLR, bangalore → Bengaluru"]],"o":{"x2":{"t":"amber","h":1.9,"p":"=1.2k"},"k":{"t":"amber","nm":"city names","rows":["strip, lower-case","bangalore → Bengaluru","bombay → Mumbai","poona → Pune"],"hl":{"1":"amber"}},"z":{"p":"=one name per place","pt":"amber"}},"f":[],"what":"Bengaluru was typed as Bengaluru, Bangalore, “bangalore ” and BLR. Strip spaces, lower-case, then <b>map the old names<\/b>: 17 spellings become 6 cities, 1,220 rows changed. Grouped as typed, Bengaluru’s 331 customers were split four ways.","say":"Normalising categories.","ask":["What about a spelling you’ve never seen?","Count the values after mapping and fail if any is outside the known list, as the check at the end does."]},{"title":"Test accounts: 15 accounts, 5,167 rows","m":[["Accounts","15, @kaverihome.test"],["Their rows","5,167 of 43,790"],["Share","12% of all rows"],["Removed","both"]],"o":{"x3":{"t":"red","h":2.4,"p":"=5.2k"},"k":{"t":"red","nm":"staff test accounts","rows":["15 accounts","5,167 order rows","= 12% of the rows","removed"],"hl":{"1":"red"}},"z":{"p":"=not customers","pt":"red"}},"f":[],"what":"Staff test accounts end in .test. There are only 15, but they ordered all the time: <b>5,167 rows, 12% of everything pulled<\/b>. Removing the accounts without their orders would leave orders from customers who don’t exist.","say":"Removing non-customers.","ask":["How else do test accounts show up?","Internal email domains, test card numbers, orders from the office address, or a flag the app team forgot to set."]},{"title":"Quantities and cancelled orders","m":[["Quantity 0","151 rows"],["Quantity 999","75 rows"],["Cancelled","3,150 rows"],["No channel","1,884 kept as “unknown”"]],"o":{"x4":{"t":"red","h":1.1,"p":"=226"},"x5":{"t":"red","h":2.2,"p":"=3.2k"},"k":{"t":"red","nm":"rows left out","rows":["qty 0      151","qty 999     75","cancelled 3,150","NULL channel: kept"],"hl":{"1":"red"}},"z":{"p":"=drop or keep, and say why","pt":"red"}},"f":[],"what":"Quantity 0 (151 rows) and 999 (75 rows) are typos at the till: dropped. <b>Cancelled orders (3,150 rows) are left out<\/b>: nothing was bought. A missing channel is information, so those 1,884 rows are kept with channel “unknown” instead of being dropped.","say":"Invalid values vs missing values.","ask":["Why not replace 999 with 1?","You don’t know the real quantity; inventing one hides the problem. Drop and count it, and tell the till team."]},{"title":"Checks pass; a type trap caught","m":[["Dates parsed","all"],["Cities","6 known"],["Quantities","1–50"],["Orders after cut-off","none"]],"o":{"x1":{"t":"lime"},"x2":{"t":"lime"},"x3":{"t":"lime"},"x4":{"t":"lime"},"x5":{"t":"lime"},"k":{"t":"lime","nm":"checks after cleaning","rows":["dates parsed: all","6 known cities","qty 1–50, price > 0","no order ≥ cut-off"],"hl":{"0":"lime"}},"z":{"p":"=prove what the steps promised","pt":"lime"}},"f":[],"what":"Checks at the end prove what the steps promised: every date parsed, 6 known cities, no test accounts, quantities 1–50, no order on or after its cut-off. And one trap caught while building: comparing a cut-off stored as text with a real date <b>matched nothing, so every label came out 0<\/b> without an error. Same types everywhere.","say":"Data validation.","ask":["Which checks would you run in production?","Row counts against yesterday, nulls per column, value ranges, uniqueness of keys, freshness; failing the pipeline, not just logging."]}]},"lk":{"own":1,"vb":[420,222],"label":"Too good to be true","mean":{"gray":"Not yet","amber":"Duplicate","lime":"Honest","red":"Leak"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"fair","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"join","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"late","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"all","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"rand","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"test AUC, last cut-off"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"duplicates","rows":["690 item rows twice","spend +1.5%","43 people, 2 accounts","  → one id each"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Duplicates: 690 rows, 43 people","m":[["Rows imported twice","690"],["Spend overstated","1.5%"],["People with 2 accounts","43"],["Matched by","email, any capitals"]],"o":{"k":{"t":"amber","nm":"duplicates","rows":["690 item rows twice","spend +1.5%","43 people, 2 accounts","  → one id each"],"hl":{"2":"amber"}},"z":{"p":"=count each thing once","pt":"amber"}},"f":[],"what":"Two kinds of duplicate. <b>Rows imported twice<\/b>: 690 identical item rows, spend 1.5% too high; drop_duplicates removes them. <b>People with two accounts<\/b>: 43 signed up again with capitals in the same email; each gets one id, the first account’s, so their history isn’t split in two.","say":"Exact and entity duplicates.","ask":["How would you find people with different emails?","Same phone, name and address with fuzzy matching; review a sample by hand before merging."]},{"title":"Honest features: AUC 0.693","m":[["Rows","5,264 customer × cut-off"],["Positive","23%"],["Split","train 3 cut-offs, test the last"],["Most useful","days since last order"]],"o":{"x1":{"t":"lime","h":1.7,"p":"=.69"},"k":{"t":"lime","nm":"honest features","rows":["orders, items, spend","days since last order","past return rate","share app, furniture"],"hl":{"1":"lime"}},"z":{"p":"=a modest, real result","pt":"lime"}},"f":[],"what":"One row per customer and cut-off, 5,264 in all, 23% positive. Features use only what was known at the cut-off; train on the first three cut-offs, test on the last, as it would be used. <b>Test AUC 0.693<\/b>, most helped by days since the last order.","say":"Time-based evaluation.","ask":["Is 0.693 good?","It is honest: better than chance, useful for ranking who to contact. Compare with a simple baseline such as past return rate alone."]},{"title":"Two quiet leaks: 0.713 and 0.754","m":[["Returns joined by order date","0.713"],["Orders counted past cut-off","0.754"],["Each","looks like a better model"],["Each","is useless in use"]],"o":{"x2":{"t":"red","h":1.8,"p":"=.71"},"x3":{"t":"red","h":1.95,"p":"=.75"},"k":{"t":"red","nm":"the future, quietly","rows":["returns by order date","  → 0.713","orders, all time","  → 0.754"],"hl":{"1":"red","3":"red"}},"z":{"p":"=the future in a feature","pt":"red"}},"f":[],"what":"Count past returns by order date instead of return date and returns made after the cut-off sneak in: <b>0.713<\/b>. Count orders over all time and the orders placed during the label window, the ones that can be returned, sneak in: <b>0.754<\/b>. Both look like improvements.","say":"Temporal leakage.","ask":["How would you catch these?","For each feature ask “on the cut-off date, could I have known this?”; and rebuild features from a snapshot taken on that date."]},{"title":"Refunds from all time: 0.900","m":[["Feature","refunds, all time"],["Test AUC","0.900"],["Most useful","refunds_total"],["In use","not known yet"]],"o":{"x4":{"t":"red","h":2.4,"p":"=.90"},"k":{"t":"red","nm":"too good to be true","rows":["refunds_total","  includes the label","AUC 0.693 → 0.900","top feature"],"hl":{"2":"red"}},"z":{"p":"=a jump is a warning","pt":"red"}},"f":[],"what":"Add total refunds from the whole returns table and AUC jumps to <b>0.900<\/b>, with refunds_total the most useful feature. It contains the very returns the model is asked to predict. A sudden jump with one feature on top is the warning sign, not a result.","say":"Target leakage.","ask":["What would you do when a feature looks this good?","Find out when its value is written, rebuild it as of the cut-off, and check the AUC drops back."]},{"title":"Random split: 0.672, 909 on both sides","m":[["Random split","0.672"],["Customers in both","909"],["Time split","0.693"],["Use","the time split"]],"o":{"x5":{"t":"gray","h":1.6,"p":"=.67"},"k":{"t":"gray","nm":"how to split","rows":["random      0.672","  909 on both sides","by time     0.693","by person + time"],"hl":{"0":"gray"}},"z":{"p":"=split the way it’s used","pt":"gray"}},"f":[],"what":"A random split of the rows scored <b>0.672<\/b>, lower here, not higher, but it is still wrong: 909 customers have rows on both sides, so a model that memorised customers would look good. Split by time, the way the model is used; and by person too when a person can appear in both.","say":"Group and time splits.","ask":["When would a random split inflate the score?","When rows of the same customer are near copies, or an id column is left in: the model recognises customers instead of learning."]}]},"wh":{"own":1,"vb":[420,222],"label":"Switch each step off","mean":{"gray":"A step","red":"Changes revenue","amber":"Changes counts","lime":"Barely moves AUC"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"test","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"qty","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"canc","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"dup","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"ppl","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"what each step protects"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"decision log","rows":["step and reason","rows it touches","revenue reported","test AUC"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Each step written with its reason","m":[["Steps","6"],["Logged","reason, rows"],["Then","switch off one"],["Measure","revenue, counts, AUC"]],"o":{"k":{"t":"gray","nm":"decision log","rows":["step and reason","rows it touches","revenue reported","test AUC"],"hl":{"0":"gray"}},"z":{"p":"=a choice you can defend","pt":"gray"}},"f":[],"what":"Every cleaning step is a function with a written reason. To explain a choice with numbers, <b>run the whole pipeline again with that one step switched off<\/b> and compare: item rows, customers, the revenue a report would show, the share labelled, and test AUC.","say":"Ablation of data decisions.","ask":["Why measure, not just explain?","“We removed test accounts” is a claim; “they were 12% of rows and 7% of revenue” is a reason."]},{"title":"999-sofa typos: revenue +76.8%","m":[["Step off","impossible quantities"],["Rows","+209"],["Revenue","+76.8%"],["AUC","−0.006"]],"o":{"x2":{"t":"red","h":2.4,"p":"=+77%"},"k":{"t":"red","nm":"quantities 0 and 999","rows":["rows       +209","revenue  +76.8%","customers    +1","AUC      −0.006"],"hl":{"1":"red"}},"z":{"p":"=a few rows, a huge number","pt":"red"}},"f":[],"what":"Leave in the quantity typos and <b>revenue so far rises 76.8%<\/b>, from just 209 rows: a few 999-sofa orders swamp everything else. The model hardly notices (AUC −0.006), because spend is only one of its features and trees split on ranks.","say":"Outliers and reported metrics.","ask":["Would a linear model notice more?","Yes: a 999× spend would pull its weights. Trees are robust to it; dashboards are not."]},{"title":"Test accounts +7.2%, cancelled +9.2%","m":[["Test accounts","+7.2% revenue"],["Cancelled","+9.2% revenue"],["Rows twice","+1.7% revenue"],["One id per person","19 extra “customers”"]],"o":{"x1":{"t":"red","h":1.4,"p":"=+7%"},"x3":{"t":"red","h":1.6,"p":"=+9%"},"x4":{"t":"red","h":0.7,"p":"=+2%"},"x5":{"t":"amber","h":0.9,"p":"=+19"},"k":{"t":"amber","nm":"switched off","rows":["test     +7.2% rev","cancelled +9.2% rev","twice    +1.7% rev","person  +19 customers"],"hl":{"3":"amber"}},"z":{"p":"=each changes a number","pt":"amber"}},"f":[],"what":"Switched off one at a time: test accounts add <b>7.2%<\/b> to revenue and 15 fake customers, cancelled orders <b>9.2%<\/b>, rows imported twice 1.7%; without one id per person, 19 people are counted twice. Every one changes a number someone will read.","say":"Data quality impact.","ask":["Which would you fix first?","The one with the biggest effect on the decision the data feeds: here the quantity typos, then cancelled orders."]},{"title":"AUC: every step moves it ≤ 0.006","m":[["Largest change","0.006"],["Leak, for comparison","+0.207"],["So cleaning","protects the numbers"],["And leakage","decides the model"]],"o":{"x1":{"t":"lime","h":0.3,"p":"=≈0"},"x2":{"t":"lime","h":0.3,"p":"=≈0"},"x3":{"t":"lime","h":0.3,"p":"=≈0"},"x4":{"t":"lime","h":0.3,"p":"=≈0"},"x5":{"t":"lime","h":0.3,"p":"=≈0"},"k":{"t":"lime","nm":"test AUC changes","rows":["cleaning step ≤ 0.006","refunds leak  +0.207","dates explicit +0.004","revenue: up to +77%"],"hl":{"1":"red"}},"z":{"p":"=know what each step is for","pt":"lime"}},"f":[],"what":"The surprise: <b>no cleaning step moved test AUC by more than 0.006<\/b>, too little to matter, while one leaky feature moved it by 0.207. Cleaning protects the numbers people report and the trust in them; leakage decides whether the model is real. Say which one each choice is for.","say":"Explaining data choices.","ask":["Then why clean for the model at all?","Because the next model, a linear one, or a different question may be hurt by it; and because its outputs get reported alongside revenue."]}]}};
+const QA=[{"g":"SQL","q":"When does an inner join lose rows?","a":"When a row has no match: 230 customers who never ordered vanished; a left join keeps them with NULLs."},{"g":"SQL","q":"Why did revenue come out 6.6% too high?","a":"Items and payments were joined to the same orders, so every item of a split payment counted twice. Sum each table first, then join the totals."},{"g":"SQL","q":"Why do = 'app' and != 'app' not add up to all orders?","a":"636 orders have a NULL channel, and NULL compared with anything is neither true nor false."},{"g":"SQL","q":"Why can’t you filter on a window function in the same WHERE?","a":"Window functions run after WHERE; compute them in a subquery or CTE and filter outside."},{"g":"Pull","q":"What does point-in-time mean for this dataset?","a":"Features only from before each cut-off, the label only from the 90 days after it."},{"g":"Pull","q":"What did the index change?","a":"The plan went from SCAN orders to SEARCH using the index: 2,000 lookups from 446 ms to 7 ms."},{"g":"Pull","q":"Why use ? parameters?","a":"A value pasted into SQL becomes SQL: x' OR '1'='1 matched every customer; as a parameter it matched none."},{"g":"Pull","q":"How would a careless join leak?","a":"Joining returns by order date would include 121 returns made after the cut-off."},{"g":"Clean","q":"Why name the date format?","a":"A month-first guess put 214 Indian-style dates on the wrong day without any error."},{"g":"Clean","q":"Why remove test accounts with their orders?","a":"15 accounts placed 12% of all rows; removing only the accounts leaves orders with no customer."},{"g":"Clean","q":"Drop or keep a missing channel?","a":"Keep it as “unknown”: missing is information; dropping would remove 1,884 real orders."},{"g":"Leakage","q":"Which two kinds of duplicate did you remove?","a":"690 rows imported twice, and 43 people with two accounts merged under one id."},{"g":"Leakage","q":"How did you know refunds_total leaked?","a":"AUC jumped from 0.693 to 0.900 and it became the top feature: it contained the returns being predicted."},{"g":"Leakage","q":"Why a time split?","a":"It matches use, training on the past and testing on the future; a random split put 909 customers on both sides."},{"g":"Leakage","q":"Can a leak be quiet?","a":"Yes: counting returns by order date only raised AUC to 0.713; small jumps need the same question."},{"g":"Explain","q":"How did you explain each cleaning choice?","a":"By switching each step off and measuring rows, revenue, labels and AUC."},{"g":"Explain","q":"What did the quantity typos do?","a":"209 rows raised revenue by 76.8%; AUC moved by only 0.006."},{"g":"Explain","q":"So does cleaning matter for the model?","a":"Here it moved AUC ≤ 0.006; it matters for reported numbers and other models, and leakage matters far more."},{"g":"Leading","q":"A dashboard and a model disagree on revenue. Where do you look?","a":"Join fan-out, duplicates, test accounts, cancelled orders and time zones; compare row counts step by step."},{"g":"Leading","q":"How do you stop leakage across a team?","a":"Point-in-time feature definitions in one place, a review question for every new feature, and a time-split eval in CI."},{"g":"Leading","q":"The source table changes its date format next month. What happens?","a":"The explicit parse fails loudly and the pipeline stops, which is what you want; a guessing parser would silently shift dates."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["rV","sP","kP","dI"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(r,s,k,d,f)=>{const fan=1+Math.min(s,100)/100*(Math.max(k,1)-1),dup=1+Math.min(d,100)/100,rep=r*fan*dup,err=(fan*dup-1)*100;return [f(Math.round(err*10)/10,1)+'%','too high','Reported: <b>₹'+f(Math.round(rep*100)/100,2)+' crore</b> instead of ₹'+f(r,2),'From split payments: +'+f(Math.round((fan-1)*1000)/10,1)+'%','From rows imported twice: +'+f(Math.round((dup-1)*1000)/10,1)+'%']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
