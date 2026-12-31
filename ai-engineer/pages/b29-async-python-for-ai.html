@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async Python for AI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b29">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.4 Engineering skills for AI work / Build B29</p>
+  <h1>Async Python for AI</h1>
+  <p class="sub">Async Python against a pretend model server on this machine: slow calls made concurrent, limits that stop 429s, task groups that cancel cleanly, streams with backpressure, cancels that stop the model generating, blocking code moved off the loop, and five deadlocks caught by timeouts.</p>
+  <div class="chips"><span class="c1">7 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>10.1 → 0.54 s</h3><p>20 slow calls: one by one, then gathered.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>200 → 5</h3><p>Pieces generated when the read stops in time.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The model server is a small program on this machine: fixed delays, a limit on calls at once, and streams of pieces. The client is httpx with asyncio on Python 3.13, one thread unless stated; 2 CPU cores.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#aw">1 Async and await</a><a href="#gs">2 Gather and limits</a><a href="#st">3 Streams</a><a href="#cn">4 Cancelling</a><a href="#bl">5 Blocking code</a><a href="#dl">6 Deadlocks</a><a href="#kit">7 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Topic</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>Async and await</th><td>20 slow calls three ways</td><td>10.08 s, 10.10 s, 0.54 s</td></tr><tr><th>Gather, semaphores, groups</th><td>200 calls, limit 10; one failure</td><td>190 refused → 0; TaskGroup cancels the rest</td></tr><tr><th>Streams</th><td>pieces, five at once, a slow reader</td><td>first piece 0.22 s; queue capped at 5</td></tr><tr><th>Cancelling</th><td>user leaves after 5 pieces</td><td>200 generated → 5</td></tr><tr><th>Blocking code</th><td>sleep and CPU jobs, three places</td><td>loop late 1,501 ms → 2 ms</td></tr><tr><th>Deadlocks</th><td>five classic hangs</td><td>all stuck silently; all fixed</td></tr><tr><th>Exercise</th><td>limit, timeout, retry, TaskGroup</td><td>100 answered; stops on a real error</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Start the calls, then wait for them together.</li><li>Limit what you send with a semaphore set from the provider’s limits.</li><li>Use a TaskGroup when one failure should stop the rest.</li><li>Stop reading when the user leaves, so the model stops too.</li><li>Never block the loop: threads for waiting, processes for computing.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Our service calls an LLM for every request and it’s slow and flaky under load. Fix it.”</h3>
+  <div class="frame"><div><b>1. Concurrent</b><span>gather, task groups</span></div><div><b>2. Limited</b><span>semaphore, retries</span></div><div><b>3. Cancellable</b><span>timeouts, disconnects</span></div><div><b>4. Unblocked</b><span>threads, processes</span></div></div>
+  <p class="trap"><b>Common trap:</b> Making code async and expecting speed. await in a loop still took 10.1 s; nothing ran concurrently until the calls were started together. Then, without a limit, 190 of 200 were refused.</p>
+ </div>
+</section>
+
+<section class="band topic" id="aw">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 7</p>
+  <h2>Async and await on slow calls</h2>
+  <p class="lede">A waiter who takes one table’s order, walks to the kitchen and stands there until the food is ready serves one table an hour. Async is the waiter who takes every table’s order and comes back when each dish is ready.</p>
+  <div class="scene" data-scene="aw"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Twenty questions to a model that takes 0.5 s each. A normal client, one after another: <b>10.08 s</b>, nearly all of it waiting.</p>
+  <p style="max-width:78ch;color:var(--body)">An async client with await inside a loop: <b>still 10.10 s</b>. await pauses this code until the answer arrives, so the next question isn’t sent. asyncio.gather starts all 20 and waits for them together: <b>0.54 s</b>, 20 in flight at the server, the same answers in the same order.</p>
+  <p style="max-width:78ch;color:var(--body)">Forget the await and you get a coroutine object: nothing is sent. The machinery is cheap: an await costs 1.7 µs, against 500,000 µs for one answer.</p>
+  <div class="scroll"><table><thead><tr><th>20 questions, 0.5 s each</th><th>Time</th><th>At the server at once</th></tr></thead><tbody><tr><td>normal client, one after another</td><td>10.08 s</td><td>1</td></tr><tr><td>async, await in a loop</td><td>10.10 s</td><td>1</td></tr><tr><td>async, asyncio.gather</td><td><b>0.54 s</b></td><td>20</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why gather takes 0.54 s, not 0.5</h3>
+  <ol class="oneline"><li>All 20 coroutines start and send their requests within a few milliseconds.</li><li>Each then waits about 0.5 s for its answer, all at the same time.</li><li>The last answer arrives a little after 0.5 s: connection set-up and scheduling.</li><li>Total: the slowest single call, plus a few tens of milliseconds.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>async lets waiting overlap; it doesn’t start work.</li><li>Start the calls, then wait for them together.</li><li>An async function called without await does nothing.</li><li>One await costs microseconds.</li><li>gather returns results in the order passed in.</li></ul></div>
+  <details class="code"><summary>Python: 20 slow calls, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_1.py</a></div><pre><code><span class="c"># Purpose: async and await on slow calls: 20 questions to a model that takes 0.5 s each, asked one after another with a normal client, one after another with await (still slow), and all at once with asyncio.gather. Also what forgetting await does.</span>
+import asyncio, time, warnings
+import httpx
+from slowmodel import Model
+M = Model(ms=500); URL = M.start(8731); QS = [f"question {i}" for i in range(20)]
+def ask_sync(c, q): return c.post(f"{URL}/chat", json={"q": q}).json()["answer"]
+async def ask(c, q): return (await c.post(f"{URL}/chat", json={"q": q})).json()["answer"]
+
+t0 = time.perf_counter()
+with httpx.Client() as c: a1 = [ask_sync(c, q) for q in QS]
+t_sync = time.perf_counter() - t0
+async def one_by_one():
+    async with httpx.AsyncClient() as c: return [await ask(c, q) for q in QS]   <span class="c"># await inside the loop: each waits for the last</span>
+async def together():
+    async with httpx.AsyncClient() as c: return await asyncio.gather(*(ask(c, q) for q in QS))
+t0 = time.perf_counter(); a2 = asyncio.run(one_by_one()); t_await = time.perf_counter() - t0
+M.reset(); t0 = time.perf_counter(); a3 = asyncio.run(together()); t_gather = time.perf_counter() - t0
+print(f"20 questions, 0.5 s each:")
+print(f"  normal client, one after another   {t_sync:5.2f} s")
+print(f"  async, await in a loop              {t_await:5.2f} s   (async alone doesn’t make it concurrent)")
+print(f"  async, asyncio.gather               {t_gather:5.2f} s   ({M.peak} requests in flight at once at the server)")
+print(f"  same 20 answers, same order: {a1 == list(a2) == list(a3)}")
+
+async def forgot():
+    async with httpx.AsyncClient() as c:
+        r = ask(c, "where is my sofa?")                                        <span class="c"># no await: just a coroutine object</span>
+        print(f"\nforgot await: got {type(r).__name__!r}, not an answer; the request was never sent")
+        r.close()
+with warnings.catch_warnings(record=True): asyncio.run(forgot())
+async def tick():
+    t0 = time.perf_counter(); await asyncio.sleep(0); return time.perf_counter() - t0
+async def overhead():
+    n = 10_000; t0 = time.perf_counter()
+    for _ in range(n): await tick()
+    return (time.perf_counter() - t0) / n
+print(f"the cost of one await on this machine: {asyncio.run(overhead()) * 1e6:.1f} µs, against 500,000 µs for the model to answer")
+
+<span class="c"># Output:</span>
+<span class="c"># 20 questions, 0.5 s each:</span>
+<span class="c">#   normal client, one after another   10.08 s</span>
+<span class="c">#   async, await in a loop              10.10 s   (async alone doesn’t make it concurrent)</span>
+<span class="c">#   async, asyncio.gather                0.54 s   (20 requests in flight at once at the server)</span>
+<span class="c">#   same 20 answers, same order: True</span>
+<span class="c"># </span>
+<span class="c"># forgot await: got 'coroutine', not an answer; the request was never sent</span>
+<span class="c"># the cost of one await on this machine: 1.7 µs, against 500,000 µs for the model to answer</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="gs">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 7</p>
+  <h2>Gather, semaphores and task groups</h2>
+  <p class="lede">A shop with ten checkout lanes: let 200 customers rush the tills at once and most are turned away; let ten through at a time and everyone is served. And if the shop must close, someone has to tell every queue, not just the first.</p>
+  <div class="scene" data-scene="gs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">200 questions to a model that takes 10 at a time. All at once with gather: <b>190 refused with 429</b>. With asyncio.Semaphore(10) around the call: <b>0 refused, all 200 in 2.11 s</b>, close to 200 ÷ 10 × 0.1 s.</p>
+  <p style="max-width:78ch;color:var(--body)">One of ten questions fails after 0.05 s. A <b>TaskGroup</b> raises at 0.06 s and cancels the other nine; plain gather also raises at 0.06 s but leaves the nine running unseen, their answers thrown away; return_exceptions=True waits 1.01 s and returns nine answers and an error.</p>
+  <p style="max-width:78ch;color:var(--body)">In every case the server still answered all nine: cancelling our side doesn’t stop work already sent. Streams are different, as the cancelling section shows.</p>
+  <div class="scroll"><table><thead><tr><th>Way</th><th>Result</th><th>Time</th><th>Others afterwards, in our code</th></tr></thead><tbody><tr><td>gather, 200 at once</td><td>190 refused, 10 answered</td><td>0.82 s</td><td>—</td></tr><tr><td>semaphore of 10</td><td><b>0 refused, 200 answered</b></td><td>2.11 s</td><td>—</td></tr><tr><td>TaskGroup, one fails</td><td>raised</td><td>0.06 s</td><td><b>0 (cancelled)</b></td></tr><tr><td>gather, one fails</td><td>raised</td><td>0.06 s</td><td>9 ran on, results lost</td></tr><tr><td>gather, return_exceptions</td><td>9 answers, 1 error</td><td>1.01 s</td><td>—</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what a semaphore of 10 does with 200 calls</h3>
+  <ol class="oneline"><li>All 200 coroutines start; each asks the semaphore for a slot.</li><li>The first 10 get one and send their request; 190 wait in line.</li><li>Each finished call gives its slot to the next in line.</li><li>20 rounds of 10, about 0.1 s each: 2.11 s, never more than 10 at the server.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Unlimited gather can flood the provider.</li><li>A semaphore caps calls in flight.</li><li>TaskGroup: one failure cancels the rest.</li><li>gather leaves the others running.</li><li>return_exceptions collects partial results.</li></ul></div>
+  <details class="code"><summary>Python: 200 calls with and without a limit; one failure, three ways</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_2.py</a></div><pre><code><span class="c"># Purpose: gather, semaphores and task groups: 200 questions to a model that refuses more than 10 at once. Firing all at once gets refusals; a semaphore of 10 gets none. Then one question fails: a TaskGroup cancels the rest, plain gather leaves them running unseen, and return_exceptions waits for all of them.</span>
+import asyncio, time
+import httpx
+from slowmodel import Model
+M = Model(ms=100, limit=10); URL = M.start(8732)
+FIN = {"n": 0}
+async def ask(c, q, **kw):
+    r = await c.post(f"{URL}/chat", json={"q": q, **kw})
+    if r.status_code != 200: raise RuntimeError(f"{r.status_code} {r.json()['error']}")
+    FIN["n"] += 1; return r.json()["answer"]                                   <span class="c"># counts answers that reached our code</span>
+async def all_at_once(n=200):
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as c:
+        res = await asyncio.gather(*(ask(c, f"q{i}") for i in range(n)), return_exceptions=True)
+    return sum(isinstance(r, Exception) for r in res)
+async def with_semaphore(n=200, k=10):
+    sem = asyncio.Semaphore(k)
+    async def limited(c, q):
+        async with sem: return await ask(c, q)                                 <span class="c"># at most k inside at once</span>
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as c:
+        res = await asyncio.gather(*(limited(c, f"q{i}") for i in range(n)), return_exceptions=True)
+    return sum(isinstance(r, Exception) for r in res)
+for name, f in (("all 200 at once", all_at_once), ("semaphore of 10", with_semaphore)):
+    M.reset(); t0 = time.perf_counter(); bad = asyncio.run(f())
+    print(f"{name:16}: {bad:3} refused (429), {M.done:3} answered, at most {M.peak} at once at the server, {time.perf_counter() - t0:.2f} s")
+
+async def one_fails(how):
+    async with httpx.AsyncClient() as c:
+        jobs = [ask(c, f"q{i}", ms=1000) for i in range(9)] + [ask(c, "bad", ms=50, fail=True)]
+        t0 = time.perf_counter(); FIN["n"] = 0
+        try:
+            if how == "TaskGroup":
+                async with asyncio.TaskGroup() as tg: [tg.create_task(j) for j in jobs]
+            elif how == "gather": await asyncio.gather(*jobs)
+            else: res = await asyncio.gather(*jobs, return_exceptions=True); out = f"returned {sum(isinstance(r, Exception) for r in res)} error, {sum(isinstance(r, str) for r in res)} answers"
+        except* RuntimeError: out = "raised the error"
+        t = time.perf_counter() - t0; seen = FIN["n"]; await asyncio.sleep(1.2)   <span class="c"># wait: are the others still working?</span>
+        return out, t, FIN["n"] - seen
+print("\nnine 1-second questions and one that fails after 0.05 s:")
+for how in ("TaskGroup", "gather", "gather(return_exceptions=True)"):
+    M.reset(limit=1000); out, t, later = asyncio.run(one_fails(how))
+    print(f"  {how:30} {out:28} after {t:4.2f} s; afterwards {later} of the other 9 still ran to the end in our code, {M.done} at the server")
+
+<span class="c"># Output:</span>
+<span class="c"># all 200 at once : 190 refused (429),  10 answered, at most 10 at once at the server, 0.66 s</span>
+<span class="c"># semaphore of 10 :   0 refused (429), 200 answered, at most 10 at once at the server, 2.10 s</span>
+<span class="c"># </span>
+<span class="c"># nine 1-second questions and one that fails after 0.05 s:</span>
+<span class="c">#   TaskGroup                      raised the error             after 0.06 s; afterwards 0 of the other 9 still ran to the end in our code, 9 at the server</span>
+<span class="c">#   gather                         raised the error             after 0.06 s; afterwards 9 of the other 9 still ran to the end in our code, 9 at the server</span>
+<span class="c">#   gather(return_exceptions=True) returned 1 error, 9 answers  after 1.01 s; afterwards 0 of the other 9 still ran to the end in our code, 9 at the server</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="st">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 7</p>
+  <h2>Streams</h2>
+  <p class="lede">A tap filling a glass: you can wait for a full jug and pour, or drink as it flows. Streaming is drinking as it flows, and a bounded queue is the glass that stops the tap when it’s full.</p>
+  <div class="scene" data-scene="st"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Read a model’s answer as a stream with async for: <b>the first piece after 0.22 s</b>, all 40 after 1.05 s. Without streaming the user sees nothing for the full 1.05 s.</p>
+  <p style="max-width:78ch;color:var(--body)">Five streams read at once with gather: all done in 1.05 s, first pieces within 0.21 s, on one thread.</p>
+  <p style="max-width:78ch;color:var(--body)">Pass pieces to a slow reader (60 ms a piece) through a queue: with no limit, <b>up to 26 pieces pile up in memory</b>; with Queue(maxsize=5), never more than 5, and the reader still finishes in 2.62 s. put() waiting on a full queue is backpressure.</p>
+  <div class="scroll"><table><thead><tr><th>Case</th><th>Result</th></tr></thead><tbody><tr><td>one stream</td><td>first piece 0.22 s, all 40 in 1.05 s</td></tr><tr><td>five streams at once</td><td>all done 1.05 s, first pieces 0.20–0.21 s</td></tr><tr><td>slow reader, queue without a limit</td><td>up to 26 waiting, reader done 2.63 s</td></tr><tr><td>slow reader, queue of at most 5</td><td><b>up to 5 waiting</b>, reader done 2.62 s</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the pile reaches 26</h3>
+  <ol class="oneline"><li>The model sends a piece every 20 ms; the phone takes one every 60 ms.</li><li>So the queue grows by about 2 pieces for every one read.</li><li>By the time all 40 have arrived (about 1 s), about 14 have been read and 26 wait.</li><li>Longer answers, more users: the pile grows without end, unless the queue has a limit.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Stream long answers; show the first piece fast.</li><li>async for over the lines of the response.</li><li>Many streams on one thread is fine.</li><li>Bound every queue between fast and slow.</li><li>Backpressure: put() waits when full.</li></ul></div>
+  <details class="code"><summary>Python: one stream, five streams, a bounded queue</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_3.py</a></div><pre><code><span class="c"># Purpose: streams: read a model’s answer piece by piece as it is written (first piece in 0.2 s instead of the whole answer in 1 s), read five streams at once, and pass pieces from a fast model to a slow reader through a bounded queue so memory can’t run away.</span>
+import asyncio, time
+import httpx
+from slowmodel import Model
+M = Model(piece_ms=20, pieces=40); URL = M.start(8733)
+async def stream(c, q, on_piece=None):
+    t0, first, pieces = time.perf_counter(), None, 0
+    async with c.stream("POST", f"{URL}/stream", json={"q": q}) as r:
+        async for line in r.aiter_lines():
+            if not line.startswith("data: ") or line == "data: [DONE]": continue
+            pieces += 1; first = first or time.perf_counter() - t0
+            if on_piece: await on_piece(line[6:])
+    return first, time.perf_counter() - t0, pieces
+async def main():
+    async with httpx.AsyncClient() as c:
+        first, total, n = await stream(c, "When will my sofa arrive?")
+        print(f"one stream: first piece after {first:.2f} s, all {n} pieces after {total:.2f} s; without streaming the reader waits the full {total:.2f} s")
+        t0 = time.perf_counter(); res = await asyncio.gather(*(stream(c, f"q{i}") for i in range(5)))
+        print(f"five streams at once: all done in {time.perf_counter() - t0:.2f} s, first pieces after {min(r[0] for r in res):.2f}–{max(r[0] for r in res):.2f} s")
+        for size in (0, 5):                                                    <span class="c"># 0 = no limit</span>
+            q, high = asyncio.Queue(maxsize=size), [0]
+            async def put(piece): await q.put(piece); high[0] = max(high[0], q.qsize())   <span class="c"># waits when the queue is full</span>
+            async def reader():                                                <span class="c"># a slow phone: 60 ms per piece</span>
+                while (p := await q.get()) is not None: await asyncio.sleep(.06)
+            t0 = time.perf_counter(); task = asyncio.create_task(reader())
+            await stream(c, "q", on_piece=put); await q.put(None); await task
+            print(f"queue {'without a limit' if size == 0 else f'of at most {size}':17}: up to {high[0]:2} pieces waiting in memory, reader done after {time.perf_counter() - t0:.2f} s")
+asyncio.run(main())
+print(f"the model generated {M.generated} pieces in all; with a limit, the stream simply slows to the reader’s pace")
+
+<span class="c"># Output:</span>
+<span class="c"># one stream: first piece after 0.22 s, all 40 pieces after 1.05 s; without streaming the reader waits the full 1.05 s</span>
+<span class="c"># five streams at once: all done in 1.05 s, first pieces after 0.20–0.21 s</span>
+<span class="c"># queue without a limit  : up to 26 pieces waiting in memory, reader done after 2.63 s</span>
+<span class="c"># queue of at most 5     : up to  5 pieces waiting in memory, reader done after 2.62 s</span>
+<span class="c"># the model generated 320 pieces in all; with a limit, the stream simply slows to the reader’s pace</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cn">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 7</p>
+  <h2>Cancelling</h2>
+  <p class="lede">Cancelling a taxi when the driver is already on the way only helps if someone tells the driver. Cancelling in code is the same: it has to reach the thing doing the work.</p>
+  <div class="scene" data-scene="cn"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The user closes the page after 5 pieces of a 200-piece answer. If our code keeps reading, <b>the model generates all 200</b>. If the read stops, the connection closes, the server notices and <b>stops at 5</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">A 3-second call wrapped in asyncio.timeout(0.5) gives up at 0.50 s, cancelling the request inside it.</p>
+  <p style="max-width:78ch;color:var(--body)">Cancelling raises CancelledError in the task: a worker that re-raises it stops and its finally block runs; one with a bare except that swallows it carried on and <b>finished all 10 steps</b>.</p>
+  <div class="scroll"><table><thead><tr><th>Case</th><th>Result</th></tr></thead><tbody><tr><td>user leaves after 5 pieces, reading carries on</td><td>200 pieces generated</td></tr><tr><td>user leaves after 5 pieces, read stopped</td><td><b>5 pieces generated</b></td></tr><tr><td>3 s call in asyncio.timeout(0.5)</td><td>gave up after 0.50 s</td></tr><tr><td>cancel a worker that re-raises</td><td>finally ran; cancelled</td></tr><tr><td>cancel a worker with a bare except</td><td><b>finished all 10 steps</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: wiring a closed page to a stopped model</h3>
+  <ol class="oneline"><li>The web framework tells your handler the client disconnected (or cancels it).</li><li>That cancels the task reading the model’s stream.</li><li>Leaving the stream’s async with block closes the connection to the model.</li><li>The model server sees the disconnect and stops generating: 5 pieces paid for, not 200.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Stop reading when nobody is listening.</li><li>A timeout on every outside call.</li><li>finally blocks run on cancel: clean up there.</li><li>Never swallow CancelledError.</li><li>Check that your provider stops on disconnect.</li></ul></div>
+  <details class="code"><summary>Python: stopping a stream, a timeout, and a swallowed cancel</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_4.py</a></div><pre><code><span class="c"># Purpose: cancelling: a user closes the page after 5 pieces. Stopping the read lets the server stop generating; carrying on reading pays for every piece. A timeout cuts a slow call short; finally blocks still run on cancel; and a bare except that swallows the cancel keeps a task alive that should have stopped.</span>
+import asyncio, time
+import httpx
+from slowmodel import Model
+M = Model(piece_ms=20, pieces=200); URL = M.start(8734)
+async def read(c, stop_after, cancel):
+    shown = 0
+    async with c.stream("POST", f"{URL}/stream", json={"q": "describe every sofa"}) as r:
+        async for line in r.aiter_lines():
+            if line.startswith("data: piece"):
+                shown += 1
+                if shown == stop_after and cancel: return shown               <span class="c"># leaving the block closes the connection</span>
+    return shown
+async def page_closed(cancel):
+    async with httpx.AsyncClient() as c:
+        M.reset(); await read(c, 5, cancel); await asyncio.sleep(.3)
+        return M.generated, M.abandoned
+for cancel in (False, True):
+    gen, ab = asyncio.run(page_closed(cancel))
+    print(f"user leaves after 5 pieces, {'the read is stopped ' if cancel else 'reading carries on'}: the model generated {gen:3} pieces (stream abandoned: {bool(ab)})")
+
+async def slow_call():
+    async with httpx.AsyncClient() as c:
+        t0 = time.perf_counter()
+        try:
+            async with asyncio.timeout(.5): await c.post(f"{URL}/chat", json={"q": "q", "ms": 3000})
+        except TimeoutError: return time.perf_counter() - t0
+print(f"\na 3-second call inside asyncio.timeout(0.5): gave up after {asyncio.run(slow_call()):.2f} s")
+
+log = []
+async def worker(swallow):
+    for i in range(10):
+        try: await asyncio.sleep(.1)
+        except BaseException:                                                  <span class="c"># a bare except: also catches the cancel</span>
+            if not swallow: raise
+            log.append("cancel swallowed")
+        finally:
+            if i == 0: log.append("finally ran")
+    log.append("worker finished all 10 steps")
+async def cancel_it(swallow):
+    log.clear(); t = asyncio.create_task(worker(swallow)); await asyncio.sleep(.05); t.cancel()
+    try: await t
+    except asyncio.CancelledError: log.append("worker cancelled")
+    return list(log)
+print(f"cancel a worker that re-raises:   {asyncio.run(cancel_it(False))}")
+print(f"cancel a worker that swallows it: {asyncio.run(cancel_it(True))}")
+
+<span class="c"># Output:</span>
+<span class="c"># user leaves after 5 pieces, reading carries on: the model generated 200 pieces (stream abandoned: False)</span>
+<span class="c"># user leaves after 5 pieces, the read is stopped : the model generated   5 pieces (stream abandoned: True)</span>
+<span class="c"># </span>
+<span class="c"># a 3-second call inside asyncio.timeout(0.5): gave up after 0.50 s</span>
+<span class="c"># cancel a worker that re-raises:   ['finally ran', 'worker cancelled']</span>
+<span class="c"># cancel a worker that swallows it: ['cancel swallowed', 'finally ran', 'worker finished all 10 steps']</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="bl">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 7</p>
+  <h2>Mixing in blocking code</h2>
+  <p class="lede">One cashier serves the whole shop. If she stops to count the safe, every queue freezes. Blocking code in async is the cashier counting the safe: give that job to someone else.</p>
+  <div class="scene" data-scene="bl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A heartbeat task wakes every 10 ms and records how late it is. Five blocking calls of 0.3 s straight in the loop: 1.50 s, and the loop was <b>1,501 ms late</b>: nothing else ran at all.</p>
+  <p style="max-width:78ch;color:var(--body)">The same calls with asyncio.to_thread: <b>0.30 s</b>, loop 2 ms late. Threads are right for waiting.</p>
+  <p style="max-width:78ch;color:var(--body)">Four CPU-heavy pure-Python jobs: in the loop 0.83 s (830 ms late); in threads still 0.85 s, because of the GIL (113 ms late); in a process pool <b>0.43 s</b> on 2 cores, 3 ms late.</p>
+  <div class="scroll"><table><thead><tr><th>Work</th><th>Where</th><th>Total</th><th>Loop late by, at worst</th></tr></thead><tbody><tr><td>5 blocking calls of 0.3 s</td><td>in the loop</td><td>1.50 s</td><td><b>1,501 ms</b></td></tr><tr><td></td><td>to_thread</td><td>0.30 s</td><td>2 ms</td></tr><tr><td>4 CPU jobs</td><td>in the loop</td><td>0.83 s</td><td>830 ms</td></tr><tr><td></td><td>to_thread</td><td>0.85 s</td><td>113 ms</td></tr><tr><td></td><td>processes</td><td><b>0.43 s</b></td><td>3 ms</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: deciding where a piece of code goes</h3>
+  <ol class="oneline"><li>Does it wait (network, disk, a sync SDK)? Use asyncio.to_thread, or better an async library.</li><li>Does it compute in pure Python? A process pool, in chunks big enough to beat the copying.</li><li>Is it a C library that releases the GIL (numpy, many tokenisers)? A thread may be enough: measure.</li><li>Watch a loop-lag metric to catch what you missed.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>One blocking call freezes every request.</li><li>Threads for waiting.</li><li>Processes for pure-Python computing.</li><li>Measure loop lag with a heartbeat.</li><li>Prefer async-native client libraries.</li></ul></div>
+  <details class="code"><summary>Python: a heartbeat against blocking calls and CPU jobs</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_5.py</a></div><pre><code><span class="c"># Purpose: mixing in blocking code: a heartbeat measures how late the event loop wakes up while five blocking calls (a synchronous SDK, a sleep) and four CPU-heavy jobs (counting words in pure Python) run straight in the loop, in threads with asyncio.to_thread, and in processes.</span>
+import asyncio, time
+from concurrent.futures import ProcessPoolExecutor
+def blocking_call(): time.sleep(.3); return "answer"                          <span class="c"># a synchronous client waiting on the network</span>
+def cpu_job(n=8_000_000):                                                     <span class="c"># pure Python work: holds the GIL</span>
+    s = 0
+    for i in range(n): s += i % 7
+    return s
+async def heartbeat(stop, worst):
+    while not stop.is_set():
+        t0 = time.perf_counter(); await asyncio.sleep(.01); worst[0] = max(worst[0], time.perf_counter() - t0 - .01)
+async def run(kind, how, pool):
+    stop, worst = asyncio.Event(), [0.]; hb = asyncio.create_task(heartbeat(stop, worst)); await asyncio.sleep(.05)
+    job, n = (blocking_call, 5) if kind == "blocking" else (cpu_job, 4)
+    t0 = time.perf_counter()
+    if how == "in the loop": [job() for _ in range(n)]
+    elif how == "to_thread": await asyncio.gather(*(asyncio.to_thread(job) for _ in range(n)))
+    else: loop = asyncio.get_running_loop(); await asyncio.gather(*(loop.run_in_executor(pool, job) for _ in range(n)))
+    t = time.perf_counter() - t0; stop.set(); await hb
+    return t, worst[0]
+async def main():
+    with ProcessPoolExecutor(2) as pool:
+        await asyncio.get_running_loop().run_in_executor(pool, cpu_job, 10)    <span class="c"># start the workers before timing</span>
+        print(f"{'work':26} {'where':12} {'total':&gt;7} {'loop late by, at worst':&gt;23}")
+        for kind, label in (("blocking", "5 blocking calls of 0.3 s"), ("cpu", "4 CPU jobs")):
+            for how in ("in the loop", "to_thread", "processes"):
+                if kind == "blocking" and how == "processes": continue
+                t, w = await run(kind, how, pool); print(f"{label:26} {how:12} {t:6.2f} s {w * 1e3:20.0f} ms")
+asyncio.run(main())
+
+<span class="c"># Output:</span>
+<span class="c"># work                       where          total  loop late by, at worst</span>
+<span class="c"># 5 blocking calls of 0.3 s  in the loop    1.50 s                 1501 ms</span>
+<span class="c"># 5 blocking calls of 0.3 s  to_thread      0.30 s                    2 ms</span>
+<span class="c"># 4 CPU jobs                 in the loop    0.83 s                  830 ms</span>
+<span class="c"># 4 CPU jobs                 to_thread      0.85 s                  113 ms</span>
+<span class="c"># 4 CPU jobs                 processes      0.43 s                    3 ms</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="dl">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 7</p>
+  <h2>Common deadlocks</h2>
+  <p class="lede">Two cars at a narrow bridge, each waiting for the other to cross first, will wait forever, politely and silently. Most async deadlocks look exactly like that: nothing crashes, nothing happens.</p>
+  <div class="scene" data-scene="dl"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Five classic hangs, each run under a 1 s timeout: <b>the same lock taken twice</b> (asyncio.Lock isn’t re-entrant), <b>nested calls sharing one semaphore</b> (agents holding both slots while their tools wait for one), and <b>a bounded queue filled before its reader starts</b>.</p>
+  <p style="max-width:78ch;color:var(--body)">Also <b>two tasks waiting for each other</b>, and <b>blocking the loop’s own thread on a future</b> only that loop can finish.</p>
+  <p style="max-width:78ch;color:var(--body)">None raised an error or printed anything; each was stuck until the timeout. Each fix is small: take the lock once, a limit per level, start readers first, a fixed order, await instead of blocking. All fixed versions finished in 0.00–0.21 s.</p>
+  <div class="scroll"><table><thead><tr><th>Deadlock</th><th>As written</th><th>Fixed</th><th>The fix</th></tr></thead><tbody><tr><td>same lock taken twice</td><td>stuck at 1 s</td><td>0.01 s</td><td>take it once</td></tr><tr><td>nested calls, one semaphore</td><td>stuck at 1 s</td><td>0.21 s</td><td>a limit per level</td></tr><tr><td>queue filled before the reader</td><td>stuck at 1 s</td><td>0.00 s</td><td>start the reader first</td></tr><tr><td>two tasks waiting for each other</td><td>stuck at 1 s</td><td>0.00 s</td><td>one goes first</td></tr><tr><td>blocking the loop on its own future</td><td>stuck at 1 s</td><td>0.05 s</td><td>await it</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the agent deadlock, step by step</h3>
+  <ol class="oneline"><li>Limit of 2 LLM calls at once; two agent runs each take a slot.</li><li>Each agent’s LLM call wants to run two tools, which also need a slot from the same limit.</li><li>Both slots are held by the agents waiting for their tools: nobody can move.</li><li>Fix: one limit for agent runs, another for tool calls (or release before nesting).</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>asyncio.Lock is not re-entrant.</li><li>Don’t hold a slot while waiting for the same pool.</li><li>Start readers before producers.</li><li>Never block the loop’s own thread.</li><li>Timeouts make silent hangs visible.</li></ul></div>
+  <details class="code"><summary>Python: five deadlocks, caught and fixed</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_6.py</a></div><pre><code><span class="c"># Purpose: common deadlocks in async code, each caught by a timeout and then fixed: taking the same lock twice, nested calls that each need a slot from the same semaphore, a producer filling a bounded queue before any reader starts, two tasks each waiting for the other, and blocking the event loop on a result only that loop can produce.</span>
+import asyncio, threading, time
+async def guard(coro, s=1.0):
+    t0 = time.perf_counter()
+    try:
+        async with asyncio.timeout(s): await coro
+        return f"finished in {time.perf_counter() - t0:.2f} s"
+    except TimeoutError: return f"stuck: gave up after {s:.0f} s"
+<span class="c"># 1. the same lock twice: asyncio.Lock is not re-entrant</span>
+async def lock_twice(fixed):
+    lock = asyncio.Lock()
+    async def token():
+        if fixed: return "tok"                                                 <span class="c"># fix: the caller already holds the lock</span>
+        async with lock: return "tok"
+    async with lock: await asyncio.sleep(.01); await token()
+<span class="c"># 2. nested calls share one semaphore: 2 agent runs hold both slots, their tool calls wait for a slot forever</span>
+async def nested(fixed):
+    runs = asyncio.Semaphore(2); tools = asyncio.Semaphore(2) if fixed else runs   <span class="c"># fix: a separate limit per level</span>
+    async def tool():
+        async with tools: await asyncio.sleep(.05)
+    async def agent():
+        async with runs: await asyncio.sleep(.01); await asyncio.gather(tool(), tool())
+    await asyncio.gather(*(agent() for _ in range(4)))
+<span class="c"># 3. a bounded queue filled before any reader exists</span>
+async def queue_first(fixed):
+    q = asyncio.Queue(maxsize=5); got = []
+    async def reader():
+        while (x := await q.get()) is not None: got.append(x)
+    if fixed: r = asyncio.create_task(reader())                                <span class="c"># fix: start the reader first</span>
+    for i in range(10): await q.put(i)
+    if not fixed: r = asyncio.create_task(reader())
+    await q.put(None); await r
+<span class="c"># 4. two tasks, each waiting for the other to go first</span>
+async def circular(fixed):
+    a_ready, b_ready = asyncio.Event(), asyncio.Event()
+    async def a():
+        if not fixed: await b_ready.wait()
+        a_ready.set()
+    async def b(): await a_ready.wait(); b_ready.set()
+    await asyncio.gather(a(), b())
+print(f"{'deadlock':44} {'as written':28} {'fixed'}")
+for name, f in (("the same lock taken twice", lock_twice), ("nested calls, one shared semaphore", nested), ("bounded queue filled before the reader", queue_first), ("two tasks waiting for each other", circular)):
+    print(f"{name:44} {asyncio.run(guard(f(False))):28} {asyncio.run(guard(f(True)))}")
+
+def blocks_its_own_loop(fixed):                                               <span class="c"># 5. waiting, in the loop’s own thread, for the loop</span>
+    loop, out = asyncio.new_event_loop(), {}
+    async def answer(): await asyncio.sleep(.05); return "answer"
+    async def handler():
+        if fixed: out["r"] = await answer()                                    <span class="c"># fix: await it</span>
+        else: out["r"] = asyncio.run_coroutine_threadsafe(answer(), loop).result()   <span class="c"># blocks the very thread that would run answer()</span>
+    th = threading.Thread(target=lambda: loop.run_until_complete(handler()), daemon=True); t0 = time.perf_counter(); th.start(); th.join(1.0)
+    return "stuck: still blocked at 1 s" if th.is_alive() else f"finished in {time.perf_counter() - t0:.2f} s"
+print(f"{'blocking the loop on its own future':44} {blocks_its_own_loop(False):28} {blocks_its_own_loop(True)}")
+print("\nno error, no message: a deadlock just waits. Timeouts on every await that can wait for others turn a silent hang into an error you can see.")
+
+<span class="c"># Output:</span>
+<span class="c"># deadlock                                     as written                   fixed</span>
+<span class="c"># the same lock taken twice                    stuck: gave up after 1 s     finished in 0.01 s</span>
+<span class="c"># nested calls, one shared semaphore           stuck: gave up after 1 s     finished in 0.21 s</span>
+<span class="c"># bounded queue filled before the reader       stuck: gave up after 1 s     finished in 0.00 s</span>
+<span class="c"># two tasks waiting for each other             stuck: gave up after 1 s     finished in 0.00 s</span>
+<span class="c"># blocking the loop on its own future          stuck: still blocked at 1 s  finished in 0.05 s</span>
+<span class="c"># </span>
+<span class="c"># no error, no message: a deadlock just waits. Timeouts on every await that can wait for others turn a silent hang into an error you can see.</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 7 of 7</p>
+  <h2>Interview kit: “our LLM calls are slow and flaky under load”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Concurrent</b><span>gather, task groups</span></div><div><b>2. Limited</b><span>semaphore, retries</span></div><div><b>3. Cancellable</b><span>timeouts, disconnects</span></div><div><b>4. Unblocked</b><span>threads, processes</span></div></div>
+  <div class="say"><b>Say it in the interview</b>First I make the waiting overlap: start the calls and wait for them together, with gather or a TaskGroup. Async alone doesn’t do it: await in a loop took 10.1 seconds for 20 calls, gather took 0.54. Then I limit what I send to what the provider accepts: firing 200 at once got 190 refusals, while a semaphore of 10 got none, and I retry 429s with growing, jittered waits outside the semaphore. I use a TaskGroup when one failure should cancel the rest, because plain gather leaves the others running unseen. Every outside call gets a timeout. I stream long answers so the first piece shows in a fraction of a second, and when the user leaves I stop reading, so the model stops: 5 pieces generated instead of 200. I keep the loop free: blocking SDK calls go to threads, pure-Python computing to processes, and I watch loop lag as a metric. And I watch for deadlocks, like nested calls sharing one semaphore, which just hang silently without a timeout.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you share one rate limit across many worker processes?</li><li>What happens to in-flight requests when you deploy a new version?</li><li>When would you not use async at all?</li><li>How do you test async code?</li><li>How would you add retries without retry storms?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Limits shared</th><td>Provider limits are per key: share them across workers with a token bucket in Redis or a gateway, not per process.</td></tr><tr><th>Retries</th><td>Only for retryable errors (429, 5xx, timeouts), with exponential backoff, jitter and a cap; idempotent requests only.</td></tr><tr><th>Timeouts everywhere</th><td>Connect, read and total deadlines; propagate the user’s remaining budget down the call chain.</td></tr><tr><th>Cancellation</th><td>Client disconnects cancel the handler, the stream and the model; measure output tokens after cancels.</td></tr><tr><th>Loop health</th><td>Loop-lag and in-flight metrics on dashboards; asyncio debug mode in tests.</td></tr><tr><th>Structured concurrency</th><td>TaskGroups so no task outlives its request; no fire-and-forget without supervision.</td></tr><tr><th>Graceful shutdown</th><td>Stop accepting, finish or cancel in-flight work within a deadline, close clients.</td></tr><tr><th>Testing</th><td>Fake servers with delays, limits and faults (like this page) in CI; deterministic tests with controlled clocks.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write fetch_all(questions, limit, timeout, tries): ask all the questions with at most limit in flight, a timeout per call, and retries with growing, jittered waits on 429; a real error must cancel everything.</p>
+  <p style="max-width:78ch;color:var(--body)">Test it against the pretend model with a limit of 8 that sometimes hangs, and check every question is answered in order, and that one real error stops the batch.</p>
+  <details class="code"><summary>Solution: limits, timeouts, retries and a TaskGroup</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b29_7.py" style="font-size:12.5px;margin-left:10px">file: lab/b29_7.py</a></div><pre><code><span class="c"># Purpose: exercise solution: fetch_all asks many questions at once with a limit, a timeout per call, and retries with growing, jittered waits on 429; a TaskGroup cancels everything on a real error. Checked against a model that refuses more than 8 at once and occasionally hangs.</span>
+import asyncio, random, time
+import httpx
+from slowmodel import Model
+M = Model(ms=80, limit=8); URL = M.start(8737)
+class Fatal(Exception): pass
+async def fetch_all(qs, limit=12, timeout=.5, tries=10, seed=0):
+    sem, rng, stats = asyncio.Semaphore(limit), random.Random(seed), {"retries": 0, "timeouts": 0}
+    async def one(c, q, slow):
+        for attempt in range(tries):
+            async with sem:
+                try:
+                    async with asyncio.timeout(timeout): r = await c.post(f"{URL}/chat", json={"q": q, "ms": 2000 if slow and attempt == 0 else 80, "fail": q == "boom"})
+                except TimeoutError: stats["timeouts"] += 1; continue          <span class="c"># a hung call: try again</span>
+            if r.status_code == 200: return r.json()["answer"]
+            if r.status_code != 429: raise Fatal(f"{q}: {r.status_code}")
+            stats["retries"] += 1; await asyncio.sleep(min(1, .05 * 2 ** attempt) * (.5 + rng.random()))   <span class="c"># back off, outside the semaphore</span>
+        raise Fatal(f"{q}: gave up after {tries} tries")
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as c:
+        async with asyncio.TaskGroup() as tg:
+            tasks = [tg.create_task(one(c, q, slow=i % 25 == 3)) for i, q in enumerate(qs)]
+    return [t.result() for t in tasks], stats
+qs = [f"order {i}: where is it?" for i in range(100)]
+t0 = time.perf_counter(); answers, st = asyncio.run(fetch_all(qs)); t = time.perf_counter() - t0
+print(f"100 questions, our limit 12, the model’s 8: {len(answers)} answered in order: {answers == [f'Answer to {q!r}' for q in qs]}")
+print(f"  429s retried {st['retries']}, hung calls cut off and retried {st['timeouts']}, refused at the server {M.refused}, at most {M.peak} running there, {t:.2f} s")
+M.reset(); t0 = time.perf_counter(); _, st8 = asyncio.run(fetch_all(qs, limit=8))
+print(f"  the same with our limit at 8: {st8['retries']} retries, {time.perf_counter() - t0:.2f} s (a call cut off by our timeout still holds a slot at the server until it ends)")
+M.reset(); t0 = time.perf_counter()
+try: asyncio.run(fetch_all(qs[:30] + ["boom"] + qs[30:60])); outcome = "no error?"
+except* Fatal as eg: outcome = f"stopped: {eg.exceptions[0]}"
+print(f"one real error among 91: {outcome} after {time.perf_counter() - t0:.2f} s; the server finished only {M.done} answers")
+assert len(answers) == 100 and M.peak &lt;= 8 and "boom: 500" in outcome
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># 100 questions, our limit 12, the model’s 8: 100 answered in order: True</span>
+<span class="c">#   429s retried 300, hung calls cut off and retried 1, refused at the server 300, at most 8 running there, 2.25 s</span>
+<span class="c">#   the same with our limit at 8: 173 retries, 2.46 s (a call cut off by our timeout still holds a slot at the server until it ends)</span>
+<span class="c"># one real error among 91: stopped: boom: 500 after 0.55 s; the server finished only 38 answers</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How long will a batch take?</h2>
+  <p class="lede">Questions, seconds per call, and how many the provider takes at once → time for the batch one at a time and with a limit; Little’s law for the calls you need in flight.</p>
+  <div class="calc">
+   <div>
+    <label for="qN">Questions<input id="qN" type="number" inputmode="decimal" min="0" step="any" value="200"></label>
+    <label for="sC">Seconds per call<input id="sC" type="number" inputmode="decimal" min="0" step="any" value="0.1"></label>
+    <label for="kL">Calls allowed at once<input id="kL" type="number" inputmode="decimal" min="0" step="any" value="10"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="200|0.1|10">this page</button><button class="chip" type="button" data-p="10000|2|50">nightly batch, big model</button><button class="chip" type="button" data-p="20|0.5|20">one page of answers</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>10.1 → 0.54 s</b><span>20 slow calls, gathered</span></div><div><b>10.10 s</b><span>await in a loop</span></div><div><b>190 of 200</b><span>refused without a limit</span></div><div><b>0</b><span>refused with a semaphore</span></div><div><b>0.06 s</b><span>TaskGroup stops on error</span></div><div><b>0.22 s</b><span>first piece of a stream</span></div><div><b>26 → 5</b><span>pieces waiting, bounded queue</span></div><div><b>200 → 5</b><span>pieces generated after leaving</span></div><div><b>1,501 ms</b><span>loop late, blocking calls</span></div><div><b>0.43 s</b><span>CPU jobs in processes</span></div><div><b>5</b><span>deadlocks, all silent</span></div><div><b>1.7 µs</b><span>one await</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B29 in AI Engineer, Volume 5. That was B29. Next: B30, typed, tested AI code: type hints and Pydantic, testing code that calls a model, recorded responses, what to unit test and what to eval, and a clean project layout.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"20 slow calls: one by one, then gathered","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"amber","name":"10.1 s"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.3,"t":"lime","name":"0.54 s"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Pieces generated after the user leaves","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"red","name":"200"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.25,"t":"lime","name":"5"}],"steps":[{"o":{},"f":[]}]},"aw":{"own":1,"vb":[420,256],"label":"Twenty slow questions","mean":{"blue":"Our app","purple":"The model","amber":"Waiting","lime":"Concurrent","red":"Mistake"},"objects":[{"id":"app","type":"server","x":70,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"blue","name":"our app","pb":1},{"id":"m","type":"server","x":300,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"each answer takes 0.5 s"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one after another","rows":["20 × 0.5 s","  = 10.08 s","the app sits idle","while it waits"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":244,"name":""}],"steps":[{"title":"One after another: 10.1 s","m":[["Questions","20"],["Each","0.5 s"],["Total","10.08 s"],["App busy","almost never"]],"o":{"app":{"t":"amber"},"k":{"t":"amber","nm":"one after another","rows":["20 × 0.5 s","  = 10.08 s","the app sits idle","while it waits"],"hl":{"1":"amber"}},"z":{"p":"=waiting, not working","pt":"amber"}},"f":[{"p":["app","m"],"t":"blue","r":1}],"what":"Twenty questions to a model that takes 0.5 s to answer each. Asked one after another with a normal client, it takes <b>10.08 s<\/b>, and the app spends nearly all of it doing nothing but waiting for the network.","say":"I/O-bound work.","ask":["Why not just use threads?","You can for a few calls; async handles thousands of waiting calls on one thread with less memory and no locks around shared state."]},{"title":"await in a loop: still 10.1 s","m":[["Client","async"],["Loop","await each call"],["Total","10.10 s"],["Why","each waits for the last"]],"o":{"app":{"t":"red"},"k":{"t":"red","nm":"await in a loop","rows":["for q in questions:","  await ask(q)","= one at a time","10.10 s"],"hl":{"1":"red"}},"z":{"p":"=async alone isn’t concurrent","pt":"red"}},"f":[{"p":["app","m"],"t":"blue","r":1}],"what":"The same with an async client but <b>await inside a for loop<\/b>: 10.10 s. Each await pauses this code until that answer arrives, so the next question isn’t even sent. Async lets other work run during the wait; you still have to start that work.","say":"await semantics.","ask":["So what does async change here?","Nothing yet: it only helps once several coroutines are started and waiting at the same time."]},{"title":"gather: 0.54 s, 20 at once","m":[["Started","all 20, then waited"],["Total","0.54 s"],["At the server","20 at once"],["Same answers","same order"]],"o":{"app":{"t":"lime"},"m":{"t":"lime","p":"20 at once","pt":"gray"},"k":{"t":"lime","nm":"asyncio.gather","rows":["start all 20","wait for all","0.54 s","answers in order"],"hl":{"2":"lime"}},"z":{"p":"=wait for all at once","pt":"lime"}},"f":[{"p":["app","m"],"t":"lime","r":12}],"what":"asyncio.gather starts all 20 coroutines, then waits for them together: <b>0.54 s<\/b>, with all 20 requests in flight at the server. The answers come back in the order asked, the same as before. One thread did it all.","say":"Concurrency with gather.","ask":["Are the answers in the order they finished?","No: gather returns them in the order passed in; asyncio.as_completed gives them as they finish."]},{"title":"Forgot await: no request at all","m":[["ask(q) without await","a coroutine object"],["Request sent","never"],["One await","1.7 µs"],["One answer","500,000 µs"]],"o":{"app":{"t":"red"},"m":{"p":"","t":"purple"},"k":{"t":"red","nm":"r = ask(q)","rows":["r is a coroutine","nothing was sent","warning: never","  awaited"],"hl":{"0":"red"}},"z":{"p":"=no await, no work","pt":"red"}},"f":[],"what":"Call an async function without await and you get a <b>coroutine object<\/b>, not an answer: nothing is sent, and Python only warns later that it was never awaited. The machinery itself is cheap: an await costs 1.7 µs here, against 500,000 µs for the model to answer.","say":"Coroutines.","ask":["How do you catch missing awaits?","Type checkers flag an unused coroutine; asyncio debug mode and the “never awaited” warning show the rest."]}]},"gs":{"own":1,"vb":[420,256],"label":"A model that takes 10 at a time","mean":{"blue":"Our app","purple":"Semaphore","teal":"The model","red":"Refused","lime":"Answered"},"objects":[{"id":"app","type":"server","x":60,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"blue","name":"our app","pb":1},{"id":"sem","type":"lb","x":180,"y":175,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"semaphore 10","pb":1},{"id":"m","type":"server","x":305,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"teal","name":"model","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"200 calls, limit 10"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"all 200 at once","rows":["refused (429)   190","answered         10","0.82 s","no retry: lost"],"t":"gray"}],"steps":[{"title":"All 200 at once: 190 refused","m":[["Sent at once","200"],["Model’s limit","10"],["Refused (429)","190"],["Answered","10"]],"o":{"sem":{"g":1},"m":{"t":"red","p":"429 × 190","pt":"gray"},"k":{"t":"red","nm":"all 200 at once","rows":["refused (429)   190","answered         10","0.82 s","no retry: lost"],"hl":{"0":"red"}}},"f":[{"p":["app","m"],"t":"red","r":12,"x":0.9}],"what":"gather on all 200 questions sends them all at once. The model takes 10 at a time and <b>refuses the other 190 with 429<\/b>. Concurrency without a limit is a denial-of-service on your own provider.","say":"Rate limits.","ask":["Why not just retry the 429s?","Retrying 190 at once gets refused again; limit what you send, then retry with growing waits."]},{"title":"Semaphore of 10: 0 refused, 2.1 s","m":[["Inside at once","at most 10"],["Refused","0"],["Answered","200"],["Time","2.11 s"]],"o":{"sem":{"g":0,"t":"purple"},"m":{"t":"lime","p":"10 at once","pt":"gray"},"k":{"t":"lime","nm":"semaphore of 10","rows":["refused           0","answered        200","2.11 s","200 ÷ 10 × 0.1 s"],"hl":{"0":"lime"}}},"f":[{"p":["app","sem","m"],"t":"lime","r":8}],"what":"An asyncio.Semaphore(10) lets at most 10 coroutines into the call at once; the rest wait their turn. <b>0 refused, all 200 answered in 2.11 s<\/b>, close to 200 ÷ 10 × 0.1 s. All 200 are still started at once; only 10 are inside.","say":"Semaphores.","ask":["Where should the limit come from?","The provider’s limits (requests at once, per minute, tokens per minute), shared by every worker using the same key."]},{"title":"One fails: TaskGroup cancels the rest","m":[["Others","nine 1-s questions"],["Failure","after 0.05 s"],["TaskGroup raised","after 0.06 s"],["Others in our code","cancelled"]],"o":{"sem":{"g":1},"m":{"t":"teal","p":""},"app":{"t":"lime"},"k":{"t":"lime","nm":"TaskGroup","rows":["error after 0.06 s","other 9: cancelled","0 finished later","server: did all 9"],"hl":{"1":"lime"}}},"f":[{"p":["app","m"],"t":"blue","r":4}],"what":"Nine questions take 1 s, one fails after 0.05 s. A <b>TaskGroup<\/b> raises at 0.06 s and cancels the other nine in our code: none run on afterwards. The server still answered all nine: cancelling our side doesn’t stop work already sent, unless the server notices the disconnect.","say":"Structured concurrency.","ask":["How do you stop the server’s work too?","Streams can: closing the connection lets the server stop generating, as the cancelling section shows."]},{"title":"gather: 9 left running unseen","m":[["gather raised","after 0.06 s"],["Left running","9 of 9, results lost"],["return_exceptions","waited 1.01 s"],["Pick","TaskGroup, or collect errors"]],"o":{"app":{"t":"red"},"k":{"t":"red","nm":"plain gather","rows":["error after 0.06 s","other 9 keep running","results thrown away","return_exc: 1.01 s"],"hl":{"1":"red"}}},"f":[{"p":["app","m"],"t":"red","r":4}],"what":"Plain gather also raises at 0.06 s, but <b>the other nine keep running<\/b> in the background and their answers are thrown away. gather(return_exceptions=True) waits the full 1.01 s and hands back nine answers and one error. Choose on purpose: all-or-nothing, or collect what worked.","say":"gather vs TaskGroup.","ask":["When is return_exceptions the right call?","Batch jobs where partial results are useful: log the failures and keep the rest."]}]},"st":{"own":1,"vb":[420,222],"label":"A fast model, a slow phone","mean":{"purple":"The model","amber":"Queue","blue":"Reader","lime":"Bounded"},"objects":[{"id":"m","type":"server","x":60,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"q","type":"box","x":185,"y":180,"w":1.6,"d":1.6,"h":0.9,"t":"amber","name":"queue","pb":1},{"id":"ph","type":"box","x":305,"y":180,"w":1.1,"d":1.1,"h":1.1,"t":"blue","name":"phone","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"40 pieces, one every 20 ms"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"one answer","rows":["first piece 0.22 s","all 40     1.05 s","not streamed:","  1.05 s of nothing"],"t":"gray"}],"steps":[{"title":"First piece 0.22 s, all 1.05 s","m":[["First piece","0.22 s"],["All 40 pieces","1.05 s"],["Without streaming","1.05 s blank"],["Read","async for each line"]],"o":{"q":{"g":1},"ph":{"t":"blue"},"k":{"t":"blue","nm":"one answer","rows":["first piece 0.22 s","all 40     1.05 s","not streamed:","  1.05 s of nothing"],"hl":{"0":"blue"}}},"f":[{"p":["m","ph"],"t":"purple","r":6}],"what":"The model writes its answer piece by piece. Reading the stream with async for, <b>the first piece arrives after 0.22 s<\/b> and all 40 after 1.05 s. Without streaming, the user stares at nothing for the full 1.05 s, and for long answers, much longer.","say":"Server-sent events.","ask":["What does a stream line look like?","Lines starting “data: ”, each a piece; a final “data: [DONE]”; blank lines between events."]},{"title":"Five streams at once: 1.05 s","m":[["Streams","5 at once"],["All done","1.05 s"],["First pieces","0.20–0.21 s"],["Threads","1"]],"o":{"ph":{"t":"lime"},"k":{"t":"lime","nm":"five at once","rows":["all done   1.05 s","first 0.20–0.21 s","one thread","gather of 5"],"hl":{"0":"lime"}}},"f":[{"p":["m","ph"],"t":"purple","r":12}],"what":"Five streams read at once with gather finish in the same <b>1.05 s<\/b> as one, each first piece within 0.21 s. Each stream is just another coroutine waiting on the network, so one thread interleaves them all.","say":"Concurrent streams.","ask":["What breaks first at thousands of streams?","Open connections and the provider’s limits, long before the event loop."]},{"title":"No limit: 26 pieces piling up","m":[["Phone reads","one piece per 60 ms"],["Model writes","one per 20 ms"],["Waiting in memory","up to 26"],["Reader done","2.63 s"]],"o":{"q":{"g":0,"t":"red","p":"26 waiting"},"ph":{"t":"blue"},"k":{"t":"red","nm":"queue without a limit","rows":["writes every 20 ms","reads every 60 ms","up to 26 waiting","grows with length"],"hl":{"2":"red"}}},"f":[{"p":["m","q"],"t":"purple","r":10},{"p":["q","ph"],"t":"blue","r":3}],"what":"Pass pieces to a slow reader (a phone, 60 ms per piece) through an asyncio.Queue with no limit, and they pile up: <b>up to 26 waiting in memory<\/b> for a 40-piece answer. With long answers and many users, that pile is what runs a server out of memory.","say":"Producer–consumer.","ask":["Where else does this happen?","Logging, websockets, any fast source writing to a slow destination."]},{"title":"Queue of at most 5: memory capped","m":[["Waiting","at most 5"],["Reader done","2.62 s (same)"],["Model","waits when full"],["Generated","every piece"]],"o":{"q":{"t":"lime","p":"at most 5"},"ph":{"t":"lime"},"k":{"t":"lime","nm":"queue of at most 5","rows":["up to 5 waiting","reader 2.62 s","put() waits if full","= backpressure"],"hl":{"0":"lime"}}},"f":[{"p":["m","q","ph"],"t":"lime","r":3}],"what":"With Queue(maxsize=5), put() waits when the queue is full, so the stream slows to the reader’s pace: <b>never more than 5 waiting<\/b>, and the reader still finishes in 2.62 s. That waiting is backpressure. Watch the provider’s stream timeout if the reader is very slow.","say":"Backpressure.","ask":["What if the reader is gone entirely?","Then stop reading the stream: the next section shows the model stopping too."]}]},"cn":{"own":1,"vb":[420,256],"label":"The user closes the page","mean":{"blue":"Our app","purple":"The model","red":"Wasted","lime":"Stopped in time","amber":"Timeout"},"objects":[{"id":"app","type":"server","x":70,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"blue","name":"our app","pb":1},{"id":"m","type":"server","x":300,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"a 200-piece answer, closed after 5"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"reading carries on","rows":["shown to the user  5","generated        200","paid for 200","  for nobody"],"t":"gray"}],"steps":[{"title":"User leaves, reading continues: 200","m":[["Shown","5 pieces"],["Generated","200 pieces"],["Paid for","200"],["Stream","not abandoned"]],"o":{"m":{"t":"red","p":"200 pieces","pt":"gray"},"k":{"t":"red","nm":"reading carries on","rows":["shown to the user  5","generated        200","paid for 200","  for nobody"],"hl":{"1":"red"}}},"f":[{"p":["m","app"],"t":"red","r":8}],"what":"The user closes the page after 5 pieces of a 200-piece answer, but our code keeps reading the stream to the end: <b>the model generates all 200<\/b>, and output pieces are the expensive ones. Nobody reads 195 of them.","say":"Wasted generation.","ask":["How would you notice this in production?","Output tokens per request against what was shown, or streams finishing long after the client disconnected."]},{"title":"Stop reading: the model stops at 5","m":[["Shown","5"],["Generated","5"],["How","leave the stream block"],["Server","saw the disconnect"]],"o":{"m":{"t":"lime","p":"5 pieces","pt":"gray"},"app":{"t":"lime"},"k":{"t":"lime","nm":"stop the read","rows":["shown        5","generated    5","connection closed","server stops"],"hl":{"1":"lime"}}},"f":[{"p":["m","app"],"t":"lime","r":3}],"what":"When the page closes, cancel the task reading the stream: leaving the async with block <b>closes the connection, the server notices and stops at 5 pieces<\/b>. Wire the client’s disconnect to a cancel, all the way down.","say":"Propagating cancellation.","ask":["Do all providers stop on disconnect?","Most streaming APIs do; check, and measure output tokens after a cancel."]},{"title":"timeout(0.5) on a 3 s call: 0.50 s","m":[["Call takes","3 s"],["Wrapped in","asyncio.timeout(0.5)"],["Gave up","0.50 s"],["Then","retry or fall back"]],"o":{"m":{"t":"amber","p":""},"app":{"t":"amber"},"k":{"t":"amber","nm":"asyncio.timeout","rows":["3 s call","gave up at 0.50 s","TimeoutError","retry or fall back"],"hl":{"1":"amber"}}},"f":[{"p":["app","m"],"t":"amber","r":2}],"what":"A call that hangs holds a user and a slot. Wrap it in <b>asyncio.timeout(0.5)<\/b> and it raises TimeoutError at 0.50 s, cancelling the request inside; then retry, fall back or tell the user. Every call to something outside your process deserves a timeout.","say":"Timeouts.","ask":["timeout or wait_for?","asyncio.timeout (3.11+) covers a whole block; wait_for wraps one awaitable. Both cancel what’s inside."]},{"title":"A bare except swallows the cancel","m":[["Re-raises","cancelled, finally ran"],["Bare except","ran all 10 steps"],["Cancel","ignored"],["Rule","always re-raise it"]],"o":{"app":{"t":"red"},"m":{"p":"","t":"purple"},"k":{"t":"red","nm":"except BaseException","rows":["cancel → caught","loop carries on","finished 10 steps","cancel ignored"],"hl":{"2":"red"}}},"f":[],"what":"Cancelling raises CancelledError inside the task. A worker that re-raises it stops, and its finally block still runs. One with a <b>bare except that swallows it ran all 10 steps<\/b> as if nothing happened. Catch Exception, not everything; if you must catch the cancel, clean up and re-raise.","say":"CancelledError.","ask":["Why doesn’t except Exception catch it?","Since Python 3.8 CancelledError derives from BaseException, exactly so that ordinary handlers don’t swallow it."]}]},"bl":{"own":1,"vb":[420,256],"label":"Keep the loop free","mean":{"blue":"Event loop","amber":"Thread","teal":"Process","red":"Loop blocked","lime":"Loop on time"},"objects":[{"id":"loop","type":"box","x":75,"y":175,"w":1.6,"d":1.6,"h":1,"t":"blue","name":"event loop","pb":1},{"id":"th","type":"server","x":230,"y":130,"w":1.2,"d":1.2,"h":1.2,"t":"amber","name":"threads","pa":"r"},{"id":"pr","type":"server","x":230,"y":215,"w":1.2,"d":1.2,"h":1.2,"t":"teal","name":"processes","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"a heartbeat every 10 ms"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"5 blocking calls","rows":["in the loop  1.50 s","loop late by 1.5 s","nothing else ran","not even heartbeat"],"t":"gray"}],"steps":[{"title":"Blocking call in the loop: 1.5 s late","m":[["Calls","5 × 0.3 s, blocking"],["Total","1.50 s"],["Loop late by","1,501 ms"],["Other users","frozen"]],"o":{"loop":{"t":"red"},"th":{"g":1},"pr":{"g":1},"k":{"t":"red","nm":"5 blocking calls","rows":["in the loop  1.50 s","loop late by 1.5 s","nothing else ran","not even heartbeat"],"hl":{"1":"red"}}},"f":[],"what":"A synchronous SDK call (here time.sleep(0.3)) inside async code blocks the one thread that runs everything. Five of them: 1.50 s, and the heartbeat that should tick every 10 ms was <b>1,501 ms late<\/b>. Every other request on that server froze for the whole time.","say":"Blocking the event loop.","ask":["How do you find blocking calls?","asyncio debug mode logs slow callbacks; a loop-lag metric like this heartbeat shows it in production."]},{"title":"to_thread: 0.30 s, loop on time","m":[["Same 5 calls","asyncio.to_thread"],["Total","0.30 s"],["Loop late by","2 ms"],["Why","they wait in threads"]],"o":{"loop":{"t":"lime"},"th":{"g":0,"t":"amber"},"k":{"t":"lime","nm":"to_thread","rows":["total     0.30 s","late by     2 ms","waits in threads","loop free"],"hl":{"0":"lime"}}},"f":[{"p":["loop","th"],"t":"amber","r":5}],"what":"Hand each blocking call to a thread with <b>asyncio.to_thread<\/b>: the five wait side by side, 0.30 s in all, and the loop stays on time (2 ms late). This is the fix for blocking libraries you can’t replace.","say":"Offloading to threads.","ask":["Is there a limit?","The default thread pool has a bounded size; for many calls, prefer an async client library."]},{"title":"CPU work in a thread: still 0.85 s","m":[["Jobs","4, pure Python"],["In the loop","0.83 s, late 830 ms"],["In threads","0.85 s, late 113 ms"],["Why","the GIL: one at a time"]],"o":{"loop":{"t":"amber"},"th":{"t":"red"},"k":{"t":"amber","nm":"4 CPU jobs","rows":["loop    0.83 s, 830 ms","threads 0.85 s, 113 ms","GIL: one at a time","no faster"],"hl":{"1":"red"}}},"f":[{"p":["loop","th"],"t":"amber","r":4}],"what":"Counting words in pure Python is CPU work, not waiting. In the loop: 0.83 s and 830 ms late. In threads: <b>no faster (0.85 s)<\/b>, because Python’s GIL lets one thread compute at a time, though the loop now gets a turn (113 ms late).","say":"The GIL.","ask":["Does free-threaded Python change this?","The 3.13+ free-threaded build lets threads compute in parallel; most installs still have the GIL."]},{"title":"Processes: 0.43 s, loop on time","m":[["Jobs","4, in 2 processes"],["Total","0.43 s"],["Loop late by","3 ms"],["Cost","start-up, copying data"]],"o":{"loop":{"t":"lime"},"th":{"g":1},"pr":{"g":0,"t":"teal"},"k":{"t":"lime","nm":"process pool","rows":["total     0.43 s","late by     3 ms","2 cores in use","data copied over"],"hl":{"0":"lime"}}},"f":[{"p":["loop","pr"],"t":"teal","r":4}],"what":"A ProcessPoolExecutor with run_in_executor runs the jobs on both cores: <b>0.43 s, half the time<\/b>, and the loop is 3 ms late at worst. Processes cost start-up time and copying the data both ways, so send them chunky work.","say":"CPU work off the loop.","ask":["What about tokenising or embedding locally?","Libraries written in C or Rust often release the GIL, so a thread may be enough; measure."]}]},"dl":{"own":1,"vb":[420,256],"label":"Waiting forever, silently","mean":{"blue":"A task","purple":"A lock or slot","red":"Stuck","lime":"Fixed"},"objects":[{"id":"ta","type":"server","x":80,"y":135,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":"task A","pb":1},{"id":"tb","type":"server","x":80,"y":205,"w":1.2,"d":1.2,"h":1.2,"t":"blue","name":"task B","pb":1},{"id":"lk","type":"box","x":230,"y":185,"w":1.4,"d":1.4,"h":0.7,"t":"purple","name":"lock","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"each caught by a 1 s timeout"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the same lock twice","rows":["holds the lock","calls token()","token() wants it","stuck: 1 s timeout"],"t":"gray"}],"steps":[{"title":"The same lock taken twice","m":[["Lock","asyncio.Lock"],["Re-entrant","no"],["As written","stuck at 1 s"],["Fixed","0.01 s"]],"o":{"tb":{"g":1},"ta":{"t":"red"},"lk":{"t":"red"},"k":{"t":"red","nm":"the same lock twice","rows":["holds the lock","calls token()","token() wants it","stuck: 1 s timeout"],"hl":{"2":"red"}}},"f":[{"p":["ta","lk","ta"],"t":"red","r":2}],"what":"A coroutine holds a lock and calls a helper that takes the same lock. asyncio.Lock is <b>not re-entrant<\/b>, so the helper waits for a lock its own caller holds: forever. No error, no message; only the 1 s timeout noticed. Fixed by not taking it twice: 0.01 s.","say":"Re-entrancy.","ask":["How do you design around this?","Take locks at one level only, keep the held section small, and never await something that may need the same lock."]},{"title":"Nested calls share one semaphore","m":[["Limit","2"],["Agents holding","both slots"],["Their tools","need a slot too"],["Fixed","separate limits: 0.21 s"]],"o":{"tb":{"g":0,"t":"red"},"ta":{"t":"red"},"lk":{"p":"=semaphore 2","t":"red"},"k":{"t":"red","nm":"one shared limit","rows":["2 agents: 2 slots","tools need a slot","none free, ever","fix: limit per level"],"hl":{"2":"red"}}},"f":[{"p":["ta","lk"],"t":"red","r":2},{"p":["tb","lk"],"t":"red","r":2}],"what":"Two agent runs each take one of 2 slots, then make tool calls that need a slot from the <b>same semaphore<\/b>: none will ever be free. Common in agents, where an LLM call holds a slot while its tool calls queue for one. A separate limit per level finished in 0.21 s.","say":"Resource ordering.","ask":["What other fix works?","Release the outer slot before the nested calls, if the outer work is done."]},{"title":"Queue filled before its reader","m":[["Queue","at most 5"],["Producer","puts 10 first"],["Reader","starts after"],["Fixed","reader first: 0.00 s"]],"o":{"tb":{"g":1},"ta":{"t":"red"},"lk":{"p":"=queue of 5","t":"red"},"k":{"t":"red","nm":"queue first","rows":["put 1…5: fine","put 6: waits","reader not started","stuck at put 6"],"hl":{"3":"red"}}},"f":[{"p":["ta","lk"],"t":"red","r":2}],"what":"A producer puts 10 items into a queue of at most 5, and only then starts the reader. The 6th put() waits for space that only the <b>not-yet-started reader<\/b> could make. Start readers before producing, or use TaskGroup so both run together.","say":"Producer–consumer deadlock.","ask":["And the reverse?","A reader waiting on an empty queue whose producer has crashed: send a sentinel in finally, or cancel the group."]},{"title":"Two tasks waiting for each other","m":[["A waits for","B"],["B waits for","A"],["As written","stuck"],["Fixed","one goes first"]],"o":{"tb":{"g":0,"t":"red"},"ta":{"t":"red"},"lk":{"g":1,"p":""},"k":{"t":"red","nm":"circular wait","rows":["A: wait for B","B: wait for A","neither starts","stuck at 1 s"],"hl":{"2":"red"}}},"f":[{"p":["ta","tb"],"t":"red","r":2},{"p":["tb","ta"],"t":"red","r":2}],"what":"Task A waits for B’s signal before sending its own; B waits for A’s. Neither can start. A <b>circular wait<\/b> is the classic deadlock in any language. The same happens if code in the loop’s own thread blocks on a future that only that loop can finish: stuck at 1 s; fixed by awaiting it, 0.05 s.","say":"Circular wait.","ask":["How do you prevent circular waits?","A fixed order for acquiring things, and no blocking calls on the loop’s own thread."]},{"title":"Timeouts turn hangs into errors","m":[["Deadlocks shown","5"],["Error messages","0"],["Caught by","1 s timeouts"],["All fixed","0.00–0.21 s"]],"o":{"ta":{"t":"lime"},"tb":{"t":"lime"},"lk":{"g":0,"t":"lime","p":""},"k":{"t":"lime","nm":"all five fixed","rows":["lock     0.01 s","semaphore 0.21 s","queue    0.00 s","circular 0.00 s"],"hl":{"1":"lime"}}},"f":[{"p":["ta","lk","tb"],"t":"lime","r":3}],"what":"None of the five raised an error or printed a message: <b>a deadlock just waits<\/b>. Each was caught only because it ran under a 1 s timeout. Put timeouts on every await that can wait for something else, and log what was waiting when one fires.","say":"Deadlock detection.","ask":["How do you debug a hang in production?","Dump all tasks with asyncio.all_tasks() and their stacks (task.print_stack()) when a timeout fires."]}]}};
+const QA=[{"g":"Async and await","q":"Why did await in a loop take 10.1 s?","a":"Each await pauses until that answer arrives, so the next call isn’t sent: one at a time."},{"g":"Async and await","q":"How do you make 20 calls overlap?","a":"Start them all, then wait together: asyncio.gather or a TaskGroup. 0.54 s instead of 10."},{"g":"Async and await","q":"What does calling an async function without await do?","a":"Returns a coroutine object; nothing runs, and Python warns it was never awaited."},{"g":"Gather and limits","q":"Why did 190 of 200 calls fail?","a":"All were sent at once and the model takes 10 at a time: 429 for the rest."},{"g":"Gather and limits","q":"What does a semaphore do here?","a":"Caps calls in flight at 10: 0 refused, 200 answered in 2.11 s."},{"g":"Gather and limits","q":"TaskGroup or gather when one call fails?","a":"TaskGroup cancels the others; plain gather leaves them running unseen."},{"g":"Streams","q":"Why stream an LLM answer?","a":"The first piece shows in 0.22 s instead of a blank screen for the whole answer."},{"g":"Streams","q":"What is backpressure?","a":"A full bounded queue makes the producer wait: never more than 5 pieces in memory."},{"g":"Streams","q":"How many streams can one thread handle?","a":"Many: five took the same 1.05 s as one; limits and connections bind first."},{"g":"Cancelling","q":"What happens if you keep reading after the user leaves?","a":"The model generates and bills the whole answer: 200 pieces instead of 5."},{"g":"Cancelling","q":"How do you stop a hung call?","a":"asyncio.timeout around it: gave up at 0.50 s on a 3 s call."},{"g":"Cancelling","q":"Why is a bare except dangerous in async code?","a":"It swallows CancelledError: the cancelled worker carried on for all 10 steps."},{"g":"Blocking code","q":"What does one blocking call do to an async server?","a":"Freezes every request: the loop was 1,501 ms late during five 0.3 s calls."},{"g":"Blocking code","q":"Threads or processes?","a":"Threads for waiting (0.30 s); processes for pure-Python computing (0.43 s vs 0.85 s in threads)."},{"g":"Blocking code","q":"How do you spot a blocked loop?","a":"Measure loop lag with a heartbeat, or asyncio debug mode’s slow-callback log."},{"g":"Deadlocks","q":"Why does taking an asyncio.Lock twice hang?","a":"It isn’t re-entrant: the inner acquire waits for the outer, forever."},{"g":"Deadlocks","q":"What is the agent semaphore deadlock?","a":"Agent runs hold all slots while their tool calls wait for a slot from the same limit."},{"g":"Deadlocks","q":"How do you find a deadlock?","a":"It raises nothing: timeouts on waits, then dump all tasks and their stacks."},{"g":"Leading","q":"Twenty workers each limit themselves to 10. What goes wrong?","a":"200 in flight against a provider limit for the key: share one limit across workers."},{"g":"Leading","q":"How do you roll out async to a sync codebase?","a":"At the edges first (the I/O-heavy service), async clients, to_thread for the rest, loop-lag metrics from day one."},{"g":"Leading","q":"Retries doubled traffic during an outage. What do you change?","a":"Backoff with jitter and a cap, a retry budget, and a circuit breaker that stops calling a failing provider."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["qN","sC","kL"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(n,s,k,f)=>{const lim=Math.ceil(n/Math.max(k,1))*s,one=n*s,rate=Math.max(k,1)/Math.max(s,0.001);return [f(Math.round(lim*100)/100,2)+' s','with at most '+f(k,0)+' at once','One at a time: <b>'+f(Math.round(one*100)/100,2)+' s</b>','At most '+f(Math.round(rate*10)/10,1)+' answers a second at this limit','Little’s law: to answer X a second at '+f(s,2)+' s each, keep X × '+f(s,2)+' calls in flight']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
