@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploy an LLM app to the cloud</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b23">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.2 Small systems, run for real / Build B23</p>
+  <h1>Deploy an LLM app to the cloud</h1>
+  <p class="sub">Getting the shop assistant into the cloud the careful way: a container with no keys inside and a narrow role, the whole stack in Terraform checked by a real scanner, a pipeline where the eval gate can stop a release, a canary that catches a bad version at 5%, and a teardown that really ends the bill.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>35 → 0</h3><p>Failed infrastructure checks, first vs fixed.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>6 errors</h3><p>Seen before a bad version was rolled back.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">There is no cloud account and no Docker daemon here, so nothing was applied: the Terraform files are real and checked with checkov, the pipeline’s build and deploy steps only print, the canary runs two real local servers, and the leftover inventory is invented. Prices are US list prices at $1 ≈ ₹90.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#cs">1 Container, secrets, roles</a><a href="#tf">2 Terraform</a><a href="#ev">3 Evals in the pipeline</a><a href="#cn">4 Canary release</a><a href="#td">5 Tear it down</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Step</th><th>What to do</th><th>What I measured</th></tr></thead><tbody><tr><th>Container</th><td>scan, ignore, non-root, secret at start</td><td>2 keys found; 14 MB; no key → no start</td></tr><tr><th>Roles</th><td>one narrow role per job</td><td>“*” allowed deleting backups</td></tr><tr><th>Terraform</th><td>the whole stack in files, scanned</td><td>35 failed → 0; 5 skips with reasons</td></tr><tr><th>Pipeline</th><td>cheap checks, then the eval gate</td><td>v7 stopped on 4 must-pass cases</td></tr><tr><th>Canary</th><td>5 → 25 → 50 → 100%, compare, roll back</td><td>bad v2 back at 5%, 6 errors seen</td></tr><tr><th>Teardown</th><td>destroy-friendly, tags, ttl</td><td>idle ₹8,375/month; leftovers ₹72,844</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>No key in the image, the code or the Terraform: inject it at start.</li><li>One narrow role per job.</li><li>Scan infrastructure files before applying; write down every skip.</li><li>Let the eval gate stop the release.</li><li>Canary with a rollback rule; tear down what you don’t use.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“Take this LLM app from a laptop to production on AWS.”</h3>
+  <div class="frame"><div><b>1. Package</b><span>container, secrets, roles</span></div><div><b>2. Describe</b><span>Terraform, scanned</span></div><div><b>3. Gate</b><span>tests and evals in CI</span></div><div><b>4. Release</b><span>canary, rollback, teardown</span></div></div>
+  <p class="trap"><b>Common trap:</b> Putting the API key in an environment variable inside the Terraform or the image “for now”. The infrastructure scanner didn’t even notice it in the task definition; only a secret scan did. Keys come from a secret store when the task starts.</p>
+ </div>
+</section>
+
+<section class="band topic" id="cs">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Container, secrets and roles</h2>
+  <p class="lede">Moving house, you don’t pack the spare key in a box that strangers will carry; and the removal company gets the key to the house, not to your bank.</p>
+  <div class="scene" data-scene="cs"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Scan the build folder for secrets before building: <b>two copies of the real key</b> (.env, a note). A .dockerignore keeps them out.</p>
+  <p style="max-width:78ch;color:var(--body)">Two-stage, slim, non-root image with a health check; about 14 MB of packages.</p>
+  <p style="max-width:78ch;color:var(--body)">The app reads the key at start from the secret store and refuses to start without it; the role allows its own secret, logs and images, nothing else.</p>
+  <div class="scroll"><table><thead><tr><th>The app tries</th><th>Action *, Resource *</th><th>Narrow role</th></tr></thead><tbody><tr><td>read its own key</td><td>allowed</td><td>allowed</td></tr><tr><td>read the payments password</td><td>allowed</td><td><b>denied</b></td></tr><tr><td>write its logs</td><td>allowed</td><td>allowed</td></tr><tr><td>delete the backup bucket</td><td>allowed</td><td><b>denied</b></td></tr><tr><td>create an admin key</td><td>allowed</td><td><b>denied</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where the key travels</h3>
+  <ol class="oneline"><li>Stored once, encrypted, in the secret store.</li><li>At task start, ECS (execution role) reads it and puts it in the container’s environment.</li><li>The app checks it’s there; /health shows “sk-…”.</li><li>Not in the image, not in Terraform, not in the logs, not in the state file.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Scan for secrets before building.</li><li>.dockerignore for .env, notes, tests.</li><li>Slim, two-stage, non-root image with a health check.</li><li>Key from the secret store at start; refuse to start without it.</li><li>Separate execution and task roles, each minimal.</li></ul></div>
+  <details class="code"><summary>Python: secret scan, startup check and two roles</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_1.py</a></div><pre><code><span class="c"># Purpose: container, secrets and roles: a build folder for the assistant, a scan for secrets before anything is built, an app that refuses to start without its key and never prints it, and what two kinds of role allow.</span>
+import os, re, shutil, subprocess, sys, time, fnmatch, httpx
+B = "/tmp/b23_build"; shutil.rmtree(B, ignore_errors=True); os.makedirs(B)
+FILES = {
+ "app.py": '''import os, sys
+from fastapi import FastAPI
+def key():                                                    <span class="c"># from the environment or a mounted secret file; never from the code</span>
+    k = os.environ.get("MODEL_API_KEY") or (open("/run/secrets/model_key").read().strip() if os.path.exists("/run/secrets/model_key") else "")
+    if not k: sys.exit("MODEL_API_KEY is missing: refusing to start")
+    return k
+KEY = key(); app = FastAPI()
+@app.get("/health")
+def health(): return {"ok": True, "key": KEY[:3] + "…"}          <span class="c"># proves a key is there, without showing it</span>
+''',
+ "requirements.txt": "fastapi==0.115.*\nuvicorn==0.32.*\nhttpx==0.27.*\n",
+ "Dockerfile": '''FROM python:3.12-slim AS build
+COPY requirements.txt .
+RUN pip install --no-cache-dir --target /deps -r requirements.txt
+FROM python:3.12-slim
+RUN useradd --uid 1000 --no-create-home app
+COPY --from=build /deps /deps
+COPY app.py /app/
+ENV PYTHONPATH=/deps
+USER 1000
+EXPOSE 8000
+HEALTHCHECK CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+CMD ["python", "-m", "uvicorn", "--app-dir", "/app", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+''',
+ ".env": "MODEL_API_KEY=sk-live-4f9a2c81e0d7b3\n",                <span class="c"># left behind by a developer</span>
+ "notes.md": "To test locally: export MODEL_API_KEY=sk-live-4f9a2c81e0d7b3\n",
+}
+for n, t in FILES.items(): open(f"{B}/{n}", "w").write(t)
+SECRET = re.compile(r"(sk-(live|proj)-[A-Za-z0-9]{6,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY)")
+def scan(folder, ignore=()):
+    hits = []
+    for n in sorted(os.listdir(folder)):
+        if any(fnmatch.fnmatch(n, p) for p in ignore): continue
+        for i, line in enumerate(open(f"{folder}/{n}"), 1):
+            if SECRET.search(line): hits.append(f"{n}:{i}")
+    return hits
+print("secrets in the build folder:", scan(B))
+open(f"{B}/.dockerignore", "w").write(".env\n*.md\n")
+print("after a .dockerignore (.env, *.md):", scan(B, [".env", "*.md", ".dockerignore"]) or "none")
+here = os.path.dirname(os.path.abspath(__file__))
+print("in this build's Terraform, first version:", [f"b23_main.tf:{i}" for i, l in enumerate(open(f"{here}/b23_main.tf"), 1) if "sk-live" in l], "← the key written into the task definition")
+
+def start(env):
+    p = subprocess.Popen([sys.executable, "-m", "uvicorn", "--app-dir", B, "app:app", "--port", "8040"], env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(100):
+        if p.poll() is not None: return p, p.stdout.read().strip().splitlines()[-1]
+        try: return p, httpx.get("http://127.0.0.1:8040/health").json()
+        except httpx.HTTPError: time.sleep(.1)
+    return p, "timeout"
+p, r = start({"MODEL_API_KEY": ""}); print(f"\nstarted without the key: {r}")
+p, r = start({"MODEL_API_KEY": "sk-live-4f9a2c81e0d7b3"}); print(f"started with the key: /health → {r}"); p.terminate(); out = p.communicate()[0]
+print(f"the key in the app's own output: {'sk-live-4f9a2c81e0d7b3' in out}")
+
+import importlib.util
+size = lambda pkg: sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(os.path.dirname(importlib.util.find_spec(pkg).origin)) for f in fs) / 2**20
+print(f"\nwhat goes into the image: fastapi + starlette + pydantic + uvicorn + httpx ≈ {sum(size(p) for p in ('fastapi', 'starlette', 'pydantic', 'pydantic_core', 'uvicorn', 'httpx', 'httpcore', 'anyio')):.0f} MB; "
+      f"torch alone would add {size('torch'):,.0f} MB")
+
+ALL = [{"Action": "*", "Resource": "*"}]
+EXEC = [{"Action": ["secretsmanager:GetSecretValue"], "Resource": ["secret:kaveri-assistant/model-api-key"]}, {"Action": ["logs:PutLogEvents", "logs:CreateLogStream"], "Resource": ["log:/ecs/kaveri-assistant"]},
+        {"Action": ["ecr:BatchGetImage"], "Resource": ["ecr:kaveri-assistant"]}]
+def allowed(policy, action, res): return any((s["Action"] == "*" or action in s["Action"]) and (s["Resource"] == "*" or res in s["Resource"]) for s in policy)
+print(f"\n{'what the app tries':40} | Action *, Resource * | narrow execution role")
+for a, r in (("secretsmanager:GetSecretValue", "secret:kaveri-assistant/model-api-key"), ("secretsmanager:GetSecretValue", "secret:payments/db-password"),
+             ("logs:PutLogEvents", "log:/ecs/kaveri-assistant"), ("s3:DeleteBucket", "s3:kaveri-backups"), ("iam:CreateAccessKey", "iam:admin")):
+    print(f"{a.split(':')[1] + ' ' + r.split(':', 1)[1].replace('kaveri-assistant/', ''):40} | {'allowed' if allowed(ALL, a, r) else 'denied':20} | {'allowed' if allowed(EXEC, a, r) else 'denied'}")
+
+<span class="c"># Output:</span>
+<span class="c"># secrets in the build folder: ['.env:1', 'notes.md:1']</span>
+<span class="c"># after a .dockerignore (.env, *.md): none</span>
+<span class="c"># in this build's Terraform, first version: ['b23_main.tf:56'] ← the key written into the task definition</span>
+<span class="c"># </span>
+<span class="c"># started without the key: MODEL_API_KEY is missing: refusing to start</span>
+<span class="c"># started with the key: /health → {'ok': True, 'key': 'sk-…'}</span>
+<span class="c"># the key in the app's own output: False</span>
+<span class="c"># </span>
+<span class="c"># what goes into the image: fastapi + starlette + pydantic + uvicorn + httpx ≈ 14 MB; torch alone would add 1,162 MB</span>
+<span class="c"># </span>
+<span class="c"># what the app tries                       | Action *, Resource * | narrow execution role</span>
+<span class="c"># GetSecretValue model-api-key             | allowed              | allowed</span>
+<span class="c"># GetSecretValue payments/db-password      | allowed              | denied</span>
+<span class="c"># PutLogEvents /ecs/kaveri-assistant       | allowed              | allowed</span>
+<span class="c"># DeleteBucket kaveri-backups              | allowed              | denied</span>
+<span class="c"># CreateAccessKey admin                    | allowed              | denied</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tf">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Terraform for the whole stack</h2>
+  <p class="lede">A building plan on paper can be checked by an inspector before a single brick is laid. Fixing a missing fire exit on paper is cheap.</p>
+  <div class="scene" data-scene="tf"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">The whole stack in one file: registry, secret, logs, roles, cluster, task, network, load balancer, service.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>First version: 35 of 51 checks failed</b>: network 13 (every port open, plain HTTP), permissions 10 (“*”), logging 4, encryption 3.</p>
+  <p style="max-width:78ch;color:var(--body)">Fixed: 16 resources, 77 passed, 0 failed, 5 skipped with written reasons. checkov missed the plain-text key; the secret scan didn’t.</p>
+  <div class="scroll"><table><thead><tr><th>Theme</th><th>First version</th><th>Fixed with</th></tr></thead><tbody><tr><td>network</td><td>13 failed</td><td>HTTPS only, TLS 1.3, private tasks, app only from the load balancer</td></tr><tr><td>permissions</td><td>10 failed</td><td>execution and task roles, each listing exact actions</td></tr><tr><td>logging</td><td>4 failed</td><td>30 days, encrypted (1 year skipped with a reason)</td></tr><tr><td>encryption</td><td>3 failed</td><td>one KMS key with rotation and a policy</td></tr><tr><td>images, containers</td><td>3 failed</td><td>immutable tags, scan on push, read-only root, user 1000</td></tr><tr><td><b>all</b></td><td><b>35 failed</b></td><td><b>0 failed, 5 skipped</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one “*” policy, ten failures</h3>
+  <ol class="oneline"><li>Statement: Allow, Action “*”, Resource “*”.</li><li>It allows privilege escalation, data exfiltration, credential exposure, IAM changes…</li><li>checkov reports each risk as its own check: 10 failures from one line.</li><li>The fixed roles list 2–7 exact actions on named resources.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>The whole stack in code: reviewable, repeatable, removable.</li><li>Scan it before every apply.</li><li>Skips need a written reason in the file.</li><li>Secrets never in Terraform: values go into the state.</li><li>Tag every resource with project, owner, ttl.</li></ul></div>
+  <details class="code"><summary>Python: read both stack files and run checkov</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_2.py</a></div><pre><code><span class="c"># Purpose: Terraform for the whole stack: read both versions of the stack (b23_main.tf, b23_fixed.tf, next to this file), list what they create, and run checkov, a real policy scanner, on each. No cloud account needed: the files are checked, not applied.</span>
+import collections, json, os, shutil, subprocess, tempfile
+import hcl2
+here = os.path.dirname(os.path.abspath(__file__))
+THEME = {"KMS": "encryption", "encrypt": "encryption", "IAM": "permissions", "Role": "permissions", "security group": "network", "public IP": "network", "HTTPS": "network", "TLS": "network",
+         "HTTP": "network", "WAF": "network", "headers": "network", "log": "logging", "Log": "logging", "retention": "logging", "insights": "logging", "ECR": "images", "root filesystem": "containers",
+         "deletion": "teardown", "rotation": "secrets", "Healthcheck": "health"}
+def theme(name): return next((t for k, t in THEME.items() if k in name), "other")
+def check(tf):
+    d = tempfile.mkdtemp(); shutil.copy(f"{here}/{tf}", f"{d}/main.tf")
+    out = subprocess.run(["checkov", "-d", d, "--framework", "terraform", "--compact", "-o", "json", "--skip-download"], capture_output=True, text=True).stdout
+    r = json.loads(out); r = r[0] if isinstance(r, list) else r; return r["summary"], r["results"]["failed_checks"], r["results"].get("skipped_checks", [])
+for tf in ("b23_main.tf", "b23_fixed.tf"):
+    doc = hcl2.load(open(f"{here}/{tf}")); kinds = collections.Counter(k for block in doc.get("resource", []) for k in block)
+    s, failed, skipped = check(tf)
+    print(f"{tf}: {sum(kinds.values())} resources ({', '.join(f'{v}× {k.replace(chr(97) + chr(119) + chr(115) + chr(95), '')}' for k, v in kinds.most_common(4))}, …)")
+    print(f"   checkov: {s['passed']} passed, {s['failed']} failed, {s['skipped']} skipped on purpose")
+    if failed: print("   failed, by theme:", ", ".join(f"{t} {n}" for t, n in collections.Counter(theme(c["check_name"]) for c in failed).most_common()))
+    for c in skipped: print(f"   skipped {c['check_id']}: {c['check_result'].get('suppress_comment', '')}")
+print("\nnot found by this scan: the key written as plain text in the first version (b23_main.tf line 56); the secret scan in b23_1 found it")
+
+<span class="c"># Output:</span>
+<span class="c"># b23_main.tf: 12 resources (1× ecr_repository, 1× secretsmanager_secret, 1× cloudwatch_log_group, 1× iam_role, …)</span>
+<span class="c">#    checkov: 16 passed, 35 failed, 0 skipped on purpose</span>
+<span class="c">#    failed, by theme: network 13, permissions 10, logging 4, encryption 3, images 2, containers 1, teardown 1, secrets 1</span>
+<span class="c"># b23_fixed.tf: 16 resources (2× iam_role, 2× security_group, 1× kms_key, 1× ecr_repository, …)</span>
+<span class="c">#    checkov: 77 passed, 0 failed, 5 skipped on purpose</span>
+<span class="c">#    skipped CKV_AWS_338: logs hold no prompts; 30 days is enough to debug, longer costs more</span>
+<span class="c">#    skipped CKV_AWS_150: no deletion protection, so the whole stack can be torn down in one command</span>
+<span class="c">#    skipped CKV_AWS_91: no access logs in this small setup; traces are kept in the app (B21)</span>
+<span class="c">#    skipped CKV2_AWS_57: the provider key is rotated by hand every 90 days (runbook R-12)</span>
+<span class="c">#    skipped CKV2_AWS_28: no web application firewall yet; listed in the risk register</span>
+<span class="c"># </span>
+<span class="c"># not found by this scan: the key written as plain text in the first version (b23_main.tf line 56); the secret scan in b23_1 found it</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ev">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Evals in the pipeline</h2>
+  <p class="lede">A factory line has inspection points: a cheap one at the start, a thorough one before packing. A part that fails is taken off the line before anyone paints it.</p>
+  <div class="scene" data-scene="ev"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Every push to main runs: infrastructure check, the eval gate from B17, build, 5% canary.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Prompt v7 broke 4 must-pass cases: stopped at the gate</b>, nothing built. The old Terraform: stopped at the first step, 35 failures, in 1.8 s.</p>
+  <p style="max-width:78ch;color:var(--body)">The exam took 0.1 s because answers were cached; fresh, about 190 s. Build and deploy only print here.</p>
+  <div class="scroll"><table><thead><tr><th>Change</th><th>Infra</th><th>Eval gate</th><th>Build</th><th>Deploy</th></tr></thead><tbody><tr><td>prompt v6</td><td>ok</td><td>ok (−2%, −13 to +10)</td><td>ok</td><td><b>5% canary</b></td></tr><tr><td>prompt v7</td><td>ok</td><td><b>FAILED</b>: 4 must-pass broke</td><td>–</td><td>–</td></tr><tr><td>old Terraform</td><td><b>FAILED</b>: 35</td><td>–</td><td>–</td><td>–</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the gate let −2% through</h3>
+  <ol class="oneline"><li>v6 against v3 on the same 60 cases: −2%.</li><li>The 95% range: −13% to +10%: zero is inside.</li><li>So it may be no worse; the gate only stops clear losses or broken must-pass cases.</li><li>The canary then measures it on real traffic.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Cheap checks first, expensive exams later.</li><li>The eval gate’s exit code stops the release.</li><li>Must-pass cases catch what averages hide.</li><li>Cache exam answers by fingerprint for speed.</li><li>Skipping a gate is a logged decision by a named person.</li></ul></div>
+  <details class="code"><summary>Python: the pipeline file and a runner, three changes</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_3.py</a></div><pre><code><span class="c"># Purpose: evals in the pipeline: a deployment pipeline written as a GitHub Actions file, and a small runner that carries out its steps here, in order, stopping at the first failure. Three changes go through it.</span>
+import os, subprocess, time, yaml
+WORKFLOW = """
+name: deploy
+on: { push: { branches: [main] } }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check the infrastructure
+        run: set -o pipefail; checkov -f $TF --framework terraform --compact --skip-download | grep "Passed checks"
+      - name: eval gate (the B17 exam, candidate vs the version in production)
+        run: python3 -c "import sys; from b17_6 import gate; sys.exit(gate('v3 + 8 passages', '$CANDIDATE'))"
+      - name: build and push the image
+        run: echo "docker build -t kaveri-assistant:$SHA . &amp;&amp; docker push"
+      - name: deploy as a 5% canary
+        run: echo "terraform apply -var image_tag=$SHA -var canary_weight=5"
+"""
+here = os.path.dirname(os.path.abspath(__file__))
+def run(change, env):
+    print(f"\n{change}")
+    for step in yaml.safe_load(WORKFLOW)["jobs"]["release"]["steps"]:
+        t = time.time(); r = subprocess.run(["bash", "-c", step["run"]], cwd=here, env={**os.environ, **env}, capture_output=True, text=True)
+        print(f"  {'ok  ' if r.returncode == 0 else 'FAIL'} {step['name']:67} {time.time() - t:5.1f} s")
+        if r.returncode:
+            print("       " + (r.stdout.strip().splitlines() or ["(no output)"])[-1][:110]); print("  → stopped: nothing was built or deployed"); return
+    print("  → deployed as a canary")
+run("1. prompt v6 (“refuses when nothing fits”), infrastructure as fixed", {"TF": "b23_fixed.tf", "CANDIDATE": "v6 + refuses when nothing fits", "SHA": "a1b2c3"})
+run("2. prompt v7 (“polite”), infrastructure as fixed", {"TF": "b23_fixed.tf", "CANDIDATE": "v7 + polite", "SHA": "d4e5f6"})
+run("3. prompt v6, but someone pushed the first version of the infrastructure", {"TF": "b23_main.tf", "CANDIDATE": "v6 + refuses when nothing fits", "SHA": "a1b2c3"})
+print("\n(the build and deploy steps only print here: this machine has no Docker daemon and no cloud account)")
+
+<span class="c"># Output:</span>
+<span class="c"># </span>
+<span class="c"># 1. prompt v6 (“refuses when nothing fits”), infrastructure as fixed</span>
+<span class="c">#   ok   check the infrastructure                                              1.6 s</span>
+<span class="c">#   ok   eval gate (the B17 exam, candidate vs the version in production)      0.1 s</span>
+<span class="c">#   ok   build and push the image                                              0.0 s</span>
+<span class="c">#   ok   deploy as a 5% canary                                                 0.0 s</span>
+<span class="c">#   → deployed as a canary</span>
+<span class="c"># </span>
+<span class="c"># 2. prompt v7 (“polite”), infrastructure as fixed</span>
+<span class="c">#   ok   check the infrastructure                                              1.7 s</span>
+<span class="c">#   FAIL eval gate (the B17 exam, candidate vs the version in production)      0.1 s</span>
+<span class="c">#           FAILED: must-pass cases that broke: shop-053, shop-055, shop-056, shop-059</span>
+<span class="c">#   → stopped: nothing was built or deployed</span>
+<span class="c"># </span>
+<span class="c"># 3. prompt v6, but someone pushed the first version of the infrastructure</span>
+<span class="c">#   FAIL check the infrastructure                                              1.8 s</span>
+<span class="c">#        Passed checks: 16, Failed checks: 35, Skipped checks: 0</span>
+<span class="c">#   → stopped: nothing was built or deployed</span>
+<span class="c"># </span>
+<span class="c"># (the build and deploy steps only print here: this machine has no Docker daemon and no cloud account)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="cn">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>Canary release</h2>
+  <p class="lede">A new recipe is first served to a few tables. If they send it back, the kitchen switches back before the whole restaurant has eaten it.</p>
+  <div class="scene" data-scene="cn"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Users are split by a hash of their id: 5%, 25%, 50%, 100% to the new version; each stage waits for 150 requests.</p>
+  <p style="max-width:78ch;color:var(--body)">Rule: errors no more than 1 point above v1 and the slowest 5% no more than 25% slower; else roll back.</p>
+  <p style="max-width:78ch;color:var(--body)"><b>Good v2 went to 100%. Bad v2 had 3.5% errors against 0.3% at 5%: rolled back</b>, after 6 errors seen by users.</p>
+  <div class="scroll"><table><thead><tr><th>Version</th><th>Stage</th><th>Errors old / new</th><th>Slowest 5% old / new</th><th>Decision</th></tr></thead><tbody><tr><td>good v2</td><td>5%</td><td>0.3% / 0.0%</td><td>132 / 138 ms</td><td>go on</td></tr><tr><td>good v2</td><td>25%</td><td>0.4% / 0.7%</td><td>131 / 135 ms</td><td>go on</td></tr><tr><td>good v2</td><td>50%</td><td>0.0% / 0.0%</td><td>136 / 127 ms</td><td>go on → 100%</td></tr><tr><td><b>bad v2</b></td><td>5%</td><td>0.3% / <b>3.5%</b></td><td>134 / <b>189 ms</b></td><td><b>roll back</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why wait for 150 requests</h3>
+  <ol class="oneline"><li>At 5%, the first 600 requests gave v2 only 21.</li><li>One error in 21 is 4.8%, none is 0%: noise either way.</li><li>With 173 requests a 3.5% rate means 6 errors: enough to see against 0.3%.</li><li>The stage time is set by traffic: low traffic means longer stages.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Split by user, not by request.</li><li>Compare with the old version at the same time.</li><li>Wait for enough requests before deciding.</li><li>Roll back automatically on a clear rule.</li><li>Add quality signals (canary questions, judges) to errors and speed.</li></ul></div>
+  <details class="code"><summary>Python: a canary with a good and a bad new version</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_4.py</a></div><pre><code><span class="c"># Purpose: a canary release: the new version gets 5% of users, then 25%, 50%, 100%, while its errors and slowest answers are compared with the old one at each stage; worse means roll back. Two real local servers, a good new version and a bad one.</span>
+import asyncio, random, threading, time, zlib, numpy as np, uvicorn
+import httpx
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+def version(name, fail, slow, seed):
+    r = random.Random(seed)
+    async def chat(req):
+        await asyncio.sleep(r.lognormvariate(0, .3) * .08 * slow)
+        if r.random() &lt; fail: return JSONResponse({"error": "internal"}, 500)
+        return JSONResponse({"version": name})
+    return Starlette(routes=[Route("/chat", chat, methods=["POST"])])
+def serve(app, port):
+    s = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", lifespan="off")); threading.Thread(target=s.run, daemon=True).start()
+    while not s.started: time.sleep(.02)
+    return f"http://127.0.0.1:{port}/chat"
+OLD = serve(version("v1", .002, 1.0, 1), 8051)
+NEW = {"good v2": serve(version("v2", .002, 1.0, 2), 8052), "bad v2": serve(version("v2", .03, 1.4, 3), 8053)}
+def side(user, weight): return "new" if zlib.crc32(user.encode()) % 100 &lt; weight else "old"      <span class="c"># the same user always lands on the same side</span>
+
+async def stage(new_url, weight, n=600, seed=0):
+    r = random.Random(seed); res = {"old": [], "new": []}
+    async with httpx.AsyncClient(timeout=10) as c:
+        async def one(i):
+            u = f"user{r.randrange(5000)}"; s = side(u, weight); t = time.perf_counter()
+            resp = await c.post(new_url if s == "new" else OLD, json={"q": "hi"}); res[s].append((resp.status_code != 200, time.perf_counter() - t))
+        sem = asyncio.Semaphore(20)
+        async def limited(i):
+            async with sem: await one(i)
+        await asyncio.gather(*[limited(i) for i in range(n)])
+    return res
+def verdict(res):
+    o, n = np.array(res["old"]), np.array(res["new"])
+    if len(n) &lt; 30: return "too few", 0, 0, 0, 0
+    eo, en = o[:, 0].mean(), n[:, 0].mean(); po, pn = np.percentile(o[:, 1], 95), np.percentile(n[:, 1], 95)
+    worse = en &gt; eo + .01 or pn &gt; po * 1.25                                                     <span class="c"># one point more errors, or a quarter slower at the tail</span>
+    return ("ROLL BACK" if worse else "go on"), eo, en, po * 1000, pn * 1000
+for name, url in NEW.items():
+    print(f"\n{name}:   stage | requests to new | errors old / new | slowest 5% old / new | decision")
+    hurt = 0
+    for k, w in enumerate((5, 25, 50, 100)):
+        res, b = {"old": [], "new": []}, 0
+        while True:                                                                             <span class="c"># stay at this share until the new side has 150 requests</span>
+            more = asyncio.run(stage(url, w, seed=10 * k + b)); b += 1; res = {s_: res[s_] + more[s_] for s_ in res}
+            if len(res["new"]) &gt;= 150 or w == 100: break
+        v, eo, en, po, pn = verdict(res) if w &lt; 100 else ("done", 0, 0, 0, 0)
+        hurt += int(np.array(res["new"])[:, 0].sum()) if res["new"] else 0
+        line = f"{eo:5.1%} / {en:5.1%}   | {po:5.0f} / {pn:5.0f} ms     " if w &lt; 100 else f"{'':16}   | {'':20}"
+        print(f"{'':10}{w:4}%  | {len(res['new']):8}        | {line}| {v}")
+        if v == "ROLL BACK": break
+    print(f"          errors seen by users of the new version: {hurt}")
+
+<span class="c"># Output:</span>
+<span class="c"># </span>
+<span class="c"># good v2:   stage | requests to new | errors old / new | slowest 5% old / new | decision</span>
+<span class="c">#              5%  |      173        |  0.3% /  0.0%   |   132 /   138 ms     | go on</span>
+<span class="c">#             25%  |      285        |  0.4% /  0.7%   |   131 /   135 ms     | go on</span>
+<span class="c">#             50%  |      294        |  0.0% /  0.0%   |   136 /   127 ms     | go on</span>
+<span class="c">#            100%  |      600        |                    |                     | done</span>
+<span class="c">#           errors seen by users of the new version: 2</span>
+<span class="c"># </span>
+<span class="c"># bad v2:   stage | requests to new | errors old / new | slowest 5% old / new | decision</span>
+<span class="c">#              5%  |      173        |  0.3% /  3.5%   |   134 /   189 ms     | ROLL BACK</span>
+<span class="c">#           errors seen by users of the new version: 6</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="td">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Tear it all down</h2>
+  <p class="lede">A rented hall costs money until you hand back the keys, whether or not the party is still going. And the chairs you hired separately keep costing until someone returns them too.</p>
+  <div class="scene" data-scene="td"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">With no users, the stack still costs about <b>$93 (₹8,375) a month</b>: load balancer, two tasks, a NAT gateway.</p>
+  <p style="max-width:78ch;color:var(--body)">Three settings would block or delay “terraform destroy”: the registry with images, a 30-day secret window, a 30-day key window.</p>
+  <p style="max-width:78ch;color:var(--body)">Leftovers outside Terraform in an (invented) account: ₹72,844 a month, ₹66,094 of it one forgotten GPU machine.</p>
+  <div class="scroll"><table><thead><tr><th>Idle each month</th><th>$</th><th>₹</th></tr></thead><tbody><tr><td>load balancer</td><td>22.27</td><td>2,004</td></tr><tr><td>2 Fargate tasks (0.5 vCPU, 1 GB)</td><td>36.04</td><td>3,244</td></tr><tr><td>NAT gateway</td><td>32.85</td><td>2,956</td></tr><tr><td>key, secret, logs, images</td><td>1.90</td><td>171</td></tr><tr><td><b>together</b></td><td><b>93.06</b></td><td><b>8,375</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one forgotten GPU machine</h3>
+  <ol class="oneline"><li>g5.xlarge: about $1.006 an hour.</li><li>× 730 hours = $734 a month.</li><li>× ₹90 = ₹66,094 a month, ₹7.9 lakh a year.</li><li>Found only because it had no project tag and wasn’t in any state.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Price the idle stack before you build it.</li><li>Make throw-away stacks destroy in one command.</li><li>Tag everything: project, owner, ttl.</li><li>Weekly: list what isn’t in any state, or has passed its ttl.</li><li>A budget alarm to the team that owns it.</li></ul></div>
+  <details class="code"><summary>Python: idle cost, destroy blockers and leftovers</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_5.py</a></div><pre><code><span class="c"># Purpose: tear it all down: what the stack costs every month even with no users, what stops “terraform destroy” from finishing, and a search for leftovers in an account (the inventory here is invented, the prices are list prices).</span>
+import json, os, hcl2
+here = os.path.dirname(os.path.abspath(__file__)); RS = 90                     <span class="c"># ₹ per dollar</span>
+H = 730                                                                           <span class="c"># hours in a month</span>
+IDLE = [("load balancer", .0225 * H + .008 * H), ("2 Fargate tasks, 0.5 vCPU + 1 GB", 2 * (.5 * .04048 + 1 * .004445) * H), ("NAT gateway (the private app needs it to reach out)", .045 * H),
+        ("KMS key", 1.0), ("secret", .40), ("logs and images, a few GB", .5)]
+print("costs every month with no users at all (US list prices, roughly):")
+for what, usd in IDLE: print(f"  {what:58} ${usd:6.2f}  ₹{usd * RS:6,.0f}")
+tot = sum(u for _, u in IDLE); print(f"  {'together':58} ${tot:6.2f}  ₹{tot * RS:6,.0f}  ← the bill for forgetting it")
+
+def blockers(tf):
+    res = {k: v for block in hcl2.load(open(f"{here}/{tf}"))["resource"] for k, v in block.items()}; out = []
+    val = lambda body, key: body.get(key, [None])[0]                         <span class="c"># the parser wraps every value in a list</span>
+    for name, body in res.get("aws_ecr_repository", {}).items():
+        if not val(body, "force_delete"): out.append("image registry: not deleted while it holds images (needs force_delete = true)")
+    for name, body in res.get("aws_secretsmanager_secret", {}).items():
+        if val(body, "recovery_window_in_days") is None: out.append("secret: kept 30 days after delete; the same name can't be reused (recovery_window_in_days)")
+    for name, body in res.get("aws_kms_key", {}).items():
+        if val(body, "deletion_window_in_days") is None: out.append("KMS key: deleted only after 30 days (deletion_window_in_days)")
+    for name, body in res.get("aws_lb", {}).items():
+        if val(body, "enable_deletion_protection"): out.append("load balancer: deletion protection on")
+    return out
+print("\nwhat gets in the way of “terraform destroy” in b23_fixed.tf:")
+for b in blockers("b23_fixed.tf"): print("  -", b)
+
+INVENTORY = [  <span class="c"># invented: what a real account often looks like after a few months of experiments</span>
+    {"id": "alb/kaveri-assistant", "tags": {"project": "kaveri-assistant", "ttl": "2027-03-31"}, "usd": 22.3, "in_state": True},
+    {"id": "ecs/kaveri-assistant x2", "tags": {"project": "kaveri-assistant", "ttl": "2027-03-31"}, "usd": 36.0, "in_state": True},
+    {"id": "ec2/g5.xlarge 'vllm-test'", "tags": {"owner": "ravi"}, "usd": 1.006 * H, "in_state": False},
+    {"id": "ebs/500 GB, not attached", "tags": {}, "usd": 40.0, "in_state": False},
+    {"id": "nat/old-experiments", "tags": {"project": "rag-poc", "ttl": "2026-09-30"}, "usd": 32.9, "in_state": False},
+    {"id": "s3/kaveri-tmp (public)", "tags": {}, "usd": 2.1, "in_state": False}]
+TODAY = "2026-12-31"
+print(f"\nleftovers in the account on {TODAY}:")
+waste = 0
+for r in INVENTORY:
+    why = [] if r["in_state"] else ["not in any Terraform state"]
+    if "project" not in r["tags"]: why.append("no project tag")
+    if r["tags"].get("ttl", "9999") &lt; TODAY: why.append(f"ttl {r['tags']['ttl']} passed")
+    if why and not r["in_state"]: waste += r["usd"]; print(f"  {r['id']:28} ${r['usd']:7.2f} a month  ({', '.join(why)})")
+print(f"  waste: ${waste:,.0f} a month = ₹{waste * RS:,.0f}; the forgotten GPU alone ₹{1.006 * H * RS:,.0f}")
+
+<span class="c"># Output:</span>
+<span class="c"># costs every month with no users at all (US list prices, roughly):</span>
+<span class="c">#   load balancer                                              $ 22.27  ₹ 2,004</span>
+<span class="c">#   2 Fargate tasks, 0.5 vCPU + 1 GB                           $ 36.04  ₹ 3,244</span>
+<span class="c">#   NAT gateway (the private app needs it to reach out)        $ 32.85  ₹ 2,956</span>
+<span class="c">#   KMS key                                                    $  1.00  ₹    90</span>
+<span class="c">#   secret                                                     $  0.40  ₹    36</span>
+<span class="c">#   logs and images, a few GB                                  $  0.50  ₹    45</span>
+<span class="c">#   together                                                   $ 93.06  ₹ 8,375  ← the bill for forgetting it</span>
+<span class="c"># </span>
+<span class="c"># what gets in the way of “terraform destroy” in b23_fixed.tf:</span>
+<span class="c">#   - image registry: not deleted while it holds images (needs force_delete = true)</span>
+<span class="c">#   - secret: kept 30 days after delete; the same name can't be reused (recovery_window_in_days)</span>
+<span class="c">#   - KMS key: deleted only after 30 days (deletion_window_in_days)</span>
+<span class="c"># </span>
+<span class="c"># leftovers in the account on 2026-12-31:</span>
+<span class="c">#   ec2/g5.xlarge 'vllm-test'    $ 734.38 a month  (not in any Terraform state, no project tag)</span>
+<span class="c">#   ebs/500 GB, not attached     $  40.00 a month  (not in any Terraform state, no project tag)</span>
+<span class="c">#   nat/old-experiments          $  32.90 a month  (not in any Terraform state, ttl 2026-09-30 passed)</span>
+<span class="c">#   s3/kaveri-tmp (public)       $   2.10 a month  (not in any Terraform state, no project tag)</span>
+<span class="c">#   waste: $809 a month = ₹72,844; the forgotten GPU alone ₹66,094</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “from a laptop to production on AWS”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Package</b><span>container, secrets, roles</span></div><div><b>2. Describe</b><span>Terraform, scanned</span></div><div><b>3. Gate</b><span>tests and evals in CI</span></div><div><b>4. Release</b><span>canary, rollback, teardown</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I’d package the app as a slim, non-root container, scanning the build context for secrets first; in my build it caught two copies of a real key that would otherwise have shipped in the image. The provider key lives in a secret store and is injected when the task starts; the app refuses to start without it and never prints it. Each job gets its own narrow role: the first “Action star” policy could have deleted our backups. The whole stack is Terraform, scanned before every apply: a quickly written version failed 35 checks, mostly open network and broad permissions; the fixed one passes all, with five skips that each carry a written reason. The pipeline runs cheap checks first, then the eval gate, which stopped a prompt that broke four must-pass cases. Releases go out as a canary split by user hash, compared with the old version at each stage on errors and tail latency, with automatic rollback; a deliberately broken version was rolled back at 5% after six user-visible errors. And I price and tag everything: an idle stack still costs around ₹8,000 a month, and untagged experiments are where the real waste hides.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How would you rotate the provider key without downtime?</li><li>Blue-green or canary: when would you choose which?</li><li>How do you keep the state file safe?</li><li>How would you deploy a self-hosted model instead of calling a provider?</li><li>What would you monitor in the first hour after a release?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Environments</th><td>Separate accounts for dev, staging and production; the same Terraform modules with different variables.</td></tr><tr><th>State</th><td>Remote state with locking and encryption; access limited, because state holds sensitive values.</td></tr><tr><th>Secrets</th><td>A secret store, rotation runbooks, and a scan in CI; keys never in images, code, Terraform or logs.</td></tr><tr><th>Identity</th><td>One role per workload; CI deploys with a short-lived role via OIDC, no long-lived keys.</td></tr><tr><th>Policy as code</th><td>checkov or similar in CI; skips need a reason and an owner.</td></tr><tr><th>Releases</th><td>Eval gate, then canary with automatic rollback on errors, latency and quality canaries.</td></tr><tr><th>Cost</th><td>Tags, budgets per project, weekly leftover review; price the idle stack in the design doc.</td></tr><tr><th>Recovery</th><td>Practise rollback and restore; a rollback that has never been tried is a hope, not a plan.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Make the fixed stack tear down in one command and leave nothing behind.</p>
+  <p style="max-width:78ch;color:var(--body)">Add the three settings that block or delay “terraform destroy”, then check the copy with the parser and with checkov again.</p>
+  <details class="code"><summary>Solution: a teardown-ready stack, checked</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b23_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b23_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: make the stack tear down in one command and leave nothing behind: the three settings that block “terraform destroy”, added to a copy of the fixed file, then checked again with the parser and with checkov.</span>
+import json, os, shutil, subprocess, tempfile, hcl2
+here = os.path.dirname(os.path.abspath(__file__))
+tf = open(f"{here}/b23_fixed.tf").read()
+tf = tf.replace('image_tag_mutability = "IMMUTABLE"', 'image_tag_mutability = "IMMUTABLE"\n  force_delete         = true                      # delete the registry with its images')
+tf = tf.replace('kms_key_id = aws_kms_key.app.arn\n  tags       = local.tags\n}', 'kms_key_id = aws_kms_key.app.arn\n  recovery_window_in_days = 0                       # delete at once: the name is free again\n  tags       = local.tags\n}', 1)
+tf = tf.replace('enable_key_rotation = true', 'enable_key_rotation = true\n  deletion_window_in_days = 7                       # the shortest wait AWS allows')
+out = tempfile.mkdtemp(); open(f"{out}/main.tf", "w").write(tf)
+res = {k: v for block in hcl2.load(open(f"{out}/main.tf"))["resource"] for k, v in block.items()}
+v = lambda body, key: body.get(key, [None])[0]                         <span class="c"># the parser wraps every value in a list</span>
+ok = {"registry force_delete": v(res["aws_ecr_repository"]["app"], "force_delete") is True,
+      "secret recovery window 0": v(res["aws_secretsmanager_secret"]["model_key"], "recovery_window_in_days") == 0,
+      "key deletion window 7": v(res["aws_kms_key"]["app"], "deletion_window_in_days") == 7,
+      "load balancer unprotected": not v(res["aws_lb"]["web"], "enable_deletion_protection")}
+for k, v in ok.items(): print(f"  {k:28} {'ok' if v else 'MISSING'}")
+r = json.loads(subprocess.run(["checkov", "-d", out, "--framework", "terraform", "--compact", "-o", "json", "--skip-download"], capture_output=True, text=True).stdout)
+r = r[0] if isinstance(r, list) else r; print(f"checkov on the teardown-ready copy: {r['summary']['passed']} passed, {r['summary']['failed']} failed, {r['summary']['skipped']} skipped")
+assert all(ok.values()) and r["summary"]["failed"] == 0; print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c">#   registry force_delete        ok</span>
+<span class="c">#   secret recovery window 0     ok</span>
+<span class="c">#   key deletion window 7        ok</span>
+<span class="c">#   load balancer unprotected    ok</span>
+<span class="c"># checkov on the teardown-ready copy: 77 passed, 0 failed, 5 skipped</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>What does the stack cost a month?</h2>
+  <p class="lede">Tasks, their size, load balancers and NAT gateways → the monthly bill with no traffic (US list prices).</p>
+  <div class="calc">
+   <div>
+    <label for="tK">Tasks running<input id="tK" type="number" inputmode="decimal" min="0" step="any" value="2"></label>
+    <label for="vC">vCPU per task<input id="vC" type="number" inputmode="decimal" min="0" step="any" value="0.5"></label>
+    <label for="gB">GB memory per task<input id="gB" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="lB">Load balancers<input id="lB" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <label for="nG">NAT gateways<input id="nG" type="number" inputmode="decimal" min="0" step="any" value="1"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="2|0.5|1|1|1">this stack</button><button class="chip" type="button" data-p="0|0.5|1|1|1">tasks scaled to zero</button><button class="chip" type="button" data-p="4|2|8|1|2">bigger, two zones</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>2</b><span>keys in the build folder</span></div><div><b>14 MB</b><span>packages in the image</span></div><div><b>user 1000</b><span>not root</span></div><div><b>35 → 0</b><span>failed checks</span></div><div><b>5</b><span>skips with reasons</span></div><div><b>4</b><span>must-pass cases broke</span></div><div><b>1.8 s</b><span>infra check fails fast</span></div><div><b>5%</b><span>first canary stage</span></div><div><b>3.5%</b><span>bad v2 errors</span></div><div><b>6</b><span>errors before rollback</span></div><div><b>₹8,375</b><span>idle stack, a month</span></div><div><b>₹66,094</b><span>one forgotten GPU</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B23 in AI Engineer, Volume 5. That was B23. Next: B24, a voice or document-vision mini app: speech in and an answer out, or a photo to JSON; measuring delay or accuracy, handling noise and bad scans, and comparing two models.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"Failed checks: first vs fixed","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.4,"t":"red","name":"35"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.1,"t":"lime","name":"0"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Bad version stopped at 5%","objects":[{"id":"o","type":"box","x":110,"y":115,"w":1.6,"d":1.6,"h":1.4,"t":"blue","name":"v1"},{"id":"n","type":"box","x":210,"y":125,"w":0.9,"d":0.9,"h":0.5,"t":"red","name":"5%"}],"steps":[{"o":{},"f":[]}]},"cs":{"own":1,"vb":[420,256],"label":"From a folder to a running container","mean":{"gray":"Build folder","red":"Secret in the wrong place","lime":"Clean","teal":"Secret store","purple":"Role","blue":"App"},"objects":[{"id":"f","type":"box","x":50,"y":165,"w":1.2,"d":1.2,"h":0.7,"t":"gray","name":"folder","pb":1},{"id":"i","type":"box","x":150,"y":165,"w":1.2,"d":1.2,"h":0.9,"t":"gray","name":"image","pb":1},{"id":"s","type":"cyl","x":250,"y":195,"r":0.75,"h":0.7,"t":"teal","name":"secrets","pb":1},{"id":"a","type":"server","x":330,"y":150,"w":1.2,"d":1.2,"h":1.4,"t":"blue","name":"app","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"folder → image → running app"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the build folder","rows":["app.py, Dockerfile","requirements.txt",".env  (a key!)","notes.md (a key!)"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"The build folder had two keys","m":[[".env","MODEL_API_KEY=sk-live-…"],["notes.md","the same key, “to test”"],["Scan","2 hits"],["Without a scan","both in the image"]],"o":{"f":{"t":"red"},"z":{"p":"=keys travel with files","pt":"red"}},"f":[{"p":["f","i"],"t":"red","r":2}],"what":"Before anything is built, scan the folder that goes into the image. This one has <b>two copies of the real key<\/b>: a .env file left by a developer and a note with “to test locally: export MODEL_API_KEY=…”. Built as it is, anyone who can pull the image has the key.","say":"Secrets in build contexts.","ask":["Why is an image a bad place for a key?","Images are copied to registries, laptops and caches; every layer can be read, even after the file is deleted later."]},{"title":".dockerignore: none left; 14 MB inside","m":[[".dockerignore",".env, *.md"],["Scan again","none"],["Packages","about 14 MB"],["torch would add","1,162 MB"]],"o":{"f":{"t":"lime"},"i":{"t":"lime"},"k":{"t":"lime","nm":"the image","rows":["slim base, 2 stages","user 1000, not root","packages ≈ 14 MB","health check built in"],"hl":{"2":"lime"}},"z":{"p":"=small, clean, not root","pt":"lime"}},"f":[{"p":["f","i"],"t":"lime","r":2}],"what":"A .dockerignore keeps .env and notes out; the scan finds nothing. The Dockerfile builds in two stages on a slim base, runs as <b>user 1000, not root<\/b>, and has a health check. Its packages weigh about 14 MB; the app calls a model over the network, so torch (1,162 MB) has no business in it.","say":"Container image hygiene.","ask":["Why two stages?","Build tools stay in the first stage; the image that runs holds only what the app needs."]},{"title":"No key, no start; never printed","m":[["Without the key","“refusing to start”"],["With it","/health → ok, “sk-…”"],["Key in the output","no"],["Comes from","the secret store, at start"]],"o":{"f":{"t":"lime"},"i":{"t":"lime"},"s":{"t":"teal"},"a":{"t":"blue"},"k":{"t":"teal","nm":"the key","rows":["secret store → task","environment at start","missing: won’t start","/health: “sk-…”"],"hl":{"2":"teal"}},"z":{"p":"=fail loudly, show nothing","pt":"teal"}},"f":[{"p":["s","a"],"t":"teal","r":2}],"what":"The app reads the key from its environment or a mounted file, filled from the secret store when the task starts. Without it, it <b>refuses to start<\/b> with a clear message instead of failing on the first user. Its health check shows “sk-…”: proof a key is there, never the key itself.","say":"Secret injection at runtime.","ask":["Why refuse to start?","A clear failure at deploy time beats an app that seems healthy and fails every request."]},{"title":"Roles: “*” could delete the backups","m":[["Action *, Resource *","everything allowed"],["Narrow role","its secret, its logs, its images"],["Another secret","denied"],["Delete backups","denied"]],"o":{"f":{"t":"lime"},"i":{"t":"lime"},"s":{"t":"teal"},"a":{"t":"purple"},"k":{"t":"purple","nm":"narrow execution role","rows":["its own secret  yes","payments secret  no","its log group   yes","delete bucket    no"],"hl":{"1":"purple","3":"purple"}},"z":{"p":"=allow what it needs","pt":"purple"}},"f":[{"p":["s","a"],"t":"teal","r":2}],"what":"The first version gave the app “<b>Action *, Resource *<\/b>”: it could read the payments database password, delete the backup bucket and create admin keys. The narrow role allows exactly three things: read its own secret, write its own logs, pull its own image. A leaked app token is then a small problem.","say":"Least-privilege IAM.","ask":["Why separate execution and task roles?","ECS uses one to start the task (pull, read the secret); the app runs with the other, which here needs nothing."]}]},"tf":{"own":1,"vb":[420,222],"label":"Infrastructure as a file, checked","mean":{"red":"Failed check","lime":"Passed","amber":"Skipped, with a reason","gray":"Theme"},"objects":[{"id":"x1","type":"box","x":30,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"net","pb":1},{"id":"x2","type":"box","x":80,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"perm","pb":1},{"id":"x3","type":"box","x":130,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"logs","pb":1},{"id":"x4","type":"box","x":180,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"enc","pb":1},{"id":"x5","type":"box","x":230,"y":148,"w":1.15,"d":1.15,"h":0.4,"t":"gray","name":"other","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"failed checks, first version"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"b23_main.tf","rows":["12 resources","checkov: 16 passed","35 failed","written in an hour"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"Written fast: 35 checks failed","m":[["Resources","12"],["Passed","16"],["Failed","!35"],["Scanner","checkov, offline"]],"o":{"z":{"p":"=it works, and it’s wide open","pt":"red"}},"f":[],"what":"The first Terraform file describes the whole stack: registry, secret, log group, role, cluster, task, security group, load balancer, service. It would work. <b>checkov<\/b>, a real policy scanner, reads it without any cloud account: 16 checks pass, <b>35 fail<\/b>.","say":"Static analysis of infrastructure code.","ask":["Why check before applying?","A mistake caught in a file costs a minute; the same mistake in production costs an incident."]},{"title":"Network 13, permissions 10","m":[["Network","13: open ports, HTTP, public IP"],["Permissions","10: Action *"],["Logs","4: no retention, no encryption"],["Encryption","3"]],"o":{"x1":{"t":"red","h":2.4,"p":"=13"},"x2":{"t":"red","h":1.9,"p":"=10"},"x3":{"t":"red","h":0.8,"p":"=4"},"x4":{"t":"red","h":0.6,"p":"=3"},"x5":{"t":"red","h":1,"p":"=5"},"k":{"t":"red","nm":"worst ones","rows":["all ports open","plain HTTP listener","Action * Resource *","logs kept for ever"],"hl":{"0":"red","2":"red"}},"z":{"p":"=most failures: network, roles","pt":"red"}},"f":[],"what":"Grouped: <b>13 network<\/b> (every port open to the internet, plain HTTP, tasks with public addresses), <b>10 permissions<\/b> (one “*” policy fails ten checks), 4 logging (kept for ever, unencrypted), 3 encryption, 5 more (image scanning, root filesystem, rotation …).","say":"Common cloud misconfigurations.","ask":["Which would you fix first?","Open ports and “*” permissions: they turn any bug into a breach."]},{"title":"Fixed: 77 passed, 0 failed","m":[["Resources","16 (key, 2 roles, 2 groups …)"],["Passed","77"],["Failed","0"],["Changes","HTTPS, private tasks, narrow roles"]],"o":{"x1":{"t":"lime","h":0.08,"p":"=0"},"x2":{"t":"lime","h":0.08,"p":"=0"},"x3":{"t":"lime","h":0.08,"p":"=0"},"x4":{"t":"lime","h":0.08,"p":"=0"},"x5":{"t":"lime","h":0.08,"p":"=0"},"n":{"p":"=failed checks, fixed"},"k":{"t":"lime","nm":"b23_fixed.tf","rows":["16 resources","77 passed","0 failed","5 skipped"],"hl":{"2":"lime"}},"z":{"p":"=the same app, closed","pt":"lime"}},"f":[],"what":"The fixed file: one KMS key for logs, secret and images; HTTPS only with TLS 1.3; tasks in private subnets reachable only from the load balancer; two narrow roles; immutable, scanned images; automatic rollback; a budget alarm. <b>77 passed, 0 failed<\/b>, 16 resources.","say":"Secure-by-default infrastructure.","ask":["Why immutable image tags?","A tag then means one image for ever: what passed the tests is what runs."]},{"title":"5 skipped, each with a reason","m":[["Skipped","5, written in the file"],["Example","no WAF yet: in the risk register"],["Not found","!the plain-text key"],["Found by","the secret scan"]],"o":{"x1":{"t":"lime","h":0.08,"p":"=0"},"x2":{"t":"lime","h":0.08,"p":"=0"},"x3":{"t":"amber","h":0.45,"p":"=skip"},"x4":{"t":"lime","h":0.08,"p":"=0"},"x5":{"t":"amber","h":0.45,"p":"=skip"},"k":{"t":"amber","nm":"skipped on purpose","rows":["logs 30 days only","no deletion guard","no access logs","no WAF, rotation"],"hl":{"1":"amber"}},"z":{"p":"=a skip is a decision","pt":"amber"}},"f":[],"what":"Five checks are skipped <b>with a written reason<\/b> (“no deletion protection, so the stack can be torn down in one command”), so a reviewer sees decisions, not oversights. And one thing checkov didn’t see at all: the first file had the key written into the task definition. The secret scan found it: one tool is not enough.","say":"Policy exceptions and defence in depth.","ask":["Who approves a skip?","Whoever owns the risk; the reason in the file makes it reviewable."]}]},"ev":{"own":1,"vb":[420,256],"label":"The pipeline decides","mean":{"lime":"Passed","red":"Stopped here","gray":"Not reached","blue":"A change"},"objects":[{"id":"p","type":"box","x":40,"y":95,"w":0.8,"d":0.8,"h":0.5,"t":"blue","name":"push","pa":"r"},{"id":"c","type":"box","x":60,"y":170,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"infra","pb":1},{"id":"g","type":"box","x":150,"y":170,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"eval gate","pb":1},{"id":"b","type":"box","x":240,"y":170,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"build","pb":1},{"id":"d","type":"box","x":330,"y":170,"w":1.3,"d":1.3,"h":0.6,"t":"gray","name":"deploy","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"every push to main"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"the steps","rows":["1 check the infra","2 eval gate (B17)","3 build the image","4 5% canary"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"Prompt v6: all green, deployed","m":[["Infra check","ok, 1.6 s"],["Eval gate","ok: −2%, not clearly worse"],["Build, deploy","ok"],["Result","a 5% canary"]],"o":{"c":{"t":"lime"},"g":{"t":"lime"},"b":{"t":"lime"},"d":{"t":"lime"},"z":{"p":"=green all the way","pt":"lime"}},"f":[{"p":["p","c","g","b","d"],"t":"lime","r":3}],"what":"The pipeline, written as a GitHub Actions file, runs here step by step. Prompt v6 (“refuses when nothing fits”): the infrastructure passes, the <b>eval gate from B17<\/b> passes (−2%, range −13 to +10: not clearly worse), the image is built and goes out as a 5% canary.","say":"CI/CD for LLM apps (topic 145).","ask":["Why is “−2%” allowed through?","The range includes zero: it may be no worse. The canary then measures it on real traffic."]},{"title":"Prompt v7: the gate stops it","m":[["Eval gate","FAILED"],["Why","4 must-pass cases broke"],["Cases","shop-053, 055, 056, 059"],["Built","!nothing"]],"o":{"c":{"t":"lime"},"g":{"t":"red"},"b":{"t":"gray"},"d":{"t":"gray"},"k":{"t":"red","nm":"gate output","rows":["−10% (−25 to +5)","must-pass broke:","shop-053, 055,","056, 059"],"hl":{"1":"red"}},"z":{"p":"=stopped before the build","pt":"red"}},"f":[{"p":["p","c","g"],"t":"red","r":3}],"what":"Prompt v7 (“polite”) is only −10%, not clearly worse, but it <b>broke four must-pass cases<\/b>. The gate exits with 1; nothing is built or deployed, and the person who pushed sees exactly which cases.","say":"Eval gates as release blockers.","ask":["Should a gate ever be skipped?","Only by a named person with a reason, logged; otherwise it stops meaning anything."]},{"title":"Old infrastructure: stopped first","m":[["Infra check","35 failed"],["Eval gate","not reached"],["Order","cheapest check first"],["Time to fail","1.8 s"]],"o":{"c":{"t":"red"},"g":{"t":"gray"},"b":{"t":"gray"},"d":{"t":"gray"},"k":{"t":"red","nm":"step 1 output","rows":["Passed checks: 16","Failed checks: 35","Skipped: 0","→ stop"],"hl":{"1":"red"}},"z":{"p":"=fail fast, fail cheap","pt":"red"}},"f":[{"p":["p","c"],"t":"red","r":3}],"what":"Someone pushes the first version of the Terraform with a good prompt: the infrastructure check fails (<b>35 failed<\/b>) in 1.8 s, before the exam even starts. Cheap, fast checks first; the expensive exam only for changes that could ship.","say":"Pipeline ordering.","ask":["What would you put before the eval gate?","Lint, unit tests, secret scan, infrastructure scan: seconds each."]},{"title":"The exam: 0.1 s cached, 190 s fresh","m":[["Here","0.1 s (answers cached)"],["Uncached","about 190 s (B17)"],["Build, deploy","printed only"],["Why","no Docker, no cloud here"]],"o":{"c":{"t":"lime"},"g":{"t":"lime"},"b":{"t":"gray"},"d":{"t":"gray"},"k":{"t":"gray","nm":"honest limits","rows":["gate cached here","fresh: ~190 s","no Docker daemon","no cloud account"],"hl":{}},"z":{"p":"=what this run didn’t do","pt":"gray"}},"f":[],"what":"The eval gate took 0.1 s because B17’s answers were cached; run fresh it took about <b>190 s<\/b>. The build and deploy steps only print their commands here: this machine has no Docker daemon and no cloud account. In a real pipeline they run the same way, after the same checks.","say":"Eval cost in CI.","ask":["How do you keep the exam fast in CI?","Cache by (model, prompt, case) fingerprint, run a small must-pass set on every push and the full set before release."]}]},"cn":{"own":1,"vb":[420,256],"label":"5%, then more, or back","mean":{"blue":"Old version","lime":"New, healthy","red":"New, worse","purple":"Router"},"objects":[{"id":"u","type":"crowd","x":40,"y":150,"size":1.5,"n":4,"name":"users"},{"id":"r","type":"lb","x":140,"y":150,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"router","pb":1},{"id":"o","type":"server","x":240,"y":135,"w":1.2,"d":1.2,"h":1.3,"t":"blue","name":"v1","pb":1},{"id":"n","type":"server","x":330,"y":180,"w":1.2,"d":1.2,"h":1.3,"t":"lime","name":"v2","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"share of users on v2"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"rule at every stage","rows":["≥ 150 requests on v2","errors ≤ v1 + 1 point","slowest 5% ≤ 1.25×","else: roll back"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":240,"name":""}],"steps":[{"title":"5%: wait for 150 requests","m":[["Share","5% of users"],["First batch","21 requests: too few"],["Waited for","173"],["Same user","always the same side"]],"o":{"n":{"t":"lime"},"z":{"p":"=enough evidence first","pt":"purple"}},"f":[{"p":["u","r","o"],"t":"blue","r":6},{"p":["r","n"],"t":"lime","r":1}],"what":"The router sends a user to v2 if a hash of their id falls in the first 5%, so the <b>same user always sees the same version<\/b>. After the first batch v2 had only 21 requests, too few to judge anything; the stage waits until it has 150.","say":"Canary deployments.","ask":["Why hash the user instead of choosing at random per request?","A user flipping between versions sees inconsistent answers, and their problems can’t be traced to one version."]},{"title":"Good v2: 5 → 25 → 50 → 100%","m":[["5%","errors 0.3% / 0.0%"],["25%","0.4% / 0.7%"],["50%","0.0% / 0.0%"],["Slowest 5%","131–138 ms both"]],"o":{"n":{"t":"lime"},"k":{"t":"lime","nm":"good v2","rows":["5%   0.3 / 0.0%  ok","25%  0.4 / 0.7%  ok","50%  0.0 / 0.0%  ok","100% done"],"hl":{"3":"lime"}},"z":{"p":"=step by step to everyone","pt":"lime"}},"f":[{"p":["u","r","o"],"t":"blue","r":4},{"p":["r","n"],"t":"lime","r":4}],"what":"The healthy v2 is compared with v1 at every stage: errors within a point, slowest 5% within 25%. <b>It passes at 5, 25 and 50%<\/b> and ends at 100%. The small differences (0.4 against 0.7%) are noise at a few hundred requests, which is why the rule has a margin.","say":"Canary analysis.","ask":["Why compare with v1 at the same time rather than with yesterday?","Traffic changes by the hour; only side by side shows the version’s own effect."]},{"title":"Bad v2: 3.5% errors at 5%: back","m":[["Errors","0.3% old, !3.5% new"],["Slowest 5%","134 vs !189 ms"],["Decision","ROLL BACK at 5%"],["Stages after","never reached"]],"o":{"n":{"t":"red"},"k":{"t":"red","nm":"bad v2 at 5%","rows":["errors 0.3 → 3.5%","p95 134 → 189 ms","→ roll back","25–100% never"],"hl":{"2":"red"}},"z":{"p":"=caught while small","pt":"red"}},"f":[{"p":["u","r","o"],"t":"blue","r":6},{"p":["r","n"],"t":"red","r":1,"x":0.3}],"what":"The bad v2 (more errors, 40% slower) shows it at once: <b>3.5% errors against 0.3%<\/b>, slowest 5% at 189 ms against 134. Rolled back at the 5% stage; the larger stages never happen.","say":"Automated rollback.","ask":["What else should trigger a rollback?","The canary questions from B21, cost per request, and a judge or thumbs-down rate, not only errors and speed."]},{"title":"6 users saw an error, not 3% of all","m":[["Errors seen on v2","6"],["If all at once","about 3% of everyone"],["Exposure","5% for one stage"],["Rollback","automatic"]],"o":{"n":{"t":"gray","g":1},"o":{"t":"blue"},"k":{"t":"lime","nm":"what the canary saved","rows":["6 errors seen","instead of ~3% of","all requests","for the whole day"],"hl":{"0":"lime"}},"z":{"p":"=small blast radius","pt":"lime"}},"f":[{"p":["u","r","o"],"t":"blue","r":6}],"what":"Users of the bad version saw <b>6 errors<\/b> before it was withdrawn. Shipped to everyone at once, about 3% of all requests would have failed until someone noticed. That is the point of a canary: the same bug, a much smaller blast radius.","say":"Blast radius.","ask":["How big should the first stage be?","Big enough to get enough requests in minutes, small enough that a bad version hurts few: 1–5% is common."]}]},"td":{"own":1,"vb":[420,222],"label":"Switching it all off","mean":{"red":"Costs money","amber":"Blocks destroy","lime":"Gone","gray":"Resource"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"idle","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"gpu","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"disk","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"nat","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"₹ a month"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"idle stack, no users","rows":["load balancer ₹2,004","2 tasks       ₹3,244","NAT gateway   ₹2,956","key, secret, logs"],"t":"gray"},{"id":"z","type":"tag","x":336,"y":212,"name":""}],"steps":[{"title":"No users: still ₹8,375 a month","m":[["Load balancer","₹2,004"],["2 Fargate tasks","₹3,244"],["NAT gateway","₹2,956"],["Together","≈ $93 = ₹8,375"]],"o":{"x1":{"t":"red","h":0.9,"p":"=8,375"},"z":{"p":"=paying for a closed shop","pt":"red"}},"f":[],"what":"Even with no users the stack costs money every hour: the load balancer, two tasks, and the NAT gateway the private tasks need to reach the model provider. About <b>$93 a month, ₹8,375<\/b>, at US list prices. A demo left running for a year: ₹1 lakh.","say":"Idle cloud cost.","ask":["Which of these could scale to zero?","The tasks (with a serverless platform); the load balancer and NAT gateway cost per hour regardless."]},{"title":"Three things block “destroy”","m":[["Image registry","not deleted with images in it"],["Secret","kept 30 days; name blocked"],["KMS key","deleted after 30 days"],["Fix","force_delete, windows (exercise)"]],"o":{"x1":{"t":"red","h":0.9,"p":"=8,375"},"k":{"t":"amber","nm":"in b23_fixed.tf","rows":["registry: no","  force_delete","secret: 30-day window","key: 30-day window"],"hl":{"0":"amber"}},"z":{"p":"=destroy can fail halfway","pt":"amber"}},"f":[],"what":"“terraform destroy” on the fixed file would stop or leave things: the <b>registry refuses to go while it holds images<\/b>; the secret is kept 30 days, so the same name can’t be created again; the key waits 30 days. The exercise sets force_delete and short windows so one command really ends it.","say":"Teardown-friendly infrastructure.","ask":["Why not always force_delete?","In production you want the guard: deleting images by accident breaks rollbacks. Use it for stacks meant to be thrown away."]},{"title":"Leftovers: ₹72,844 a month","m":[["A forgotten GPU","₹66,094 a month"],["Unattached 500 GB disk","₹3,600"],["Old NAT gateway","₹2,961"],["Public bucket","tiny, but public"]],"o":{"x1":{"t":"red","h":0.9,"p":"=8,375"},"x2":{"t":"red","h":2.6,"p":"=66,094"},"x3":{"t":"red","h":0.4,"p":"=3,600"},"x4":{"t":"red","h":0.35,"p":"=2,961"},"k":{"t":"red","nm":"not in any state","rows":["g5.xlarge vllm-test","ebs 500 GB","nat old-experiments","s3 kaveri-tmp"],"hl":{"0":"red"}},"z":{"p":"=what nobody owns","pt":"red"}},"f":[],"what":"An account after a few months of experiments (the inventory is invented, the prices real): a GPU machine left from a vLLM test, a disk nobody attached, a NAT gateway from an old proof of concept, a public bucket. None is in any Terraform state. <b>$809 a month, ₹72,844<\/b>; the GPU alone is ₹66,094.","say":"Cloud waste and orphaned resources.","ask":["How do leftovers happen?","Resources made by hand or by scripts outside Terraform, during “quick tests”."]},{"title":"Tags and a ttl make them findable","m":[["Every resource","project, owner, ttl tags"],["Found by","not in state, no tag, ttl passed"],["Budget alarm","80% of $150 forecast"],["Habit","destroy after every demo"]],"o":{"x1":{"t":"lime","h":0.9,"p":"=8,375"},"x2":{"t":"lime","h":0.1,"p":"=0"},"x3":{"t":"lime","h":0.1,"p":"=0"},"x4":{"t":"lime","h":0.1,"p":"=0"},"k":{"t":"lime","nm":"the routine","rows":["tag: project, owner,","  ttl date","weekly: not in state?","budget alarm 80%"],"hl":{"0":"lime"}},"z":{"p":"=nothing without an owner","pt":"lime"}},"f":[],"what":"The leftovers were found by three questions: <b>is it in a Terraform state, does it have a project tag, has its ttl passed?<\/b> Every resource in the fixed file carries project, owner and ttl tags, and a budget alarm warns at 80% of the forecast. Weekly, delete what nobody claims.","say":"FinOps hygiene.","ask":["Who should get the budget alarm?","The team that owns the project, not only finance; they can act on it."]}]}};
+const QA=[{"g":"Container, secrets, roles","q":"Where should the API key live?","a":"In a secret store, injected when the task starts; never in the image, code or Terraform."},{"g":"Container, secrets, roles","q":"What did the secret scan find?","a":"Two copies of the key: a .env file and a note."},{"g":"Container, secrets, roles","q":"Why refuse to start without the key?","a":"A clear failure at deploy time beats failing every user request."},{"g":"Container, secrets, roles","q":"Why separate execution and task roles?","a":"One starts the task (pull, secret, logs); the app runs with the other, which needs nothing here."},{"g":"Container, secrets, roles","q":"What could the “*” role do?","a":"Read other secrets, delete the backups, create admin keys."},{"g":"Terraform","q":"How many checks failed in the first version?","a":"35 of 51: mostly network and permissions."},{"g":"Terraform","q":"What did checkov miss?","a":"The key written into the task definition; the secret scan found it."},{"g":"Terraform","q":"Why write a reason for each skip?","a":"So a reviewer sees a decision, not an oversight."},{"g":"Evals in the pipeline","q":"What does the pipeline run?","a":"Infrastructure check, eval gate, build, canary."},{"g":"Evals in the pipeline","q":"Why did prompt v7 stop?","a":"Four must-pass cases broke."},{"g":"Evals in the pipeline","q":"Why put the infrastructure check first?","a":"It’s cheap and fast; the exam only runs for changes that could ship."},{"g":"Canary release","q":"How are users split?","a":"By a hash of the user id: the same user always on the same side."},{"g":"Canary release","q":"What’s the rollback rule?","a":"Errors more than 1 point above v1, or the slowest 5% more than 25% slower."},{"g":"Canary release","q":"What happened to the bad version?","a":"Rolled back at 5% after 6 errors seen."},{"g":"Canary release","q":"Why wait for 150 requests?","a":"21 requests can’t tell 3.5% from 0.3%."},{"g":"Tear it down","q":"What does the idle stack cost?","a":"About $93, ₹8,375 a month."},{"g":"Tear it down","q":"What blocks terraform destroy?","a":"A registry with images, 30-day secret and key windows."},{"g":"Tear it down","q":"How were leftovers found?","a":"Not in any state, no project tag, or ttl passed."},{"g":"Leading","q":"Who should own the cloud bill of an AI project?","a":"The team that runs it, with budgets and alarms per project."},{"g":"Leading","q":"A release must go out today but the gate fails. What do you do?","a":"Look at the broken cases; ship only with a named, logged override and a fix date."},{"g":"Leading","q":"How would you prove rollback works?","a":"Practise it: deploy a deliberately bad version to staging and watch it roll back."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["tK","vC","gB","lB","nG"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(t,v,g,l,n,f)=>{const H=730,task=t*(v*.04048+g*.004445)*H,lb=l*(.0225+.008)*H,nat=n*.045*H,usd=task+lb+nat+1.9;return ['₹'+f(Math.round(usd*90),0),'a month with no traffic (about $'+f(Math.round(usd),0)+')','Tasks: $'+f(Math.round(task),0)+'; load balancers: $'+f(Math.round(lb),0)+'; NAT gateways: $'+f(Math.round(nat),0),'Plus traffic, data out and logs; prices differ by region']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
