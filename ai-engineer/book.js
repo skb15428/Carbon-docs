@@ -3652,6 +3652,7 @@
   "B26": "pages/b26-practical-coding-rounds.html",
   "B27": "pages/b27-sql-and-data-cleaning-round.html",
   "B28": "pages/b28-data-structures-and-algorithms-patterns.html",
-  "B29": "pages/b29-async-python-for-ai.html"
+  "B29": "pages/b29-async-python-for-ai.html",
+  "B30": "pages/b30-typed-tested-ai-code.html"
  }
 };

@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typed, tested AI code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/lesson.css">
+</head>
+<body>
+<div class="topbar"><a href="../../index.html#ai-b30">← Carbon Docs</a><span>AI Engineer</span></div>
+<header class="hero band" id="top">
+ <div class="wrap">
+  <p class="crumb">AI Engineer / Volume 5: Build it yourself / 5.4 Engineering skills for AI work / Build B30</p>
+  <h1>Typed, tested AI code</h1>
+  <p class="sub">A small support-triage service built the way production AI code should be: a Pydantic contract and strict types, tests with a fake client, recorded real replies, evals kept apart from unit tests, and a src/ layout that ruff, mypy and pytest check in seconds, with one honest eval failure.</p>
+  <div class="chips"><span class="c1">6 subtopics</span><span class="c2" id="nSteps">steps</span><span class="c3" id="nQs">questions</span></div>
+  <div class="heroes">
+   <div class="mini"><h3>27 s → 0.5 ms</h3><p>12 model calls: recorded, then replayed.</p><div data-scene="heroA"></div></div>
+   <div class="mini"><h3>29 vs 48</h3><p>Order numbers right: the model, then a regex.</p><div data-scene="heroB"></div></div>
+  </div>
+  <p class="note">The model is the 0.6-billion-parameter one used throughout, on 2 CPU cores, about 2–3 s a reply. The 48 support messages are invented and labelled by hand. Pydantic 2.13, pytest 9, mypy and ruff.</p>
+ </div>
+</header>
+
+<nav class="toc" aria-label="Sections"><div class="scroll">
+ <a href="#summary">Summary</a><a href="#ty">1 Types and Pydantic</a><a href="#tm">2 Testing with a fake</a><a href="#rc">3 Recorded responses</a><a href="#ue">4 Unit test or eval</a><a href="#ly">5 Project layout</a><a href="#kit">6 Interview kit</a><a href="#senior">Senior / lead</a><a href="#exercise">Exercise</a><a href="#calculator">Calculator</a><a href="#questions">Questions</a><a href="#cheat-sheet">Cheat sheet</a>
+</div></nav>
+
+<section class="band" id="summary">
+ <div class="wrap">
+  <h2>The whole topic on one screen</h2>
+  <div class="cols2">
+   <div class="scroll"><table class="stack"><thead><tr><th>Part</th><th>What I did</th><th>What I measured</th></tr></thead><tbody><tr><th>Types and Pydantic</th><td>a Ticket contract; mypy on its users</td><td>5 of 8 bad replies refused; a None bug found</td></tr><tr><th>Testing with a fake</th><td>client passed in; 8 tests</td><td>8 passed in 0.02 s; real model flaky at 0.7</td></tr><tr><th>Recorded responses</th><td>record once, replay by request hash</td><td>27.4 s → 0.5 ms; changed prompt refused</td></tr><tr><th>Unit test or eval</th><td>48 labelled messages</td><td>intent 62% (48–75%); order id model 29, regex 48</td></tr><tr><th>Project layout</th><td>src/, model at the edge, markers</td><td>unit 0.04 s; eval replayed 0.02 s, fails at 42%</td></tr><tr><th>Exercise</th><td>property test for parse()</td><td>2,000 round trips, 2,000 breakages refused</td></tr></tbody></table></div>
+   <div>
+    <h3 style="font-size:20px;margin-bottom:6px">If you remember nothing else</h3>
+    <ol class="oneline"><li>Write the reply’s contract as a Pydantic model and validate at the edge.</li><li>Pass the model client in; test your code with a fake.</li><li>Record real replies once; replay them in CI by request hash.</li><li>Unit-test code exactly; measure the model with an eval and a range.</li><li>Give code the jobs with one right answer; keep the model at the edge.</li></ol>
+   </div>
+  </div>
+  <h3 style="font-size:20px;margin-top:30px">“How would you structure and test an LLM feature so it doesn’t break in production?”</h3>
+  <div class="frame"><div><b>1. Contract</b><span>types, Pydantic</span></div><div><b>2. Isolate</b><span>client passed in</span></div><div><b>3. Unit test</b><span>fakes, recordings</span></div><div><b>4. Eval</b><span>rates, gates</span></div></div>
+  <p class="trap"><b>Common trap:</b> Unit-testing the model. One example at temperature 0.7 passed 1 run in 10; at temperature 0 it’s stable until the next model upgrade. Exact checks are for your code; the model gets an eval with many examples and a range.</p>
+ </div>
+</section>
+
+<section class="band topic" id="ty">
+ <div class="wrap">
+  <p class="num">Subtopic 1 of 6</p>
+  <h2>Type hints and Pydantic</h2>
+  <p class="lede">A delivery form with boxes that only accept a valid pin code and a date catches mistakes at the counter, not at the warehouse. A Pydantic model is that form for whatever a model sends back.</p>
+  <div class="scene" data-scene="ty"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A Ticket model writes the contract down: intent from four choices, order_id matching KH-2026-12345 or None, urgency 1 to 5, a summary of at most 120 characters, extra fields forbidden. The same class gives the JSON schema to send to the model.</p>
+  <p style="max-width:78ch;color:var(--body)">Eight replies a model might give: valid, urgency as the text "2", and text around the JSON pass; <b>a missing urgency, intent “refund”, order KH-33310, an extra field and a trailing comma are refused</b>, each naming the field. Strict mode refuses "2" too.</p>
+  <p style="max-width:78ch;color:var(--body)">Types check the code that uses the ticket: mypy flagged "…/orders/" + t.order_id (str + None) before anything ran. On 48 real messages, the small model’s replies <b>all passed the Ticket model</b> (3.2 s each); passing says the shape is right, not the answer.</p>
+  <div class="scroll"><table><thead><tr><th>Reply</th><th>Result</th><th>Why</th></tr></thead><tbody><tr><td>valid</td><td>passes</td><td>—</td></tr><tr><td>urgency as "2"</td><td>passes (strict: refused)</td><td>converted to 2</td></tr><tr><td>text around the JSON</td><td>passes</td><td>first {...} taken</td></tr><tr><td>urgency missing</td><td>refused</td><td>field required</td></tr><tr><td>intent "refund"</td><td>refused</td><td>not one of the 4</td></tr><tr><td>order KH-33310</td><td>refused</td><td>pattern KH-0000-00000</td></tr><tr><td>extra field "mood"</td><td>refused</td><td>extra fields forbidden</td></tr><tr><td>trailing comma</td><td>refused</td><td>invalid JSON</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: one contract, three uses</h3>
+  <ol class="oneline"><li>Validation: Ticket.model_validate_json(reply) refuses bad replies at the edge.</li><li>Schema: Ticket.model_json_schema() is sent to the model to constrain its output.</li><li>Types: functions that take a Ticket are checked by mypy, including the None case.</li><li>One change to the class updates all three.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Literal for fixed choices; patterns for ids.</li><li>extra="forbid": surprises are errors.</li><li>Validate at the edge, with the field named.</li><li>str | None makes mypy check the None case.</li><li>Valid shape ≠ right answer.</li></ul></div>
+  <details class="code"><summary>Python: a Ticket model, eight replies, mypy and the real model</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_1.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_1.py</a></div><pre><code><span class="c"># Purpose: type hints and Pydantic: a Ticket model that says exactly what the support triage must return, checked against eight replies a model might give, a type checker catching a None bug before it runs, and the share of the small model’s replies that pass, without and with the schema enforced.</span>
+import json, os, subprocess, tempfile, time
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+Intent = Literal["where_is_order", "return", "complaint", "other"]
+class Ticket(BaseModel):
+    model_config = ConfigDict(extra="forbid")                                  <span class="c"># an unexpected field is an error, not ignored</span>
+    intent: Intent
+    order_id: str | None = Field(default=None, pattern=r"^KH-[0-9]{4}-[0-9]{5}$")   <span class="c"># [0-9], not \d: the grammar converter of llama.cpp needs it</span>
+    urgency: int = Field(ge=1, le=5)
+    summary: str = Field(max_length=120)
+def parse(text: str) -&gt; Ticket:
+    """Take the first {...} in a model’s reply and validate it; raises ValueError or ValidationError."""
+    start, end = text.find("{"), text.rfind("}")
+    if start &lt; 0 or end &lt; start: raise ValueError("no JSON object in the reply")
+    return Ticket.model_validate_json(text[start:end + 1])
+SCHEMA = Ticket.model_json_schema()
+PROMPT = ("Read the customer message and reply with JSON only, with these fields: intent (one of where_is_order, return, complaint, other), "
+          "order_id (like KH-2026-12345, or null), urgency (1 to 5), summary (one short sentence).")
+
+if __name__ == "__main__":
+    good = '{"intent": "return", "order_id": "KH-2026-33310", "urgency": 2, "summary": "Wants to return curtains."}'
+    replies = {"valid": good, "urgency as text \"2\"": good.replace("2,", '"2",'), "urgency missing": good.replace('"urgency": 2, ', ""),
+               "intent \"refund\"": good.replace('"return"', '"refund"'), "order id KH-33310": good.replace("KH-2026-33310", "KH-33310"),
+               "extra field": good[:-1] + ', "mood": "calm"}', "text around the JSON": "Sure! Here it is:\n" + good + "\nHope this helps.", "trailing comma": good[:-1] + ",}"}
+    for name, r in replies.items():
+        try: t = parse(r); out = f"ok   urgency={t.urgency!r}"
+        except ValidationError as e: out = f"no   {e.errors()[0]['loc'][0] if e.errors()[0]['loc'] else ''}: {e.errors()[0]['msg'][:46]}"
+        except ValueError as e: out = f"no   {str(e)[:50]}"
+        print(f"  {name:24} {out}")
+    try: Ticket.model_validate_json(replies['urgency as text "2"'], strict=True)
+    except ValidationError as e: print(f"  the same \"2\" in strict mode: {e.errors()[0]['msg']}")
+
+    src = 'from b30_1 import Ticket\ndef order_link(t: Ticket) -&gt; str:\n    return "https://kaverihome.example/orders/" + t.order_id\n'
+    d = tempfile.mkdtemp(); open(f"{d}/link.py", "w").write(src)
+    out = subprocess.run(["mypy", "--no-error-summary", f"{d}/link.py"], capture_output=True, text=True, env={**os.environ, "MYPYPATH": os.path.dirname(os.path.abspath(__file__))}).stdout.strip()
+    print(f"\nmypy, before the code ever runs: {out.splitlines()[0].split(': error: ')[-1]}")
+
+    from lab import llm
+    from tickets import MESSAGES
+    m = llm(); res = {}
+    for mode in ("prompt only", "schema enforced"):
+        ok, t0 = 0, time.perf_counter()
+        for msg, _, _ in MESSAGES:
+            kw = {"response_format": {"type": "json_object", "schema": SCHEMA}} if mode == "schema enforced" else {}
+            r = m.create_chat_completion([{"role": "system", "content": PROMPT}, {"role": "user", "content": msg + " /no_think"}], max_tokens=120, temperature=0, seed=0, **kw)
+            text = r["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1]
+            try: parse(text); ok += 1
+            except (ValueError, ValidationError): pass
+        res[mode] = (ok, (time.perf_counter() - t0) / len(MESSAGES))
+    for mode, (ok, s) in res.items(): print(f"small model, {mode:15}: {ok} of {len(MESSAGES)} replies pass the Ticket model ({s:.1f} s a reply)")
+
+<span class="c"># Output:</span>
+<span class="c">#   valid                    ok   urgency=2</span>
+<span class="c">#   urgency as text "2"      ok   urgency=2</span>
+<span class="c">#   urgency missing          no   urgency: Field required</span>
+<span class="c">#   intent "refund"          no   intent: Input should be 'where_is_order', 'return', 'c</span>
+<span class="c">#   order id KH-33310        no   order_id: String should match pattern '^KH-[0-9]{4}-[0-9</span>
+<span class="c">#   extra field              no   mood: Extra inputs are not permitted</span>
+<span class="c">#   text around the JSON     ok   urgency=2</span>
+<span class="c">#   trailing comma           no   : Invalid JSON: trailing comma at line 1 column </span>
+<span class="c">#   the same "2" in strict mode: Input should be a valid integer</span>
+<span class="c"># </span>
+<span class="c"># mypy, before the code ever runs: Unsupported operand types for + ("str" and "None")  [operator]</span>
+<span class="c"># small model, prompt only    : 48 of 48 replies pass the Ticket model (3.2 s a reply)</span>
+<span class="c"># small model, schema enforced: 48 of 48 replies pass the Ticket model (3.3 s a reply)</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="tm">
+ <div class="wrap">
+  <p class="num">Subtopic 2 of 6</p>
+  <h2>Testing code that calls a model</h2>
+  <p class="lede">A flight simulator lets pilots practise engine failures without risking a plane. A fake model client lets your code practise bad replies, timeouts and odd formats without paying for, or waiting on, a real model.</p>
+  <div class="scene" data-scene="tm"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">triage(message, client) takes the model client as an argument, typed as a Protocol with one method. Tests pass in a <b>fake</b> that returns scripted replies and records what it was asked.</p>
+  <p style="max-width:78ch;color:var(--body)">Eight pytest tests cover our code: parsing, text around the JSON, <b>one repair attempt that shows the model its error</b>, the fallback after two bad replies, timeouts, the message reaching the model, and routing. <b>8 passed in 0.02 s.</b></p>
+  <p style="max-width:78ch;color:var(--body)">The real model, same message five times at temperature 0.7: urgency came back as both 1 and 5, with 4 different summaries. At temperature 0, five identical answers, but they change with any model or prompt update. Exact tests on model text are flaky or brittle.</p>
+  <div class="scroll"><table><thead><tr><th>Check</th><th>Against</th><th>Result</th></tr></thead><tbody><tr><td>8 tests of our code</td><td>fake client</td><td><b>8 passed in 0.02 s</b></td></tr><tr><td>same message × 5, temperature 0.7</td><td>real model</td><td>urgency 1 and 5; 4 summaries; 2.4 s each</td></tr><tr><td>same message × 5, temperature 0</td><td>real model</td><td>urgency 5; 1 summary; 2.1 s each</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: the repair test, step by step</h3>
+  <ol class="oneline"><li>The fake is given two replies: {"intent": "refund"} and a valid one.</li><li>triage() parses the first: refused (intent not allowed).</li><li>It asks again with the error added to the message: the fake records that second request.</li><li>The test checks: the ticket came from the second reply, 2 calls were made, and the second contains “not valid”.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Pass the client in; type it as a Protocol.</li><li>A fake returns scripted replies and records calls.</li><li>Test repair, fallback and timeouts.</li><li>No exact assertions on real model text.</li><li>Unit tests run in milliseconds, without a key.</li></ul></div>
+  <details class="code"><summary>Python: triage() with a fake client, eight tests, and the real model</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_2.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_2.py</a></div><pre><code><span class="c"># Purpose: testing code that calls a model: triage() takes the model client as an argument, so tests pass in a fake that returns scripted replies. Eight pytest tests cover parsing, one repair retry, the fallback, timeouts and routing in a fraction of a second; the real model, asked the same thing five times, shows why exact-text tests on it would be flaky.</span>
+import os, subprocess, sys, tempfile, textwrap, time
+from typing import Protocol
+from pydantic import ValidationError
+from b30_1 import PROMPT, Ticket, parse
+class ModelClient(Protocol):
+    def complete(self, system: str, user: str) -&gt; str: ...
+FALLBACK = Ticket(intent="other", urgency=3, summary="Could not read the message automatically; needs a person.")
+def triage(message: str, client: ModelClient) -&gt; tuple[Ticket, bool]:
+    """Returns (ticket, needs_review). One repair attempt with the error shown to the model; then a safe fallback."""
+    user = message
+    for attempt in range(2):
+        try: reply = client.complete(PROMPT, user)
+        except TimeoutError: return FALLBACK, True
+        try: return parse(reply), False
+        except (ValueError, ValidationError) as e: user = f"{message}\n\nYour last reply was not valid: {str(e)[:200]}. Reply with the JSON only."
+    return FALLBACK, True
+def route(t: Ticket) -&gt; str:                                                  <span class="c"># plain business rules: no model involved</span>
+    if t.intent == "complaint" and t.urgency &gt;= 4: return "senior agent, within 1 hour"
+    if t.intent == "where_is_order" and t.order_id: return "tracking bot"
+    if t.intent == "return": return "returns desk"
+    return "general queue"
+class FakeClient:
+    def __init__(self, *replies): self.replies, self.calls = list(replies), []
+    def complete(self, system: str, user: str) -&gt; str:
+        self.calls.append(user); r = self.replies.pop(0)
+        if isinstance(r, Exception): raise r
+        return r
+
+TESTS = '''
+from b30_2 import FakeClient, triage, route, FALLBACK
+from b30_1 import Ticket
+OK = '{"intent": "complaint", "order_id": "KH-2026-15151", "urgency": 4, "summary": "Torn cushion."}'
+def test_parses_a_good_reply():
+    t, review = triage("The sofa arrived torn", FakeClient(OK)); assert t.intent == "complaint" and t.order_id == "KH-2026-15151" and not review
+def test_text_around_json_is_fine():
+    t, _ = triage("m", FakeClient("Sure: " + OK + " thanks")); assert t.urgency == 4
+def test_repairs_once_and_shows_the_error():
+    c = FakeClient('{"intent": "refund"}', OK); t, review = triage("m", c)
+    assert t.intent == "complaint" and not review and len(c.calls) == 2 and "not valid" in c.calls[1]
+def test_falls_back_after_two_bad_replies():
+    t, review = triage("m", FakeClient("no idea", "still no")); assert t == FALLBACK and review
+def test_timeout_falls_back():
+    t, review = triage("m", FakeClient(TimeoutError())); assert t == FALLBACK and review
+def test_message_reaches_the_model():
+    c = FakeClient(OK); triage("Where is KH-2026-88892?", c); assert "KH-2026-88892" in c.calls[0]
+def test_urgent_complaint_goes_to_a_senior():
+    assert route(Ticket(intent="complaint", urgency=5, summary="x")) == "senior agent, within 1 hour"
+def test_tracking_needs_an_order_number():
+    assert route(Ticket(intent="where_is_order", urgency=2, summary="x")) == "general queue"
+    assert route(Ticket(intent="where_is_order", order_id="KH-2026-10417", urgency=2, summary="x")) == "tracking bot"
+'''
+if __name__ == "__main__":
+    d = tempfile.mkdtemp(); open(f"{d}/test_triage.py", "w").write(textwrap.dedent(TESTS))
+    t0 = time.perf_counter()
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", d], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))})
+    print(f"pytest with a fake client: {out.stdout.strip().splitlines()[-1]}  (whole run {time.perf_counter() - t0:.1f} s, Python start-up included)")
+
+    from lab import llm
+    class Local:
+        def __init__(self, temperature): self.t = temperature
+        def complete(self, system, user):
+            r = llm().create_chat_completion([{"role": "system", "content": system}, {"role": "user", "content": user + " /no_think"}], max_tokens=120, temperature=self.t, seed=None if self.t else 0)
+            return r["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1]
+    msg = "The sofa arrived with a torn cushion. Very disappointed. KH-2026-15151"
+    for temp in (0.7, 0.0):
+        t0 = time.perf_counter(); got = [triage(msg, Local(temp))[0] for _ in range(5)]
+        print(f"\nthe real model, same message 5 times at temperature {temp}: {(time.perf_counter() - t0) / 5:.1f} s each")
+        print(f"  intents {sorted({g.intent for g in got})}, urgencies {sorted({g.urgency for g in got})}, {len({g.summary for g in got})} different summar{'y' if len({g.summary for g in got}) == 1 else 'ies'}")
+        print(f"  e.g. “{got[0].summary}”")
+
+<span class="c"># Output:</span>
+<span class="c"># pytest with a fake client: 8 passed in 0.02s  (whole run 0.7 s, Python start-up included)</span>
+<span class="c"># </span>
+<span class="c"># the real model, same message 5 times at temperature 0.7: 2.4 s each</span>
+<span class="c">#   intents ['complaint'], urgencies [1, 5], 4 different summaries</span>
+<span class="c">#   e.g. “The sofa arrived with a torn cushion. Very disappointed.”</span>
+<span class="c"># </span>
+<span class="c"># the real model, same message 5 times at temperature 0.0: 2.1 s each</span>
+<span class="c">#   intents ['complaint'], urgencies [5], 1 different summary</span>
+<span class="c">#   e.g. “The sofa arrived with a torn cushion. Very disappointed.”</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="rc">
+ <div class="wrap">
+  <p class="num">Subtopic 3 of 6</p>
+  <h2>Recorded responses</h2>
+  <p class="lede">A cook tasting a sauce once and writing down exactly how it tasted can check later batches without the original chef in the kitchen. A cassette is that note for a model’s replies.</p>
+  <div class="scene" data-scene="rc"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A recorder sits between triage() and the model. In record mode it calls the real model and <b>saves each reply under a hash of the exact request</b>: model, prompt, message, settings. 12 messages: 27.4 s, a 3.3 KB file.</p>
+  <p style="max-width:78ch;color:var(--body)">In replay mode the same 12 come back in <b>0.5 ms</b>, about 56,000 times faster, and the tickets are identical. CI gets real model output with no model, key, cost or randomness.</p>
+  <p style="max-width:78ch;color:var(--body)">Add two words to the prompt and every hash changes: replay <b>refuses with “no recording for this request”</b> instead of silently testing old answers. The cassette notes the model and date, holds no keys, and must hold no real customer data.</p>
+  <div class="scroll"><table><thead><tr><th>Run</th><th>Time</th><th>Result</th></tr></thead><tbody><tr><td>record 12 messages</td><td>27.4 s</td><td>3.3 KB cassette</td></tr><tr><td>replay the same 12</td><td><b>0.5 ms</b></td><td>identical tickets</td></tr><tr><td>replay after a prompt edit</td><td>—</td><td><b>refused: no recording</b></td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: why the key is a hash of everything</h3>
+  <ol class="oneline"><li>Key = hash(model name, system prompt, message, temperature, max tokens).</li><li>Same request: same key: the saved reply is still the right one.</li><li>Change any part: new key: no saved reply: the test fails loudly.</li><li>Re-recording is then a deliberate step, reviewed with the change.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Record real replies once, replay in CI.</li><li>Key by a hash of the whole request.</li><li>A missing recording is an error, not a live call.</li><li>Note the model and date; refresh on changes.</li><li>No keys or real customer data in cassettes.</li></ul></div>
+  <details class="code"><summary>Python: a recorder, record, replay and a changed prompt</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_3.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_3.py</a></div><pre><code><span class="c"># Purpose: recorded responses: a recorder sits between triage() and the model. In record mode it calls the real model and saves each reply under a hash of the exact request; in replay mode tests get the saved replies in milliseconds, and a changed prompt fails loudly instead of silently testing old behaviour.</span>
+import datetime as dt, hashlib, json, os, tempfile, time
+from b30_1 import PROMPT
+from b30_2 import triage
+from tickets import MESSAGES
+class Missing(KeyError): pass
+class Recorder:
+    def __init__(self, client, path, mode, model="qwen3-0.6b-q4"):
+        self.client, self.path, self.mode, self.model = client, path, mode, model
+        self.tape = json.load(open(path)) if os.path.exists(path) else {"model": model, "recorded": str(dt.date.today()), "replies": {}}
+    def key(self, system, user): return hashlib.sha256(json.dumps([self.model, system, user, {"temperature": 0, "max_tokens": 120}]).encode()).hexdigest()[:16]
+    def complete(self, system, user):
+        k = self.key(system, user)
+        if self.mode == "replay":
+            if k not in self.tape["replies"]: raise Missing(f"no recording for this request ({k}): the prompt or the message changed; record again on purpose")
+            return self.tape["replies"][k]["reply"]
+        reply = self.client.complete(system, user)
+        self.tape["replies"][k] = {"user": user[:80], "reply": reply}; json.dump(self.tape, open(self.path, "w"), indent=1)
+        return reply
+class Local:
+    def complete(self, system, user):
+        from lab import llm
+        r = llm().create_chat_completion([{"role": "system", "content": system}, {"role": "user", "content": user + " /no_think"}], max_tokens=120, temperature=0, seed=0)
+        return r["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1]
+tape = os.path.join(tempfile.mkdtemp(), "triage_cassette.json"); msgs = [m for m, _, _ in MESSAGES[::4]]
+t0 = time.perf_counter(); rec = [triage(m, Recorder(Local(), tape, "record"))[0] for m in msgs]; t_rec = time.perf_counter() - t0
+t0 = time.perf_counter(); rep = [triage(m, Recorder(None, tape, "replay"))[0] for m in msgs]; t_rep = time.perf_counter() - t0
+print(f"record {len(msgs)} messages against the real model: {t_rec:.1f} s; cassette {os.path.getsize(tape) / 1024:.1f} KB")
+print(f"replay the same {len(msgs)} in a test: {t_rep * 1e3:.1f} ms, {t_rec / t_rep:,.0f}× faster; identical tickets: {rec == rep}")
+import b30_2
+b30_2.PROMPT = PROMPT + " Be brief."                                          <span class="c"># someone edits the prompt that triage() sends</span>
+try: triage(msgs[0], Recorder(None, tape, "replay")); print("prompt changed: replay still passed (bad)")
+except Missing as e: print(f"prompt changed by two words: replay refuses: {str(e)[1:60]}…")
+meta = json.load(open(tape)); text = open(tape).read()
+print(f"\nthe cassette says which model and when: {meta['model']}, recorded {meta['recorded']}; holds {len(meta['replies'])} replies")
+print(f"no keys or headers in it: {not any(s in text for s in ('Bearer', 'api_key', 'Authorization'))}; the messages are invented, so no customer data either")
+print(f"a saved reply: {' '.join(list(meta['replies'].values())[0]['reply'].split())[:110]}…")
+
+<span class="c"># Output:</span>
+<span class="c"># record 12 messages against the real model: 27.4 s; cassette 3.3 KB</span>
+<span class="c"># replay the same 12 in a test: 0.5 ms, 56,025× faster; identical tickets: True</span>
+<span class="c"># prompt changed by two words: replay refuses: no recording for this request (04d3d92a19d84c29): the promp…</span>
+<span class="c"># </span>
+<span class="c"># the cassette says which model and when: qwen3-0.6b-q4, recorded 2026-12-31; holds 12 replies</span>
+<span class="c"># no keys or headers in it: True; the messages are invented, so no customer data either</span>
+<span class="c"># a saved reply: { "intent": "where_is_order", "order_id": "KH-2026-88892", "urgency": 5, "summary": "Your order KH-2026-88892 …</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ue">
+ <div class="wrap">
+  <p class="num">Subtopic 4 of 6</p>
+  <h2>What to unit test and what to eval</h2>
+  <p class="lede">A driving test doesn’t check one turn; it watches many and decides if you’re safe enough. Your own code gets the one-turn checks; the model gets the driving test.</p>
+  <div class="scene" data-scene="ue"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">Model behaviour is a rate, so it gets an <b>eval</b>: on 48 labelled messages the intent was right 30 times, <b>62%, with a 95% range of 48–75%</b>. The commonest mistakes: questions filed as “where is my order” (8) and orders filed as returns (6).</p>
+  <p style="max-width:78ch;color:var(--body)">Order numbers: the model copied them right <b>29 times in 48</b>; a regular expression got all 48. Anything with one right answer and a rule is code’s job, with ordinary unit tests.</p>
+  <p style="max-width:78ch;color:var(--body)">As a gate, “intent ≥ 70%” fails at 62%, rightly; but with 48 examples the range is too wide to be sure. A one-example test of the model at temperature 0.7 passed 1 run in 10: single examples go into the eval set.</p>
+  <div class="scroll"><table><thead><tr><th>What</th><th>Who does it</th><th>How it’s checked</th><th>Result</th></tr></thead><tbody><tr><td>intent</td><td>model</td><td>eval, 48 labelled</td><td>62% (48–75%)</td></tr><tr><td>order number</td><td>model</td><td>eval</td><td>29 of 48</td></tr><tr><td>order number</td><td>regular expression</td><td>unit tests</td><td><b>48 of 48</b></td></tr><tr><td>routing, fallback, parsing</td><td>code</td><td>unit tests</td><td>8 of 8</td></tr><tr><td>“sofa in green?” → other</td><td>model</td><td>one-example test, 0.7</td><td>1 of 10 runs</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: where a new check belongs</h3>
+  <ol class="oneline"><li>Does it have one right answer computed by our code (parsing, routing, ids, totals)? Unit test.</li><li>Does it depend on what the model says? Eval: many labelled examples, a rate, a range.</li><li>A user reported a bad answer? Add it to the eval set, not to the unit tests.</li><li>Can code do the model’s job exactly? Move it to code.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>Unit tests for code; evals for the model.</li><li>Report a rate with its range.</li><li>Gates need enough examples.</li><li>Move exact jobs from the model to code.</li><li>Single bad answers join the eval set.</li></ul></div>
+  <details class="code"><summary>Python: an eval on 48 messages, a regex, and a one-example test</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_4.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_4.py</a></div><pre><code><span class="c"># Purpose: what to unit test and what to eval: the same triage() measured on 48 labelled messages. Model behaviour is a rate with a range (an eval, with a threshold); a single-example “unit test” of the model passes or fails by luck; and the order number, which code can read with a pattern, shouldn’t be the model’s job at all.</span>
+import math, re, time
+from collections import Counter
+from b30_2 import triage
+from tickets import MESSAGES
+from lab import llm
+class Local:
+    def __init__(self, temperature=0.): self.t = temperature
+    def complete(self, system, user):
+        r = llm().create_chat_completion([{"role": "system", "content": system}, {"role": "user", "content": user + " /no_think"}], max_tokens=120, temperature=self.t, seed=None if self.t else 0)
+        return r["choices"][0]["message"]["content"].split("&lt;/think&gt;")[-1]
+def wilson(k, n, z=1.96):
+    p = k / n; c = (p + z * z / (2 * n)) / (1 + z * z / n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n); return c - h, c + h
+t0 = time.perf_counter(); got = [(triage(m, Local())[0], intent, oid) for m, intent, oid in MESSAGES]
+k = sum(t.intent == intent for t, intent, _ in got); lo, hi = wilson(k, len(got))
+print(f"eval, 48 labelled messages ({(time.perf_counter() - t0) / 48:.1f} s each): intent right {k}/48 = {k / 48:.0%}, 95% range {lo:.0%}–{hi:.0%}")
+conf = Counter((intent, t.intent) for t, intent, _ in got if t.intent != intent)
+print("  most common mistakes: " + ", ".join(f"{a} → {b} ×{n}" for (a, b), n in conf.most_common(3)))
+oid_model = sum(t.order_id == oid for t, _, oid in got)
+PAT = re.compile(r"KH-\d{4}-\d{5}"); oid_code = sum(((m := PAT.search(msg)) and m.group()) == oid for msg, _, oid in MESSAGES)
+print(f"order numbers: the model got {oid_model}/48 right, a regular expression {oid_code}/48: that part is code’s job, and a unit test’s")
+THRESHOLD = .70
+print(f"as a test, “intent accuracy ≥ {THRESHOLD:.0%}”: {'pass' if k / 48 &gt;= THRESHOLD else 'FAIL'} at {k / 48:.0%}; with a range of {lo:.0%}–{hi:.0%}, 48 examples can’t settle {k / 48:.0%} against {THRESHOLD:.0%} for sure")
+
+msg = "Do you have this sofa in green?"
+runs = [triage(msg, Local(0.7))[0].intent == "other" for _ in range(10)]
+print(f"\na single-example “unit test” of the model (“{msg}” → other) at temperature 0.7: passed {sum(runs)} of 10 runs")
+print("at temperature 0 it passes or fails the same way every time, until the model or the prompt changes")
+
+<span class="c"># Output:</span>
+<span class="c"># eval, 48 labelled messages (2.7 s each): intent right 30/48 = 62%, 95% range 48%–75%</span>
+<span class="c">#   most common mistakes: other → where_is_order ×8, where_is_order → return ×6, other → return ×3</span>
+<span class="c"># order numbers: the model got 29/48 right, a regular expression 48/48: that part is code’s job, and a unit test’s</span>
+<span class="c"># as a test, “intent accuracy ≥ 70%”: FAIL at 62%; with a range of 48%–75%, 48 examples can’t settle 62% against 70% for sure</span>
+<span class="c"># </span>
+<span class="c"># a single-example “unit test” of the model (“Do you have this sofa in green?” → other) at temperature 0.7: passed 1 of 10 runs</span>
+<span class="c"># at temperature 0 it passes or fails the same way every time, until the model or the prompt changes</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="ly">
+ <div class="wrap">
+  <p class="num">Subtopic 5 of 6</p>
+  <h2>Clean project layout</h2>
+  <p class="lede">A kitchen where knives, pans and spices each have a place lets a new cook start work in minutes. A project laid out the usual way does the same for the next engineer, and for CI.</p>
+  <div class="scene" data-scene="ly"></div>
+  <h3 style="font-size:18px;margin:26px 0 8px">In simple words</h3>
+  <p style="max-width:78ch;color:var(--body)">A src/ package: models.py (the Ticket), triage.py (logic only), clients.py (<b>the only module that talks to a model</b>), and the prompt as a file in prompts/. tests/unit use a fake; tests/evals are marked eval and replay a cassette. A check confirms triage.py imports no model or network library.</p>
+  <p style="max-width:78ch;color:var(--body)">ruff passes; mypy --strict finds no issues in 4 files: 89 s on a cold cache, <b>1.2 s cached</b>. Unit tests: <b>4 passed in 0.04 s</b>, run with -m "not eval".</p>
+  <p style="max-width:78ch;color:var(--body)">The eval: one recording run against the real model (31.7 s), then <b>replayed in 0.02 s</b> with the same result: intent right 42% on these 12, below the 50% gate, so it fails. An eval that can fail is the point.</p>
+  <div class="scroll"><table><thead><tr><th>Step</th><th>Time</th><th>Result</th></tr></thead><tbody><tr><td>ruff check</td><td>0.0 s</td><td>all checks passed</td></tr><tr><td>mypy --strict src (cold)</td><td>89.4 s</td><td>no issues in 4 files</td></tr><tr><td>mypy again (cached)</td><td>1.2 s</td><td>no issues</td></tr><tr><td>pytest -m "not eval"</td><td>1.0 s (0.04 s in tests)</td><td>4 passed</td></tr><tr><td>pytest -m eval, RECORD=1</td><td>31.7 s</td><td>42% on 12: fails the 50% gate</td></tr><tr><td>pytest -m eval, replayed</td><td>1.0 s (0.02 s in tests)</td><td>same: fails</td></tr></tbody></table></div>
+  <h3 style="font-size:18px;margin:22px 0 6px">Worked example: what runs when</h3>
+  <ol class="oneline"><li>Every save and commit: ruff, mypy (cached), unit tests: a few seconds.</li><li>Pull requests that touch prompts or models: the eval, replayed; re-recorded in the same PR if the prompt changed.</li><li>Nightly: the eval against the live model, to catch provider drift.</li><li>Release: the eval gate on a large labelled set.</li></ol>
+  <div class="remember"><h3>Remember</h3><ul><li>src/ layout; one module talks to the model.</li><li>Prompts as files, reviewed like code.</li><li>Markers keep slow evals out of the fast run.</li><li>Cache mypy in CI.</li><li>Let the eval fail, and act on it.</li></ul></div>
+  <details class="code"><summary>Python: the project written out and checked like CI</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_5.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_5.py</a></div><pre><code><span class="c"># Purpose: a clean project layout for the triage service, written out and checked the way CI would: src/ package with the model client kept at the edge, the prompt as a file, unit tests with a fake, evals marked separately and replayed from a cassette; then ruff, mypy --strict, the fast tests, one recording run against the real model and the replayed eval.</span>
+import os, shutil, subprocess, sys, textwrap, time
+from tickets import MESSAGES
+ROOT = "/tmp/kaveri-support"; shutil.rmtree(ROOT, ignore_errors=True)
+FILES = {
+"pyproject.toml": '''
+[project]
+name = "kaveri-support"
+version = "0.1.0"
+requires-python = "&gt;=3.11"
+dependencies = ["pydantic&gt;=2"]
+[tool.pytest.ini_options]
+markers = ["eval: measures the model on labelled examples (slow; replayed from a cassette)"]
+addopts = "-q -p no:cacheprovider"
+pythonpath = ["src", "tests"]
+[tool.mypy]
+strict = true
+[tool.ruff]
+line-length = 120
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+''',
+"src/kaveri_support/__init__.py": "",
+"src/kaveri_support/prompts/triage.txt": "Read the customer message and reply with JSON only, with these fields: intent (one of where_is_order, return, complaint, other), urgency (1 to 5), summary (one short sentence).\n",
+"src/kaveri_support/models.py": '''
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Intent = Literal["where_is_order", "return", "complaint", "other"]
+
+
+class Ticket(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Intent
+    order_id: str | None = Field(default=None, pattern=r"^KH-[0-9]{4}-[0-9]{5}$")
+    urgency: int = Field(ge=1, le=5)
+    summary: str = Field(max_length=120)
+''',
+"src/kaveri_support/triage.py": '''
+"""Business logic only: no network, no model library. The client comes in as an argument."""
+import re
+from importlib.resources import files
+from typing import Protocol
+
+from pydantic import ValidationError
+
+from .models import Ticket
+
+PROMPT = files("kaveri_support").joinpath("prompts/triage.txt").read_text()
+ORDER = re.compile(r"KH-[0-9]{4}-[0-9]{5}")
+FALLBACK = Ticket(intent="other", urgency=3, summary="Needs a person.")
+
+
+class ModelClient(Protocol):
+    def complete(self, system: str, user: str) -&gt; str: ...
+
+
+def parse(text: str) -&gt; Ticket:
+    start, end = text.find("{"), text.rfind("}")
+    if start &lt; 0 or end &lt; start:
+        raise ValueError("no JSON object in the reply")
+    return Ticket.model_validate_json(text[start : end + 1])
+
+
+def triage(message: str, client: ModelClient) -&gt; tuple[Ticket, bool]:
+    found = ORDER.search(message)  <span class="c"># code reads the order number, not the model</span>
+    order_id = found.group() if found else None
+    user = message
+    for _ in range(2):
+        try:
+            ticket = parse(client.complete(PROMPT, user))
+        except TimeoutError:
+            break
+        except (ValueError, ValidationError) as e:
+            user = f"{message}\\n\\nYour last reply was not valid: {str(e)[:200]}. Reply with the JSON only."
+            continue
+        return ticket.model_copy(update={"order_id": order_id}), False
+    return FALLBACK.model_copy(update={"order_id": order_id}), True
+
+
+def route(t: Ticket) -&gt; str:
+    if t.intent == "complaint" and t.urgency &gt;= 4:
+        return "senior agent, within 1 hour"
+    if t.intent == "where_is_order" and t.order_id:
+        return "tracking bot"
+    return "returns desk" if t.intent == "return" else "general queue"
+''',
+"src/kaveri_support/clients.py": '''
+"""The only module that talks to a model."""
+import os
+from typing import Any
+
+
+class LocalModel:
+    def __init__(self) -&gt; None:
+        from llama_cpp import Llama
+
+        path = os.path.join(os.environ.get("LAB_MODELS", "models"), "qwen3-0.6b-q4.gguf")
+        self.llm: Any = Llama(path, n_ctx=2048, n_threads=2, verbose=False, seed=0)
+
+    def complete(self, system: str, user: str) -&gt; str:
+        msgs = [{"role": "system", "content": system}, {"role": "user", "content": user + " /no_think"}]
+        r = self.llm.create_chat_completion(msgs, max_tokens=120, temperature=0, seed=0)
+        return str(r["choices"][0]["message"]["content"]).split("&lt;/think&gt;")[-1]
+''',
+"tests/cassette.py": '''
+import hashlib
+import json
+import os
+
+
+class Cassette:
+    """Record replies when RECORD=1; otherwise replay them, failing if a request was never recorded."""
+
+    def __init__(self, path, make_client):
+        self.path, self.make, self.client = path, make_client, None
+        self.tape = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                self.tape = json.load(f)
+
+    def complete(self, system, user):
+        key = hashlib.sha256((system + "\\0" + user).encode()).hexdigest()[:16]
+        if os.environ.get("RECORD") == "1":
+            self.client = self.client or self.make()
+            self.tape[key] = self.client.complete(system, user)
+            with open(self.path, "w") as f:
+                json.dump(self.tape, f, indent=1)
+        if key not in self.tape:
+            raise KeyError(f"not recorded: {key}; run with RECORD=1")
+        return self.tape[key]
+''',
+"tests/unit/test_triage.py": '''
+from kaveri_support.models import Ticket
+from kaveri_support.triage import FALLBACK, route, triage
+
+OK = '{"intent": "complaint", "urgency": 4, "summary": "Torn cushion."}'
+
+
+class Fake:
+    def __init__(self, *replies):
+        self.replies, self.calls = list(replies), []
+
+    def complete(self, system, user):
+        self.calls.append(user)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def test_good_reply_and_order_number_from_code():
+    t, review = triage("Torn sofa, KH-2026-15151", Fake(OK))
+    assert t.intent == "complaint" and t.order_id == "KH-2026-15151" and not review
+
+
+def test_one_repair_then_fallback():
+    assert triage("m", Fake("x", OK))[0].urgency == 4
+    assert triage("m", Fake("x", "y")) == (FALLBACK, True)
+
+
+def test_timeout_keeps_the_order_number():
+    t, review = triage("KH-2026-15151 broken", Fake(TimeoutError()))
+    assert review and t.order_id == "KH-2026-15151"
+
+
+def test_routes():
+    assert route(Ticket(intent="complaint", urgency=5, summary="s")).startswith("senior")
+    assert route(Ticket(intent="where_is_order", urgency=1, summary="s")) == "general queue"
+''',
+"tests/evals/test_intent.py": '''
+import json
+import os
+
+import pytest
+from cassette import Cassette
+
+from kaveri_support.triage import triage
+
+HERE = os.path.dirname(__file__)
+
+
+@pytest.mark.eval
+def test_intent_accuracy():
+    from kaveri_support.clients import LocalModel
+
+    with open(os.path.join(HERE, "data.jsonl")) as f:
+        rows = [json.loads(line) for line in f]
+    model = Cassette(os.path.join(HERE, "cassette.json"), LocalModel)
+    got = [triage(r["message"], model)[0] for r in rows]
+    assert all(g.order_id == r["order_id"] for g, r in zip(got, rows, strict=True))  <span class="c"># code: exact</span>
+    acc = sum(g.intent == r["intent"] for g, r in zip(got, rows, strict=True)) / len(rows)
+    print(f"\\nintent accuracy {acc:.0%} on {len(rows)}")
+    assert acc &gt;= 0.5  <span class="c"># the model: a rate with a threshold</span>
+''',
+}
+for path, text in FILES.items():
+    p = os.path.join(ROOT, path); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(textwrap.dedent(text).lstrip())
+with open(f"{ROOT}/tests/evals/data.jsonl", "w") as f:
+    for m, intent, oid in MESSAGES[1::4]: f.write(__import__("json").dumps({"message": m, "intent": intent, "order_id": oid}) + "\n")
+for d, _, fs in sorted(os.walk(ROOT)):
+    depth = d[len(ROOT):].count(os.sep); print("  " * depth + (os.path.basename(d) or "kaveri-support") + "/")
+    for f in sorted(fs): print("  " * (depth + 1) + f)
+def run(*cmd, **env):
+    t0 = time.perf_counter(); out = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **env})
+    last = [l for l in (out.stdout + out.stderr).strip().splitlines() if l.strip()]; return (last[-1] if last else ""), time.perf_counter() - t0, out.stdout
+print()
+for label, cmd, env in (("ruff check", ["ruff", "check", "."], {}), ("mypy --strict src", ["mypy", "src"], {}), ("mypy again, cached", ["mypy", "src"], {}),
+                        ("unit tests (not eval)", [sys.executable, "-m", "pytest", "-m", "not eval"], {}),
+                        ("eval, recording once", [sys.executable, "-m", "pytest", "-m", "eval", "-s"], {"RECORD": "1"}),
+                        ("eval, replayed", [sys.executable, "-m", "pytest", "-m", "eval", "-s"], {})):
+    last, t, out = run(*cmd, **env); acc = next((l.strip() for l in out.splitlines() if "intent accuracy" in l), "")
+    print(f"{label:24} {t:5.1f} s   {last}" + (f"   ({acc})" if acc else ""))
+core = open(f"{ROOT}/src/kaveri_support/triage.py").read()
+print(f"\nthe core imports no model or network library: {not any(w in core for w in ('llama_cpp', 'httpx', 'requests', 'openai', 'clients'))}")
+
+<span class="c"># Output:</span>
+<span class="c"># kaveri-support/</span>
+<span class="c">#   pyproject.toml</span>
+<span class="c">#   src/</span>
+<span class="c">#     kaveri_support/</span>
+<span class="c">#       __init__.py</span>
+<span class="c">#       clients.py</span>
+<span class="c">#       models.py</span>
+<span class="c">#       triage.py</span>
+<span class="c">#       prompts/</span>
+<span class="c">#         triage.txt</span>
+<span class="c">#   tests/</span>
+<span class="c">#     cassette.py</span>
+<span class="c">#     evals/</span>
+<span class="c">#       data.jsonl</span>
+<span class="c">#       test_intent.py</span>
+<span class="c">#     unit/</span>
+<span class="c">#       test_triage.py</span>
+<span class="c"># </span>
+<span class="c"># ruff check                 0.0 s   All checks passed!</span>
+<span class="c"># mypy --strict src         89.4 s   Success: no issues found in 4 source files</span>
+<span class="c"># mypy again, cached         1.2 s   Success: no issues found in 4 source files</span>
+<span class="c"># unit tests (not eval)      1.0 s   4 passed, 1 deselected in 0.04s</span>
+<span class="c"># eval, recording once      31.7 s   1 failed, 4 deselected in 30.88s   (intent accuracy 42% on 12)</span>
+<span class="c"># eval, replayed             1.0 s   1 failed, 4 deselected in 0.02s   (intent accuracy 42% on 12)</span>
+<span class="c"># </span>
+<span class="c"># the core imports no model or network library: True</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="kit">
+ <div class="wrap">
+  <p class="num">Subtopic 6 of 6</p>
+  <h2>Interview kit: “how do you keep LLM code from breaking in production?”</h2>
+  <p class="lede">Answer in four moves, then be ready for the follow-ups below. Every follow-up has a full answer in the questions section.</p>
+  <div class="frame"><div><b>1. Contract</b><span>types, Pydantic</span></div><div><b>2. Isolate</b><span>client passed in</span></div><div><b>3. Unit test</b><span>fakes, recordings</span></div><div><b>4. Eval</b><span>rates, gates</span></div></div>
+  <div class="say"><b>Say it in the interview</b>I write the model’s output contract as a Pydantic model and validate at the edge: in my build, five of eight plausible bad replies were refused with the field named, and the same class gives the JSON schema to enforce. Types also check the code that uses it: mypy caught an order number that could be None. I pass the model client into my functions, so unit tests use a fake: eight tests of parsing, repair, fallback, timeouts and routing ran in 0.02 seconds. For realistic output I record real replies once, keyed by a hash of the exact request, and replay them in CI: 27 seconds became half a millisecond, and a changed prompt fails loudly instead of testing stale answers. Model behaviour I don’t unit-test: a one-example test passed 1 run in 10. It gets an eval on labelled examples with a range: 62% with 48 examples, 48 to 75%. And I give exact jobs to code: a regex read all 48 order numbers, the model 29. The layout keeps the model in one module, prompts in files, and evals behind a marker.</div>
+  <div class="remember"><h3>Follow-ups to expect</h3><ul><li>How do you test streaming responses?</li><li>What goes in a cassette, and what must never?</li><li>How would you catch a provider silently changing its model?</li><li>How do you test tool-calling code?</li><li>How many labelled examples do you need for an eval gate?</li></ul></div>
+  <h3 id="senior" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">What a senior or lead adds</h3>
+  <p class="lede">The same topic, answered with decisions, failure modes, migration steps and costs.</p>
+  <div class="scroll"><table class="snr"><tbody><tr><th>Contracts</th><td>Pydantic models for every model input and output; schema enforced where the provider supports it.</td></tr><tr><th>Boundaries</th><td>One module talks to providers; the rest is pure logic, typed and unit-tested.</td></tr><tr><th>Test pyramid</th><td>Many fast unit tests with fakes; some recorded integration tests; evals on labelled sets.</td></tr><tr><th>Recordings</th><td>Keyed by request hash, refreshed deliberately, scrubbed of secrets and personal data.</td></tr><tr><th>Eval gates</th><td>Sized for the difference that matters; nightly runs against live models to catch drift.</td></tr><tr><th>Prompt changes</th><td>Treated as code changes: reviewed, re-recorded, eval run in the same pull request.</td></tr><tr><th>Static checks</th><td>ruff and mypy --strict in CI with caching; strict from the start in new code.</td></tr><tr><th>Ownership</th><td>Labelled eval sets owned and grown from production failures and user reports.</td></tr></tbody></table></div>
+  <h3 id="exercise" style="font-size:22px;margin:34px 0 4px;scroll-margin-top:90px">Try it yourself</h3>
+  <p class="lede">Do it on paper or in an editor first. Open the solution only to check.</p>
+  <p style="max-width:78ch;color:var(--body)">Write a property test for parse() without any library: generate random valid tickets, write each the many ways a model might (other key order, spaces, text around it), and check every one comes back equal.</p>
+  <p style="max-width:78ch;color:var(--body)">Then generate random breakages (a bad intent, urgency out of range, a malformed order number, an extra or missing field, cut-off JSON) and check every one is refused.</p>
+  <details class="code"><summary>Solution: a property test for parse()</summary><div class="codebar"><button class="btn copy" type="button">Copy</button> <a href="../lab/b30_6.py" style="font-size:12.5px;margin-left:10px">file: lab/b30_6.py</a></div><pre><code><span class="c"># Purpose: exercise solution: a property test for parse(), with no library: 2,000 random valid tickets written the many ways a model might write them (other key order, spaces, text around) must come back equal, and 2,000 random breakages (a bad intent, urgency out of range, a malformed order number, an extra field, a missing field, cut-off JSON) must all be refused.</span>
+import json, random
+from pydantic import ValidationError
+from b30_1 import Ticket, parse
+rng = random.Random(0)
+INTENTS = ["where_is_order", "return", "complaint", "other"]
+def random_ticket():
+    return Ticket(intent=rng.choice(INTENTS), order_id=rng.choice([None, f"KH-{rng.randrange(2020, 2030)}-{rng.randrange(10**5):05}"]),
+                  urgency=rng.randrange(1, 6), summary=" ".join(rng.choice(["sofa", "late", "torn", "refund", "“quote”", "₹1,200", "back\\slash"]) for _ in range(rng.randrange(1, 8))))
+def as_a_model_might_write_it(t):
+    d = t.model_dump(); keys = list(d); rng.shuffle(keys)
+    body = json.dumps({k: d[k] for k in keys}, ensure_ascii=rng.random() &lt; .5, indent=rng.choice([None, 1, 2]))
+    return rng.choice(["", "Sure!\n", "Here is the JSON: "]) + body + rng.choice(["", "\n", " Hope this helps."])
+BREAK = {
+    "bad intent": lambda d: {**d, "intent": "refund"}, "urgency 0": lambda d: {**d, "urgency": 0}, "urgency 6": lambda d: {**d, "urgency": 6},
+    "order id format": lambda d: {**d, "order_id": "KH-123"}, "extra field": lambda d: {**d, "mood": "calm"},
+    "missing summary": lambda d: {k: v for k, v in d.items() if k != "summary"}, "summary too long": lambda d: {**d, "summary": "x" * 121}}
+same = sum(parse(as_a_model_might_write_it(t)) == t for t in (random_ticket() for _ in range(2_000)))
+print(f"2,000 random valid tickets, written in random ways: {same:,} came back equal")
+let_through = {}
+for _ in range(2_000):
+    name = rng.choice(list(BREAK) + ["cut off"]); d = random_ticket().model_dump()
+    text = json.dumps(d)[:-rng.randrange(1, 10)] if name == "cut off" else json.dumps(BREAK[name](d))
+    try: parse(text); let_through[name] = let_through.get(name, 0) + 1
+    except (ValueError, ValidationError): pass
+print(f"2,000 random breakages of 8 kinds: let through {sum(let_through.values())}" + (f" {let_through}" if let_through else ""))
+assert same == 2_000 and not let_through
+print("everything right")
+
+<span class="c"># Output:</span>
+<span class="c"># 2,000 random valid tickets, written in random ways: 2,000 came back equal</span>
+<span class="c"># 2,000 random breakages of 8 kinds: let through 0</span>
+<span class="c"># everything right</span></code></pre></details>
+ </div>
+</section>
+
+<section class="band topic" id="calculator">
+ <div class="wrap">
+  <h2>How many labelled examples does an eval need?</h2>
+  <p class="lede">Expected accuracy, the margin you want, and how many examples you have → examples needed, and how wide your range really is.</p>
+  <div class="calc">
+   <div>
+    <label for="pA">Expected accuracy, %<input id="pA" type="number" inputmode="decimal" min="0" step="any" value="62"></label>
+    <label for="eM">Margin wanted, ± points<input id="eM" type="number" inputmode="decimal" min="0" step="any" value="5"></label>
+    <label for="nE">Labelled examples you have<input id="nE" type="number" inputmode="decimal" min="0" step="any" value="48"></label>
+    <div class="presets" role="group" aria-label="Presets"><button class="chip" type="button" data-p="62|5|48">this page</button><button class="chip" type="button" data-p="90|2|200">a good model, tight gate</button><button class="chip" type="button" data-p="62|10|100">a quick check</button></div>
+   </div>
+   <div class="result" aria-live="polite"><div class="big" id="kOut" style="font-size:clamp(28px,4vw,46px);line-height:1.2"></div><div class="unit" id="kUnit"></div><div id="kText"></div></div>
+  </div>
+ </div>
+</section>
+
+<section class="band topic" id="questions">
+ <div class="wrap">
+  <h2>Interview questions</h2>
+  <p class="lede">Read each question and answer it out loud first. Open it only to check your answer.</p>
+  <div class="qa-tools"><button class="chip" type="button" id="openAll" aria-pressed="false">Show all answers</button></div>
+  <div id="qa"></div>
+ </div>
+</section>
+
+<section class="band topic" id="cheat-sheet">
+ <div class="wrap">
+  <h2>Numbers and terms to know</h2>
+  <div class="tiles"><div><b>5 of 8</b><span>bad replies refused</span></div><div><b>str | None</b><span>mypy caught it</span></div><div><b>48 / 48</b><span>replies valid JSON</span></div><div><b>0.02 s</b><span>8 tests with a fake</span></div><div><b>1 and 5</b><span>urgency, same message, 0.7</span></div><div><b>27 s → 0.5 ms</b><span>record, then replay</span></div><div><b>refused</b><span>replay after a prompt edit</span></div><div><b>62% (48–75%)</b><span>intent, 48 labelled</span></div><div><b>29 vs 48</b><span>order ids: model vs regex</span></div><div><b>1 of 10</b><span>one-example model test</span></div><div><b>1.2 s</b><span>mypy strict, cached</span></div><div><b>42%</b><span>eval in CI: fails the gate</span></div></div>
+ </div>
+</section>
+
+<footer class="band foot">
+ <div class="wrap"><p>Topic B30 in AI Engineer, Volume 5. That was B30. Next: B31, TypeScript for AI features: just enough TypeScript, calling a streaming API, a chat screen in React, showing tool steps, and schemas shared with the backend.</p></div>
+</footer>
+<button class="toTop" id="toTop" type="button" aria-label="Back to top">↑</button>
+<script src="../../assets/lesson.js"></script>
+<script>
+{
+const SCENES={"heroA":{"bare":1,"vb":[300,150],"label":"12 model calls, recorded then replayed","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"purple","name":"27 s"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":0.15,"t":"lime","name":"0.5 ms"}],"steps":[{"o":{},"f":[]}]},"heroB":{"bare":1,"vb":[300,150],"label":"Order numbers right: the model and a regular expression","objects":[{"id":"a","type":"box","x":100,"y":122,"w":1.7,"d":1.7,"h":1.4,"t":"red","name":"29 of 48"},{"id":"b","type":"box","x":200,"y":122,"w":1.7,"d":1.7,"h":2.3,"t":"lime","name":"48 of 48"}],"steps":[{"o":{},"f":[]}]},"ty":{"own":1,"vb":[420,222],"label":"A contract for the reply","mean":{"purple":"The model","amber":"Validation","blue":"Our code","lime":"Passes","red":"Refused"},"objects":[{"id":"m","type":"server","x":60,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"purple","name":"model","pb":1},{"id":"v","type":"lb","x":180,"y":175,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"Ticket","pb":1},{"id":"app","type":"server","x":305,"y":175,"w":1.3,"d":1.3,"h":1.4,"t":"blue","name":"our code","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"support triage: message → ticket"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"class Ticket","rows":["intent: 4 choices","order_id: KH-…|None","urgency: 1 to 5","summary: ≤ 120 chars"],"t":"gray"}],"steps":[{"title":"A Ticket says what must come back","m":[["intent","one of 4"],["order_id","KH-2026-12345 or None"],["urgency","1 to 5"],["Extra fields","refused"]],"o":{"v":{"t":"amber"},"k":{"t":"amber","nm":"class Ticket","rows":["intent: 4 choices","order_id: KH-…|None","urgency: 1 to 5","summary: ≤ 120 chars"],"hl":{"0":"amber"}}},"f":[{"p":["m","v"],"t":"purple","r":2}],"what":"A support message becomes a ticket: intent, order number, urgency, summary. A <b>Pydantic model<\/b> writes that contract down once: a Literal of four intents, a pattern for order numbers, a range for urgency, a length limit, and extra fields forbidden. The same class gives the JSON schema for the model.","say":"Typed data contracts.","ask":["Why not a plain dict?","A dict accepts anything; the model can drift and the bug shows up three functions later. Validation fails at the edge, with the field named."]},{"title":"Eight replies: 3 pass, 5 refused","m":[["Pass","valid; \"2\" as text; text around"],["Refused","missing, bad intent, bad id"],["Also refused","extra field, trailing comma"],["Strict mode","\"2\" refused too"]],"o":{"v":{"t":"amber"},"app":{"t":"lime"},"k":{"t":"red","nm":"8 possible replies","rows":["urgency missing  ✗","intent \"refund\"  ✗","KH-33310         ✗","extra / comma    ✗"],"hl":{"1":"red"}}},"f":[{"p":["m","v","app"],"t":"lime","r":2},{"p":["m","v"],"t":"red","r":2}],"what":"Eight replies a model might give: valid; urgency as the text \"2\" (converted, unless strict mode); text around the JSON (the parser takes the first {...}) all pass. <b>Missing urgency, intent “refund”, order KH-33310, an extra field and a trailing comma are refused<\/b>, each with the field and the reason.","say":"Validation errors.","ask":["What do you do with a refused reply?","Show the error to the model once and ask again; if it still fails, a safe fallback and a person."]},{"title":"mypy: a None bug before it runs","m":[["Code","\"…/orders/\" + t.order_id"],["order_id type","str | None"],["mypy says","str + None"],["Found","before any test"]],"o":{"m":{"t":"purple"},"v":{"t":"amber"},"app":{"t":"red"},"k":{"t":"red","nm":"mypy","rows":["url + t.order_id","order_id: str | None","error: str + None","fix: handle None"],"hl":{"2":"red"}}},"f":[],"what":"A link built as \"…/orders/\" + t.order_id works in every demo, until a message has no order number. Because order_id is typed <b>str | None<\/b>, mypy reports “unsupported operand types for +” without running anything. Types document the contract and check the code that uses it.","say":"Static type checking.","ask":["Is mypy worth it in a small project?","The checks are free once the types are there; most AI code bugs are at boundaries like this one."]},{"title":"Small model: 48 of 48 valid JSON","m":[["Prompt only","48/48 valid"],["Schema enforced","48/48 valid"],["Time","3.2 s a reply"],["Valid ≠ right","62% right (later)"]],"o":{"app":{"t":"lime"},"k":{"t":"lime","nm":"48 real replies","rows":["prompt only   48/48","schema        48/48","3.2 s a reply","valid ≠ right"],"hl":{"3":"amber"}}},"f":[{"p":["m","v","app"],"t":"lime","r":3}],"what":"The 0.6-billion-parameter model on 48 support messages: <b>every reply passed the Ticket model<\/b>, with the prompt alone and with the schema enforced by the server, 3.2 s a reply. Passing says the shape is right, not the answer: the eval later finds the intent right 62% of the time.","say":"Structured output.","ask":["Then why enforce the schema?","Small or busy models do break format; enforcement costs little and removes a whole class of failures."]}]},"tm":{"own":1,"vb":[420,256],"label":"The client comes in from outside","mean":{"gray":"Fake client","purple":"Real model","blue":"triage()","lime":"Fast, exact","red":"Flaky"},"objects":[{"id":"fake","type":"server","x":60,"y":130,"w":1.2,"d":1.2,"h":1.2,"t":"gray","name":"fake client","pb":1},{"id":"real","type":"server","x":60,"y":220,"w":1.2,"d":1.2,"h":1.2,"t":"purple","name":"real model","pb":1},{"id":"t","type":"box","x":200,"y":175,"w":1.6,"d":1.6,"h":0.9,"t":"blue","name":"triage()","pb":1},{"id":"ts","type":"box","x":320,"y":175,"w":1.2,"d":1.2,"h":0.9,"t":"lime","name":"tests","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"triage(message, client)"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"triage(msg, client)","rows":["client.complete()","parse → Ticket","bad: one repair","still bad: fallback"],"t":"gray"}],"steps":[{"title":"The client comes in as an argument","m":[["Signature","triage(message, client)"],["Client","anything with complete()"],["Protocol","typing.Protocol"],["Benefit","swap in a fake"]],"o":{"real":{"g":1},"ts":{"g":1},"k":{"t":"blue","nm":"triage(msg, client)","rows":["client.complete()","parse → Ticket","bad: one repair","still bad: fallback"],"hl":{"0":"blue"}}},"f":[{"p":["fake","t"],"t":"ink","r":2}],"what":"triage() doesn’t create its own model client: <b>it takes one as an argument<\/b>, typed as a Protocol with one method, complete(system, user). In production that is the real model; in tests a fake that returns scripted replies and records what it was asked.","say":"Dependency injection.","ask":["Why not patch the client with mock.patch?","You can, but passing it in keeps the dependency visible, and the fake is reusable and typed."]},{"title":"Eight tests, 0.02 s","m":[["Tests","8, all pass"],["Time","0.02 s"],["Cover","parse, repair, fallback"],["Also","timeout, routing"]],"o":{"ts":{"g":0,"t":"lime"},"k":{"t":"lime","nm":"pytest, fake client","rows":["8 passed in 0.02 s","repair shows error","2 bad → fallback","timeout → fallback"],"hl":{"0":"lime"}}},"f":[{"p":["fake","t","ts"],"t":"lime","r":4}],"what":"With the fake, eight pytest tests check everything that is our code: a good reply parses, text around the JSON is fine, <b>a bad reply gets one repair attempt that shows the error<\/b>, two bad replies give the fallback, a timeout gives the fallback, the message reaches the model, and the routing rules. 8 passed in 0.02 s.","say":"Unit testing around a model.","ask":["What do these tests not cover?","Whether the model gets the right answer; that is the eval’s job."]},{"title":"Real model at 0.7: 4 summaries in 5","m":[["Same message","5 times"],["Temperature","0.7"],["Urgency","1 and 5"],["Summaries","4 different"]],"o":{"fake":{"g":1},"real":{"g":0,"t":"red"},"ts":{"t":"red"},"k":{"t":"red","nm":"temperature 0.7","rows":["intent: complaint","urgency: 1 and 5","4 different summaries","2.4 s each"],"hl":{"1":"red"}}},"f":[{"p":["real","t"],"t":"red","r":2}],"what":"The same message to the real model five times at temperature 0.7: the intent stayed “complaint”, but <b>urgency came back as both 1 and 5<\/b>, with 4 different summaries, 2.4 s a call. A test asserting the exact text, or even the urgency, would pass or fail by luck.","say":"Non-determinism.","ask":["So never test against the real model?","Test it, but as an eval with many examples and a threshold, not as exact assertions."]},{"title":"At 0: steady until it changes","m":[["Temperature","0"],["5 runs","1 summary"],["Urgency","5 every time"],["Changes when","model or prompt changes"]],"o":{"real":{"t":"purple"},"ts":{"t":"amber"},"k":{"t":"amber","nm":"temperature 0","rows":["urgency 5 × 5","1 summary","2.1 s each","new model: new text"],"hl":{"1":"amber"}}},"f":[{"p":["real","t"],"t":"purple","r":2}],"what":"At temperature 0 the five runs agreed: urgency 5, one summary. That makes exact tests repeatable but <b>brittle<\/b>: they break on any model upgrade or prompt edit, even when the new answer is better. Exact checks belong on our code; model behaviour gets measured.","say":"Determinism vs correctness.","ask":["Is temperature 0 fully deterministic?","Not always across hardware or batch sizes; treat it as “mostly stable”."]}]},"rc":{"own":1,"vb":[420,256],"label":"Record once, replay many times","mean":{"blue":"Tests","amber":"Recorder","teal":"Cassette","purple":"Real model","red":"Changed"},"objects":[{"id":"ts","type":"box","x":55,"y":175,"w":1.2,"d":1.2,"h":0.9,"t":"blue","name":"tests","pb":1},{"id":"rec","type":"lb","x":170,"y":175,"w":1.3,"d":1.3,"h":0.5,"t":"purple","name":"recorder","pb":1},{"id":"m","type":"server","x":300,"y":130,"w":1.2,"d":1.2,"h":1.2,"t":"purple","name":"model","pa":"r"},{"id":"cas","type":"cyl","x":300,"y":215,"r":1,"h":0.9,"t":"teal","name":"cassette","pa":"r"},{"id":"n","type":"tag","x":122,"y":30,"name":"key = hash of the exact request"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"record mode","rows":["12 real calls","27.4 s","saved by request hash","3.3 KB file"],"t":"gray"}],"steps":[{"title":"Record once: 12 calls, 27 s","m":[["Mode","record"],["Calls","12, real model"],["Time","27.4 s"],["Cassette","3.3 KB"]],"o":{"rec":{"t":"amber"},"m":{"t":"purple"},"cas":{"t":"teal"},"k":{"t":"amber","nm":"record mode","rows":["12 real calls","27.4 s","saved by request hash","3.3 KB file"],"hl":{"1":"amber"}}},"f":[{"p":["ts","rec","m"],"t":"purple","r":2},{"p":["rec","cas"],"t":"teal","r":2}],"what":"A recorder sits between triage() and the model. In record mode it passes each request to the real model and <b>saves the reply under a hash of the exact request<\/b>: model name, prompt, message, settings. 12 messages: 27.4 s, a 3.3 KB cassette.","say":"Record and replay.","ask":["Why hash the whole request?","So any change to prompt, message, model or settings misses the recording instead of reusing a reply to a different question."]},{"title":"Replay: 0.5 ms, the same tickets","m":[["Mode","replay"],["Time","0.5 ms for 12"],["Faster","about 56,000×"],["Tickets","identical"]],"o":{"m":{"g":1},"cas":{"t":"lime"},"k":{"t":"lime","nm":"replay mode","rows":["12 from the cassette","0.5 ms","identical tickets","no model, no network"],"hl":{"1":"lime"}}},"f":[{"p":["ts","rec","cas"],"t":"lime","r":4}],"what":"In replay mode the same 12 come from the cassette in <b>0.5 ms<\/b>, about 56,000 times faster, and the tickets are identical. Tests that need realistic model output now run in CI with no model, no key, no cost and no flakiness.","say":"Deterministic integration tests.","ask":["How is this different from a fake?","A fake returns what you wrote; a cassette returns what the real model actually said, so parsing meets real quirks."]},{"title":"Prompt changed: replay refuses","m":[["Edit","“ Be brief.” added"],["Hash","different"],["Replay","no recording: error"],["Not","silently reuse old replies"]],"o":{"m":{"g":1},"rec":{"t":"red"},"cas":{"t":"red"},"k":{"t":"red","nm":"prompt + “ Be brief.”","rows":["new request hash","no recording","error: record again","  on purpose"],"hl":{"1":"red"}}},"f":[{"p":["ts","rec"],"t":"red","r":2}],"what":"Someone adds two words to the prompt. Every request hash changes, so replay <b>refuses with “no recording for this request”<\/b> instead of quietly testing the old prompt’s answers. Re-recording becomes a deliberate step, reviewed like any change.","say":"Cache invalidation.","ask":["Who re-records, and when?","The person changing the prompt, in the same pull request, so reviewers see the new replies."]},{"title":"What a cassette holds, and doesn’t","m":[["Model, date","qwen3-0.6b-q4, 2026-12-31"],["Replies","12"],["Keys, headers","none"],["Customer data","invented messages only"]],"o":{"cas":{"t":"teal"},"rec":{"t":"amber"},"k":{"t":"teal","nm":"the cassette","rows":["model + date","12 replies by hash","no keys or headers","no real customers"],"hl":{"2":"teal"}}},"f":[],"what":"The cassette records <b>which model and when<\/b>, so a test can warn when recordings are stale, and holds only replies, never keys or headers. Recordings live in the repository, so they must not hold real customer data: record on invented or scrubbed examples.","say":"Hygiene for recordings.","ask":["How often should cassettes be refreshed?","When the model or prompt changes, and on a schedule (say monthly) to catch provider drift."]}]},"ue":{"own":1,"vb":[420,222],"label":"Exact checks and rates","mean":{"gray":"Not yet","lime":"Code: exact","amber":"Model: a rate","red":"Fails"},"objects":[{"id":"x1","type":"box","x":36,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"intent","pb":1},{"id":"x2","type":"box","x":96,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"model","pb":1},{"id":"x3","type":"box","x":156,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"regex","pb":1},{"id":"x4","type":"box","x":216,"y":148,"w":1.5,"d":1.5,"h":0.4,"t":"gray","name":"test","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"48 labelled messages"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"eval: intent","rows":["right   30 of 48","= 62%","95% range 48–75%","2.7 s a message"],"t":"gray"}],"steps":[{"title":"Eval: intent right 62% (48–75%)","m":[["Messages","48, labelled"],["Intent right","30 = 62%"],["95% range","48–75%"],["Top mistake","other → where_is_order ×8"]],"o":{"x1":{"t":"amber","h":1.6,"p":"=62%"},"k":{"t":"amber","nm":"eval: intent","rows":["right   30 of 48","= 62%","95% range 48–75%","other → where ×8"],"hl":{"1":"amber"}}},"f":[],"what":"Model behaviour is a rate, so it gets an <b>eval<\/b>: 48 labelled messages, intent right 30 times, 62%, with a 95% range of 48–75%. The commonest mistakes: questions filed as “where is my order” (8) and orders filed as returns (6). That points at the prompt, not at a code bug.","say":"Evals.","ask":["How many examples do you need?","Enough that the range is narrower than the difference you care about; ±5 points at 62% needs about 360."]},{"title":"Order numbers: model 29, code 48","m":[["Model","29 of 48 right"],["Regular expression","48 of 48"],["So","code reads the number"],["Test it","with unit tests"]],"o":{"x2":{"t":"red","h":1.5,"p":"=29"},"x3":{"t":"lime","h":2.4,"p":"=48"},"k":{"t":"lime","nm":"order numbers","rows":["model    29 of 48","regex    48 of 48","code’s job","unit-test it"],"hl":{"1":"lime"}}},"f":[],"what":"The model copied the order number correctly only <b>29 times in 48<\/b>; a regular expression read all 48. Anything code can do exactly shouldn’t be the model’s job: take it out of the model’s hands, and cover it with ordinary unit tests.","say":"Model vs code responsibilities.","ask":["What else is code’s job here?","Routing rules, validation, formatting, dates, totals: anything with one right answer and a rule."]},{"title":"A 70% gate: fails at 62%","m":[["Threshold","70%"],["Measured","62%"],["Result","fail"],["Range","48–75%: too wide to be sure"]],"o":{"x1":{"t":"red"},"k":{"t":"red","nm":"intent ≥ 70%?","rows":["measured 62%","gate 70%: FAIL","range 48–75%","48 is too few"],"hl":{"1":"red"}}},"f":[],"what":"Written as a test, “intent accuracy ≥ 70%” <b>fails at 62%<\/b>, as it should: this model isn’t good enough yet. But with 48 examples the range is 48–75%, so the gate can’t reliably tell 62% from 70%; gate on more examples, or on the lower end of the range.","say":"Eval gates.","ask":["Should evals block merges?","Fast, stable ones yes; slow or noisy ones run nightly and alert on drops."]},{"title":"One-example model test: 1 of 10","m":[["Test","“sofa in green?” → other"],["Temperature","0.7"],["Passed","1 of 10 runs"],["At 0","same every time"]],"o":{"x4":{"t":"red","h":0.5,"p":"=1/10"},"k":{"t":"red","nm":"one-example test","rows":["“in green?” → other","passed 1 of 10","at temp. 0: fixed","until model changes"],"hl":{"1":"red"}}},"f":[],"what":"A “unit test” of the model on one example (“Do you have this sofa in green?” should be “other”) at temperature 0.7 <b>passed 1 run in 10<\/b>. At temperature 0 it would pass or fail the same way every time, until the model or the prompt changes. Single examples belong in the eval set, not in unit tests.","say":"Flaky tests.","ask":["Where do such examples go?","Into the labelled eval set, especially if a user reported it: the eval then tracks it as part of a rate."]}]},"ly":{"own":1,"vb":[420,256],"label":"A project CI can trust","mean":{"blue":"Package","purple":"Model edge","lime":"Unit tests","amber":"Evals","teal":"Cassette","red":"Fails"},"objects":[{"id":"core","type":"box","x":75,"y":130,"w":1.5,"d":1.5,"h":0.9,"t":"blue","name":"triage.py","pb":1},{"id":"cl","type":"box","x":75,"y":205,"w":1.3,"d":1.3,"h":0.8,"t":"purple","name":"clients.py","pb":1},{"id":"ut","type":"box","x":210,"y":130,"w":1.3,"d":1.3,"h":0.8,"t":"lime","name":"tests/unit","pb":1},{"id":"ev","type":"box","x":210,"y":205,"w":1.3,"d":1.3,"h":0.8,"t":"amber","name":"tests/evals","pb":1},{"id":"cas","type":"cyl","x":335,"y":205,"r":0.9,"h":0.8,"t":"teal","name":"cassette","pb":1},{"id":"n","type":"tag","x":122,"y":30,"name":"src/ layout"},{"id":"k","type":"card","x":256,"y":16,"w":158,"name":"kaveri-support/","rows":["src/kaveri_support/","  models, triage","  clients, prompts/","tests/ unit, evals"],"t":"gray"}],"steps":[{"title":"The core never imports the model","m":[["triage.py","logic only"],["clients.py","the only model code"],["Prompt","a file in prompts/"],["Check","no model import: true"]],"o":{"ut":{"g":1},"ev":{"g":1},"cas":{"g":1},"k":{"t":"blue","nm":"kaveri-support/","rows":["src/kaveri_support/","  models, triage","  clients, prompts/","tests/ unit, evals"],"hl":{"1":"blue"}}},"f":[],"what":"A src/ package: models.py (the Ticket), triage.py (logic only), clients.py (<b>the only module that talks to a model<\/b>) and the prompt as a file in prompts/, versioned and reviewed like code. A check confirms triage.py imports no model or network library.","say":"Ports and adapters.","ask":["Why keep the prompt in a file?","Diffs show prompt changes clearly, non-engineers can review them, and tests can load the exact same text."]},{"title":"ruff and mypy --strict: clean","m":[["ruff","all checks passed"],["mypy --strict","no issues, 4 files"],["mypy, first run","89 s (cold cache)"],["mypy, cached","1.2 s"]],"o":{"core":{"t":"lime"},"cl":{"t":"lime"},"k":{"t":"lime","nm":"static checks","rows":["ruff: all passed","mypy strict: 0 issues","first run 89 s","cached  1.2 s"],"hl":{"1":"lime"}}},"f":[],"what":"<b>ruff<\/b> (lint and import order) passes, and <b>mypy --strict<\/b> finds no issues in the 4 source files. The first mypy run took 89 s here, analysing pydantic and the standard library from scratch; with its cache kept between runs, 1.2 s. Cache it in CI.","say":"Static checks in CI.","ask":["Strict from day one?","Yes in new code: it is much harder to add later. Loosen per module only with a reason."]},{"title":"Unit tests: 4 in 0.04 s","m":[["Run","pytest -m \"not eval\""],["Tests","4 passed"],["Time","0.04 s"],["Needs","no model, no key"]],"o":{"core":{"t":"blue"},"ut":{"g":0,"t":"lime"},"k":{"t":"lime","nm":"pytest -m \"not eval\"","rows":["4 passed","0.04 s","fake client","on every commit"],"hl":{"0":"lime"}}},"f":[{"p":["ut","core"],"t":"lime","r":4}],"what":"The unit tests use a fake client: <b>4 passed in 0.04 s<\/b>, including that the order number comes from code even when the model times out. A pytest marker keeps evals out of this fast run, so it can run on every commit and every save.","say":"Test selection with markers.","ask":["What runs on every commit?","Lint, types and unit tests: seconds. Evals on pull requests that touch prompts or models, and nightly."]},{"title":"Eval: recorded once, replayed, fails","m":[["Recording run","31.7 s, real model"],["Replayed run","0.02 s"],["Intent","42% on 12"],["Gate 50%","fails, honestly"]],"o":{"ev":{"g":0,"t":"red"},"cas":{"g":0,"t":"teal"},"cl":{"t":"purple"},"k":{"t":"red","nm":"pytest -m eval","rows":["record   31.7 s","replay    0.02 s","intent 42% on 12","gate 50%: FAIL"],"hl":{"2":"red"}}},"f":[{"p":["ev","cas"],"t":"teal","r":3},{"p":["cl","ev"],"t":"purple","r":1}],"what":"The eval is marked separately. One run with RECORD=1 calls the real model (31.7 s); after that it <b>replays from the cassette in 0.02 s<\/b>, with the same result: intent right 42% on these 12, below the 50% gate, so it fails. That is the eval doing its job: this model isn’t good enough, and CI says so.","say":"Evals in the pipeline.","ask":["What would you do next?","A better prompt with examples, or a bigger model; re-record, and watch the eval pass on more than 12 examples."]}]}};
+const QA=[{"g":"Types and Pydantic","q":"Why validate model output with Pydantic?","a":"It refuses bad replies at the edge with the field named: 5 of 8 plausible bad replies here."},{"g":"Types and Pydantic","q":"What does extra=\"forbid\" add?","a":"An unexpected field is an error instead of being silently ignored."},{"g":"Types and Pydantic","q":"What did mypy catch?","a":"\"…/orders/\" + t.order_id where order_id is str | None: a crash for messages without a number."},{"g":"Types and Pydantic","q":"Does valid JSON mean a right answer?","a":"No: all 48 replies were valid, but the intent was right 62% of the time."},{"g":"Testing with a fake","q":"How do you unit-test code that calls a model?","a":"Pass the client in and use a fake with scripted replies: 8 tests in 0.02 s."},{"g":"Testing with a fake","q":"What should those tests cover?","a":"Parsing, the repair attempt, the fallback, timeouts, routing: everything that is your code."},{"g":"Testing with a fake","q":"Why not assert on real model output?","a":"At 0.7 the same message gave urgency 1 and 5; at 0 it is stable only until the next model change."},{"g":"Recorded responses","q":"What is a cassette?","a":"Real model replies saved under a hash of each exact request and replayed in tests."},{"g":"Recorded responses","q":"How much faster was replay?","a":"27.4 s to record 12, 0.5 ms to replay: about 56,000×."},{"g":"Recorded responses","q":"What happens when the prompt changes?","a":"The hash changes and replay refuses, so you re-record on purpose."},{"g":"Recorded responses","q":"What must a cassette never contain?","a":"Keys, headers or real customer data: it lives in the repository."},{"g":"Unit test or eval","q":"What gets an eval rather than a unit test?","a":"Anything that depends on what the model says: measured as a rate on labelled examples."},{"g":"Unit test or eval","q":"How did the model do on order numbers?","a":"29 of 48; a regex got 48. Give exact jobs to code."},{"g":"Unit test or eval","q":"Why report a range?","a":"62% from 48 examples could really be 48–75%: too wide to tell it from 70%."},{"g":"Unit test or eval","q":"Where does a single reported bad answer go?","a":"Into the eval set, tracked as part of a rate, not as a unit test."},{"g":"Project layout","q":"Why keep model calls in one module?","a":"The core stays pure and testable, and swapping providers touches one file."},{"g":"Project layout","q":"How do you keep evals out of the fast run?","a":"A pytest marker: -m \"not eval\" for every commit; evals on prompt changes and nightly."},{"g":"Project layout","q":"What did the eval in CI show?","a":"42% on 12, below the 50% gate: a failure, which is the eval doing its job."},{"g":"Leading","q":"A team ships prompt changes without tests. What do you introduce first?","a":"Prompts as files, a labelled eval set and a replayed eval on every prompt PR."},{"g":"Leading","q":"How do you grow an eval set?","a":"From production: failures, user reports and samples, labelled and reviewed regularly."},{"g":"Leading","q":"Evals are slow and block releases. What do you change?","a":"Replay recordings in PRs, run live evals nightly, and gate releases on a larger set."}];
+ISO.start({scenes:SCENES,qa:QA});
+
+/* ---------- calculator ---------- */
+const $=id=>document.getElementById(id),IDS=["pA","eM","nE"];
+const fmt=n=>!isFinite(n)?'∞':Math.abs(n)>=1e5||(n!==0&&Math.abs(n)<1e-4)?n.toLocaleString('en-US',Math.abs(n)>=1e5&&Math.abs(n)<1e15?{maximumFractionDigits:0}:{notation:'scientific',maximumSignificantDigits:3}):n.toLocaleString('en-US',Math.abs(n)>=100?{maximumFractionDigits:0}:{maximumSignificantDigits:4});
+const work=(p,e,n,f)=>{const q=Math.min(Math.max(p,1),99)/100,z=1.96,need=Math.ceil(z*z*q*(1-q)/Math.pow(Math.max(e,0.1)/100,2)),m=z*Math.sqrt(q*(1-q)/Math.max(n,1))*100;return [f(need,0),'examples for ±'+f(e,0)+' points','With your '+f(n,0)+': about <b>±'+f(Math.round(m),0)+' points</b>','So '+f(p,0)+'% could really be '+f(Math.max(0,Math.round(p-m)),0)+'–'+f(Math.min(100,Math.round(p+m)),0)+'%','Halving the margin takes 4× the examples']};
+function view(r){const st=s=>String(s==null?'':s).replace(/<[^>]+>/g,'').replace(/&amp;/g,'&'),a=String(r[0]);if(st(a).length<=24)return{big:st(a),unit:st(r[1]),rest:r.slice(2)};const m=a.match(/<b>(.*?)<\/b>/);if(m&&st(m[1]).length<=24)return{big:st(m[1]),unit:st(a),rest:r.slice(1)};return{big:'',unit:'',rest:r.slice(0)}}function calc(){const v=IDS.map(id=>{const e=$(id);return e.type==='text'?e.value:Math.max(e.min===''?-1e12:+e.min,+e.value||0)}),r=view(work(...v,fmt));$('kOut').textContent=r.big;$('kOut').style.display=r.big?'':'none';$('kUnit').textContent=r.unit;$('kUnit').style.display=r.unit?'':'none';$('kText').innerHTML=r.rest.filter(Boolean).map(x=>'<p>'+x+'</p>').join('')}
+IDS.forEach(id=>$(id).addEventListener('input',calc));
+document.querySelectorAll('[data-p]').forEach(b=>b.addEventListener('click',()=>{b.dataset.p.split('|').forEach((x,i)=>$(IDS[i]).value=x);calc()}));
+calc();
+}
+</script>
+</body>
+</html>
